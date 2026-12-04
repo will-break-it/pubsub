@@ -180,11 +180,13 @@ impl Verifier for Ed25519Verifier {
     /// `Ok` iff `key` passes [`parse_public_key`], `sig` is 64 bytes, and
     /// strict verification of `sig` over `msg` succeeds.
     fn verify(&self, key: &PublicKey, msg: &[u8], sig: &Signature) -> Result<(), VerifyError> {
-        let key = verifying_key(key.as_bytes()).map_err(|_| VerifyError::Invalid)?;
+        // The length of the signature first: it costs nothing, and parsing
+        // the key is curve arithmetic.
         let sig: &[u8; SIGNATURE_LEN] = sig
             .as_bytes()
             .try_into()
             .map_err(|_| VerifyError::Invalid)?;
+        let key = verifying_key(key.as_bytes()).map_err(|_| VerifyError::Invalid)?;
         key.verify_strict(msg, &ed25519_dalek::Signature::from_bytes(sig))
             .map_err(|_| VerifyError::Invalid)
     }
@@ -453,15 +455,25 @@ mod tests {
     }
 
     #[test]
-    fn the_verifier_refuses_every_key_the_parser_refuses() {
+    fn a_signature_that_fits_the_identity_key_is_rejected() {
         // Under the identity point as the key, the signature (R, S) with R
         // the identity and S zero satisfies the verification equation for
-        // every message, so only the key check stands between it and
-        // acceptance.
+        // every message. It is refused because a key of small order is
+        // refused, by the parser and again by strict verification.
         let identity = unhex(SMALL_ORDER[0]);
         let forged = [identity.clone(), vec![0; 32]].concat();
         assert!(!verifies(&identity, b"any message", &forged));
+    }
 
+    // What the next test does not show is that the verifier applies the
+    // parser's canonical-encoding rule. To show it would take a signature
+    // that verifies under a non-canonical encoding of a key of large order.
+    // That encoding enters the hash the signature is made over, so such a
+    // signature needs the secret of a point with `y < 19`, which nobody has.
+    // The rule is tested on the parser; that the verifier parses is read
+    // from its code.
+    #[test]
+    fn another_keys_signature_does_not_verify_under_a_key_the_parser_refuses() {
         let signature = unhex(RFC_8032[0].signature);
         for encoding in SMALL_ORDER.iter().chain(&NON_CANONICAL).chain(&[OFF_CURVE]) {
             assert!(!verifies(&unhex(encoding), b"", &signature), "{encoding}");
@@ -634,6 +646,50 @@ mod tests {
         proptest::collection::vec(any::<u8>(), 0..200)
     }
 
+    /// 32 bytes that may or may not be a key: any bytes; a `y` coordinate of
+    /// `p + k` for `k < 19`, which is every `y` that is not reduced, with
+    /// the sign bit either way; and the reduced `y = k` beside them.
+    fn any_key_bytes() -> impl Strategy<Value = [u8; 32]> {
+        prop_oneof![
+            any::<[u8; 32]>(),
+            (0_u8..19, any::<bool>()).prop_map(|(k, sign)| {
+                let mut bytes = [0xff; 32];
+                bytes[0] = 0xed + k;
+                bytes[31] = if sign { 0xff } else { 0x7f };
+                bytes
+            }),
+            (0_u8..19, any::<bool>()).prop_map(|(k, sign)| {
+                let mut bytes = [0; 32];
+                bytes[0] = k;
+                bytes[31] = if sign { 0x80 } else { 0 };
+                bytes
+            }),
+        ]
+    }
+
+    /// Whether `bytes` are the one encoding of the point they decode to, by
+    /// the definition and without the library: `y`, the low 255 bits, is
+    /// below `p = 2^255 - 19`, and the sign bit is not set where `x` is zero
+    /// (which is where `y` is 1 or `p - 1`).
+    fn is_canonical(bytes: &[u8; 32]) -> bool {
+        let sign = bytes[31] & 0x80 != 0;
+        let mut y = *bytes;
+        y[31] &= 0x7f;
+        let reduced = !(y[31] == 0x7f && y[1..31].iter().all(|b| *b == 0xff) && y[0] >= 0xed);
+        let one = {
+            let mut one = [0; 32];
+            one[0] = 1;
+            one
+        };
+        let minus_one = {
+            let mut minus_one = [0xff; 32];
+            minus_one[0] = 0xec;
+            minus_one[31] = 0x7f;
+            minus_one
+        };
+        reduced && !(sign && (y == one || y == minus_one))
+    }
+
     /// The signed fields of a published message, owned.
     #[derive(Clone, Debug)]
     struct Fields {
@@ -754,10 +810,25 @@ mod tests {
         }
 
         #[test]
-        fn a_parsed_key_is_its_own_canonical_encoding(bytes in any::<[u8; 32]>()) {
-            // About half of all 32-byte strings decode to a point. Whatever
-            // the parser accepts, it returns unchanged.
-            if let Ok(parsed) = parse_public_key(&bytes) {
+        fn a_parsed_key_is_its_own_canonical_encoding(bytes in any_key_bytes()) {
+            // About half of all 32-byte strings decode to a point, and so do
+            // some of the encodings that are not canonical. Whatever the
+            // parser accepts is canonical and returned unchanged; what is
+            // not canonical is refused, as that or as off the curve.
+            let parsed = parse_public_key(&bytes);
+            if is_canonical(&bytes) {
+                prop_assert_ne!(&parsed, &Err(Ed25519KeyError::NonCanonical));
+            } else {
+                prop_assert!(
+                    matches!(
+                        parsed,
+                        Err(Ed25519KeyError::NonCanonical | Ed25519KeyError::NotOnCurve)
+                    ),
+                    "{:?}",
+                    parsed,
+                );
+            }
+            if let Ok(parsed) = parsed {
                 prop_assert_eq!(parsed.as_bytes(), &bytes[..]);
             }
         }
