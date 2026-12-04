@@ -545,8 +545,9 @@ impl MessageStore {
         self.stream(stream)?.slots.get(&sequence)
     }
 
-    /// Record `hash` as the second content of a slot that has none, without
-    /// a body.
+    /// Record `hash`, without a body, as the second content of a slot. For
+    /// a verdict of [`Conflict`](SlotVerdict::Conflict) only: the slot then
+    /// lives and has no second content.
     fn record_unheld_second(&mut self, stream: &StreamKey, sequence: u64, hash: &MessageHash) {
         let entry = self
             .topics
@@ -554,9 +555,7 @@ impl MessageStore {
             .and_then(|topic| topic.streams.get_mut(&stream.publisher))
             .and_then(|bodies| bodies.slots.get_mut(&sequence));
         if let Some(entry) = entry {
-            if entry.second.is_none() {
-                entry.second = Some(Recorded::unheld(hash.clone()));
-            }
+            entry.second = Some(Recorded::unheld(hash.clone()));
         }
     }
 
@@ -1282,6 +1281,28 @@ mod tests {
         assert_invariants(&store);
     }
 
+    // One insertion takes the stream over its bound and the topic over its
+    // share at once. The stream bound is applied first: the stream's lowest
+    // sequence number leaves, not its earliest expiry, and that is enough
+    // for the share.
+    #[test]
+    fn the_stream_bound_is_applied_before_the_topics_share() {
+        // One topic, so its share is the whole store, which is also the
+        // stream bound.
+        let mut store = MessageStore::new(2_000, 2_000);
+        let (twelve, _) = put(&mut store, 1, 1, 12, 0, 600, 0, 1); // expires at 2
+        let (ten, _) = put(&mut store, 1, 1, 10, 0, 600, 1, 5); // expires at 7
+        let (eleven, _) = put(&mut store, 1, 1, 11, 0, 600, 1, 5);
+        assert_eq!(store.topic_share(), 2_000);
+
+        let (thirteen, evicted) = put(&mut store, 1, 1, 13, 0, 600, 1, 5);
+        assert_eq!(evicted, vec![ten]);
+        for held in [&eleven, &twelve, &thirteen] {
+            assert!(store.contains(held));
+        }
+        assert_invariants(&store);
+    }
+
     #[test]
     fn a_body_below_a_full_stream_is_the_one_that_leaves() {
         let mut store = MessageStore::new(100_000, 2_000);
@@ -1382,6 +1403,45 @@ mod tests {
         assert_eq!(store.bytes(), 3_600);
     }
 
+    // The same with a flood of many small streams: the quiet topic's stream
+    // is then the largest in the store, and it is still not the one that
+    // pays.
+    #[test]
+    fn flooding_a_topic_from_many_publishers_never_evicts_another_topics_bodies() {
+        let mut store = MessageStore::new(4_000, 4_000);
+        store.set_subscribed_topics([&topic(1), &topic(2)]);
+
+        let quiet: Vec<MessageHash> = (0..3)
+            .map(|sequence| put(&mut store, 1, 1, sequence, 0, 600, 0, 2).0)
+            .collect();
+        let mut flooded = Vec::new();
+        for publisher_n in 10..30 {
+            let (hash, evicted) = put(&mut store, 2, publisher_n, 0, 0, 600, 0, 2);
+            for gone in &evicted {
+                assert!(flooded.contains(gone), "a body of another topic left");
+            }
+            flooded.push(hash);
+            assert!(store.stream_bytes(&stream(2, publisher_n)) < 1_800);
+            assert!(store.topic_bytes(&topic(2)) <= 2_000);
+            assert_invariants(&store);
+        }
+
+        for hash in &quiet {
+            assert!(store.contains(hash));
+        }
+        assert_eq!(store.topic_bytes(&topic(1)), 1_800);
+        assert_eq!(store.topic_bytes(&topic(2)), 1_800);
+        // Among streams of one size the lowest publisher loses first, so
+        // the last three publishers are the ones held.
+        assert_eq!(
+            store
+                .streams_of_topic(&topic(2), None)
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![publisher(27), publisher(28), publisher(29)]
+        );
+    }
+
     #[test]
     fn a_topic_over_its_share_loses_the_earliest_expiring_body_of_its_largest_stream() {
         // One topic, so its share is the whole store; no stream bound in the
@@ -1438,6 +1498,26 @@ mod tests {
         let (_, evicted) = put(&mut store, 1, 1, 8, 0, 600, 0, 2);
         assert_eq!(evicted, vec![a]);
         assert!(store.contains(&b));
+        assert_invariants(&store);
+    }
+
+    // Among bodies of the largest stream that expire together the sequence
+    // number decides before the order of acceptance: a second content at a
+    // lower sequence number leaves before a first content at a higher one.
+    #[test]
+    fn of_bodies_that_expire_together_the_lower_sequence_number_leaves_whichever_content_it_is() {
+        // The stream bound is out of the way.
+        let mut store = MessageStore::new(1_500, 10_000);
+        let (seven_first, _) = put(&mut store, 1, 1, 7, 0, 500, 0, 5); // expires at 6
+        let (seven_second, _) = put(&mut store, 1, 1, 7, 1, 400, 0, 2); // expires at 3
+        let (eight, _) = put(&mut store, 1, 1, 8, 0, 400, 0, 2); // expires at 3
+        assert_eq!(store.bytes(), 1_300);
+
+        let (nine, evicted) = put(&mut store, 1, 1, 9, 0, 300, 0, 5);
+        assert_eq!(evicted, vec![seven_second]);
+        for held in [&seven_first, &eight, &nine] {
+            assert!(store.contains(held));
+        }
         assert_invariants(&store);
     }
 
@@ -1516,6 +1596,32 @@ mod tests {
         store.set_subscribed_topics([&topic(2)]);
         assert_eq!(store.topic_share(), 4_000);
         assert!(store.contains(&live));
+        assert_invariants(&store);
+    }
+
+    // A share is given up only when the topics are named: a topic that lost
+    // its last body in between, here to a smaller share, still divides the
+    // store until then.
+    #[test]
+    fn a_topic_that_lost_its_last_body_early_keeps_its_share_until_the_topics_are_named() {
+        let mut store = MessageStore::new(3_000, 3_000);
+        let (only, _) = put(&mut store, 1, 1, 0, 0, 1_400, 0, 2);
+        put(&mut store, 2, 1, 0, 0, 300, 0, 2);
+        assert_eq!(store.topic_share(), 1_500);
+
+        // A third topic: 1 000 each, and the first topic's only body goes.
+        let (_, evicted) = put(&mut store, 3, 1, 0, 0, 300, 0, 2);
+        assert_eq!(evicted, vec![only]);
+        assert_eq!(store.topic_bytes(&topic(1)), 0);
+        assert_eq!(store.topic_share(), 1_000);
+        // Still three shares: a body of 1 001 bytes is refused.
+        let (too_large, evicted) = put(&mut store, 2, 1, 1, 0, 1_001, 0, 2);
+        assert_eq!(evicted, vec![too_large]);
+
+        // Naming the topics, here none, leaves a share to those that hold
+        // a body.
+        assert!(store.set_subscribed_topics(std::iter::empty()).is_empty());
+        assert_eq!(store.topic_share(), 1_500);
         assert_invariants(&store);
     }
 
@@ -1757,16 +1863,23 @@ mod tests {
 
     // ---- any sequence of operations ---------------------------------------
 
+    /// The coordinates of one message offered to the store.
+    #[derive(Clone, Debug)]
+    struct Offer {
+        topic: u8,
+        publisher: u8,
+        sequence: u64,
+        variant: u8,
+        size: u64,
+    }
+
     #[derive(Clone, Debug)]
     enum Op {
-        Insert {
-            topic: u8,
-            publisher: u8,
-            sequence: u64,
-            variant: u8,
-            size: u64,
-            retention: u64,
-        },
+        /// Offer a message, for this retention.
+        Insert(Offer, u64),
+        /// Offer one of the messages offered before again, for this
+        /// retention: a content its slot may still record, held or not.
+        Again(proptest::sample::Index, u64),
         /// Advance the epoch by this much and evict what expired.
         Install(u64),
         /// Name these topics as the subscribed ones.
@@ -1774,54 +1887,81 @@ mod tests {
     }
 
     fn op() -> impl Strategy<Value = Op> {
-        let insert = (
+        let offer = (
             0u8..3,
             0u8..3,
             0u64..5,
             0u8..4,
             prop_oneof![256u64..330, 400u64..1_200],
-            0u64..4,
         )
-            .prop_map(|(topic, publisher, sequence, variant, size, retention)| {
-                Op::Insert {
-                    topic,
-                    publisher,
-                    sequence,
-                    variant,
-                    size,
-                    retention,
-                }
+            .prop_map(|(topic, publisher, sequence, variant, size)| Offer {
+                topic,
+                publisher,
+                sequence,
+                variant,
+                size,
             });
         prop_oneof![
-            12 => insert,
+            12 => (offer, 0u64..4).prop_map(|(offer, retention)| Op::Insert(offer, retention)),
+            4 => (any::<proptest::sample::Index>(), 0u64..4)
+                .prop_map(|(which, retention)| Op::Again(which, retention)),
             2 => (0u64..3).prop_map(Op::Install),
             1 => proptest::collection::vec(0u8..4, 0..4).prop_map(Op::Subscribe),
         ]
     }
 
-    /// What the store must hold, kept by the rules stated in the module
-    /// documentation and independent of the store's indexes.
-    #[derive(Default)]
+    /// A body the model holds.
+    #[derive(Clone, Debug)]
+    struct ModelBody {
+        topic: u8,
+        publisher: u8,
+        sequence: u64,
+        /// 0 for the content its slot accepted first, 1 for the second.
+        position: usize,
+        size: u64,
+        first_epoch: u64,
+        expires_at: u64,
+    }
+
+    /// What the store must hold and which bodies each change must evict,
+    /// decided by the rules stated in the module documentation, by plain
+    /// scans over the held bodies and with none of the store's indexes.
+    /// Topics and publishers are the numbers the builders take; their order
+    /// is that of the identifiers and keys built from them.
     struct Model {
+        store_max: u64,
+        stream_max: u64,
         current: u64,
-        /// The hashes that must be held.
-        held: BTreeSet<MessageHash>,
-        /// First epoch and expiry of every held hash.
-        epochs: BTreeMap<MessageHash, (u64, u64)>,
-        /// Topic of every hash ever inserted.
-        topic_of: BTreeMap<MessageHash, u8>,
-        /// The hashes each slot records, in order.
+        held: BTreeMap<MessageHash, ModelBody>,
+        /// The hashes each living slot records, in the order accepted.
         slots: BTreeMap<(u8, u8, u64), Vec<MessageHash>>,
         /// The topics that have a share.
         shares: BTreeSet<u8>,
+        /// The topic of every hash ever offered, and every slot offered to.
+        topic_of: BTreeMap<MessageHash, u8>,
+        touched: BTreeSet<(u8, u8, u64)>,
     }
 
     impl Model {
-        /// Forget the slots that hold no body any more.
-        fn forget_empty_slots(&mut self) {
-            let held = &self.held;
-            self.slots
-                .retain(|_, hashes| hashes.iter().any(|hash| held.contains(hash)));
+        fn new(store_max: u64, stream_max: u64) -> Self {
+            Self {
+                store_max,
+                stream_max,
+                current: 0,
+                held: BTreeMap::new(),
+                slots: BTreeMap::new(),
+                shares: BTreeSet::new(),
+                topic_of: BTreeMap::new(),
+                touched: BTreeSet::new(),
+            }
+        }
+
+        fn share_among(&self, topics: usize) -> u64 {
+            self.store_max / u64::try_from(topics.max(1)).expect("a few topics")
+        }
+
+        fn share(&self) -> u64 {
+            self.share_among(self.shares.len())
         }
 
         fn verdict(&self, slot: (u8, u8, u64), hash: &MessageHash) -> SlotVerdict {
@@ -1835,132 +1975,253 @@ mod tests {
             }
         }
 
-        fn topics_with_bodies(&self) -> BTreeSet<u8> {
-            self.held.iter().map(|hash| self.topic_of[hash]).collect()
+        fn topic_bytes(&self, topic: u8) -> u64 {
+            let of_topic = self.held.values().filter(|body| body.topic == topic);
+            of_topic.map(|body| body.size).sum()
+        }
+
+        fn stream_bytes(&self, topic: u8, publisher: u8) -> u64 {
+            let of_stream = self
+                .held
+                .values()
+                .filter(|body| body.topic == topic && body.publisher == publisher);
+            of_stream.map(|body| body.size).sum()
+        }
+
+        /// Let a body go; its slot is forgotten with its last body.
+        fn remove(&mut self, hash: &MessageHash) {
+            self.held.remove(hash);
+            let held = &self.held;
+            self.slots
+                .retain(|_, hashes| hashes.iter().any(|hash| held.contains_key(hash)));
+        }
+
+        /// The stream bound: lowest sequence number first, and there the
+        /// content accepted first.
+        fn trim_stream(&mut self, topic: u8, publisher: u8, gone: &mut Vec<MessageHash>) {
+            while self.stream_bytes(topic, publisher) > self.stream_max {
+                let victim = self
+                    .held
+                    .iter()
+                    .filter(|(_, body)| body.topic == topic && body.publisher == publisher)
+                    .min_by_key(|(_, body)| (body.sequence, body.position))
+                    .map(|(hash, _)| hash.clone())
+                    .expect("a stream over its bound holds a body");
+                self.remove(&victim);
+                gone.push(victim);
+            }
+        }
+
+        /// The topic share: from the stream with the most bytes, the lowest
+        /// publisher among equals, the body that expires first, then the
+        /// lowest sequence number, then the content accepted first.
+        fn trim_topic(&mut self, topic: u8, gone: &mut Vec<MessageHash>) {
+            while self.topic_bytes(topic) > self.share() {
+                let publishers: BTreeSet<u8> = self
+                    .held
+                    .values()
+                    .filter(|body| body.topic == topic)
+                    .map(|body| body.publisher)
+                    .collect();
+                let largest = publishers
+                    .into_iter()
+                    .max_by_key(|publisher| {
+                        (self.stream_bytes(topic, *publisher), Reverse(*publisher))
+                    })
+                    .expect("a topic over its share holds a body");
+                let victim = self
+                    .held
+                    .iter()
+                    .filter(|(_, body)| body.topic == topic && body.publisher == largest)
+                    .min_by_key(|(_, body)| (body.expires_at, body.sequence, body.position))
+                    .map(|(hash, _)| hash.clone())
+                    .expect("the largest stream holds a body");
+                self.remove(&victim);
+                gone.push(victim);
+            }
+        }
+
+        /// Every topic within its share, in the order of the topics.
+        fn trim_every_topic(&mut self, gone: &mut Vec<MessageHash>) {
+            for topic in self.shares.clone() {
+                self.trim_topic(topic, gone);
+            }
+        }
+
+        /// Offer a message. Returns the hashes that must leave, in order.
+        fn insert(
+            &mut self,
+            offer: &Offer,
+            hash: &MessageHash,
+            retention: u64,
+        ) -> Vec<MessageHash> {
+            let slot = (offer.topic, offer.publisher, offer.sequence);
+            self.topic_of.insert(hash.clone(), offer.topic);
+            self.touched.insert(slot);
+            let position = match self.verdict(slot, hash) {
+                SlotVerdict::Duplicate | SlotVerdict::Excess => return Vec::new(),
+                SlotVerdict::First => 0,
+                SlotVerdict::Conflict { .. } => 1,
+            };
+            // A topic gets its share with its first body, and a body is
+            // measured against the share its topic has or would get.
+            let joins = !self.shares.contains(&offer.topic);
+            let share = self.share_among(self.shares.len() + usize::from(joins));
+            if offer.size > self.stream_max || offer.size > share {
+                // Not held. As the second content it is recorded.
+                if position == 1 {
+                    self.slots.entry(slot).or_default().push(hash.clone());
+                }
+                return vec![hash.clone()];
+            }
+            self.shares.insert(offer.topic);
+            self.slots.entry(slot).or_default().push(hash.clone());
+            self.held.insert(
+                hash.clone(),
+                ModelBody {
+                    topic: offer.topic,
+                    publisher: offer.publisher,
+                    sequence: offer.sequence,
+                    position,
+                    size: offer.size,
+                    first_epoch: self.current,
+                    expires_at: self.current + retention + 1,
+                },
+            );
+            // The stream bound first, then the share: of this topic alone,
+            // unless one more topic has a share and every share shrank.
+            let mut gone = Vec::new();
+            self.trim_stream(offer.topic, offer.publisher, &mut gone);
+            if joins {
+                self.trim_every_topic(&mut gone);
+            } else {
+                self.trim_topic(offer.topic, &mut gone);
+            }
+            gone
+        }
+
+        /// Advance the epoch. Returns how many bodies must leave.
+        fn install(&mut self, advance: u64) -> usize {
+            self.current += advance;
+            let due: Vec<MessageHash> = self
+                .held
+                .iter()
+                .filter(|(_, body)| body.expires_at <= self.current)
+                .map(|(hash, _)| hash.clone())
+                .collect();
+            for hash in &due {
+                self.remove(hash);
+            }
+            due.len()
+        }
+
+        /// Name the subscribed topics. A topic keeps its share if it is
+        /// named or holds a body. Returns the hashes that must leave.
+        fn subscribe(&mut self, named: &[u8]) -> Vec<MessageHash> {
+            let with_bodies: BTreeSet<u8> = self.held.values().map(|body| body.topic).collect();
+            self.shares
+                .retain(|topic| with_bodies.contains(topic) || named.contains(topic));
+            self.shares.extend(named.iter().copied());
+            let mut gone = Vec::new();
+            self.trim_every_topic(&mut gone);
+            gone
+        }
+    }
+
+    /// The store holds exactly what the model holds.
+    fn assert_store_is_the_model(store: &MessageStore, model: &Model) {
+        assert_invariants(store);
+        assert_eq!(store.len(), model.held.len());
+        for hash in model.topic_of.keys() {
+            let body = model.held.get(hash);
+            assert_eq!(store.contains(hash), body.is_some());
+            assert_eq!(
+                store.first_epoch(hash),
+                body.map(|body| epoch(body.first_epoch))
+            );
+            assert_eq!(
+                store.expires_at(hash),
+                body.map(|body| epoch(body.expires_at))
+            );
+            if let Some(body) = body {
+                assert!(body.expires_at > model.current, "an expired body is held");
+            }
+        }
+        assert_eq!(store.topic_share(), model.share());
+        assert_eq!(
+            store.bytes(),
+            model.held.values().map(|body| body.size).sum::<u64>()
+        );
+        // Every slot ever offered to: what it records, or that it is
+        // forgotten.
+        for slot in &model.touched {
+            let recorded = model.slots.get(slot).cloned().unwrap_or_default();
+            assert_eq!(store.slot_hashes(&stream(slot.0, slot.1), slot.2), recorded);
+            assert_eq!(store.topic_bytes(&topic(slot.0)), model.topic_bytes(slot.0));
+            assert_eq!(
+                store.stream_bytes(&stream(slot.0, slot.1)),
+                model.stream_bytes(slot.0, slot.1)
+            );
         }
     }
 
     proptest! {
         #[test]
-        fn the_store_keeps_its_invariants_under_any_inserts_installs_and_subscriptions(
+        fn the_store_holds_and_evicts_what_the_stated_rules_say_under_any_operations(
             store_max in 1_500u64..9_000,
             stream_max in 600u64..5_000,
             ops in proptest::collection::vec(op(), 1..120),
         ) {
             let mut store = MessageStore::new(store_max, stream_max);
-            let mut model = Model::default();
+            let mut model = Model::new(store_max, stream_max);
+            let mut offers: Vec<Offer> = Vec::new();
 
             for op in ops {
-                match op {
-                    Op::Insert {
-                        topic: topic_n,
-                        publisher: publisher_n,
-                        sequence,
-                        variant,
-                        size,
-                        retention,
-                    } => {
-                        let (hash, signed) = message(topic_n, publisher_n, sequence, variant, size);
-                        let slot = (topic_n, publisher_n, sequence);
-                        let expected = model.verdict(slot, &hash);
-                        prop_assert_eq!(
-                            store.verdict(&stream(topic_n, publisher_n), sequence, &hash),
-                            expected.clone()
-                        );
-                        let before = store.len();
-                        let first_epoch = epoch(model.current);
-                        let evicted = store.insert(hash.clone(), signed, first_epoch, retention);
-
-                        if matches!(expected, SlotVerdict::Duplicate | SlotVerdict::Excess) {
-                            prop_assert!(evicted.is_empty());
-                            prop_assert_eq!(store.len(), before);
-                        } else {
-                            let joins = !model.shares.contains(&topic_n);
-                            let shares = u64::try_from(model.shares.len() + usize::from(joins))
-                                .expect("a few topics");
-                            if size > stream_max || size > store_max / shares.max(1) {
-                                // Not stored, and nothing else touched. As a
-                                // second content it is recorded all the same.
-                                prop_assert_eq!(evicted, vec![hash.clone()]);
-                                prop_assert_eq!(store.len(), before);
-                                if matches!(expected, SlotVerdict::Conflict { .. }) {
-                                    model.topic_of.insert(hash.clone(), topic_n);
-                                    model.slots.entry(slot).or_default().push(hash.clone());
-                                }
-                            } else {
-                                model.shares.insert(topic_n);
-                                model.held.insert(hash.clone());
-                                model.epochs.insert(
-                                    hash.clone(),
-                                    (model.current, model.current + retention + 1),
-                                );
-                                model.topic_of.insert(hash.clone(), topic_n);
-                                model.slots.entry(slot).or_default().push(hash.clone());
-                                let unique: BTreeSet<&MessageHash> = evicted.iter().collect();
-                                prop_assert_eq!(unique.len(), evicted.len());
-                                for gone in &evicted {
-                                    let was_held = model.held.remove(gone);
-                                    prop_assert!(was_held, "an evicted body was not held");
-                                    if !joins {
-                                        // One topic cannot push out another's.
-                                        prop_assert_eq!(model.topic_of[gone], topic_n);
-                                    }
-                                }
-                                model.forget_empty_slots();
-                            }
-                        }
+                let (offer, retention) = match op {
+                    Op::Insert(offer, retention) => (Some(offer), retention),
+                    Op::Again(which, retention) if !offers.is_empty() => {
+                        (Some(offers[which.index(offers.len())].clone()), retention)
                     }
+                    Op::Again(..) => (None, 0),
                     Op::Install(advance) => {
-                        model.current += advance;
-                        let due: Vec<MessageHash> = model
-                            .held
-                            .iter()
-                            .filter(|hash| model.epochs[*hash].1 <= model.current)
-                            .cloned()
-                            .collect();
-                        prop_assert_eq!(store.evict_expired(epoch(model.current)), due.len());
-                        for hash in &due {
-                            model.held.remove(hash);
-                        }
-                        model.forget_empty_slots();
+                        let due = model.install(advance);
+                        prop_assert_eq!(store.evict_expired(epoch(model.current)), due);
+                        (None, 0)
                     }
                     Op::Subscribe(topics) => {
                         let named: Vec<_> = topics.iter().map(|n| topic(*n)).collect();
                         let evicted = store.set_subscribed_topics(named.iter());
-                        for gone in &evicted {
-                            prop_assert!(model.held.remove(gone), "an evicted body was not held");
-                        }
-                        model.forget_empty_slots();
-                        // Topics that were over their new share and lost
-                        // every body still have a share: they held bodies
-                        // when the shares were set.
-                        let mut shares: BTreeSet<u8> = topics.into_iter().collect();
-                        shares.extend(model.topics_with_bodies());
-                        shares.extend(evicted.iter().map(|gone| model.topic_of[gone]));
-                        model.shares = shares;
+                        prop_assert_eq!(evicted, model.subscribe(&topics));
+                        (None, 0)
                     }
-                }
-
-                // The store agrees with the model on every hash ever seen.
-                assert_invariants(&store);
-                prop_assert_eq!(store.len(), model.held.len());
-                for hash in model.topic_of.keys() {
-                    prop_assert_eq!(store.contains(hash), model.held.contains(hash));
-                    if model.held.contains(hash) {
-                        let (first, expires) = model.epochs[hash];
-                        prop_assert_eq!(store.first_epoch(hash), Some(epoch(first)));
-                        prop_assert_eq!(store.expires_at(hash), Some(epoch(expires)));
-                        prop_assert!(expires > model.current, "an expired body is held");
-                    }
-                }
-                let shares = u64::try_from(model.shares.len()).expect("a few topics");
-                prop_assert_eq!(store.topic_share(), store_max / shares.max(1));
-                for (slot, recorded) in &model.slots {
-                    prop_assert_eq!(
-                        &store.slot_hashes(&stream(slot.0, slot.1), slot.2),
-                        recorded
+                };
+                if let Some(offer) = offer {
+                    let (hash, signed) = message(
+                        offer.topic,
+                        offer.publisher,
+                        offer.sequence,
+                        offer.variant,
+                        offer.size,
                     );
+                    let slot = (offer.topic, offer.publisher, offer.sequence);
+                    let key = stream(offer.topic, offer.publisher);
+                    prop_assert_eq!(
+                        store.verdict(&key, offer.sequence, &hash),
+                        model.verdict(slot, &hash)
+                    );
+                    let had_share = model.shares.contains(&offer.topic);
+                    let evicted = store.insert(hash.clone(), signed, epoch(model.current), retention);
+                    let expected = model.insert(&offer, &hash, retention);
+                    if had_share {
+                        // One topic cannot push out another's.
+                        for gone in &evicted {
+                            prop_assert_eq!(model.topic_of.get(gone), Some(&offer.topic));
+                        }
+                    }
+                    prop_assert_eq!(evicted, expected);
+                    offers.push(offer);
                 }
+                assert_store_is_the_model(&store, &model);
             }
         }
     }

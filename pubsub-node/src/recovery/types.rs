@@ -299,7 +299,8 @@ pub trait NotificationSink: Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use proptest::prelude::*;
 
@@ -431,22 +432,25 @@ mod tests {
 
     // ---- NotificationSink -------------------------------------------------
 
-    /// A sink that keeps what it is given.
+    /// A sink that counts what it is given.
     #[derive(Default)]
-    struct Collecting(Mutex<Vec<AppNotification>>);
+    struct Counting(AtomicUsize);
 
-    impl NotificationSink for Collecting {
-        fn notify(&self, notification: AppNotification) {
-            self.0.lock().expect("not poisoned").push(notification);
+    impl NotificationSink for Counting {
+        fn notify(&self, _notification: AppNotification) {
+            self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    // The shell holds the sink as a shared trait object and calls it from
-    // the event loop's thread.
+    // What this pins is decided when the crate is compiled: the trait can
+    // be held as a shared trait object, and that object can be called from
+    // a thread other than the one that made it, as the shell does from its
+    // event loop. Were the trait not object-safe, or not `Send + Sync`, the
+    // test would not build. The count shows only that the calls arrived.
     #[test]
-    fn a_sink_is_a_shared_trait_object_that_takes_notifications_in_order() {
-        let collecting = Arc::new(Collecting::default());
-        let sink: Arc<dyn NotificationSink> = collecting.clone();
+    fn a_sink_can_be_held_as_a_shared_trait_object_and_called_from_another_thread() {
+        let counting = Arc::new(Counting::default());
+        let sink: Arc<dyn NotificationSink> = counting.clone();
         let range = |first, last| SeqRange::new(first, last).expect("a range");
 
         let detected = AppNotification::GapDetected {
@@ -461,12 +465,11 @@ mod tests {
         };
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                sink.notify(detected.clone());
-                sink.notify(updated.clone());
+                sink.notify(detected);
+                sink.notify(updated);
             });
         });
 
-        let seen = collecting.0.lock().expect("not poisoned");
-        assert_eq!(*seen, vec![detected, updated]);
+        assert_eq!(counting.0.load(Ordering::SeqCst), 2);
     }
 }
