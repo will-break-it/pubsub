@@ -12,6 +12,8 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use proptest::prelude::*;
+
 use super::super::*;
 use super::*;
 use crate::cip;
@@ -177,6 +179,15 @@ fn registry_events(peers: u16) -> Vec<Event> {
 /// `1..=peers`, synced. The effects are those of the readiness dial.
 fn on_topic(strategies: NodeStrategies, peers: u16) -> (NodeState, Vec<Effect>) {
     synced_on_topic(cip_state(NODE, strategies), peers)
+}
+
+/// [`on_topic`] for a state that verifies with the remembering verifier
+/// and signs with the node's remembering signer: for the properties, which
+/// put the same messages to a state thousands of times.
+fn on_topic_remembering(strategies: NodeStrategies, peers: u16) -> (NodeState, Vec<Effect>) {
+    let signer: Arc<dyn Signer> = Arc::clone(&member(NODE).signer) as Arc<dyn Signer>;
+    let state = cip_state_with(remembering_verifier(), signer, strategies);
+    synced_on_topic(state, peers)
 }
 
 fn synced_on_topic(mut state: NodeState, peers: u16) -> (NodeState, Vec<Effect>) {
@@ -1357,4 +1368,388 @@ fn on_a_topic_of_40_the_cip_set_admits_every_peer() {
         usize::from(peers),
         "every peer but the node's own pick is an admission",
     );
+}
+
+// ---- the admission budget, as properties -------------------------------------------
+
+/// One step of an interleaving. Peers are numbered from 1.
+#[derive(Clone, Debug)]
+enum Op {
+    /// A valid Request from the peer.
+    Request(u16),
+    /// A valid Terminated from the peer.
+    Terminated(u16),
+    /// A valid Accepted from the peer.
+    Accepted(u16),
+    /// A valid Rejected from the peer.
+    Rejected(u16),
+    /// A dial pass of the node.
+    Heartbeat,
+    /// The epoch changes: new randomness, the budget refunded.
+    Epoch(u64),
+    /// The peer leaves the topic.
+    Leaves(u16),
+    /// The peer is on the topic (again).
+    Joins(u16),
+    /// A Request signed at, and carrying, another epoch index.
+    OtherEpoch(u16, u64),
+    /// A valid Request of `emitter` delivered by the peer `via`.
+    Relayed { emitter: u16, via: u16 },
+    /// A Request signed for another recipient than the node.
+    Misdirected(u16),
+    /// A valid Request from a node that is not on the topic.
+    Outsider,
+}
+
+/// What the handshake of the CIP profile must do, written apart from the
+/// handler: the sets of peers, by their numbers.
+#[derive(Debug)]
+struct Model {
+    members: u16,
+    budget: Option<usize>,
+    buckets: Option<usize>,
+    nonce: u64,
+    /// Peers that are on the topic.
+    present: BTreeSet<u16>,
+    /// Peers the node has dialled and not heard from.
+    pending: BTreeSet<u16>,
+    /// Peers the node holds the link with.
+    active: BTreeSet<u16>,
+    /// Peers granted an admission in this epoch.
+    admitted: BTreeSet<u16>,
+    /// Peers that answered the node's dial with Rejected in this epoch.
+    refused: BTreeSet<u16>,
+    /// Peers that sent a valid Request in this epoch.
+    requested: BTreeSet<u16>,
+}
+
+/// What a Request is answered with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    Rejected,
+    Silence,
+}
+
+impl Model {
+    fn gate(&self, n: u16) -> bool {
+        self.buckets
+            .is_none_or(|buckets| gate_holds(self.nonce, n, u64::try_from(buckets).expect("fits")))
+    }
+
+    fn has_room(&self) -> bool {
+        self.budget
+            .is_none_or(|budget| self.admitted.len() < budget)
+    }
+
+    /// The request checks in the CIP's order from the third on: membership,
+    /// held, gate, then the budget, which a crossing and an admitted peer do
+    /// not face.
+    fn request(&mut self, n: u16) -> Answer {
+        self.requested.insert(n);
+        if !self.present.contains(&n) {
+            return Answer::Silence;
+        }
+        if self.active.contains(&n) {
+            return Answer::Accepted;
+        }
+        if !self.gate(n) {
+            return Answer::Silence;
+        }
+        let crossing = self.pending.remove(&n);
+        if crossing || self.admitted.contains(&n) {
+            self.active.insert(n);
+            return Answer::Accepted;
+        }
+        if self.has_room() {
+            self.admitted.insert(n);
+            self.active.insert(n);
+            return Answer::Accepted;
+        }
+        Answer::Rejected
+    }
+
+    fn terminated(&mut self, n: u16) {
+        self.pending.remove(&n);
+        self.active.remove(&n);
+    }
+
+    fn accepted(&mut self, n: u16) {
+        if self.pending.remove(&n) {
+            self.active.insert(n);
+        }
+    }
+
+    fn rejected(&mut self, n: u16) {
+        if self.pending.remove(&n) {
+            self.refused.insert(n);
+        }
+    }
+
+    fn epoch(&mut self, nonce: u64) {
+        self.nonce = nonce;
+        self.admitted.clear();
+        self.refused.clear();
+        self.requested.clear();
+    }
+
+    /// The bound of the admission budget: no more admissions than peers
+    /// that asked, than peers there are, than the budget.
+    fn bound(&self) -> usize {
+        let asked = self.requested.len().min(usize::from(self.members));
+        self.budget.map_or(asked, |budget| asked.min(budget))
+    }
+
+    /// The state the model stands for, compared with the one the handler
+    /// left.
+    fn check(&self, state: &NodeState) -> Result<(), TestCaseError> {
+        let mut upstream = BTreeMap::new();
+        let mut downstream = BTreeMap::new();
+        for n in &self.pending {
+            upstream.insert(link_key(*n), LinkState::AwaitingAccept);
+        }
+        for n in &self.active {
+            upstream.insert(link_key(*n), LinkState::Active);
+            downstream.insert(link_key(*n), LinkState::Active);
+        }
+        prop_assert_eq!(&state.upstream, &upstream);
+        prop_assert_eq!(&state.downstream, &downstream);
+        prop_assert_eq!(admitted(state), ids(self.admitted.iter().copied()));
+        prop_assert_eq!(admitted_count(state), self.admitted.len());
+        let refused: BTreeSet<(TopicId, PeerId)> =
+            self.refused.iter().map(|n| (topic_t(), id(*n))).collect();
+        prop_assert_eq!(&state.refused_dials, &refused);
+        prop_assert!(admitted(state).len() <= self.bound());
+        Ok(())
+    }
+}
+
+/// The peers of an interleaving are drawn from at most this many.
+const MAX_PEERS: u16 = 6;
+
+fn op() -> impl Strategy<Value = Op> {
+    let peer = 0..MAX_PEERS;
+    prop_oneof![
+        8 => peer.clone().prop_map(Op::Request),
+        5 => peer.clone().prop_map(Op::Terminated),
+        2 => peer.clone().prop_map(Op::Accepted),
+        2 => peer.clone().prop_map(Op::Rejected),
+        2 => Just(Op::Heartbeat),
+        1 => any::<u64>().prop_map(Op::Epoch),
+        1 => peer.clone().prop_map(Op::Leaves),
+        1 => peer.clone().prop_map(Op::Joins),
+        1 => (peer.clone(), 1..4u64).prop_map(|(n, epoch)| Op::OtherEpoch(n, epoch)),
+        1 => (peer.clone(), peer.clone()).prop_map(|(emitter, via)| Op::Relayed { emitter, via }),
+        1 => peer.prop_map(Op::Misdirected),
+        1 => Just(Op::Outsider),
+    ]
+}
+
+proptest! {
+    // One peer that requests and terminates, any number of times, spends
+    // one admission and is never rejected. The rest of the budget is still
+    // there afterwards for the peers that have not asked, and is exactly
+    // the budget less one.
+    #[test]
+    fn one_peer_cycling_request_and_terminated_spends_one_admission(
+        cycles in 1usize..24,
+        budget in 1usize..5,
+        // Whether the peer terminates before each new Request, or asks
+        // again while the link is held.
+        terminates in proptest::collection::vec(any::<bool>(), 24),
+        // The other peers that ask before the cycle begins.
+        earlier in 0usize..4,
+    ) {
+        let others = 5u16;
+        let earlier = earlier.min(budget - 1);
+        let (mut state, _) =
+            on_topic_remembering(strategies(Some(0), None, Some(budget)), others + 1);
+        // Peer 1 cycles; peers 2.. are the others.
+        let mut spent = BTreeSet::new();
+        for n in (2..).take(earlier) {
+            let effects = apply(&mut state, request(n));
+            prop_assert!(is_reply(&state, &effects, n, Act::Accepted));
+            spent.insert(n);
+        }
+
+        for terminate in terminates.iter().take(cycles) {
+            let effects = apply(&mut state, request(1));
+            prop_assert!(is_reply(&state, &effects, 1, Act::Accepted), "never rejected");
+            prop_assert!(is_linked(&state, 1));
+            spent.insert(1);
+            prop_assert_eq!(admitted(&state), ids(spent.iter().copied()));
+            prop_assert_eq!(admitted_count(&state), spent.len());
+            if *terminate {
+                prop_assert!(apply(&mut state, terminated(1)).is_empty());
+                prop_assert!(holds_nothing_for(&state, 1));
+                prop_assert_eq!(admitted_count(&state), spent.len());
+            }
+        }
+
+        // The peers that have not asked find the budget less what was
+        // spent: one for the cycling peer, one for each earlier peer.
+        let left = budget - spent.len();
+        let fresh: Vec<u16> = (2..=others + 1).filter(|n| !spent.contains(n)).collect();
+        for (position, n) in fresh.iter().enumerate() {
+            let effects = apply(&mut state, request(*n));
+            let expected = if position < left { Act::Accepted } else { Act::Rejected };
+            prop_assert!(is_reply(&state, &effects, *n, expected), "peer {} at {}", n, position);
+        }
+        prop_assert!(admitted(&state).len() <= budget);
+
+        // And with the budget spent the cycling peer is still granted.
+        prop_assert!(apply(&mut state, terminated(1)).is_empty());
+        let effects = apply(&mut state, request(1));
+        prop_assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    }
+
+    // Any interleaving of requests, terminations, the node's own dials and
+    // their answers, epoch changes, and messages that are not valid here,
+    // from `m` peers: the handler does what the model says at every step.
+    // In particular the peers admitted on the topic are never more than
+    // those that asked, than `m`, than the budget; a peer already admitted,
+    // or answering the node's own dial, is never rejected; and a message
+    // that is not valid here changes nothing.
+    #[test]
+    fn any_interleaving_keeps_the_admissions_within_the_budget(
+        members in 1..=MAX_PEERS,
+        budget in proptest::option::weighted(0.9, 0usize..=4),
+        buckets in prop_oneof![3 => Just(None), 2 => Just(Some(2)), 1 => Just(Some(3))],
+        pick in prop_oneof![1 => Just(None), 3 => (0usize..=3).prop_map(Some)],
+        ops in proptest::collection::vec(op(), 1..120),
+    ) {
+        let (mut state, dial) = on_topic_remembering(strategies(pick, buckets, budget), members);
+        let mut model = Model {
+            members,
+            budget,
+            buckets,
+            nonce: 0,
+            present: (1..=members).collect(),
+            pending: BTreeSet::new(),
+            active: BTreeSet::new(),
+            admitted: BTreeSet::new(),
+            refused: BTreeSet::new(),
+            requested: BTreeSet::new(),
+        };
+        let number = |peer: &PeerId| (1..=members).find(|n| id(*n) == *peer).expect("a peer");
+        // The readiness dial is the first dial pass.
+        for peer in dialled(&state, &dial) {
+            model.pending.insert(number(&peer));
+        }
+        model.check(&state)?;
+        // The node outside the topic: one beyond the members.
+        let outsider = members + 1;
+
+        for op in ops {
+            // A drawn peer is one of the `members`.
+            let of = |n: u16| 1 + n % members;
+            match op {
+                Op::Request(n) => {
+                    let n = of(n);
+                    let was_admitted = model.admitted.contains(&n);
+                    let was_pending = model.pending.contains(&n);
+                    let passes = model.present.contains(&n) && model.gate(n);
+                    let answer = model.request(n);
+                    let effects = apply(&mut state, request(n));
+                    match answer {
+                        Answer::Accepted => {
+                            prop_assert!(is_reply(&state, &effects, n, Act::Accepted));
+                            prop_assert!(is_linked(&state, n));
+                        }
+                        Answer::Rejected => {
+                            prop_assert!(is_reply(&state, &effects, n, Act::Rejected));
+                            prop_assert!(holds_nothing_for(&state, n));
+                        }
+                        Answer::Silence => prop_assert!(effects.is_empty()),
+                    }
+                    if passes && (was_admitted || was_pending) {
+                        prop_assert_eq!(answer, Answer::Accepted, "peer {} is never rejected", n);
+                    }
+                }
+                Op::Terminated(n) => {
+                    let n = of(n);
+                    model.terminated(n);
+                    prop_assert!(apply(&mut state, terminated(n)).is_empty());
+                }
+                Op::Accepted(n) => {
+                    let n = of(n);
+                    model.accepted(n);
+                    prop_assert!(apply(&mut state, accepted(n)).is_empty());
+                }
+                Op::Rejected(n) => {
+                    let n = of(n);
+                    model.rejected(n);
+                    prop_assert!(apply(&mut state, rejected(n)).is_empty());
+                }
+                Op::Heartbeat => {
+                    let effects = apply(&mut state, Event::Heartbeat);
+                    for peer in dialled(&state, &effects) {
+                        let n = number(&peer);
+                        prop_assert!(model.present.contains(&n), "a dial of a peer that left");
+                        prop_assert!(model.gate(n), "a dial that fails the gate");
+                        prop_assert!(!model.active.contains(&n), "a dial of a held link");
+                        prop_assert!(!model.refused.contains(&n), "a dial of a peer that refused");
+                        model.pending.insert(n);
+                    }
+                }
+                Op::Epoch(nonce) => {
+                    model.epoch(nonce);
+                    let effects = apply(&mut state, Event::Epoch { nonce });
+                    prop_assert!(effects.is_empty());
+                }
+                Op::Leaves(n) => {
+                    let n = of(n);
+                    model.present.remove(&n);
+                    let left = Event::MembershipUpdate(MembershipEvent::TopicsChanged {
+                        node: id(n),
+                        added: BTreeSet::new(),
+                        removed: BTreeSet::from([topic_t()]),
+                    });
+                    prop_assert!(apply(&mut state, left).is_empty());
+                }
+                Op::Joins(n) => {
+                    let n = of(n);
+                    model.present.insert(n);
+                    let joined = Event::MembershipUpdate(MembershipEvent::TopicsChanged {
+                        node: id(n),
+                        added: BTreeSet::from([topic_t()]),
+                        removed: BTreeSet::new(),
+                    });
+                    prop_assert!(apply(&mut state, joined).is_empty());
+                }
+                Op::OtherEpoch(n, epoch) => {
+                    let n = of(n);
+                    let before = snapshot(&state);
+                    let message = link_message(n, Act::Request.action(), &Binding::at_epoch(epoch));
+                    prop_assert!(apply(&mut state, delivered(n, message)).is_empty());
+                    prop_assert_eq!(snapshot(&state), before);
+                }
+                Op::Relayed { emitter, via } => {
+                    let (emitter, via) = (of(emitter), of(via));
+                    // Delivered by its own emitter it is a plain Request.
+                    let via = if via == emitter { outsider } else { via };
+                    let before = snapshot(&state);
+                    let message = link_message(emitter, Act::Request.action(), &Binding::valid());
+                    let effects = apply(&mut state, delivered(via, message));
+                    prop_assert!(is_violation_by(&effects, via));
+                    prop_assert_eq!(snapshot(&state), before);
+                }
+                Op::Misdirected(n) => {
+                    let n = of(n);
+                    let before = snapshot(&state);
+                    let elsewhere = Binding { recipient: id(outsider), ..Binding::valid() };
+                    let message = link_message(n, Act::Request.action(), &elsewhere);
+                    let effects = apply(&mut state, delivered(n, message));
+                    prop_assert!(is_violation_by(&effects, n));
+                    prop_assert_eq!(snapshot(&state), before);
+                }
+                Op::Outsider => {
+                    let before = snapshot(&state);
+                    prop_assert!(apply(&mut state, request(outsider)).is_empty());
+                    prop_assert_eq!(snapshot(&state), before);
+                }
+            }
+            model.check(&state)?;
+        }
+    }
 }
