@@ -46,6 +46,9 @@
 //!   small-topic rule, the topic identifier derivation, the link handshake's
 //!   signature input, the registration proof, and the Bech32 text form of a
 //!   key. None of the prototype profile's protocol bytes pass through them.
+//! - [`chain`] — what the node reads from a Cardano chain, as values and pure
+//!   functions with no I/O: positions on the chain and the parts of a
+//!   transaction the registry reader looks at.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
@@ -57,6 +60,7 @@
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`] — typed failure modes.
 
+pub mod chain;
 pub mod cip;
 mod connection_state;
 pub mod crypto;
