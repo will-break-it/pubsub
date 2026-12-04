@@ -478,31 +478,55 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
 
 **Story**: US3 · **Depends on**: WP02, WP03 · **Size**: M · **ADR**: 0058
 
-- [ ] T033 [US3] Tests first, failing for the right reason before T034:
+- [x] T033 [US3] Tests first, failing for the right reason before T034:
       property: the store invariants of App D 2.4 after any sequence of
       inserts and expiries; verdicts `First`, `Conflict`, `Excess`,
       `Duplicate`; expiry exactly at `first_epoch + R + 1`; filling one topic
       never evicts another's bodies; early eviction takes the
       earliest-expiring bodies of the largest stream; the two-content ceiling
       survives eviction of one body; `SeqRange`; every
-      `RecoveryConfig::validate` minimum.
-- [ ] T034 [US3] Implement. Scope: DESIGN 14.1 (store, per-topic partition, no
+      `RecoveryConfig::validate` minimum. Done: the tests were run against
+      bodies that return a constant. Values, settings and constants: 16 of 26
+      failed; the ten that passed read a derive, a constant, or an accepting
+      answer that a constant `Ok` also gives. The store: 37 of 37 failed.
+      After T034, single changes to the code, one at a time in a copy outside
+      the checkout: 47 to the values and settings (46 fail a test, one fails
+      the build) and 84 to the store (83 fail a test, one changes no result).
+      Three changes passed until a test told them apart and one guard had no
+      test; the four tests are in the count below (ADR 0058, Consequences).
+- [x] T034 [US3] Implement. Scope: DESIGN 14.1 (store, per-topic partition, no
       purge), 14.10, 3.2; App D 2.2, 2.3, 2.4. `recovery::types`,
       `recovery::config` (every field, `validate`, plus `fresh_start`),
       `recovery::store`. Pure; nothing is wired. Files:
       `src/recovery/{mod,types,config,store}.rs`, `src/lib.rs`,
       `docs/decisions/0058-message-store-stream-tracking-equivocation-ceiling.md`.
-- [ ] T035 [US3] Write ADR 0058 (Message store, stream tracking and the
+      Also changed: `src/message.rs` and `src/crypto/mod.rs`, where
+      `PublisherId` and `MessageHash` gain `Ord` and `PartialOrd` (App D,
+      section 4), each with its tests. The store is crate-internal and has no
+      caller; outside the test build its module carries one `expect(dead_code)`
+      that has to go when its last function has a caller. Where the code differs from DESIGN 14.1 and App D
+      2.2 to 2.4 is listed in ADR 0058.
+- [x] T035 [US3] Write ADR 0058 (Message store, stream tracking and the
       equivocation ceiling) in
       `docs/decisions/0058-message-store-stream-tracking-equivocation-ceiling.md`,
       in the existing ADR format, with the decision summarised in DESIGN 19,
-      and add it to `docs/decisions/README.md`.
-- [ ] T036 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      and add it to `docs/decisions/README.md`. Done: the record also says
+      which parts WP09, WP31 and WP35 build under it, and what WP09 has to
+      expect of a store without a tracker (a body evicted early is accepted
+      again if it arrives again).
+- [x] T036 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: 617 unit tests pass, 69 of them
+      new (recovery 65, the two orders 4); the pin passes with its recorded
+      digests; the corrections are in ADR 0058 under "Where the design
+      documents differ, and what was built". Found: the message of the first
+      commit of the package (the two orders) has no blank line after its
+      subject, and the message of the commit that adds the store counts four
+      single changes that passed where there were three; ADR 0058 has the
+      right count. Neither can be changed without rewriting history.
 
 ---
 
