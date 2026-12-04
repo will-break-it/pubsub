@@ -296,9 +296,7 @@ pub(crate) fn reference_selection(
         .iter()
         .filter(|member| *member != self_id)
         .filter(|member| {
-            buckets.map_or(true, |b| {
-                gate.reference_for(nonce, topic_name, self_id, member, b)
-            })
+            buckets.is_none_or(|b| gate.reference_for(nonce, topic_name, self_id, member, b))
         })
         .collect();
     match pick_count {

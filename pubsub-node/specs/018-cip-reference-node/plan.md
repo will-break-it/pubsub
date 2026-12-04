@@ -31,10 +31,12 @@ anything earlier (`design/PLAN.md`).
 
 ## Technical Context
 
-**Language/Version**: Rust, edition 2021, minimum supported version 1.75
-(existing crate settings). Packages WP04, WP05 and WP20 check that the
-dependencies they add build with 1.75 and raise the minimum by ADR if not
-(DESIGN 21, item 9).
+**Language/Version**: Rust, edition 2021, minimum supported version 1.85.
+The crate declared 1.75 when the feature began; WP04 found that neither its
+new dependency nor the committed lock file builds with it and raised the
+minimum (ADR 0049). Packages WP04, WP05 and WP20 check that the dependencies
+they add build with the minimum and raise it by ADR if not (DESIGN 21,
+item 9).
 
 **Primary Dependencies**: existing — `tokio`, `serde`, `toml`, `clap`,
 `tracing`, `thiserror`, `rand`, `rand_chacha`, `sha2`. Added by this feature,

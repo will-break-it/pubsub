@@ -221,11 +221,16 @@ their guard; capture it from the unchanged code first.
 
 **Note**: the build check with Rust 1.75 needs that toolchain; where it is not
 installed, compare each new dependency's declared `rust-version` with 1.75 and
-say in ADR 0049 which check was made (`analysis.md`, U1). ADR 0049 also
-justifies `ed25519-dalek` and `bech32`, which arrive in WP05 (`analysis.md`,
-C2).
+say in ADR 0049 which check was made (`analysis.md`, U1). That comparison
+was not enough here: the dependency that fails declares no `rust-version`
+(`analysis.md`, F9). The task texts below are the plan's, word for word, and
+so still name 1.75; the minimum is 1.85 since this package. "EXP: new module
+only" has one exception, a line of `src/experiments/metrics.rs` rewritten
+for a lint the new minimum turns on (`analysis.md`, F13 and F14). ADR 0049
+also justifies `ed25519-dalek` and `bech32`, which arrive in WP05
+(`analysis.md`, C2).
 
-- [ ] T017 [US2] Tests first, failing for the right reason before T018: the
+- [x] T017 [US2] Tests first, failing for the right reason before T018: the
       CIP message vector (150-byte preimage, hash `4f2a…906c`); the 186-byte
       CBOR; both gate vectors; the topic identifier vector; properties:
       `decode_cbor(encode_cbor(x)) == x`; a non-shortest integer, an
@@ -233,18 +238,35 @@ C2).
       (the last before allocation); arbitrary bytes never panic;
       `bucket_count` at every band edge and monotone; small-topic functions at
       `n_t` 0, 1, 11, 12, 40, 41; gate symmetric in its two keys; tags
-      pairwise distinct and their `LP` forms prefix-free.
-- [ ] T018 [US2] Implement. Scope: DESIGN 4.1, 4.3, 4.4, 4.5, 4.7, 18; App A
+      pairwise distinct and their `LP` forms prefix-free. Done: unit tests in
+      the files of `src/cip/`; those of the message, the gate, the table and
+      the topic identifier were run against empty bodies first. Then 37
+      single changes to the code, the length prefix and the tags among them:
+      36 fail a test and one changes no result (ADR 0049). After the review
+      two message properties were rewritten because they could not fail on
+      what they name (`analysis.md`, F11 and F12).
+- [x] T018 [US2] Implement. Scope: DESIGN 4.1, 4.3, 4.4, 4.5, 4.7, 18; App A
       3.4, 3.5. Adds `minicbor`, `blake2`, `hex`. All tags of both blocks are
       declared now so the distinctness test covers the final set. Check the
       crate still builds with Rust 1.75. Files: `Cargo.toml`, `Cargo.lock`,
       `src/cip/{mod,tags,lp,message,gate,table2,topic_id}.rs`, `src/lib.rs`,
-      `docs/decisions/0049-two-profiles-and-cip-encodings.md`.
-- [ ] T019 [US2] Write ADR 0049 (Two protocol profiles and the CIP encodings)
+      `docs/decisions/0049-two-profiles-and-cip-encodings.md`. Found: the
+      crate does not build with 1.75, and `rust-version` is raised to 1.85
+      (ADR 0049, amending ADR 0001). No older toolchain is installed, so no
+      build with one was made; the result is read from the sources. The
+      build script of `minicbor` 0.25.1 prints `cargo::` instructions, at
+      which Cargo 1.75 and 1.76 stop the build, so this package's
+      dependency needs 1.77. The committed `Cargo.lock` needs 1.85 and did
+      before this feature (`clap` 4.6.1, `indexmap` 2.14.0, `hashbrown`
+      0.17.1 and others declare 1.85 and edition 2024), and the minimum is
+      the lock file's because that is what the gates build. One line of
+      `src/experiments/metrics.rs` changes for a lint the new minimum turns
+      on (`map_or(true, f)` to `is_none_or(f)`); the pin passes.
+- [x] T019 [US2] Write ADR 0049 (Two protocol profiles and the CIP encodings)
       in `docs/decisions/0049-two-profiles-and-cip-encodings.md`, in the
       existing ADR format, with the decision summarised in DESIGN 19, and add
       it to `docs/decisions/README.md`.
-- [ ] T020 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T020 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only; run the pin.
@@ -257,8 +279,15 @@ C2).
 
 **Story**: US2 · **Depends on**: WP04 · **Size**: M · **ADR**: 0050
 
-**Note**: Rust 1.75 check as in WP04, recorded in ADR 0050 (`analysis.md`,
-U1).
+**Note**: minimum Rust version check as in WP04, recorded in ADR 0050
+(`analysis.md`, U1 and F9). The crate's minimum is 1.85 since WP04 (ADR
+0049, "Minimum Rust version"), not the 1.75 the design names.
+`ed25519-dalek` 2.2.0, the release `"2"` resolves to today, declares
+`rust-version = "1.81"`, which is within it; nothing has to be held back.
+The check for this package is that no crate it adds to `Cargo.lock` needs
+more than 1.85: by its declared `rust-version` where it has one, and by
+reading its build script where it has one, since WP04's failure was the
+build script of a crate that declares no minimum.
 
 **Note**: the EXP text in T024 is wrong on one point (`analysis.md`, F4). The
 experiments' keys do not take the alias branch of `PeerId`'s `Display`: they
@@ -272,7 +301,16 @@ goes between the two. The guard for the alias branch is
 name nodes by alias; the guard for the fall-through is the pin, with
 `peer::tests::non_alias_key_displays_as_hex`.
 
-- [ ] T021 [US2] Tests first, failing for the right reason before T022: RFC
+**Note**: after the review of this package (`analysis.md`, F16 to F28; ADR
+0050) three things differ from the texts of T021 and T022 below.
+`cip::bech32::encode` and `decode` under a given prefix are private to the
+crate. `PeerId`'s `FromStr` reads the Bech32 text of a valid Ed25519 key as
+that key before the alias rule, so that what such an identity prints as
+reads back as it. The key-file readers read only a regular file. One
+finding is open for the owner: the owner of a secret file is not checked,
+only its mode (F24).
+
+- [x] T021 [US2] Tests first, failing for the right reason before T022: RFC
       8032 tests 1 and 2; the signature over the CIP message vector; link v3
       vector (167 bytes and signature); registration proof vector; Bech32
       vectors, Bech32m and wrong prefix or length rejected; `parse_public_key`
@@ -280,24 +318,56 @@ name nodes by alias; the guard for the fall-through is the pin, with
       verification rejects a malleated signature; key file: refuses to
       overwrite, mode 0600, refuses a secret file readable by others, round
       trip; `Debug` shows no key material; property: sign then verify
-      succeeds, and fails under any other key or message.
-- [ ] T022 [US2] Implement. Scope: DESIGN 5, 4.6, 4.8; App A 3.3, 3.4, 3.5.
+      succeeds, and fails under any other key or message. Done: unit tests
+      in the files they test (`src/crypto/{ed25519,keyfile,mod}.rs`,
+      `src/cip/{bech32,link,registration}.rs`, `src/peer.rs`), each group
+      run first against bodies that return nothing or a constant: 98 of the
+      111 failed, and the 13 that passed are accounted for in ADR 0050
+      ("Consequences"). Every vector was computed by a script independent
+      of the crate before it was written into a test. Then 65 single
+      changes to the code: 62 fail a test and three change no result (ADR
+      0050). Three tests were added after the first round because a change
+      left the tests green without them. The malleated signature (the group
+      order added to the scalar) is refused by the library's permissive
+      verification too, so it does not tell strict from permissive; a
+      signature whose point has small order does, and is pinned beside it.
+- [x] T022 [US2] Implement. Scope: DESIGN 5, 4.6, 4.8; App A 3.3, 3.4, 3.5.
       Adds `ed25519-dalek`, `bech32`. Files: `Cargo.toml`, `Cargo.lock`,
       `src/crypto/{mod,ed25519,keyfile}.rs`,
       `src/cip/{bech32,registration,link}.rs`, `src/peer.rs`,
-      `docs/decisions/0050-node-keys-key-files-text-forms.md`.
-- [ ] T023 [US2] Write ADR 0050 (Node keys, key files and text forms) in
+      `docs/decisions/0050-node-keys-key-files-text-forms.md`. Found: three
+      files outside that list change, `src/cip/mod.rs` (the three modules
+      declared), `src/cip/tags.rs` (one lint allowance removed, the tag now
+      has a reader) and `src/lib.rs` (the Ed25519 names at the crate root).
+      `zeroize` is added as a direct dependency beside the two named: it was
+      in the tree already through `ed25519-dalek`, and the seed copies the
+      key files make need it. `Cargo.lock` gains 14 entries; none declares a
+      minimum above 1.85 (`zeroize` 1.9.2 and `base64ct` 1.8.3 declare
+      exactly 1.85), and the one build script among them, that of
+      `curve25519-dalek` 4.1.3, prints only instructions an older Cargo
+      reads. No older toolchain is installed, so no build with one was made.
+      The corrections to the design are in ADR 0050 ("Where the design
+      documents differ, and what was built"): the Bech32 functions are over 32 bytes, not over a slice;
+      the decoder adds the 90-character limit and refuses text that is not
+      what the encoder writes (the library ignores the padding bits); the
+      seed accessor returns a zeroizing buffer; `write_public` checks the
+      key and never overwrites; the draft link preimage is not built.
+- [x] T023 [US2] Write ADR 0050 (Node keys, key files and text forms) in
       `docs/decisions/0050-node-keys-key-files-text-forms.md`, in the existing
       ADR format, with the decision summarised in DESIGN 19, and add it to
       `docs/decisions/README.md`.
-- [ ] T024 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T024 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: `PeerId`'s `Display` gains a
       branch for 32-byte keys after the existing alias rule. The experiments'
       mock keys take the alias branch; the pin confirms. Record any correction
       to the design in this package's ADR, or in `deviations.md` if it has
-      none; `git status` clean.
+      none; `git status` clean. Done: the three gates pass at every commit
+      of the package, 568 tests at the last; the pin passes with its
+      recorded digests. The experiments' keys take the hex fall-through, not
+      the alias branch (the note above); the new rule sits between the two
+      and applies to neither. The corrections are in ADR 0050.
 
 ---
 
@@ -797,8 +867,11 @@ none (0062)
 
 **Story**: US5 · **Depends on**: WP05 · **Size**: M · **ADR**: 0057
 
-**Note**: Rust 1.75 check as in WP04, recorded in ADR 0057 (`analysis.md`,
-U1).
+**Note**: minimum Rust version check as in WP04, recorded in ADR 0057
+(`analysis.md`, U1 and F9). The crate's minimum is 1.85 since WP04 (ADR
+0049), not the 1.75 of the task text below; the check is that no crate this
+package adds to `Cargo.lock` needs more than 1.85, by its declared
+`rust-version` and by its build script.
 
 - [ ] T074 [US5] Tests first, failing for the right reason before T075: the
       vectors (hello bytes, transcript, signature preimages, keys, a sealed
@@ -1388,6 +1461,16 @@ none
 ## WP39 — Documentation and correspondence update
 
 **Story**: US9 · **Depends on**: WP36, WP38 · **Size**: M · **ADR**: none
+
+**Note**: one item of CIP feedback beside the 35 of DESIGN 20, from the
+review of WP05 (`analysis.md`, F28; ADR 0050, Consequences). The
+registration proof signs the node key and the operator credential and
+nothing else, so it is a bearer token for that pair: it is public once
+registered, and that operator can present it again in another deployment,
+or in the same one after the node's holder withdrew, without the holder
+taking part. The feedback is that a later version of the proof bind the
+deployment's script hash and say whether a proof outlives a withdrawal.
+`docs/cip-feedback.md` carries it with the others.
 
 - [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
       behaviour. Doc tests pass; every test named in `correspondence.md`

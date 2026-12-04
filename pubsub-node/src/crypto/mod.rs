@@ -7,12 +7,19 @@
 //! parameters and define no associated types — implementations are stored
 //! behind `Arc<dyn Verifier>` on a node.
 //!
-//! Concrete implementations live in [`mock`]. The mock pair mirrors the shape
-//! of real asymmetric crypto without imposing its security properties; real
-//! authenticity arrives in a later feature.
+//! Two implementations live here. [`mock`] is the prototype profile's pair:
+//! it mirrors the shape of asymmetric crypto without its security properties,
+//! and the experiments run on it. [`ed25519`] is the CIP profile's pair:
+//! Ed25519 signing with strict verification, and the parser through which
+//! untrusted bytes become a public key.
+//!
+//! [`keyfile`] reads and writes the files a key is kept in. It performs file
+//! I/O and belongs to the shell: nothing in the node's core calls it.
 
 use std::fmt;
 
+pub mod ed25519;
+pub mod keyfile;
 pub mod mock;
 
 /// Write `bytes` to `f` as a contiguous lowercase hex string.
@@ -47,6 +54,25 @@ impl PublicKey {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// The key as the 32 bytes of an Ed25519 public key: `Some` iff the key
+    /// is exactly 32 bytes long.
+    ///
+    /// The length is all this checks. Whether the bytes are a valid key is
+    /// decided where they enter, by
+    /// [`parse_public_key`](ed25519::parse_public_key).
+    #[must_use]
+    pub fn ed25519_bytes(&self) -> Option<&[u8; 32]> {
+        self.0.as_slice().try_into().ok()
+    }
+
+    /// The key's display form, Bech32 under `pubsub`: `Some` iff the key is
+    /// exactly 32 bytes long. [`Display`](fmt::Display) stays lowercase hex.
+    #[must_use]
+    pub fn to_bech32(&self) -> Option<String> {
+        self.ed25519_bytes()
+            .map(crate::cip::bech32::encode_public_key)
     }
 }
 
@@ -239,7 +265,31 @@ pub trait Verifier: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::PrivateKey;
+    use super::{PrivateKey, PublicKey};
+
+    const KEY_1: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+    #[test]
+    fn a_32_byte_key_has_ed25519_bytes_and_a_bech32_form() {
+        let bytes = hex::decode(KEY_1).expect("hex");
+        let key = PublicKey::new(bytes.clone());
+        assert_eq!(key.ed25519_bytes().map(|b| b.to_vec()), Some(bytes));
+        assert_eq!(
+            key.to_bech32().as_deref(),
+            Some("pubsub16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq473kx7"),
+        );
+        // `Display` is unchanged: hex.
+        assert_eq!(key.to_string(), KEY_1);
+    }
+
+    #[test]
+    fn a_key_of_another_length_has_neither() {
+        for len in [0, 1, 31, 33, 39, 64] {
+            let key = PublicKey::new(vec![7; len]);
+            assert_eq!(key.ed25519_bytes(), None, "{len}");
+            assert_eq!(key.to_bech32(), None, "{len}");
+        }
+    }
 
     #[test]
     fn private_key_debug_redacts_bytes() {

@@ -325,3 +325,193 @@ one run covers both lists of ADR 0064: 51 changes, 35 that fail the pin and
 
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 378 tests pass.
+
+## Addendum 3 — 2026-12-04 (WP04 review findings F9–F12)
+
+The review of WP04 made four findings (one of them reported twice). Each
+was checked against the code, the design and, for F9, the published sources
+of Cargo and of the crates.
+
+- **F9 (HIGH, inconsistency; settles U1 for WP04)** — `Cargo.toml` declared
+  `rust-version = "1.75"` and the crate does not build with it. ADR 0049
+  recorded the opposite expectation for the build script of `minicbor`
+  0.25.1 (that Cargo 1.75 would ignore its `cargo::` lines) and called the
+  minimum "unverified". Cargo 1.75 and 1.76 stop the build at such a line;
+  1.77 is the first to accept it. Checking that turned up a second cause
+  the review had not named: the committed `Cargo.lock` holds releases that
+  declare 1.85 and edition 2024 (`clap` 4.6.1 and its three companion
+  crates, `indexmap` 2.14.0, `hashbrown` 0.17.1; `proptest` 1.11.0 and
+  `getrandom` 0.4.2 for the tests), unchanged since before this feature, so
+  the `--locked` build of the gates has needed 1.85 all along. U1's
+  fallback, comparing each new dependency's declared `rust-version` with
+  the minimum, could find neither: `minicbor` declares none, and the lock
+  file's other entries are not new dependencies. **Resolution**:
+  `rust-version = "1.85"`, the lowest version that builds the committed
+  lock file; ADR 0049 has the record and amends ADR 0001; one line of
+  `src/experiments/metrics.rs` changes for a lint the new minimum turns on,
+  with the pin green on its recorded digests; notes on the WP05 and WP20
+  task groups; `plan.md` updated. Still open, and the owner's: no build
+  with the minimum toolchain has been made anywhere, and a lower minimum
+  would need the lock file held at older releases.
+- **F10 (LOW, inconsistency)** — Appendix A (section 3.4) declares a
+  test-only tag `LINK_V2_DRAFT` in `cip::tags`; `DESIGN.md` (section 4.1)
+  does not list it, WP04 did not declare it, and ADR 0049 did not say so,
+  although the test that compares the declared tags with the design's list
+  fails on any addition. **Resolution**: a fifth entry in ADR 0049's list
+  of differences, saying what WP05 does if it keeps the draft preimage.
+- **F11 (LOW, test coverage)** — the property `hash_ignores_the_signature`
+  compared `hash` of the same fields twice and could not fail.
+  **Resolution**: replaced by a property over two encoded and decoded
+  copies under different signatures, compared with a hash computed by hand.
+- **F12 (LOW, test coverage)** — the property `arbitrary_bytes_never_panic`
+  drew uniform bytes, which reach past the array head once in 256 cases.
+  **Resolution**: one property under the plan's name over five kinds of
+  input, the former companion property merged in, 1024 cases; a panic
+  placed at each of seven places in the decoder, from the array head to
+  the comparison with its own encoding, fails it.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 454 tests pass, the six of the pin among them.
+
+## Addendum 4 — 2026-12-04 (the check of the WP04 fixes: F13–F15)
+
+The check of the fixes for F9–F12 made three findings, all about the
+record. No code changes.
+
+- **F13 (LOW, inconsistency)** — after F9 the design still names the old
+  minimum of 1.75: `design/DESIGN.md` section 18 and section 21, item 9;
+  the WP04 and WP20 sections of `design/PLAN.md`, and with them the bodies
+  of T018 and T075; appendix A, section 5.4; appendix E, E9; `spec.md`,
+  Assumptions. **Resolution**: in part. `spec.md` is this feature's own
+  text and now says 1.85. The seven files under `design/` are not edited:
+  they are kept byte-identical to the documents they were copied from
+  (pass 2; the digests in its table still hold), and a correction to the
+  design is recorded in the package's ADR, not written into the design. The
+  bodies of T018 and T075 are not edited either: the task groups carry the
+  plan's texts word for word (pass 1, D1) and a correction is a note on the
+  group, as with F4; the WP04, WP05 and WP20 groups have that note. ADR
+  0049 now lists every place and says to read 1.85 there. **For the
+  owner**: item 9 of DESIGN 21 has been used, and the next revision of the
+  design should name 1.85 in the places listed.
+- **F14 (LOW, scope)** — `design/PLAN.md` gives WP04 as "EXP: new module
+  only", and the fix for F9 changes a line of
+  `src/experiments/metrics.rs` (`map_or(true, f)` to `is_none_or(f)`).
+  Checked: with the old form restored, the lint gate fails on that line
+  (`clippy::unnecessary_map_or`) and on nothing else; the two forms are the
+  same function; the pin passes on its recorded digests. **Resolution**:
+  the edit stands. ADR 0049 now names it as the one exception to the plan's
+  EXP text, with the alternatives (an `allow` at the line changes the same
+  file; switching the lint off, or giving clippy an older minimum than the
+  manifest, weakens the gate for the whole crate), and a note on the WP04
+  task group says the same. Recorded for the merge: code written on another
+  branch against 1.75 can meet a lint of the same kind once merged with
+  this change; the answer there is the form clippy names.
+- **F15 (NIT, docs)** — ADR 0049 counted "78; 99 with the tests" packages
+  in the build "on Linux, macOS and Windows". Those are the figures for
+  Linux alone with the crate itself counted. `cargo tree` on the lock file,
+  with all features, for x86-64 and AArch64 targets of the three systems:
+  77 dependencies (98 with the tests) on Linux, 77 (97) on macOS, 78 (97)
+  on Windows, 81 (102) over the three together. **Resolution**: the ADR
+  gives the corrected figures. What rests on the count is unchanged and was
+  recomputed from `cargo metadata` over the 102: the highest declared
+  `rust-version` is 1.85, the entries that declare 1.87 are in none of the
+  three builds, and 19 (26 with the tests) declare no minimum, the same
+  ones on every platform.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 454 tests pass, the six of the pin among them.
+
+## Addendum 5 — 2026-12-04 (WP05 review findings F16–F28)
+
+The review of WP05 made thirteen findings (two of them reported twice).
+Each was checked against the code, the design and, for F28, the CIP. All
+are confirmed. Twelve are resolved; F24 is left to the owner. The record of
+the decisions is ADR 0050.
+
+- **F16 (LOW, underspecification)** — the key-file readers opened whatever
+  the path named. A named pipe stopped the caller in `open` until a writer
+  came (the node would hang at start-up, where DESIGN 16 has exit code 2
+  for a key-file problem), and a directory given as the secret file was
+  answered with "restrict it to 0600"; the test for a directory accepted
+  that answer. **Resolution**: only a regular file is read, looked at
+  before the open and again on the open file; anything else is an I/O
+  error, "not a regular file". Tests for a directory (of any mode), a
+  socket and a named pipe, the last with a time limit so that it fails and
+  does not hang. The review's other suggestion, opening without blocking,
+  needs a platform constant the standard library does not give. What is
+  left is in the ADR: a pipe put at the path between the two looks.
+- **F17 (NIT, docs)** — the documentation and ADR 0050 said a reader takes
+  at most 92 bytes; it reads up to 93, to tell a longer file from one of
+  exactly 92. Behaviour was right. **Resolution**: both reworded.
+- **F18 (LOW, test coverage)** — ADR 0050 said the read-back of the mode
+  before the seed is written was tested. With the check moved to after the
+  write every test passed. **Resolution**: the content is written by a
+  closure; a test fills a file widened with `chmod`, whatever the creation
+  mask, and asserts that the closure did not run. The ADR's record of the
+  survivors is corrected.
+- **F19 (LOW, test coverage)** — the property
+  `whatever_is_read_is_the_text_of_what_was_read` of `cip::bech32` drew
+  random characters, none of which decodes, and asserted nothing.
+  **Resolution**: it draws well-formed strings with a valid checksum, half
+  of them canonical, and asserts which are read and what they encode to.
+- **F20 (LOW, test coverage)** — the property
+  `a_changed_byte_of_a_secret_file_is_refused` asserted only when the
+  changed file was read, which never happens. **Resolution**: it asserts
+  the refusal.
+- **F21 (LOW, test coverage)** — two tests of `crypto::ed25519` could not
+  fail for the rule in their names:
+  `the_verifier_refuses_every_key_the_parser_refuses` (the survivor ADR
+  0050 had declared, under a name that claimed the property) and
+  `a_parsed_key_is_its_own_canonical_encoding`. **Resolution**: the first
+  is two tests named for what they show, with a comment on what cannot be
+  shown; the second draws from the non-canonical encodings and compares
+  with a definition written out in the test.
+- **F22 (LOW, inconsistency; reported twice)** — `cip::bech32::encode` was
+  public, took any `&'static str` as the prefix and panics on one that is
+  not valid Bech32; its documentation said no caller could reach that.
+  **Resolution**: `encode` and `decode` under a given prefix are private
+  to the crate, a difference from appendix A 3.4 recorded in the ADR.
+- **F23 (LOW, inconsistency)** — ADR 0050 changed the display rule that
+  ADR 0017 decided without an `**Amends**` line. **Resolution**: the line,
+  and the amendment in the index row.
+- **F24 (LOW, underspecification) — open, for the owner** — `read_secret`
+  checks the mode of the file and not its owner, so a node that may open
+  other users' files reads a secret that its owner can read too. Not
+  built: the design's rule is the mode, and the new rule refuses set-ups
+  that work today (a node run as root in a container, reading a key file
+  mounted from the host); the check needs either a dependency in the
+  node's build or the owner of `/proc/self`, which is Linux alone; and it
+  needs an error variant the design does not list, the existing one
+  saying "restrict it to 0600". ADR 0050 and the module documentation
+  state the limit.
+- **F25 (LOW, inconsistency)** — the module said no error carries any part
+  of a file's content, and the error for a wrong prefix carried the prefix
+  found, which for a crafted file is the whole seed text. Only the seed's
+  holder can make such a file. **Resolution**: the readers pass on a found
+  prefix only if it is `pubsub` or `pubsub_sk`; the crafted file is in the
+  test that searches every error for the seed.
+- **F26 (NIT, efficiency)** — the verifier parsed the key before it
+  checked the signature's length. **Resolution**: the length first.
+- **F27 (LOW, inconsistency)** — a 32-byte key prints as `pubsub1…` and
+  `FromStr` and `Deserialize` read that text as an alias, so the text form
+  of an Ed25519 identity came back as another identity that prints the
+  same. ADR 0050 had recorded the serde half as a known limit.
+  **Resolution**: `FromStr` reads the Bech32 text of a valid key as that
+  key before the alias rule; the second amendment of ADR 0017. This
+  changes one thing in the prototype profile, the meaning of a string
+  that is the checksum-valid text of a valid Ed25519 key; no alias in the
+  tree is one, and the pin passes on its recorded digests. **For the
+  owner**: if the prototype's string form must not change even there, the
+  rule is three lines of `src/peer.rs` to take out, and the limit goes
+  back into the ADR.
+- **F28 (LOW, underspecification; CIP feedback)** — the registration proof
+  binds the node key and the operator credential and nothing else: no
+  deployment, no freshness. It is public once registered, so that operator
+  can present it again in another deployment or after a withdrawal. The
+  bytes are the CIP's and are not changed. DESIGN 17 and 20 do not mention
+  it. **Resolution**: recorded in ADR 0050's consequences and as a note on
+  the WP39 task group, which writes the CIP feedback.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 580 tests pass, the six of the pin among them, and the four
+documentation tests.

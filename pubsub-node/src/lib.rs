@@ -6,7 +6,9 @@
 //! - [`Node`] — a network participant that originates and observes messages.
 //! - [`Network`], [`InMemoryNetwork`], [`NetworkHandle`] — the routing layer
 //!   that connects nodes within a single process.
-//! - [`PeerId`] — the identity type for addressing peers.
+//! - [`PeerId`] — the identity type for addressing peers: an alias-derived
+//!   mock key in the prototype profile, a raw Ed25519 public key in the CIP
+//!   profile ([`PeerId::from_ed25519`], [`PeerId::from_bech32`]).
 //! - [`TopicId`] — the topic carried on every [`Message`]: a name, or a
 //!   32-byte identifier.
 //! - [`Message`], [`SignedMessage`], [`PlainMessage`], [`MessagePayload`] —
@@ -33,7 +35,17 @@
 //!   [`Node::downstream_publishers`].
 //! - [`crypto`] — the [`Signer`]/[`Verifier`] trait pair and the byte-newtype
 //!   types they operate over ([`PublicKey`], [`PrivateKey`], [`Signature`],
-//!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the test crypto.
+//!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the prototype
+//!   profile's mock pair, [`crypto::ed25519`] the CIP profile's
+//!   [`Ed25519Signer`] and [`Ed25519Verifier`] with [`parse_public_key`], the
+//!   one way untrusted bytes become a key, and [`crypto::keyfile`] the key
+//!   files.
+//! - [`cip`] — the CIP's byte constructions as pure functions over raw bytes:
+//!   the domain tags, the length prefix, the published message (signature
+//!   input, hash, CBOR form), the relay gate, the bucket table with the
+//!   small-topic rule, the topic identifier derivation, the link handshake's
+//!   signature input, the registration proof, and the Bech32 text form of a
+//!   key. None of the prototype profile's protocol bytes pass through them.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
@@ -45,6 +57,7 @@
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`] — typed failure modes.
 
+pub mod cip;
 mod connection_state;
 pub mod crypto;
 mod epoch;
@@ -64,6 +77,7 @@ mod topic;
 mod topic_registry;
 
 pub use connection_state::{LinkKey, LinkKind, LinkState};
+pub use crypto::ed25519::{parse_public_key, Ed25519KeyError, Ed25519Signer, Ed25519Verifier};
 pub use crypto::mock::{derive_public, KeyPair, MockCryptoScheme, TestSigner, TestVerifier};
 pub use crypto::{
     MessageHash, PrivateKey, PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError,
