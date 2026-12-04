@@ -27,8 +27,8 @@ pub const NODE_HRP: &str = "pubsub";
 /// public key or seed.
 pub const DATA_LEN: usize = 32;
 
-/// The longest string [`decode`] reads: the limit BIP-173 sets for a Bech32
-/// string. Longer input is refused before it is parsed.
+/// The longest string this module reads: the limit BIP-173 sets for a
+/// Bech32 string. Longer input is refused before it is parsed.
 pub const MAX_TEXT_LEN: usize = 90;
 
 /// The characters 32 bytes take, five bits each: 256 bits and four of
@@ -68,10 +68,12 @@ pub enum Bech32Error {
 
 /// The Bech32 text of `data` under the prefix `hrp`, in lowercase.
 ///
-/// Panics only if `hrp` is not a valid Bech32 prefix. No caller can reach
-/// that: the prefix is a constant of this crate.
+/// Panics if `hrp` is not a valid Bech32 prefix. The function is private to
+/// the crate for that reason: its callers pass one of the crate's two
+/// prefixes, `pubsub` and `pubsub_sk`, and nothing from outside chooses the
+/// prefix. The public way to the text of a key is [`encode_public_key`].
 #[must_use]
-pub fn encode(hrp: &'static str, data: &[u8; DATA_LEN]) -> String {
+pub(crate) fn encode(hrp: &'static str, data: &[u8; DATA_LEN]) -> String {
     let parsed = Hrp::parse(hrp).expect("the prefix is a constant and a valid Bech32 prefix");
     // Allocated once, at the final size: the text may be that of a seed, and
     // a buffer that grows leaves its earlier contents behind.
@@ -87,8 +89,17 @@ pub fn encode(hrp: &'static str, data: &[u8; DATA_LEN]) -> String {
 ///
 /// The rules are those of the module documentation, applied in this order:
 /// length of the input, Bech32 form and checksum, prefix, number of bytes,
-/// canonical text. Nothing of the input but its prefix enters an error.
-pub fn decode(expected_hrp: &'static str, text: &str) -> Result<[u8; DATA_LEN], Bech32Error> {
+/// canonical text. Nothing of the input but its prefix enters an error; the
+/// prefix of a Bech32 string is everything before its last `1`, which for
+/// input that is not the text of a key can be most of it.
+///
+/// Private to the crate, as [`encode`] is: `expected_hrp` is one of the
+/// crate's two prefixes. The public way to read a key is
+/// [`decode_public_key`].
+pub(crate) fn decode(
+    expected_hrp: &'static str,
+    text: &str,
+) -> Result<[u8; DATA_LEN], Bech32Error> {
     if text.len() > MAX_TEXT_LEN {
         return Err(Bech32Error::Invalid);
     }
@@ -550,10 +561,31 @@ mod tests {
         #[test]
         fn whatever_is_read_is_the_text_of_what_was_read(
             prefix in any_prefix(),
-            text in proptest::collection::vec(any_character(), 0..100),
+            symbols in proptest::collection::vec(0_u8..32, 52),
+            zero_padding in any::<bool>(),
+            upper in any::<bool>(),
         ) {
-            let text: String = text.into_iter().collect();
-            if let Ok(data) = decode(prefix, &text) {
+            // Every string that has a chance of being read: the prefix, any
+            // 52 data characters and the checksum that fits them, in either
+            // case. Half of them with the four padding bits zero, which are
+            // the ones `encode` writes.
+            let mut symbols = symbols;
+            if zero_padding {
+                symbols[51] &= 0b1_0000;
+            }
+            let canonical = symbols[51].trailing_zeros() >= 4;
+            let hrp = Hrp::parse(prefix).expect("valid prefix");
+            let text: String = symbols
+                .into_iter()
+                .map(|symbol| Fe32::try_from(symbol).expect("five bits"))
+                .with_checksum::<Bech32>(&hrp)
+                .chars()
+                .collect();
+            let text = if upper { text.to_uppercase() } else { text };
+
+            let read = decode(prefix, &text);
+            prop_assert_eq!(read.is_ok(), canonical, "{}", text);
+            if let Ok(data) = read {
                 prop_assert_eq!(text.to_lowercase(), encode(prefix, &data));
             }
         }
