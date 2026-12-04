@@ -1,0 +1,257 @@
+# ADR 0049: Two protocol profiles and the CIP encodings
+
+**Status**: Accepted
+**Date**: 2026-12-04
+**Feature**: 018-cip-reference-node (written by work package WP04; also the record for WP02, WP03 and WP06)
+**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 1, 3.2, 4, 18 and 19; `design/encodings-keys-profile.md` decisions D1 to D4, D7 and D8, sections 3.4 and 3.5
+
+## Context
+
+The node's core (`NodeState` and `apply`) was built as a prototype. It signs
+with mock keys, encodes messages and handshakes in its own byte layouts with
+no domain tags, names topics by strings, takes its epoch randomness as a
+`u64`, and reduces its gate hash little-endian under four tags of its own.
+The experiments framework drives that core directly, and its results are
+byte-reproducible (ADR 0036): the prototype's preimages feed the sort keys
+and the realised topologies, so changing one byte of them changes every
+recorded result. ADR 0064 pins that output.
+
+The CIP (`docs/cip/README.md` at the repository root) fixes other bytes. Its
+section "Canonical encoding and domain separation" requires that
+implementations construct every hashed or signed input identically:
+"otherwise they can disagree about permitted links or topic identifiers, or
+reject each other's signatures." It gives the message preimage and hash with
+a test vector, the message's CBOR shape, the relay gate with its sorted pair
+and big-endian reduction, the bucket table (Table 2), the small-topic rule
+and the topic identifier derivation with a test vector. A reference
+implementation has to produce exactly those bytes, and has to keep producing
+the prototype's.
+
+The crate had no CBOR codec, no BLAKE2b, no Ed25519 and no Bech32.
+
+## Decision
+
+**The node has two protocol profiles, selected when the state is built. The
+CIP's bytes live in `src/cip/` as pure functions pinned by vectors, and every
+domain tag is declared in one file.**
+
+### Two profiles
+
+- `Profile::Prototype` is what exists: mock signing, the prototype's own
+  encodings and gate tags, a `u64` nonce. `NodeState::new` and `Node::new`
+  keep their signatures and mean this profile. Its control flow and its
+  bytes do not change; the experiments run on it.
+- `Profile::Cip` is the reference implementation's profile: Ed25519 keys,
+  32-byte topic identifiers, byte-string epoch randomness with an explicit
+  epoch index, opaque payloads, and the encodings of `src/cip/`.
+- One core serves both. Every byte construction and every profile-dependent
+  rule in the core goes through the profile; a change to a handler is
+  guarded by it. Exactly two configurations of the state are reachable (ADR
+  0062 records the constructors).
+- The shared types that make this possible keep the prototype's bytes by
+  construction: a `TopicId` is a name or a 32-byte identifier, and a name's
+  bytes are its UTF-8 as before; the epoch randomness is 1 to 64 bytes, and
+  a prototype nonce is its eight little-endian bytes, written exactly where
+  the nonce was written; `MessagePayload::Opaque` gets a payload tag of its
+  own beside `Ping`.
+
+This record is the decision for the whole of that seam. The types arrive in
+WP02 (epoch context) and WP03 (`TopicId`, opaque payload), the encodings in
+this package, the profile and the CIP strategies in WP06.
+
+### The `cip` module
+
+- `src/cip/` holds only functions from fixed-size arrays and byte slices to
+  bytes, and Table 2. It imports nothing from the state, the message types,
+  peers or topics. The adapter from core types to these functions is the
+  profile (`src/profile.rs`, WP06). Each function is therefore a conformance
+  target that is tested against a vector with no node, and that a second
+  implementation can be compared with function by function.
+- `cip::tags` is the only file that may declare a domain tag. It holds two
+  blocks: protocol tags, which another implementation must reproduce, and
+  the tags of this implementation and of its devnet. All tags of both
+  blocks are declared from the start, those of later packages included, so
+  that one test covers the final set: the tags are pairwise distinct and
+  their length-prefixed forms are pairwise prefix-free. A tag may be a
+  textual prefix of another (`pubsub/session/v1`, `pubsub/session/v1/key`)
+  because a tag only ever enters a preimage behind its length prefix. A
+  second test compares the declared set with the design's list, so a tag
+  cannot be edited, added or dropped without failing a test.
+- `cip::lp` is `LP(x)`: a four-byte big-endian length, then the bytes.
+- `cip::message`: the signature input (`145 + |payload|` bytes), the message
+  hash (SHA-256 of that input, signature excluded), and the message's CBOR
+  form. Encoding is deterministic. Decoding is strict: at most 65,728 bytes
+  of input; a definite-length array of exactly seven items; topic, publisher
+  key and parent hash of exactly 32 bytes; a payload of at most 65,536
+  bytes, checked before anything is copied; a signature of exactly 64 bytes;
+  no trailing bytes; and the decoded value, encoded again, must equal the
+  input. The last rule is what rejects non-shortest integers and lengths,
+  which the CBOR library accepts. The decoder does not check that the
+  publisher bytes are a curve point: authorisation rejects unknown keys and
+  the verifier rejects invalid ones.
+- `cip::gate`: the sorted-pair preimage under `pubsub/gate/relay/v1`, the
+  draw (the first eight digest bytes, big-endian), and the predicate: the
+  pair passes iff the bucket count is at most 1 or the draw is a multiple of
+  it.
+- `cip::table2`: Table 2 as a constant, and three functions of the topic
+  population `N_T` (every active entry listing the topic, the evaluating
+  node included). The bucket count is looked up, never configured: two nodes
+  with different bucket counts refuse each other. Where the table turns the
+  gate off, the effective admission budget is `max(C, N_T − 1)`, and a node
+  with at most ten peers picks all of them. The pick count `k` and the
+  budget `C` stay configured values.
+- `cip::topic_id`: BLAKE2b with a 32-byte digest over
+  `LP("pubsub/topic/v1") ‖ tx_id ‖ uint32be(index)` for the smallest
+  ordinary spending input, in the CIP's order (transaction identifier bytes,
+  then index).
+- The link preimage, the registration proof and the key text forms belong to
+  the same module and arrive with the keys (WP05, ADRs 0050 and 0051).
+
+The pinned vectors are the CIP's own two (the message preimage with its
+hash, the topic identifier) and the design's computed ones (the 186-byte
+CBOR of the CIP's message, two gate vectors with their outcome at every
+bucket count of Table 2). Each was recomputed for this package with an
+independent script before it was written into a test.
+
+The payload limit of 65,536 bytes is a limit of this implementation. The
+CIP states none; the question is on the feedback list.
+
+### Dependencies
+
+| Crate | Version and features | Used for | Added in |
+|---|---|---|---|
+| `minicbor` | 0.25, `alloc` | the message's CBOR form; later the wire envelope, datums, the devnet log and persistence | WP04 |
+| `blake2` | 0.10 | BLAKE2b-256 for the topic identifier; later the frame tag | WP04 |
+| `hex` | 0.4 | hex text of byte strings: test vectors now; later topic identifiers, configuration and the control interface | WP04 |
+| `ed25519-dalek` | 2, default features plus `zeroize` | Ed25519 signing and strict verification | WP05 |
+| `bech32` | 0.11 | the Bech32 text forms of keys | WP05 |
+
+- `minicbor` is a small codec without a data model of its own: the code
+  states each item it reads and writes, which is what a strict decoder
+  needs, and decoding borrows from the input, so nothing is allocated for
+  bytes that have not been checked. The `alloc` feature gives the `Vec`
+  writer; `std` and `derive` are not needed.
+- `blake2` is the RustCrypto implementation, from the same family as the
+  `sha2` crate already in use, and shares its `digest` dependency. The CIP
+  prescribes BLAKE2b for the topic identifier because that is the ledger's
+  hash.
+- `hex` replaces nothing in the prototype. Until WP03 reads topic
+  identifiers from hex, only tests call it; it is a normal dependency from
+  now on because its later callers are in the library.
+- `ed25519-dalek` and `bech32` are justified here, ahead of their use, so
+  that the reason precedes the dependency: the first because the CIP's
+  identity is a raw Ed25519 key and `verify_strict` gives the strict
+  criteria the design fixes (ADR 0050); the second because the CIP displays
+  an identity as Bech32 under the prefix `pubsub`.
+- All are unconditional. The `cip` module is always compiled, so the plain
+  test run covers it with no feature flag.
+
+In `Cargo.lock` the three crates of this package add `subtle` (through the
+`mac` feature of `digest`, which `blake2` turns on) and an entry for
+`minicbor-derive`, an optional dependency of `minicbor` that is locked and
+not compiled.
+
+### Minimum Rust version: the check that was made
+
+The crate declares `rust-version = "1.75"`. The design asks this package to
+check that the crate still builds with Rust 1.75. No 1.75 toolchain is
+installed where the package was built, so **that build was not made**. Two
+weaker checks were made instead.
+
+1. The `rust-version` each crate declares in its published manifest (the
+   cargo registry source), and what its documentation says:
+
+   | Crate, locked version | Declared `rust-version` | Stated elsewhere |
+   |---|---|---|
+   | `minicbor` 0.25.1 | none | nothing |
+   | `blake2` 0.10.6 | none | README: 1.41 |
+   | `hex` 0.4.3 | none | nothing |
+   | `subtle` 2.6.1 (transitive) | none | README: 1.41 |
+
+   None of the four declares a minimum, so the comparison with 1.75 finds no
+   conflict and proves little.
+2. Clippy's `incompatible_msrv` lint on a scratch copy of each of
+   `minicbor` (feature `alloc`), `blake2` and `hex` with
+   `rust-version = "1.75"` written into its manifest: no use of a standard
+   library item newer than 1.75 was reported. The lint looks at library
+   items only, not at language features. The same lint runs on this crate
+   in the lint gate.
+
+One thing was found. The build script of `minicbor` 0.25.1 prints its
+instructions in the `cargo::` form (`cargo::rustc-check-cfg`,
+`cargo::rustc-cfg`), which Cargo understands from 1.77. A current Cargo
+refuses that form for a package declaring a lower minimum (seen on the
+scratch copy), and `minicbor` declares none. What Cargo 1.75 does with those
+lines was not observed here. The script's only effect is to set a
+configuration flag that enables the codec implementations for atomic
+integer types, which this crate does not use; if Cargo 1.75 ignores the
+lines, the build loses those implementations and nothing else, but that is
+an expectation, not a result.
+
+For the two crates that arrive in WP05, as they resolve today:
+`ed25519-dalek` 2.2.0 declares `rust-version = "1.81"`, above the crate's
+minimum; `ed25519-dalek` 2.1.1 declares 1.60. `bech32` 0.11.1 declares
+none and its README states 1.48. WP05 therefore has to either hold
+`ed25519-dalek` below 2.2 or raise the crate's minimum, and records its
+choice in ADR 0050.
+
+Whether CI should build with the minimum version is the owner's call
+(`specs/018-cip-reference-node/analysis.md`, U1). Until something builds
+with 1.75, the declared minimum is unverified for these dependencies.
+
+## Consequences
+
+- The experiments are unaffected by this package: it adds a module nothing
+  in the prototype profile calls. The pin test (ADR 0064) passes with its
+  recorded digests.
+- A change to any CIP byte fails a vector test, and the vectors are the
+  interoperability contract until a second implementation exists.
+- The bucket table is code. A change to Table 2 in the CIP is a change to
+  `cip::table2::BANDS` and to the test that writes the table out a second
+  time, in one commit, and is a protocol change: nodes with different
+  tables refuse each other's links.
+- A new domain tag is declared in `cip::tags` or nowhere, and its addition
+  fails the test that compares the declared set with the design's list
+  until that list is changed with it.
+- `cip::lp::lp_into` panics for a field longer than `u32::MAX` bytes. No
+  caller can reach that: every field is a tag, a fixed-size key or
+  identifier, the epoch randomness, or a payload bounded at decoding.
+- Three tags (`SELECTION_SECRET_V1`, `SELECTION_DRAW_V1`,
+  `CATCHUP_OFFSET_V1`) are private to the crate and have no caller yet;
+  each carries a `dead_code` allowance that the package adding its first
+  caller removes.
+- The strict decoder encodes every message it accepts a second time. The
+  input is at most 65,728 bytes, so the cost is bounded, and it buys one
+  rule ("the bytes are the deterministic encoding of what they decode to")
+  in place of a list of forms to refuse.
+
+## Alternatives considered
+
+- **Replace the prototype's encodings with the CIP's.** Every recorded
+  experiment result would change, because the mock preimages, the gate tags
+  and the little-endian reduction feed the sort keys and the topologies.
+- **A core generic over the profile's types**, so that a named topic could
+  not reach a CIP encoder at all. It rewrites the signature of every
+  strategy trait, the view, the link keys, both registries, the events, the
+  messages and the whole experiments module for a property that is obtained
+  at the edges instead, and it puts every line of the driver at risk.
+- **A trait object for the encodings.** Two profiles are known and no third
+  is on the roadmap; an enum match is exhaustive and costs nothing per gate
+  evaluation.
+- **Methods on the message and handshake types** in place of a `cip`
+  module. It mixes the two profiles' bytes in one `impl` and invites a
+  silent edit of the prototype's.
+- **The bucket count as an operator setting, or read from the chain.** Two
+  nodes with different settings refuse each other; the CIP has nodes look
+  the value up locally from the agreed table and leaves an on-chain record
+  open.
+- **A list of non-canonical CBOR forms to refuse**, in place of encoding
+  again and comparing. The list has to be complete to be correct, and the
+  CBOR library accepts forms (non-shortest integers and lengths) that are
+  easy to leave out of it.
+- **A CBOR library with a data model (`ciborium`, `serde_cbor`)**. Decoding
+  into a value tree allocates before the limits are checked and hides the
+  wire form the strict rules are about.
+- **Hand-written hex and BLAKE2b.** Both are a few dozen lines, and both are
+  where a transcription error produces an identifier that no other
+  implementation derives.
