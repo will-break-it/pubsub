@@ -5,14 +5,17 @@
 //! session is authenticated when it is set up and every frame on it is
 //! authenticated; payloads are not encrypted in session version 1.
 //!
-//! What is here so far is a part that does no I/O:
+//! What is here so far is the part that does no I/O:
 //!
-//! - [`frame`] — sealing and opening frames under the two keys of a session,
-//!   and the frame payload types.
+//! - [`session`] — the three handshake messages, the transcript both sides
+//!   sign, and the derivation of the two frame keys.
+//! - [`frame`] — sealing and opening frames under those keys, and the frame
+//!   payload types.
 //!
-//! It reads no socket and no clock: bytes are passed in, so every rule is a
-//! function that the tests call directly. The listener, the dialler and the
-//! tasks that move bytes between a socket and these functions come with the
-//! network itself.
+//! Neither reads a socket, a clock or a random number generator: bytes and
+//! randomness are passed in, so every rule is a function that the tests call
+//! directly. The listener, the dialler and the tasks that move bytes between
+//! a socket and these functions come with the network itself.
 
 pub(crate) mod frame;
+pub(crate) mod session;
