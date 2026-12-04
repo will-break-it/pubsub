@@ -19,7 +19,10 @@
 //!
 //! - [`message`]: the signature input of a published message, the message
 //!   hash, and the message's deterministic CBOR form with a strict decoder.
+//! - [`gate`]: the relay gate of the evaluated hash baseline: the sorted-pair
+//!   preimage, the draw and the predicate.
 
+pub mod gate;
 pub mod lp;
 pub mod message;
 pub mod tags;
