@@ -287,6 +287,8 @@ mod tests {
     use super::{
         read_public, read_secret, write_new_secret, write_public, KeyFileError, SECRET_HRP,
     };
+    #[cfg(unix)]
+    use super::{write_new, Privacy};
     use crate::cip::bech32::{self, Bech32Error};
     use crate::crypto::ed25519::{Ed25519KeyError, Ed25519Signer, Ed25519Verifier};
     use crate::crypto::mock::MockCryptoScheme;
@@ -379,6 +381,51 @@ mod tests {
         assert_eq!(mode_of(&path), 0o600 & !creation_mask(&dir));
         assert_eq!(mode_of(&path) & 0o077, 0);
         assert_eq!(mode_of(&path), 0o600, "the creation mask clears owner bits");
+    }
+
+    /// A file system that does not give the mode asked for is stood in for
+    /// by asking for a wider one: the content is not written to a file that
+    /// group or other can open, and the file the call made is removed again.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_is_not_left_in_a_file_open_to_others() {
+        let dir = dir();
+        let path = dir.path().join("node.sk");
+        let granted = 0o666 & !creation_mask(&dir);
+        let result = write_new(&path, 0o666, Privacy::Secret, b"not a seed\n");
+        let group_and_other = granted & 0o077;
+        if group_and_other == 0 {
+            // This process's creation mask keeps group and other out already.
+            result.expect("written");
+            assert_eq!(mode_of(&path), granted);
+            return;
+        }
+        let error = result.expect_err("refused");
+        let KeyFileError::Permissions {
+            path: reported,
+            mode,
+        } = &error
+        else {
+            panic!("expected a permissions error, got {error:?}");
+        };
+        assert_eq!(reported, &path);
+        assert_eq!(*mode, granted);
+        assert!(
+            fs::symlink_metadata(&path).is_err(),
+            "the file is removed again"
+        );
+    }
+
+    /// The same request for a public file is written: the rule is the
+    /// secret's alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_public_file_may_be_open_to_others() {
+        let dir = dir();
+        let path = dir.path().join("node.pk");
+        write_new(&path, 0o666, Privacy::Public, b"text\n").expect("written");
+        assert_eq!(mode_of(&path), 0o666 & !creation_mask(&dir));
+        assert_eq!(fs::read(&path).expect("readable"), b"text\n");
     }
 
     #[test]

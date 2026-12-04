@@ -514,6 +514,24 @@ mod tests {
     }
 
     #[test]
+    fn a_signature_with_a_small_order_point_is_rejected() {
+        // Computed independently from test 1's seed: the point R is the
+        // identity and the scalar is S = H(R ‖ A ‖ M) · a, so that
+        // [S]B − [H]A = R. The verification equation holds and the scalar is
+        // canonical; a verifier that does not look at the order of R accepts
+        // this as a signature by test 1's key.
+        let signature = unhex(
+            "0100000000000000000000000000000000000000000000000000000000000000\
+             ceeca8b762ee441d37b3842b2d2e32d738c37475057b403a630ae08f05977509",
+        );
+        assert!(!verifies(
+            &unhex(RFC_8032[0].public),
+            b"small-order R",
+            &signature,
+        ));
+    }
+
+    #[test]
     fn a_signature_of_another_length_is_rejected() {
         let test = &RFC_8032[0];
         let (public, signature) = (unhex(test.public), unhex(test.signature));
