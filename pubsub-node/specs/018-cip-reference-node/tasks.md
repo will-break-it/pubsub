@@ -395,7 +395,7 @@ guarded by the tests in
 `state::tests::membership::publisher_authorization_restricted_then_open` with
 the tests in `src/topic_registry/topic_entry.rs`.
 
-- [ ] T025 [US3] Tests first, failing for the right reason before T026:
+- [x] T025 [US3] Tests first, failing for the right reason before T026:
       `Profile::Cip` preimage and hash equal `cip::message`; `None` for a
       named topic or a mock key; sign and verify under Ed25519; property:
       `Profile::Prototype.message_preimage` equals `signed_bytes`;
@@ -404,7 +404,19 @@ the tests in `src/topic_registry/topic_entry.rs`.
       `cip` strategies a topic of at most 11 members picks every peer; pick
       order is stable for one secret and differs between secrets;
       `PublicationPolicy::authorises` truth table including `Restricted(∅)`.
-- [ ] T026 [US3] Implement. Scope: DESIGN 4.2, 4.9, 3.2 (`PublicationPolicy`);
+      Found: every listed test exists, in the file of the code it holds
+      (`src/profile.rs`, `src/strategies/{edge,rules,config}.rs`, the two
+      policy files, `src/topic_registry/topic_entry.rs`), and each was shown
+      to fail on a single change to that code (`deviations.md`, W06-8). The
+      listed "`None` for a named topic" includes a name of 32 bytes, which
+      has the bytes of an identifier and is not one. Beyond the list: the
+      CIP's message vector and both gate vectors through the adapters; the
+      prototype arm of `edge_holds` against the public predicates and the
+      reference copies of WP02; the seed of the CIP profile's pick draw
+      against a preimage written out by hand and a value computed outside
+      the crate; what one node dials under the `cip` set the other end
+      admits; the count builders set the `Fixed` rules.
+- [x] T026 [US3] Implement. Scope: DESIGN 4.2, 4.9, 3.2 (`PublicationPolicy`);
       App A 3.2, 3.6. `Profile` and its methods; `NodeState.profile` (always
       `Prototype` so far); `edge_holds`; `BucketRule`, `PickRule`, `CapRule`;
       `NodeStrategies::cip`; `PublicationPolicy`, `OpenRule`,
@@ -413,13 +425,29 @@ the tests in `src/topic_registry/topic_entry.rs`.
       `src/strategies/{view,edge,rules,config}.rs`,
       `src/strategies/connection/selection.rs`, the unified acceptance
       strategy file, `src/topic_registry/topic_entry.rs`.
-- [ ] T027 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Found: five files outside that list change: `src/strategies/mod.rs`
+      (the new module declared), `src/topic_registry/mod.rs` (the two policy
+      types re-exported), `src/cip/tags.rs` (one lint allowance removed, the
+      tag now has a reader), and for the tests
+      `src/strategies/test_support.rs` and
+      `src/state/tests/epoch_context.rs`. The existing `TopicEntry`
+      interface reads as before; `is_open` is compiled for the tests only,
+      having no other caller left. Nothing in the message path calls the
+      profile yet, and `NodeState::new` is still the only constructor: a
+      state in the CIP profile arrives with WP07. The corrections to the
+      design are in `deviations.md`, W06-1 to W06-6.
+- [x] T027 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: touches both strategy seams and
       `TopicEntry`. If the pin fails, check that the builder methods still set
       the `Fixed` variants. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: the three gates pass at every commit of the package, 620 unit
+      tests at the last; the pin and `tests/prototype_signed_bytes.rs` pass
+      unedited, with the pin's recorded digests. The builders set the
+      `Fixed` rules, and a test in each policy file holds that. The
+      corrections are in `deviations.md`, section WP06.
 
 ---
 

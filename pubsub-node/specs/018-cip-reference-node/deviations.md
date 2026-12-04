@@ -287,3 +287,217 @@ exists on `TopicId`.
     digits. A `panic!` placed in the accepted branch fails in every one of
     five fresh runs.
 
+## WP06 — Profile seam and CIP strategies
+
+Starting commit `b48bf56`. The prototype profile keeps its bytes and its
+behaviour: the pin passes on its recorded digests, and
+`tests/prototype_signed_bytes.rs`, the reference comparisons of WP02
+(`strategies::prototype_reference`, `state::tests::epoch_context`) and the
+acceptance guards named on the task group pass unedited. Nothing in the core
+runs under the CIP profile yet: `NodeState::new` is still the only
+constructor and gives `Profile::Prototype`. What this package adds for the
+CIP profile is reached by its tests, through the two strategy seams and the
+adapter functions, and by the packages that follow.
+
+### W06-1 — a message above the payload limit has no CIP form
+
+- **Design** (DESIGN 4.2, appendix A 3.2): `Profile::message_preimage`
+  under `Cip` is `None` "if the topic is not a 32-byte identifier or the
+  publisher key is not 32 bytes".
+- **Built**: also `None` when the payload is longer than
+  `cip::message::MAX_PAYLOAD_LEN`, and so are `message_hash` and
+  `sign_message`.
+- **Reason**: it is the limit the CIP decoder applies, so with it no message
+  the decoder would refuse has a hash or a signature; and the length prefix
+  of the preimage is then never asked for a length it cannot write, whoever
+  built the payload (W03-4, second point).
+
+### W06-2 — what of the profile waits for the package that reaches it
+
+- `ProfileError`, `NodeState::with_profile` (DESIGN 6.4: `into_cip`),
+  `Node::new_with_profile` and the `NodeError` variant are not built. They
+  are how a state enters the CIP profile, which is WP07's scope; the plan
+  has `NodeState.profile` "always `Prototype` so far". `src/lib.rs`
+  therefore re-exports `DeploymentIdError` (appendix A 3.2) and not
+  `ProfileError`.
+- `Profile::deployment` is built and carries a lint allowance with its
+  reason: its first reader is the link handshake.
+- The message path of `src/state.rs` (`handle_publish`,
+  `handle_dissemination`, the hash of duplicate suppression) is not routed
+  through the profile. Step 6 of appendix A 6 has "message preimage and
+  hash through the profile" beside the seam; the plan gives the CIP
+  profile's message path to WP09 and does not have it in this package's
+  scope line. The state holds the profile and hands it to the view; the
+  two strategy seams are the only readers.
+
+### W06-3 — the existing `TopicEntry` interface, and its one call site
+
+- **Design**: appendix A 4 has `is_publisher_authorized(key)` become
+  `policy().authorises(key, rule)` at its one call site in `src/state.rs`;
+  appendix A 3.6 lists the kept interface without `is_publisher_authorized`.
+- **Plan**: "`TopicEntry::from_policy` with the existing `TopicEntry` API
+  unchanged".
+- **Built**: the plan was followed. `is_publisher_authorized` stays and is
+  `policy().authorises(key, OpenRule::AnyKey)`; the call site is not
+  edited. The rule a CIP state passes there (`RegisteredNodes`) needs the
+  registered node set, which the state does not hold before the snapshots
+  exist.
+- `is_open` has no caller left outside the tests, authorisation going
+  through the policy, and is compiled for the tests only (as W02-2).
+- `TopicEntry` no longer derives `Default`. Nothing used it, and which
+  policy a topic has when none was given is not for a derive to decide.
+- The stream's reading is kept where the stream is the source:
+  `from_publishers(∅)` is `Open`, and a diff that leaves the set empty
+  leaves the topic `Open`. `Restricted(∅)`, which authorises nobody, is
+  reachable through `from_policy` only.
+
+### W06-4 — the CIP arm of the gate with no CIP form, and its bucket count
+
+- **Design** (appendix A 3.6): under `Cip`, "`draw` must be `SymmetricPair`,
+  the topic a 32-byte identifier and both keys 32 bytes, else `false`; then
+  `cip::gate::holds`".
+- **Built**: as written, and the `false` holds at every bucket count, one
+  bucket included, where `cip::gate::holds` itself admits every pair. A
+  pair the CIP profile has no bytes for is not a legal link whatever the
+  table says. The topic is asked for its identifier and the keys for their
+  32-byte form; no length is tested (W03-4, third point), and a name of 32
+  bytes is among the tested cases.
+- The gate takes its bucket count as `u64` and the seams hold `usize`. The
+  conversion is checked; a count that did not fit would be read as the
+  largest `u64`. No target the crate builds for has a wider `usize`.
+
+### W06-5 — the pick draw: two derivations, selected by the view's profile
+
+- **Design** (DESIGN 4.9, D14): in the CIP profile the pick seed is
+  `SHA-256(LP("pubsub-node/selection/v1") ‖ LP(secret) ‖ LP(self key) ‖
+  e_be8 ‖ LP(T))`. Appendix A 4.1, point 3, says of the prototype's
+  `topic_seed` only that it is not edited.
+- **Built**: `Selection::topic_seed` is untouched and is the prototype's
+  draw. `Selection::cip_topic_seed` is the CIP's, and `Selection::pick_seed`
+  chooses by `view.profile`. The instance's one `seed` field is the
+  operator's sampling seed in the prototype profile and the node's
+  selection secret in the CIP's; `NodeStrategies::cip` puts the secret
+  there.
+- The CIP seed is `None` for a topic that is a name or a node key that is
+  not a 32-byte key, and a selection that has a pick count then picks
+  nobody on that topic. With the `cip` strategy set the gate has refused
+  every candidate before that point; the rule matters for a selection built
+  by hand with no gate.
+- The seed reads the epoch by its index alone, as D14 has it. A test holds
+  that another epoch randomness leaves the picks as they were.
+
+### W06-6 — `CipStrategyParams` does not print its secret
+
+- **Design** (appendix A 3.6): `#[derive(Clone, Debug)]`.
+- **Built**: `Clone` derived, `Debug` written by hand with the selection
+  secret replaced by `[REDACTED]`, as `PrivateKey` and `Ed25519Signer` do.
+- **Reason**: the CIP has the pick randomness "private to the node,
+  unpredictable to others"; a derived form puts the 32 bytes into any log
+  line that prints the parameters.
+- `NodeStrategies::cip` checks `pick_count ≥ 1` and nothing else, as the
+  design has it. An admission budget of zero is accepted: where the gate is
+  off the small-topic rule raises it, and where the gate is on a node that
+  admits nobody still dials. That the node's identity is a 32-byte key is
+  checked where a state enters the CIP profile (W06-2); a set built over
+  another identity dials nobody and admits nobody, by W06-4.
+
+### W06-7 — files changed beyond the plan's list
+
+The plan lists `src/profile.rs`, `src/lib.rs`, `src/state.rs`,
+`src/strategies/{view,edge,rules,config}.rs`,
+`src/strategies/connection/selection.rs`,
+`src/strategies/acceptance/unified.rs` and
+`src/topic_registry/topic_entry.rs`. Also changed:
+
+- `src/strategies/mod.rs`: the new module declared.
+- `src/topic_registry/mod.rs`: `PublicationPolicy` and `OpenRule`
+  re-exported, for `src/lib.rs`.
+- `src/cip/tags.rs`: the lint allowance on `SELECTION_DRAW_V1` removed. The
+  tag has its reader.
+- `src/strategies/test_support.rs`: the `profile` field in the three view
+  builders, `view_under` and `view_under_with_admitted`, and the fixture of
+  the tests that leave the prototype profile (numbered 32-byte keys, a
+  topic's membership, an epoch with 32 bytes of randomness).
+- `src/state/tests/epoch_context.rs`: one test, that a new state is in the
+  prototype profile and its view says so.
+
+### W06-8 — tests beyond the plan's list, and what was shown to fail
+
+72 unit tests are added, 548 to 620. Every test of the plan's list is among
+them. Beyond the list:
+
+- `src/profile.rs`: the CIP's message vector through the adapter (preimage,
+  hash, and the signature of RFC 8032 test 1's key over it); a name of 32
+  bytes, a key of another length and a payload above the limit have no CIP
+  form; a signer that does not hold the publisher key signs nothing; a
+  signature made through the profile stops verifying when any signed field
+  changes; the text form of a deployment identifier.
+- `src/topic_registry/topic_entry.rs`: a property that an entry built from
+  a set and changed by any sequence of diffs answers as the bare set did.
+  It was also run against the entry of the starting commit, where it
+  passes.
+- `src/strategies/edge.rs`: the prototype arm of `edge_holds` against the
+  public predicate its draw names and against the reference copy of WP02,
+  at the 28 fixed nonces and as a property, for names and for identifiers;
+  the four prototype draws are pairwise different gates; both gate vectors
+  of the CIP through the entry point; the CIP arm has the pair draw only
+  and admits nothing without a CIP form.
+- The two policy files: under a view in the CIP profile a symmetric
+  selection dials exactly the survivors of the CIP's gate and a symmetric
+  acceptance admits exactly those; the count builders set the `Fixed`
+  rules, also over a rule set before; a rule is resolved per topic; the
+  seed of the CIP pick draw against a preimage written out by hand and a
+  value computed outside the crate; each of its four inputs separates; the
+  two profiles draw differently from one seed.
+- `src/strategies/config.rs`: from twelve members the node picks its pick
+  count, above forty among the survivors of the table's gate at the
+  table's bucket count; the admission budget is raised where the gate is
+  off and holds where it is on; what one node dials under the `cip` set
+  the other end admits, and what it could not legally dial is refused.
+
+Shown to fail, one change at a time in a copy of the crate, each restored
+afterwards. Every change fails at least one test; none was left standing.
+
+- 13 changes to `src/profile.rs`: each field of the CIP preimage, the zero
+  parent, the two refusals, the payload limit, the hash, the signer check,
+  the arm each profile takes, the hex reader.
+- 11 changes to `src/topic_registry/topic_entry.rs`: the two arms of
+  `authorises`, each rule, `Restricted(∅)` read as open, `from_policy`
+  normalising, the empty set of the stream not read as open, the two
+  halves of a diff.
+- 20 changes to the gate entry point, the view and the two call sites: each
+  prototype draw sent to another predicate, the ordered arm's direction,
+  the CIP arm taking any draw, deciding the topic by its length, admitting
+  a pair with no CIP form at one bucket, a wrong or truncated bucket
+  count, `select` in both of its conditions, the view's profile fixed, the
+  population without the node itself, either seam ignoring the profile,
+  swapping the pair or skipping the gate.
+- 42 changes to the rules, the two policies and the construction: each
+  fixed rule ignored; the table rule off or looked up without the node
+  itself; the small-topic rules always the configured value or off by one
+  member; each count builder setting a CIP rule; each rule setter doing
+  nothing; the population read without the node itself on either seam;
+  the CIP draw being the prototype's and the reverse; the CIP seed with
+  its index little-endian or absent, without the secret, the key or the
+  topic, under another tag, without a length prefix, deciding the topic by
+  its length, taking any key; picking without a seed; and in
+  `NodeStrategies::cip` a pick count of zero accepted, the flag or either
+  side not symmetric, a fixed pick count or budget, either side without
+  the table, a publisher seam, the secret ignored, the budget taken from
+  the pick count, the secret printed.
+
+What the pin itself sees of the plan's EXP note ("if the pin fails, check
+that the builder methods still set the `Fixed` variants") was measured by
+running eight of those changes against `tests/experiments_pin.rs` alone:
+
+- It fails, on three to six of its six digests, when a fixed bucket, pick
+  or budget rule is ignored, when the selection's or the acceptance's
+  bucket builder sets the table rule, and when the prototype's pick draw
+  is replaced by the CIP's.
+- It passes when `with_pick_count` sets the small-topic pick rule and when
+  `with_accept_cap` sets the small-topic budget rule. The pinned sweeps
+  have 100 and 120 nodes on their one topic, and above 40 members both
+  rules give the configured value. Those two builders are held by the unit
+  tests instead: `the_count_builders_set_the_fixed_rules` in each policy
+  file, and the pick-set and admissions-budget tests that run on small
+  topics (six and seven tests fail under the two changes).
