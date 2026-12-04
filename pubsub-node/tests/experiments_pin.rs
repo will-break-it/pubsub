@@ -15,8 +15,8 @@
 //! says why.
 //!
 //! The six sweeps, and the prototype inputs whose change moves their
-//! digests (each row was checked by changing that input and watching the
-//! named test fail):
+//! digests (the gate domains, the pick-draw domains and the topic bytes were
+//! each changed in turn, and the tests named for them failed):
 //!
 //! | Sweep | Source | Moves when this changes |
 //! |---|---|---|
@@ -32,8 +32,8 @@
 //! the gate and pick preimages is invisible here; and the signed-byte
 //! layouts of messages and handshakes only ever meet their own mock
 //! verifier, so a uniform change to them leaves every count as it was. Those
-//! bytes are held by vectors and reference copies next to the code they
-//! describe, not by this suite.
+//! bytes need byte vectors and reference copies of their own, in the tests
+//! of the code that produces them; this suite does not guard them.
 //!
 //! Every sweep is executed twice inside its test, once on one worker and
 //! once on three, into separate directories; the two executions must agree
