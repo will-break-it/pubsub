@@ -143,7 +143,8 @@ pub fn is_valid_edge_sym_ordered(
     sym_ordered_edge_at(&nonce.to_le_bytes(), topic, requester, candidate, buckets)
 }
 
-/// [`is_valid_edge_sym_ordered`] over the bytes of an epoch's randomness (see
+/// The symmetric ordered-pair predicate (`is_valid_edge_sym_ordered`, which
+/// only the tests compile) over the bytes of an epoch's randomness (see
 /// [`relay_edge_at`]).
 #[must_use]
 pub(crate) fn sym_ordered_edge_at(

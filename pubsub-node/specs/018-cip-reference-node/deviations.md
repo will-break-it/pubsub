@@ -108,8 +108,10 @@ read the nonce; the only reader under `src/experiments/` is
   the fixed gate tables change when the bytes are reversed or any one byte
   is changed.
 - **Shown to fail**: nine single changes, each restored afterwards. The
-  nonce big-endian in `from_nonce` fails 18 tests and leaves the six pin
-  tests green, which is finding G1 of `analysis.md` seen from this side.
+  nonce big-endian in `from_nonce` fails 19 tests (18 unit tests and
+  `gated_selection_matches_predicate_and_reproduces` in
+  `tests/bounded_selection.rs`) and leaves the six pin tests green, which
+  is finding G1 of `analysis.md` seen from this side.
   The randomness length-prefixed in the gate body fails 10, in the pick seed
   8; the epoch fold ignoring the nonce 4, reversing its bytes 4;
   `NodeState::new` ignoring the genesis 3; the view carrying a constant
