@@ -311,7 +311,11 @@ impl Opener {
     ///
     /// `rest` is everything after the length bytes. The length is checked
     /// again as in [`expect`](Self::expect), and a `rest` that is not exactly
-    /// as long as it announces fails as [`FrameError::BadTag`]. On any error
+    /// as long as it announces fails as [`FrameError::BadTag`]. That
+    /// comparison is not implied by the tag: the tag is computed over the
+    /// header and whatever precedes the last sixteen bytes of `rest`, and
+    /// the peer holds the key, so it can tag a payload of another length
+    /// than its header states, longer than the cap included. On any error
     /// the sequence number stays where it was; the caller closes the
     /// connection.
     pub(crate) fn open<'a>(
@@ -320,6 +324,8 @@ impl Opener {
         rest: &'a [u8],
     ) -> Result<&'a [u8], FrameError> {
         let expected = self.expect(header)?;
+        // What is returned is as long as the header says, and so within the
+        // cap, whatever the tag was computed over.
         if rest.len() != expected {
             return Err(FrameError::BadTag);
         }
@@ -478,6 +484,16 @@ mod tests {
 
     fn any_payloads(min: usize) -> impl Strategy<Value = Vec<Vec<u8>>> {
         prop::collection::vec(any_payload(), min..=6)
+    }
+
+    /// A cap and a length field: half of the lengths lie from zero to a
+    /// little above the cap, so that most of those are accepted; the other
+    /// half are any four bytes, nearly all of them above every cap.
+    fn any_cap_and_length() -> impl Strategy<Value = (usize, u32)> {
+        (0..=2_000_000_usize).prop_flat_map(|cap| {
+            let around = u32::try_from(cap + 64).expect("u32");
+            (Just(cap), prop_oneof![0..=around, any::<u32>()])
+        })
     }
 
     // ---- vectors ----
@@ -783,6 +799,44 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_tagged_over_another_length_than_it_announces_fails() {
+        // The peer holds the key, so it can make a tag that verifies over
+        // the header and any payload it likes. The header announces four
+        // bytes; what follows is five bytes, or three, with a tag that is
+        // right for exactly what is passed. Only the comparison of the
+        // lengths refuses them: without it the opener would return a payload
+        // of another length than announced, here one above its cap.
+        let key = [9; KEY_LEN];
+        let head = [0, 0, 0, 4];
+        let honest = sealed(&mut Sealer::new(key, 4), &[0x00, 0x11, 0x22, 0x33]);
+        let tagged = |payload: &[u8]| {
+            let tag = frame_mac(&key, 0, head, payload).finalize().into_bytes();
+            [payload, tag.as_slice()].concat()
+        };
+        // Built that way, the frame whose lengths agree is the sealer's.
+        assert_eq!(tagged(&[0x00, 0x11, 0x22, 0x33]), honest[LEN_LEN..]);
+
+        for payload in [&[0x00, 0x11, 0x22, 0x33, 0x44][..], &[0x00, 0x11, 0x22]] {
+            let rest = tagged(payload);
+            let mut opener = Opener::new(key, 4);
+            assert_eq!(opener.expect(head), Ok(4 + TAG_LEN));
+            assert_eq!(
+                opener.open(head, &rest),
+                Err(FrameError::BadTag),
+                "{} bytes",
+                payload.len(),
+            );
+            // No sequence number was consumed: the first frame still opens.
+            assert_eq!(
+                open(&mut opener, &honest),
+                Ok(vec![0x00, 0x11, 0x22, 0x33]),
+                "{} bytes",
+                payload.len(),
+            );
+        }
+    }
+
+    #[test]
     fn a_sequence_number_is_never_used_twice() {
         let key = [4; KEY_LEN];
 
@@ -1007,8 +1061,7 @@ mod tests {
 
         #[test]
         fn expect_accepts_exactly_the_lengths_from_one_to_the_cap(
-            len in any::<u32>(),
-            cap in 0..=2_000_000_usize,
+            (cap, len) in any_cap_and_length(),
         ) {
             let opener = Opener::new([1; KEY_LEN], cap);
             let length = usize::try_from(len).expect("usize");
@@ -1049,11 +1102,49 @@ mod tests {
         }
 
         #[test]
+        fn a_tagged_frame_opens_only_at_the_length_it_announces(
+            key in any_key(),
+            payload in any_payload(),
+            other in prop::option::of(1..=300_u32),
+        ) {
+            // The tag is right for the header and the payload, as the holder
+            // of the key can make it. `None`: the header states the
+            // payload's length.
+            let actual = u32::try_from(payload.len()).expect("u32");
+            let announced = other.unwrap_or(actual);
+            let head = announced.to_be_bytes();
+            let tag = frame_mac(&key, 0, head, &payload).finalize().into_bytes();
+            let rest = [payload.as_slice(), tag.as_slice()].concat();
+
+            let mut opener = Opener::new(key, SMALL_CAP);
+            let opened = opener.open(head, &rest);
+            if announced == actual {
+                prop_assert_eq!(opened, Ok(payload.as_slice()));
+            } else {
+                prop_assert_eq!(opened, Err(FrameError::BadTag));
+                // Nothing was consumed: the frame the sealer makes opens.
+                let frame = sealed(&mut Sealer::new(key, SMALL_CAP), &payload);
+                prop_assert_eq!(open(&mut opener, &frame), Ok(payload.clone()));
+            }
+        }
+
+        #[test]
         fn arbitrary_bytes_never_panic_and_never_open(
             key in any_key(),
-            header in any::<[u8; LEN_LEN]>(),
+            raw in any::<[u8; LEN_LEN]>(),
+            within in 1..=SMALL_CAP,
+            choice in 0..3_u8,
             rest in prop::collection::vec(any::<u8>(), 0..=300),
         ) {
+            // The header is any four bytes, or a length the cap admits, or
+            // the length that agrees with what follows (zero where less than
+            // a tag follows): the last two reach the comparison of the
+            // lengths and the tag.
+            let header = match choice {
+                0 => raw,
+                1 => u32::try_from(within).expect("u32").to_be_bytes(),
+                _ => u32::try_from(rest.len().saturating_sub(TAG_LEN)).expect("u32").to_be_bytes(),
+            };
             let mut opener = Opener::new(key, SMALL_CAP);
             let length = usize::try_from(u32::from_be_bytes(header)).expect("usize");
             let in_range = (1..=SMALL_CAP).contains(&length);
