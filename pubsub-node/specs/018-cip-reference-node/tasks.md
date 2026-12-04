@@ -135,13 +135,19 @@ edits are `state::tests::setup::epoch_folds_nonce_for_the_next_heartbeat`
 `state::tests::symmetric_links::epoch_rotation_refunds_the_admissions_budget`
 (the budget is refunded). Only the way they read the nonce may change.
 
-- [ ] T011 [US2] Tests first, failing for the right reason before T012:
+- [x] T011 [US2] Tests first, failing for the right reason before T012:
       `EpochRandomness` rejects 0 and 65 bytes; `from_nonce(n).as_nonce() ==
       Some(n)` and `as_bytes() == n.to_le_bytes()`; `EpochIndex::checked_next`
       at `u64::MAX`; property: for random nonces and keys the prototype gate
       and pick draws equal test-only reference copies of the pre-change
-      functions.
-- [ ] T012 [US2] Implement. Scope: DESIGN 3.2 (`EpochIndex`,
+      functions. Done: the reference copies and their comparisons
+      (`src/strategies/prototype_reference.rs`, `reference_seed` in
+      `src/strategies/connection/selection.rs`,
+      `src/state/tests/epoch_context.rs`) were committed against the
+      unchanged code, where they pass, and shown to fail under a wrong byte
+      order; the tests of the types and of the new field failed to compile
+      until T012 (`deviations.md`, W02-5).
+- [x] T012 [US2] Implement. Scope: DESIGN 3.2 (`EpochIndex`,
       `EpochRandomness`, `EpochContext`), 6.6 (`epoch` field); App A 3.2.
       Replace `epoch_nonce: u64` in `NodeState` and `NodeView` by
       `EpochContext`; the prototype's `Event::Epoch` sets
@@ -150,15 +156,19 @@ edits are `state::tests::setup::epoch_folds_nonce_for_the_next_heartbeat`
       `src/epoch/context.rs`, `src/lib.rs`, `src/state.rs`,
       `src/strategies/view.rs`, `src/strategies/edge.rs`,
       `src/strategies/connection/selection.rs`, call sites under
-      `src/experiments/` and `src/state/tests/` that read the nonce.
-- [ ] T013 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `src/experiments/` and `src/state/tests/` that read the nonce. Also
+      changed: the unified acceptance strategy and the strategy test builders,
+      which read and build the replaced field (`deviations.md`, W02-1 to
+      W02-3).
+- [x] T013 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: touches the state and both
       strategy seams. If the pin fails, compare the bytes fed to the prototype
       gate hash (`to_le_bytes` of the nonce). Record any correction to the
       design in this package's ADR, or in `deviations.md` if it has none; `git
-      status` clean.
+      status` clean. Done: 410 tests pass, 32 of them new; the pin digests are
+      untouched; `deviations.md` created with W02-1 to W02-5.
 
 ---
 
