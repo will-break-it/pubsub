@@ -15,25 +15,52 @@
 //! says why.
 //!
 //! The six sweeps, and the prototype inputs whose change moves their
-//! digests (the gate domains, the pick-draw domains and the topic bytes were
-//! each changed in turn, and the tests named for them failed):
+//! digests (each was changed in turn, and the tests named for it failed):
 //!
 //! | Sweep | Source | Moves when this changes |
 //! |---|---|---|
 //! | `m2-smoke` | shipped file | the relay pick draw (its domain and the topic bytes in its preimage), relay-link formation and fan-out, the manifest's strings |
 //! | `m3-smoke` | shipped file | the above, and the publisher pick draw and seeding over publisher links |
 //! | `m5-smoke` | shipped file | the above, with forwarding over both link kinds |
-//! | `symmetric-gated-capped` | inline, 120 nodes | the unordered symmetric gate (its domain and the topic bytes in its preimage), the admissions budget and the explicit refusal |
-//! | `symmetric-ordered` | inline, 120 nodes | the ordered symmetric gate |
-//! | `churn-detail` | inline, 120 nodes | the directional relay gate and the publisher gate, honest churn, a second publish per run, the per-node detail files |
+//! | `symmetric-gated-capped` | inline, 120 nodes | the unordered symmetric gate (its domain and the topic bytes in its preimage), as the dialer evaluates it and as the acceptor verifies it; the admissions budget and the explicit refusal |
+//! | `symmetric-ordered` | inline, 120 nodes | the ordered symmetric gate, on both sides likewise; the admissions budget |
+//! | `churn-detail` | inline, 120 nodes | the directional relay gate and the publisher gate, each on both sides; the accept cap of each seam; honest churn, a second publish per run, the per-node detail files |
 //!
-//! What the pin cannot see is whatever never reaches an output file. The
-//! experiments keep the epoch nonce at zero, so the nonce's byte order in
-//! the gate and pick preimages is invisible here; and the signed-byte
-//! layouts of messages and handshakes only ever meet their own mock
-//! verifier, so a uniform change to them leaves every count as it was. Those
-//! bytes need byte vectors and reference copies of their own, in the tests
-//! of the code that produces them; this suite does not guard them.
+//! In the three inline sweeps the honest class dials through the gate and the
+//! adversarial class sets no `bucket_count`: it dials outside the gate, so
+//! every honest acceptor is sent requests that fail the predicate and has to
+//! drop them. That is what puts the acceptor's verification under the pin:
+//! with it switched off, for the four predicates together or for any one
+//! alone, the sweeps named above fail. Were both classes gated alike, no
+//! acceptor would ever be shown a failing request and only the dialer's side
+//! would be pinned.
+//!
+//! The pin sees what reaches an output file and nothing else. The sweeps
+//! start from registration state written directly and drive the core with
+//! three events only (`Heartbeat`, `Publish`, `MessageReceived`), carrying
+//! correctly signed messages from authorised publishers. So the pin covers
+//! the gate on both sides, the pick draws, admission with its cap and
+//! explicit refusal, fan-out, honest churn, and the instrument itself (the
+//! artifacts, the detail rows, mock keys written as hex). It does not cover
+//! the following; each was changed alone and all six tests stayed green:
+//!
+//! - the byte order of the epoch nonce in the gate and pick preimages (the
+//!   experiments keep the nonce at zero);
+//! - the signed-byte layouts of messages and handshakes (mock signatures
+//!   only ever meet their own verifier, so a uniform change moves no count);
+//! - the epoch fold: the nonce it stores and the admissions budget it
+//!   refunds (`Event::Epoch` is never fired);
+//! - the removal of a pending dial when the peer answers `Rejected`;
+//! - the drop and severance on a signature that does not verify, and the
+//!   publisher-authorisation check (no such message is ever sent);
+//! - the registry folds, `Synced`, `Terminated` and `Shutdown` (not driven);
+//! - log output of any kind, drop causes included;
+//! - the alias branch of a peer id's text form (experiment keys are 39-byte
+//!   mock keys whose prefix is not UTF-8; they are written as hex).
+//!
+//! Those behaviours and bytes are guarded by the unit tests of the code that
+//! produces them, and by byte vectors and reference copies where no test
+//! exists yet; this suite does not guard them.
 //!
 //! Every sweep is executed twice inside its test, once on one worker and
 //! once on three, into separate directories; the two executions must agree
@@ -123,8 +150,11 @@ const M5_SMOKE: PinnedSweep = PinnedSweep {
 };
 
 /// The symmetric handshake with both selection knobs and the admissions
-/// budget set; the adversarial class dials its whole gate pool, so the
-/// budget binds and the explicit refusal path runs.
+/// budget set on the honest class. The adversarial class is ungated and
+/// dials every node: about three in four of its requests to an honest node
+/// fail the gate and are dropped by the acceptor's verification, the rest take
+/// part in the race for the budget, which binds, so the explicit refusal
+/// path runs.
 const SYMMETRIC_GATED_CAPPED: PinnedSweep = PinnedSweep {
     name: "symmetric-gated-capped",
     description: r#"
@@ -144,7 +174,6 @@ const SYMMETRIC_GATED_CAPPED: PinnedSweep = PinnedSweep {
         fanout = "forward-to-relays"
 
         [strategies.adversarial]
-        bucket_count = 4
         symmetric = true
         fanout = "silent-relay"
 
@@ -159,17 +188,18 @@ const SYMMETRIC_GATED_CAPPED: PinnedSweep = PinnedSweep {
         ),
         (
             "manifest.json",
-            "39d410ec4b2196cc1c7e6a15ae957d6133483173aa3a75e6c19bceae7ca9a99e",
+            "c9d719f734b889ec8ec202b9ba3b27d7fd18be17ba6bd4e1fa161dbca29aabd2",
         ),
         (
             "runs.jsonl",
-            "adbc363976201a16b12229a48369aae3d6a9fad2d626e269e893929c9b2673ef",
+            "11c297b19a1449f8fc8ea7f2a6bb9851f0ce9247a0572fd8bea2b92de26981e6",
         ),
     ],
 };
 
 /// The same shape under the ordered symmetric comparison predicate, which
-/// draws under its own gate domain.
+/// draws under its own gate domain and is verified by the acceptor in the
+/// dialer's direction.
 const SYMMETRIC_ORDERED: PinnedSweep = PinnedSweep {
     name: "symmetric-ordered",
     description: r#"
@@ -190,7 +220,6 @@ const SYMMETRIC_ORDERED: PinnedSweep = PinnedSweep {
         fanout = "forward-to-relays"
 
         [strategies.adversarial]
-        bucket_count = 4
         symmetric = true
         symmetric_ordered = true
         fanout = "silent-relay"
@@ -206,18 +235,21 @@ const SYMMETRIC_ORDERED: PinnedSweep = PinnedSweep {
         ),
         (
             "manifest.json",
-            "1d23efb576aa013c2899e95a4ba97b1779d693dce1906a353e8827d50450f8e0",
+            "88a89a9d4fd96f9773cdaedc0765004b06184caea7e5d72e036a78ebdfc65ba3",
         ),
         (
             "runs.jsonl",
-            "f802c8510351cc1eca833ad72507f0fca78e2b0647f5dc2b76b33d3eb4a721b4",
+            "a26c121bcb97b272a01030171113fb7d543ae7dcadb2f849c11943f1dbea9b77",
         ),
     ],
 };
 
 /// Directional links with the relay and the publisher seam both gated and
-/// capped, honest churn, two publishes per run, and the per-node detail
-/// files — one per run — pinned beside the three main artifacts.
+/// capped on the honest class, honest churn, two publishes per run, and the
+/// per-node detail files — one per run — pinned beside the three main
+/// artifacts. The adversarial class picks on both seams without a gate, so
+/// honest acceptors verify and drop most of its requests on either seam, and
+/// both caps bind.
 const CHURN_DETAIL: PinnedSweep = PinnedSweep {
     name: "churn-detail",
     description: r#"
@@ -239,8 +271,7 @@ const CHURN_DETAIL: PinnedSweep = PinnedSweep {
 
         [strategies.adversarial]
         pick_count = 6
-        bucket_count = 4
-        publisher = { pick_count = 3, bucket_count = 3 }
+        publisher = { pick_count = 3 }
         fanout = "silent-relay"
 
         [execution]
@@ -251,31 +282,31 @@ const CHURN_DETAIL: PinnedSweep = PinnedSweep {
     recorded: &[
         (
             "aggregates.json",
-            "d8908c304b9a9d119c006dd376565eb396432692e6e0488aea7b59dcbeae3027",
+            "7d6f09b61ce282325091267f03520039b8a746457910abfa771dfcc3c6bb999d",
         ),
         (
             "manifest.json",
-            "312cf8fb446ba996c4e326d7c771775c760c7b4d2f8a963ed8d7636ce1a3f10c",
+            "73c5b4cd8086e3c22b5f2aa3614ef0e36a6ccf9c9b8e3bb5efed4a1336e23a06",
         ),
         (
             "run-000000-detail.jsonl",
-            "a19d8bc7bde2a9d7237e23c355b1b86e9f56e35260c221fcb4713f3538c82ec5",
+            "c8ba05066a3a89298f65fee2b9599438afa2ab8eca0bd1e6036cc1ed063ca6b3",
         ),
         (
             "run-000001-detail.jsonl",
-            "13f0b8c05cfc7a4a5cf02ae2091784b9e57696b844cdcb43c326bda75929ced7",
+            "94940c1f47ce641bf7c75904fae493ec1e6524a7f5a71c7a7dc2da93b3fb6668",
         ),
         (
             "run-000002-detail.jsonl",
-            "ddead08ebcba5695c424ceb19ea61b0102d8105b53d854dafadf042a71b7fa92",
+            "365a9ab8f84463407dcecd7f77e9ea6086dd29b4afb662f0f5208e56dd6dcf01",
         ),
         (
             "run-000003-detail.jsonl",
-            "ee93e3fd39532e087eb2fd1f256b200d89b162de4802b0e0c29daf832d0ce040",
+            "db7d067fcc25b519483d2eeee32539357f5e4a72e612f1739c693d302c71f637",
         ),
         (
             "runs.jsonl",
-            "de906ae9d9568583495e0ef33cc8c5fcbeff4823790f18ab8c4fb2c6f375c24f",
+            "5e4f0bba6445e6d493deef291968c78bd12a5adc6fedc5fec1ae026c9e84baca",
         ),
     ],
 };

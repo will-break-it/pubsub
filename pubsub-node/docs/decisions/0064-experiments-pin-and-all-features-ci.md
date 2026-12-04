@@ -45,10 +45,17 @@ CI builds and tests with all features so that it runs on every push.**
   | `m2-smoke` | `configs/experiments/m2-smoke.toml` | relay links, seeded picks |
   | `m3-smoke` | `configs/experiments/m3-smoke.toml` | publisher links seeding a relay mesh |
   | `m5-smoke` | `configs/experiments/m5-smoke.toml` | forwarding over both link kinds |
-  | `symmetric-gated-capped` | inline, 120 nodes | symmetric handshake with `bucket_count` and `accept_cap`; the adversarial class dials its whole gate pool, so the budget binds |
+  | `symmetric-gated-capped` | inline, 120 nodes | symmetric handshake; the honest class sets `pick_count`, `bucket_count` and `accept_cap`; the adversarial class is ungated and dials every node, so honest acceptors drop its requests that fail the gate and the budget binds on the rest |
   | `symmetric-ordered` | inline, 120 nodes | the same under `symmetric_ordered` |
-  | `churn-detail` | inline, 120 nodes | directional links, relay and publisher seams both gated and capped, honest churn, two publishes per run, per-node detail files |
+  | `churn-detail` | inline, 120 nodes | directional links; the honest class gates and caps the relay and the publisher seam; the adversarial class picks on both seams without a gate; honest churn, two publishes per run, per-node detail files |
 
+- In the three inline sweeps only the honest class is gated. A dialer and an
+  acceptor that are gated alike never disagree, so with both classes gated
+  no acceptor is ever sent a request that fails the predicate, and the
+  acceptor's verification decides no output byte. With the adversarial
+  class dialing outside the gate, honest acceptors have to verify and drop,
+  and between them the three sweeps make them do it under each of the four
+  predicates.
 - Each sweep is executed twice inside its test, once on one worker and once
   on three. The two executions must agree before either is compared with
   the record, so a failure distinguishes output that stopped being
@@ -74,26 +81,44 @@ CI builds and tests with all features so that it runs on every push.**
 
 - The pin is exactly as wide as the experiments' output. Each of the
   following was changed on purpose, one at a time, and the named tests
-  failed: the four gate domains (directional relay and publisher gates move
-  `churn-detail`; the unordered and the ordered symmetric gate move their
-  own sweep), the topic bytes in the gate preimage (the three gated sweeps),
-  the relay pick-draw domain and the topic bytes in the pick preimage (all
-  six), the publisher pick-draw domain (`m3-smoke`, `m5-smoke`,
-  `churn-detail`).
-- Two prototype inputs do not reach an output file, and the pin cannot see
-  them:
-  - the byte order of the epoch nonce in the gate and pick preimages. The
-    experiments never advance the nonce from zero, and zero has the same
-    bytes in either order;
-  - the signed-byte layouts of messages and of the connection handshake.
-    Mock signatures only meet their own verifier, so a uniform change to the
-    signed bytes leaves every count as it was.
+  failed:
+  - the four gate domains (the directional relay gate and the publisher
+    gate move `churn-detail`; the unordered and the ordered symmetric gate
+    move their own sweep), and the topic bytes in the gate preimage (the
+    three inline sweeps);
+  - the acceptor's verification of the gate, switched off for all four
+    predicates together (the three inline sweeps) and for each alone (the
+    directional relay gate and the publisher gate: `churn-detail`; the
+    unordered and the ordered symmetric gate: its own sweep);
+  - the accept cap, switched off on the relay seam and on the publisher
+    seam (`churn-detail`) and for the symmetric admissions budget (both
+    symmetric sweeps);
+  - the relay pick-draw domain and the topic bytes in the pick preimage
+    (all six), and the publisher pick-draw domain (`m3-smoke`, `m5-smoke`,
+    `churn-detail`);
+  - the hex text form of a key (all six).
+- The sweeps start from registration state written directly and drive the
+  core with `Heartbeat`, `Publish` and `MessageReceived` only, carrying
+  correctly signed messages from authorised publishers. Whatever that does
+  not exercise, or does not carry to an output file, the pin cannot see.
+  Each of the following was changed alone, or is never executed, and all
+  six tests stayed green:
 
-  Packages that touch those bytes carry their own guard: a property test
-  against reference copies of the unchanged gate and pick functions over
-  random nonces (WP02), and a signed-bytes vector captured before the change
-  (WP03). Those tests are part of what "prototype unchanged" means and are
-  not optional because the pin is green.
+  | Not seen by the pin | Why | Guard |
+  |---|---|---|
+  | Byte order of the epoch nonce in the gate and pick preimages | the experiments keep the nonce at zero, and zero has the same bytes in either order | for the pick preimage, `draw_preimage_layout_is_pinned` in `src/strategies/connection/selection.rs`; for the gate preimage none exists. WP02 adds a property test of both against reference copies of the unchanged functions over random nonces |
+  | Signed-byte layouts of messages and of the connection handshake | mock signatures only meet their own verifier, so a uniform change moves no count | for the handshake, `signed_bytes_layout_is_stable` in `src/message.rs`; for messages none exists, and WP03 captures a vector before changing them |
+  | The epoch fold: the nonce it stores, the admissions budget it refunds | `Event::Epoch` is never fired | `state::tests::setup::epoch_folds_nonce_for_the_next_heartbeat`, `state::tests::symmetric_links::epoch_rotation_refunds_the_admissions_budget` |
+  | Removal of the pending dial on `Rejected` | a pending dial is in no artifact | `rejected_dial_removes_pending_upstream`, `publisher_rejected_removes_the_pending_publisher_dial`, `symmetric_rejected_drops_the_pending_dial` under `state::tests` |
+  | Drop and severance on a signature that does not verify | no such message is sent | `state::tests::severance`, `state::tests::apply_basics::invalid_signature_message_dropped` |
+  | Publisher authorisation | every publisher is authorised | `state::tests::membership::publisher_authorization_restricted_then_open` |
+  | Registry folds, `Synced`, `Terminated`, `Shutdown` | not driven | the tests of those events in `src/state/tests/` |
+  | Log output, drop-cause tags included | logs are not written to an artifact, and are not a test surface | none |
+  | The alias branch of a peer id's text form | experiment keys are 39-byte mock keys whose 32-byte prefix is not UTF-8; they are written as hex | `peer::tests::alias_round_trips_through_display` |
+
+  The tests in the last column are part of what "prototype unchanged"
+  means. A package that edits the code they cover keeps them, with what
+  they assert, and a green pin is no reason to do otherwise.
 - The manifest is pinned too (the manual procedure excluded it because it
   embeds the tool commit). With a fixed tool-commit string the topic name
   and the strategy tables in the manifest become pinned channels.
@@ -140,6 +165,24 @@ CI builds and tests with all features so that it runs on every push.**
   `src/topic_registry/in_memory.rs`. These are the only edits under `src/`
   in this package; they change no compiled code, and the pin digests, taken
   before them, are unchanged after them.
+- The three inline descriptions first gated both classes alike. Review
+  showed that the acceptor's verification could then be removed without
+  moving a byte. Before the package was accepted, `bucket_count` was taken
+  out of the adversarial class in all three (on both seams in
+  `churn-detail`) and their digests were recorded again, on a copy of the
+  tree as it stood at the starting commit. The digests of the three shipped
+  smoke sweeps did not change. In the two symmetric sweeps the run rows
+  differ from the earlier ones in `dial_sends` alone and `aggregates.json`
+  is the same file: the honest acceptors drop exactly the requests the
+  adversarial class used to withhold.
+- Three of the plan's hints about the pin do not hold as written. WP02's
+  reads as if the pin would notice a wrong byte order of the nonce; WP05's
+  says the experiments' keys take the alias branch of a peer id's text
+  form, and they take the hex one; WP09's names the drop-cause log tags as
+  a place to look when the pin fails, and no log reaches an artifact. The
+  plan is not edited; `specs/018-cip-reference-node/tasks.md` carries a
+  note on each of those task groups, and `analysis.md` (G1, F2, F4) the
+  evidence.
 - The feature directory was written by hand from the Spec Kit templates
   rather than by running the Spec Kit commands, which create branches and
   ask questions; `specs/018-cip-reference-node/analysis.md` records what
