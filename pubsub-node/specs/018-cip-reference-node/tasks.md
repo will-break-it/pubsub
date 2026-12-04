@@ -478,6 +478,18 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
 
 **Story**: US3 · **Depends on**: WP02, WP03 · **Size**: M · **ADR**: 0058
 
+**Note**: after the review of this package (`analysis.md`, F29 to F36; ADR
+0058) four things differ from the texts of T033 to T036 below. The second
+content of a slot is recorded there even when its body cannot be held, so
+that the ceiling holds for a publisher whose second content is larger than
+a bound. The model of the store's main property decides the evictions
+itself. A topic keeps its share until the topics are next named, also
+after its last body left; the stream bound is applied before the topic's
+share. And the counts: 624 unit tests, 72 for recovery, 45 of them the
+store's. For WP09: `insert` can return the hash it was given for a second
+content and the slot then records both, so the acceptance point must not
+take "returned among the evicted" to mean "unknown to the slot".
+
 - [x] T033 [US3] Tests first, failing for the right reason before T034:
       property: the store invariants of App D 2.4 after any sequence of
       inserts and expiries; verdicts `First`, `Conflict`, `Excess`,

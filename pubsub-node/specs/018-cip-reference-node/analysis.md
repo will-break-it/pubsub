@@ -515,3 +515,87 @@ the decisions is ADR 0050.
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 580 tests pass, the six of the pin among them, and the four
 documentation tests.
+
+## Addendum 6 — 2026-12-04 (WP08 review findings F29–F36)
+
+The review of WP08 made nine findings (one of them reported twice). Each
+was checked against the code, DESIGN 14.1 and 14.2, appendix D 2.4 and 3.2
+and, for F29, the CIP ("Duplicate suppression"). All are confirmed. Seven
+are resolved; F36 cannot be without rewriting history and stays as
+recorded. The record of the decisions is ADR 0058.
+
+- **F29 (HIGH, inconsistency with the CIP)** — the ceiling of two contents
+  per topic, publisher and sequence number was not enforced where the
+  second content could not be held. `MessageStore::insert` refused a body
+  larger than the stream bound or its topic's share before it touched the
+  slot, so the slot kept one hash: every further content read as the second
+  again, without limit while each was too large, and the content that had
+  been accepted read as beyond the pair once another took its place. The
+  tracker of WP31 would not have closed this, since it is asked only where
+  the slot records nothing. Reachable with settings `validate` accepts,
+  wherever a topic's share is below the largest stored message (65,792
+  bytes): a small store, or many topics. **Resolution**: the second content
+  is recorded in its slot without a body. The slot lives because the first
+  body is held, so a third content is beyond the pair and the unheld one is
+  a duplicate. A first content that cannot be held is still not recorded
+  (a slot does not live without a body; declared in ADR 0058, and the
+  tracker's part from WP31). Two tests, one per bound, failed before the
+  change; the property's model has the case.
+- **F30 (LOW, docs; reported twice)** — the module documentation and ADR
+  0058 said a topic has a share if it was named at the last
+  `set_subscribed_topics` or holds a body. The code keeps a share until
+  the first `set_subscribed_topics` that does not name the topic while it
+  holds no body, so a topic whose last body left in between still divides
+  the store. Never over the bound; the other topics get less than the
+  stated rule gives until the next epoch install. **Resolution**: both
+  texts state the rule as built, with what it costs. The rule as it was
+  stated needs the store to remember which topics were named and to change
+  the shares when a body leaves; the rule as built changes them at two
+  points only, and a test of the package already held it for expiry. A
+  second test holds it for a last body evicted early.
+- **F31 (LOW, docs)** — the documentation of
+  `AppNotification::GapUnrecoverable::given_up` promised without condition
+  that a message arriving after either kind of report is delivered, marked
+  late. DESIGN 14.2 has it delivered only while the bounded record of
+  given-up ranges still holds the position. **Resolution**: the sentence
+  says so.
+- **F32 (LOW, test coverage)** — two eviction orders were held by no test:
+  among bodies of the largest stream that expire together, the sequence
+  number before the order of acceptance; and, where one insertion exceeds
+  the stream bound and the topic's share, which is applied first, which
+  was not stated either. **Resolution**: one example each, both shown to
+  fail under the other order; the module documentation and the ADR state
+  that the stream bound comes first.
+- **F33 (LOW, test coverage)** — the main property's model removed
+  whatever the store reported as evicted, so it checked the invariants and
+  not the eviction rules, which is less than the ADR and the commit that
+  added the store said. Three wrong-victim changes passed it, and a
+  recorded content whose body left was almost never offered again.
+  **Resolution**: the model decides the victims by scans over the bodies it
+  holds and the store's list must equal it, in order; an operation offers
+  a message that was offered before. Fifteen single changes in a copy
+  outside the checkout: fourteen fail the property alone in each of three
+  runs, the four the review named among them; one changed no result (a
+  guard in the new helper of F29, removed).
+- **F34 (LOW, test coverage)** — `filling_one_topic_never_evicts_another_topics_bodies`
+  flooded from one publisher, whose stream is then the largest in the
+  store, so it could not fail under the rule DESIGN 14.1 superseded (the
+  largest stream of the whole store pays). **Resolution**: a second test
+  floods from twenty publishers with one body each, beside a quiet topic
+  whose stream is larger than any of theirs; it fails under that rule.
+- **F35 (NIT, test coverage)** — `a_sink_is_a_shared_trait_object_that_takes_notifications_in_order`
+  asserted on the test's own collecting type; no change to the crate could
+  fail the assertion. **Resolution**: kept for what it pins when the crate
+  is compiled (the trait can be held as `Arc<dyn NotificationSink>` and
+  called from another thread), named for that, and the assertion on the
+  order is gone.
+- **F36 (NIT, commit messages) — not changed** — the first commit of the
+  package has no blank line after its subject, and the commit that adds
+  the store counts four single changes that passed where there were three.
+  Both were declared in T036 and ADR 0058 has the right count. The lane's
+  history is not rewritten.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 624 unit tests pass (72 for recovery, 45 of them the store's),
+the six of the pin with their recorded digests, and the five documentation
+tests.

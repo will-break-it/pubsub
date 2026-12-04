@@ -202,7 +202,11 @@ pub enum AppNotification {
         /// `false`: the positions are still missing and the node keeps
         /// trying. `true`: the node has stopped asking, and the positions
         /// leave the missing set. Neither says that the messages do not
-        /// exist; one that arrives later is still delivered, marked late.
+        /// exist. After `false`, one that arrives is delivered and fills
+        /// its position. After `true`, one that arrives is delivered,
+        /// marked late, for as long as the node remembers that it gave the
+        /// position up; that record is bounded, and a message for a
+        /// position it has forgotten is dropped.
         given_up: bool,
     },
     /// A message names a parent that is not the hash of what the node holds

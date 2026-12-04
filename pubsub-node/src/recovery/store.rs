@@ -32,18 +32,28 @@
 //! - **Per stream**, `stream_max_bytes`. A stream over it loses bodies from
 //!   its lowest sequence number upwards.
 //! - **Per topic**, a share: `store_max_bytes` divided equally among the
-//!   topics that have one. A topic has a share if it was named in the last
-//!   [`set_subscribed_topics`](MessageStore::set_subscribed_topics) or holds
-//!   a body. A topic over its share loses, from the stream that holds the
-//!   most bytes (the lowest publisher among equals), the body that expires
-//!   first (the lowest sequence number among equals, then the content
-//!   accepted first).
+//!   topics that have one. A topic over its share loses, from the stream
+//!   that holds the most bytes (the lowest publisher among equals), the body
+//!   that expires first (the lowest sequence number among equals, then the
+//!   content accepted first).
+//!
+//! When one insertion takes a stream over its bound and the topic over its
+//! share, the stream bound is applied first; the share then takes whatever
+//! the topic is still over by.
+//!
+//! A topic gets a share when it is named in
+//! [`set_subscribed_topics`](MessageStore::set_subscribed_topics), or with
+//! its first body if it was not named. It gives the share up at the first
+//! `set_subscribed_topics` that does not name it while it holds no body,
+//! and at no other time: a topic whose last body left, by expiry or by a
+//! byte bound, still divides the store until the topics are next named.
+//! Between two such calls the shares can therefore only shrink.
 //!
 //! The shares add up to at most `store_max_bytes`, so the store as a whole
 //! stays within it. An insertion into a topic that has a share evicts bodies
 //! of that topic only: one topic cannot push out another's messages. The
-//! shares themselves change only when the set of topics does, and then every
-//! topic is brought within its new share at once.
+//! shares themselves change only when the set of topics that have one does,
+//! and then every topic is brought within its new share at once.
 //!
 //! The body just inserted is treated like any other. If it is the lowest
 //! sequence number of a stream that is over its bound it is the one that
@@ -483,9 +493,10 @@ impl MessageStore {
     }
 
     /// Divide the store among the topics subscribed in the epoch being
-    /// installed. A topic that is no longer subscribed keeps a share while
-    /// it holds a body, so that its bodies stay for their retention. Call
-    /// after [`evict_expired`](Self::evict_expired).
+    /// installed. A topic that is not named keeps a share while it holds a
+    /// body, so that its bodies stay for their retention, and gives it up
+    /// here once it holds none. Call after
+    /// [`evict_expired`](Self::evict_expired).
     ///
     /// Returns the hashes of the bodies that left because their topic was
     /// over its new share.

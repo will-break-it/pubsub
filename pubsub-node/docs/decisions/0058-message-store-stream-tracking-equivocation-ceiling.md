@@ -143,16 +143,30 @@ A body counts as its payload length plus 256 bytes
 - **In total**, `store_max_bytes`, which follows: the shares add up to at
   most that.
 
+Where one insertion takes a stream over its bound and the topic over its
+share, the stream bound is applied first, and the share then takes whatever
+the topic is still over by. The stream's lowest sequence numbers leave
+before any choice by expiry is made, so a stream keeps its top in this case
+too.
+
 An insertion into a topic that has a share evicts bodies of that topic only.
 One publisher cannot fill the store, and one topic cannot push out
 another's messages; within a topic it is the largest stream that pays.
 
-A topic has a share if it was named as subscribed at the last epoch install
-(`set_subscribed_topics`) or still holds a body. The second clause is what
-lets the bodies of a topic that ended stay for their retention while the
-total stays bounded: its share shrinks to nothing only when its last body
-has expired. The shares change only when the set of topics does, and then
-every topic is brought within its new share at once.
+A topic gets a share when it is named as subscribed at an epoch install
+(`set_subscribed_topics`), or with its first body if it was not named. It
+gives the share up at the first `set_subscribed_topics` that does not name
+it while it holds no body, and at no other time. Keeping the share while a
+body is held is what lets the bodies of a topic that ended stay for their
+retention while the total stays bounded. Giving it up only when the topics
+are named means that a topic whose last body left, by expiry or by a byte
+bound, still divides the store until then: the shares change at two points
+only (a first body, the naming of the topics), between two namings they
+only shrink, and the price is a share that can stand unused for up to one
+epoch. The epoch install evicts what expired and then names the topics, so
+a topic that ended gives up its share at the install at which its last body
+expires. When the set of topics that have a share changes, every topic is
+brought within its new share at once.
 
 The body just inserted is treated like any other. Below a full stream it is
 the one that leaves, so a stream keeps its highest sequence numbers, which
@@ -266,8 +280,9 @@ this one (ADR 0060).
   possible whenever a node subscribes to many topics with a small store.
 - **The per-topic share** is DESIGN 14.1's, with two additions it does not
   state. A topic that is no longer subscribed keeps a share while it holds a
-  body: DESIGN 14.4 keeps those bodies until they expire, and without a
-  share for them the total could exceed `store_max_bytes`. And the first
+  body, and until the topics are next named after that: DESIGN 14.4 keeps
+  those bodies until they expire, and without a share for them the total
+  could exceed `store_max_bytes`. And the first
   body of a topic that was not named gives that topic a share at once,
   shrinking the others: the store then holds its bounds whatever order its
   caller does things in. The appendix's rule for the total (the stream with
@@ -275,7 +290,14 @@ this one (ADR 0060).
   shares and is not built.
 - **Two eviction orders.** The stream bound evicts by lowest sequence number
   (appendix D, R3, which DESIGN does not supersede); the topic share evicts
-  the earliest-expiring body of the largest stream (DESIGN 14.1).
+  the earliest-expiring body of the largest stream (DESIGN 14.1). Neither
+  document says which comes first when one insertion exceeds both; the
+  stream bound does.
+- **The second content of a slot is recorded without a body** when the body
+  cannot be held. The appendix's slot entry has a hash only for a body that
+  was stored. Without the record a publisher that equivocates with a second
+  content larger than the topic's share would have every further content
+  accepted as the second again.
 - **`purge_stream` and `purge_topic` are not built** (DESIGN 14.1).
 - **The store is nested by topic, then publisher**, not one map by stream
   key, and has three indexes the appendix does not list: per stream the
@@ -337,9 +359,39 @@ this one (ADR 0060).
 - 69 tests are added: four for the two orders, eight for the value types,
   seventeen for the settings, two for the constants, 38 for the store. The
   store's main property drives any sequence of insertions, installs and
-  changes of the subscribed topics against a model kept by the rules stated
-  in the module's documentation, and after every step recomputes every
-  index and counter from the bodies.
+  changes of the subscribed topics against a model, and after every step
+  recomputes every index and counter from the bodies. As first written the
+  model took the list of evicted bodies from the store and so did not
+  decide which body leaves; the next point says what replaced it.
+- **After the review of the package** (`specs/018-cip-reference-node/analysis.md`,
+  F29 to F36) seven tests are added, all for the store, which has 45:
+  - The ceiling was not enforced where the second content could not be
+    held: the slot kept one hash, and every further content was a second
+    content again. The slot now records such a content without a body
+    (above). Two tests failed before the change.
+  - The model of the main property decides the evictions itself, by plain
+    scans over the bodies it holds, and the list the store returns must
+    equal the model's, in order. An operation offers again a message that
+    was offered before, so that a content a slot records, held or gone, is
+    reached. Fifteen single changes were made to the store in a copy
+    outside the checkout: fourteen fail the property alone in each of
+    three runs (among them the wrong victim of a topic, of the largest
+    stream and of a stream, and a recorded content whose body left
+    answered as beyond the pair, all four of which passed the first
+    model), and one changed no result, a guard against a second content
+    already there in the helper that records one without a body. The
+    helper is called for a second content only; the guard was removed.
+  - Examples for two orders no test held (the stream bound before the
+    share; the sequence number before the order of acceptance among bodies
+    that expire together), for a flood of many small streams beside a
+    larger quiet one (the flood from a single publisher could not fail
+    under the superseded rule of the largest stream in the whole store),
+    and for a topic that keeps its share after its last body left early.
+  - The rule for which topics have a share was stated here and in the
+    module as "named or holds a body"; the code keeps a share until the
+    topics are next named. The text above now states the rule as built.
+  - The test of the notification sink asserted on its own collecting type.
+    It is kept for what it pins at compile time and named for that.
 - **Until the tracker exists, a body that left early is unknown to the
   node.** The store forgets a slot with its last body, so the same message
   arriving again is `First` again; so is a first content whose body could
