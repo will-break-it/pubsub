@@ -395,6 +395,13 @@ guarded by the tests in
 `state::tests::membership::publisher_authorization_restricted_then_open` with
 the tests in `src/topic_registry/topic_entry.rs`.
 
+**Note**: after the review of this package (`analysis.md`, F29 to F33;
+`deviations.md`, W06-9) two things differ from the texts of T026 and T027
+below. A `TopicEntry` holds which source filled it, and
+`apply_publishers_diff` leaves an entry built by `from_policy` as it is;
+`from_policy` carries a lint allowance until WP14 calls it. The unit tests
+are 628, not 620.
+
 - [x] T025 [US3] Tests first, failing for the right reason before T026:
       `Profile::Cip` preimage and hash equal `cip::message`; `None` for a
       named topic or a mock key; sign and verify under Ed25519; property:
@@ -709,6 +716,16 @@ written in WP13)
 ## WP14 — Core epoch engine I: events, install, advance, dial retries
 
 **Story**: US4 · **Depends on**: WP09, WP12 · **Size**: M · **ADR**: 0052
+
+**Note**: the install is the first caller of `TopicEntry::from_policy`
+outside the tests, so the lint allowance on it goes with this package. An
+entry built by it is not changed by `apply_publishers_diff`
+(`analysis.md`, F29), and that is all the entry guards: a `Registered`
+event replaces an entry whole, by `from_publishers`, in which the empty set
+is an open topic. The test that the four stream events are ignored in
+`Snapshots` mode therefore includes a `Registered` event with no publishers
+for a topic the snapshot has as `Restricted(∅)`, after which nobody is
+authorised.
 
 - [ ] T054 [US4] Tests first (through `apply`), failing for the right reason
       before T055: install clears links, admissions and refusals and sets

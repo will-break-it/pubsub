@@ -350,6 +350,24 @@ adapter functions, and by the packages that follow.
   `from_publishers(∅)` is `Open`, and a diff that leaves the set empty
   leaves the topic `Open`. `Restricted(∅)`, which authorises nobody, is
   reachable through `from_policy` only.
+- The entry holds, beside the policy, which of the two sources filled it,
+  where appendix A 3.6 has the policy alone, and `apply_publishers_diff`
+  changes an entry of the stream only. An entry of `from_policy` is left
+  exactly as it is, whatever the diff carries (`analysis.md`, F29). As the
+  package first had it, a diff read every entry the stream's way: one that
+  added nothing turned `from_policy(Restricted(∅))` into `Open`, and
+  removing the last listed key opened a stated restricted policy, against
+  DESIGN 3.2 and the CIP ("Removing the last publisher from a restricted
+  policy MUST leave the topic restricted"). Nothing reached it, since
+  `from_policy` has no caller outside the tests yet.
+- Two entries with the same policy and different sources are not equal.
+- `from_policy` carries a lint allowance with its reason, having no caller
+  in a build without the tests until an epoch's topics are installed.
+- For the package that installs them (WP14): the entry guards the diff and
+  nothing else. A `Registered` event replaces an entry whole, by
+  `from_publishers`, and a `Removed` event drops it. That a state whose
+  topics come from snapshots ignores the registry stream (DESIGN 6.2) is
+  still that package's to build and to test.
 
 ### W06-4 — the CIP arm of the gate with no CIP form, and its bucket count
 
@@ -370,14 +388,23 @@ adapter functions, and by the packages that follow.
 
 - **Design** (DESIGN 4.9, D14): in the CIP profile the pick seed is
   `SHA-256(LP("pubsub-node/selection/v1") ‖ LP(secret) ‖ LP(self key) ‖
-  e_be8 ‖ LP(T))`. Appendix A 4.1, point 3, says of the prototype's
-  `topic_seed` only that it is not edited.
-- **Built**: `Selection::topic_seed` is untouched and is the prototype's
-  draw. `Selection::cip_topic_seed` is the CIP's, and `Selection::pick_seed`
-  chooses by `view.profile`. The instance's one `seed` field is the
-  operator's sampling seed in the prototype profile and the node's
-  selection secret in the CIP's; `NodeStrategies::cip` puts the secret
-  there.
+  e_be8 ‖ LP(T))`. Appendix A 4, in the row for
+  `src/strategies/connection/selection.rs`, has "`topic_seed` takes
+  `(Profile, &EpochContext, &TopicId)` and keeps today's bytes for
+  `Prototype`" and "`gate_admits` calls `edge_holds`". Appendix A 4.1,
+  point 3, says of the prototype's `topic_seed` that it is not edited.
+- **Built**: neither half of that row as written. `Selection::topic_seed`
+  keeps its signature, `(&EpochContext, &TopicId)`, is untouched and is the
+  prototype's draw. `Selection::cip_topic_seed` is the CIP's, and
+  `Selection::pick_seed`, which takes the profile, chooses by
+  `view.profile`: the dispatch the row puts inside `topic_seed` is a
+  function of its own, so that the prototype's derivation is not edited at
+  all. `gate_admits` is removed and does not call `edge_holds`: its choice
+  among the four predicates is `EdgeDraw::select`, which the acceptance
+  shares, and `expected_links` calls `edge_holds` with that draw where it
+  called `gate_admits`. The instance's one `seed` field is the operator's
+  sampling seed in the prototype profile and the node's selection secret
+  in the CIP's; `NodeStrategies::cip` puts the secret there.
 - The CIP seed is `None` for a topic that is a name or a node key that is
   not a 32-byte key, and a selection that has a pick count then picks
   nobody on that topic. With the `cip` strategy set the gate has refused
@@ -419,7 +446,8 @@ The plan lists `src/profile.rs`, `src/lib.rs`, `src/state.rs`,
   the tests that leave the prototype profile (numbered 32-byte keys, a
   topic's membership, an epoch with 32 bytes of randomness).
 - `src/state/tests/epoch_context.rs`: one test, that a new state is in the
-  prototype profile and its view says so.
+  prototype profile and its view says so; after the review, three more
+  (W06-9).
 
 ### W06-8 — tests beyond the plan's list, and what was shown to fail
 
@@ -471,7 +499,10 @@ afterwards. Every change fails at least one test; none was left standing.
   a pair with no CIP form at one bucket, a wrong or truncated bucket
   count, `select` in both of its conditions, the view's profile fixed, the
   population without the node itself, either seam ignoring the profile,
-  swapping the pair or skipping the gate.
+  swapping the pair or skipping the gate. One line of this list was wrong
+  when the package was reviewed: with the view's profile fixed to the
+  prototype's where the state builds its view (`NodeState::view`), every
+  test passed (`analysis.md`, F30). The tests of W06-9 fail under it now.
 - 42 changes to the rules, the two policies and the construction: each
   fixed rule ignored; the table rule off or looked up without the node
   itself; the small-topic rules always the configured value or off by one
@@ -501,3 +532,48 @@ running eight of those changes against `tests/experiments_pin.rs` alone:
   tests instead: `the_count_builders_set_the_fixed_rules` in each policy
   file, and the pick-set and admissions-budget tests that run on small
   topics (six and seven tests fail under the two changes).
+
+### W06-9 — after the review of the package
+
+The review made seven findings, five of them distinct (`analysis.md`, F29
+to F33). What changed:
+
+- `TopicEntry` holds its source, and the stream's diff does not change a
+  stated policy (W06-3).
+- The module documentation of `src/topic_registry/topic_entry.rs` linked
+  `is_open`, which is compiled for the tests only, so the link did not
+  resolve in a build of the private documentation. It names `policy` and
+  `is_publisher_authorized`.
+- W06-5 names the row of appendix A 4 it departs from. W06-8 says which of
+  its changes failed no test.
+- Eight unit tests are added, 620 to 628:
+  - `src/topic_registry/topic_entry.rs`, four: no diff opens a topic stated
+    as restricted; a diff leaves each stated policy as stated; an entry of
+    the stream and one of a stated policy differ under the same diff; as a
+    property, no sequence of diffs changes a stated policy. All four failed
+    before the change.
+  - `src/state/tests/epoch_context.rs`, three: the view of a state put in
+    the CIP profile carries that profile, also after an `Epoch` event;
+    through `apply`, such a state dials the survivors of the CIP's gate and
+    admits by it, and the prototype profile does otherwise on the same
+    state. `NodeState::new` being the only constructor, the tests write the
+    profile and the epoch into the state.
+  - `src/strategies/connection/selection.rs`, one: on a topic of 60 where
+    the gate at 8 buckets leaves the node no more than ten peers, the
+    small-topic pick rule at `k = 3` picks three.
+
+Shown to fail, one change at a time in a copy of the crate, each restored
+afterwards:
+
+- the view's profile fixed to the prototype's in `NodeState::view`: the
+  three tests of the state fail;
+- the pick rule resolved against the number of survivors and the node: the
+  test of the selection fails;
+- in `apply_publishers_diff`, the check of the source removed, or replaced
+  by "the policy is `Restricted(∅)` and the diff adds nothing" (the
+  smallest change the review proposed): the four tests of a stated policy
+  fail under either;
+- `from_policy` building an entry of the stream: the same four fail;
+- `from_publishers` building an entry of a stated policy, and the check of
+  the source reversed: the tests of the stream's reading fail, the
+  property that an entry answers as the bare set did among them.

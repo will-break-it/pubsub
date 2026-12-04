@@ -515,3 +515,59 @@ the decisions is ADR 0050.
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 580 tests pass, the six of the pin among them, and the four
 documentation tests.
+
+## Addendum 6 — 2026-12-04 (WP06 review findings F29–F33)
+
+The review of WP06 made seven findings, two of them reported twice. Each
+was checked against the code, the design and, for F29, the CIP. All five
+are confirmed and resolved. The record of the changes is `deviations.md`,
+W06-3, W06-5, W06-8 and W06-9.
+
+- **F29 (LOW, inconsistency; reported twice)** —
+  `TopicEntry::apply_publishers_diff` read every entry as the registry
+  stream reads a set, so on an entry built by `from_policy` a diff that
+  added nothing turned `Restricted(∅)` into `Open`, and removing the last
+  listed key opened a restricted policy. That is against DESIGN 3.2
+  ("`Restricted(∅)` authorises nobody") and the CIP ("Removing the last
+  publisher from a restricted policy MUST leave the topic restricted").
+  Nothing reached it: `from_policy` has no caller outside the tests, and
+  the one diff call site is the prototype's stream fold. **Resolution**:
+  the entry holds which source filled it, and a diff leaves an entry of a
+  stated policy exactly as it is. The smallest change the review proposed,
+  keeping `Restricted(∅)` when the diff adds nothing, was not taken: it
+  leaves the second case open, and a diff that adds a key and one that
+  removes it again would still open the topic. An entry cannot tell a
+  stated `Restricted({k})` from the stream's without knowing its source.
+  Four tests, written first. What the entry does not guard is recorded for
+  WP14 in W06-3 and as a note on that task group: a `Registered` event
+  replaces an entry whole.
+- **F30 (LOW, test coverage; reported twice)** — no test held that
+  `NodeState::view` hands the state's profile to the strategy seams. The
+  one test compared both sides with the prototype profile, and W06-8
+  listed "the view's profile fixed" among the changes that fail a test;
+  at that site it failed none. **Resolution**: three tests in
+  `src/state/tests/epoch_context.rs`, one of the view and two through
+  `apply` (the dial and the admission of a state put in the CIP profile
+  follow the CIP's gate). W06-8 corrected.
+- **F31 (NIT, docs)** — W06-5 cited appendix A 4.1 point 3 for the pick
+  seed and not the row of appendix A 4 that prescribes
+  `topic_seed(Profile, &EpochContext, &TopicId)` and a `gate_admits` that
+  calls `edge_holds`. **Resolution**: W06-5 names the row and says what
+  was built in place of each half.
+- **F32 (LOW, test coverage)** — no test held that the pick rule is
+  resolved against the topic's population and not against the number of
+  gate survivors. **Resolution**: one test in
+  `src/strategies/connection/selection.rs`, on a topic of 60 where the
+  gate leaves the node no more than ten peers.
+- **F33 (NIT, docs)** — the module documentation of
+  `src/topic_registry/topic_entry.rs` linked `is_open`, which the package
+  made test-only; the link did not resolve in a build of the private
+  documentation. **Resolution**: the documentation names `policy` and
+  `is_publisher_authorized`. `is_open` stays test-only: compiled for
+  every build it has no caller and fails the lint gate. The other
+  unresolved item of that build, in `src/message.rs`, is older than this
+  feature and is not touched.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 628 unit tests pass, and the six of the pin on their recorded
+digests.
