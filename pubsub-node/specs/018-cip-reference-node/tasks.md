@@ -34,12 +34,20 @@ correction to the design is the smallest sound one, recorded in the
 package's ADR, or in `deviations.md` in this directory if the package has
 none, and reported.
 
+**What the pin does not guard** is listed in ADR 0064 (`analysis.md`, G1 and
+F2): it sees the gate on both sides, the pick draws, admission with its cap
+and refusal, fan-out, churn and the instrument, and nothing else. For the
+rest of the prototype's behaviour the existing unit tests are the guard, and
+they are part of what "prototype unchanged" means: a package may adapt them
+to a renamed accessor or a changed constructor, and may not remove them or
+weaken what they assert. The groups below name the tests that matter for the
+code each package edits.
+
 ## Format: `[ID] [Story] Description`
 
 - **[Story]**: the user story of `spec.md` (US1–US9) the task serves
-- No task is marked parallel: a package is one sitting in one checkout. The
-  packages that may proceed side by side in separate checkouts are listed
-  under "Dependencies & Execution Order"
+- No task is marked parallel: a package is one sitting in the one shared
+  checkout, and one package is worked on at a time (`design/PLAN.md`, rule 1)
 - Paths are relative to `pubsub-node/`
 
 ---
@@ -59,16 +67,20 @@ C3).
       through `run_sweep` with the tool-commit string `"pin"` (`m2-smoke`,
       `m3-smoke`, `m5-smoke` from `configs/experiments/`; three inline
       120-node sweeps: symmetric with `bucket_count` and `accept_cap`,
-      `symmetric_ordered`, churn with per-node detail), SHA-256 of every
+      `symmetric_ordered`, churn with per-node detail; in all three only the
+      honest class is gated, so that honest acceptors are sent requests that
+      fail the gate), SHA-256 of every
       output file, each sweep executed twice (one worker, three workers) and
       the two executions compared before the record. With an empty record it
       fails and prints the digests.
 - [x] T003 [US1] Record the digests taken on the unmodified tree in
       `tests/experiments_pin.rs`. Show that the test can fail: change, one at
-      a time, each of the four gate domains, the two pick-draw domains and the
-      topic bytes in the gate and pick preimages, see the named sweeps fail,
-      restore. Note what the pin cannot see (the nonce byte order while the
-      nonce is zero; the signed-byte layouts).
+      a time, each of the four gate domains, the acceptor's verification of
+      each of the four gates, the accept cap of each seam and the symmetric
+      budget, the two pick-draw domains and the topic bytes in the gate and
+      pick preimages, see the named sweeps fail, restore. Note what the pin
+      cannot see (the list in ADR 0064, each entry checked by a change that
+      left the pin green).
 - [x] T004 [US1] Make the lint gate pass on toolchains on both sides of clippy
       1.98: add `unknown_lints` to the four allowances in
       `src/subscription_registry/in_memory.rs` and
@@ -105,10 +117,20 @@ C3).
 by 0049, written in WP04)
 
 **Note**: the pin cannot see the byte order of the nonce, because the
-experiments keep it at zero (`analysis.md`, G1). The property test against
-reference copies of the pre-change gate and pick functions over random nonces
-is the only guard for those bytes and is not to be weakened because the pin is
-green.
+experiments keep it at zero (`analysis.md`, G1). In the pick preimage it is
+held by `draw_preimage_layout_is_pinned` in
+`src/strategies/connection/selection.rs`; in the gate preimage no existing
+test sees it. The property test against reference copies of the pre-change
+gate and pick functions over random nonces is the only guard for the gate's
+bytes and is not to be weakened because the pin is green. The EXP hint in
+T013 is therefore advice for that property test, not for the pin.
+
+**Note**: the pin cannot see the epoch fold either: the experiments never
+fire `Event::Epoch` (`analysis.md`, F2). The guards for the fold this package
+edits are `state::tests::setup::epoch_folds_nonce_for_the_next_heartbeat`
+(the nonce is stored and used by the next dial) and
+`state::tests::symmetric_links::epoch_rotation_refunds_the_admissions_budget`
+(the budget is refunded). Only the way they read the nonce may change.
 
 - [ ] T011 [US2] Tests first, failing for the right reason before T012:
       `EpochRandomness` rejects 0 and 65 bytes; `from_nonce(n).as_nonce() ==
@@ -215,6 +237,18 @@ C2).
 **Note**: Rust 1.75 check as in WP04, recorded in ADR 0050 (`analysis.md`,
 U1).
 
+**Note**: the EXP text in T024 is wrong on one point (`analysis.md`, F4). The
+experiments' keys do not take the alias branch of `PeerId`'s `Display`: they
+are 39-byte mock keys (a seeded 32-byte draw followed by `_public`), and for
+no key the pinned sweeps write is the draw valid UTF-8, so every one is
+written by the hex fall-through, as 78 hex characters. The pin covers that
+fall-through in all six sweeps (the `publisher` field of the run rows, and
+the detail rows) and does not cover the alias branch. The new 32-byte branch
+goes between the two. The guard for the alias branch is
+`peer::tests::alias_round_trips_through_display`, with the many tests that
+name nodes by alias; the guard for the fall-through is the pin, with
+`peer::tests::non_alias_key_displays_as_hex`.
+
 - [ ] T021 [US2] Tests first, failing for the right reason before T022: RFC
       8032 tests 1 and 2; the signature over the CIP message vector; link v3
       vector (167 bytes and signature); registration proof vector; Bech32
@@ -252,6 +286,22 @@ none (0049)
 **Note**: `src/strategies/rules.rs` is a new file; "the unified acceptance
 strategy file" is `src/strategies/acceptance/unified.rs` (`analysis.md`, I4).
 
+**Note**: the pin sees the acceptor's gate verification through the builders
+this package edits: in the three inline sweeps honest acceptors are sent
+requests that fail the gate, and those three tests fail if an acceptor is
+built without its gate (`analysis.md`, F1). The strategy itself is also
+guarded by the tests in
+`src/strategies/acceptance/unified.rs`
+(`gate_rejects_predicate_failing_requests`, `gate_fires_before_the_cap`,
+`publisher_instances_verify_under_the_publisher_domain`,
+`symmetric_instances_verify_the_unordered_pair_predicate`,
+`ordered_instances_verify_the_dialers_direction`) and by
+`verifying_acceptor_drops_what_the_trusting_acceptor_admits` in
+`tests/model_family.rs`. The pin does not see publisher authorisation, which
+`TopicEntry` decides (`analysis.md`, F2): its guard is
+`state::tests::membership::publisher_authorization_restricted_then_open` with
+the tests in `src/topic_registry/topic_entry.rs`.
+
 - [ ] T025 [US3] Tests first, failing for the right reason before T026:
       `Profile::Cip` preimage and hash equal `cip::message`; `None` for a
       named topic or a mock key; sign and verify under Ed25519; property:
@@ -283,6 +333,14 @@ strategy file" is `src/strategies/acceptance/unified.rs` (`analysis.md`, I4).
 ## WP07 — CIP-profile state constructor and link handshake
 
 **Story**: US3 · **Depends on**: WP06 · **Size**: M · **ADR**: 0051, 0062
+
+**Note**: `src/state/handlers/mod.rs`, among this package's files, holds
+the prototype's shared handshake helpers. The pin does not see what a dialer
+does with a `Rejected` answer, nor `Terminated` (`analysis.md`, F2). The
+guards are `state::tests::connection::rejected_dial_removes_pending_upstream`,
+`state::tests::publisher_links::publisher_rejected_removes_the_pending_publisher_dial`,
+`state::tests::symmetric_links::symmetric_rejected_drops_the_pending_dial`
+and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
 
 - [ ] T028 [US3] Tests first (through `apply`), failing for the right reason
       before T029: each of checks 1a, 1b, 1c, 2 drops without changing state;
@@ -359,6 +417,24 @@ strategy file" is `src/strategies/acceptance/unified.rs` (`analysis.md`, I4).
 
 **Story**: US3 · **Depends on**: WP07, WP08 · **Size**: M · **ADR**: none
 (0058, 0062)
+
+**Note**: the experiments send correctly signed messages from authorised
+publishers only, so the pin sees the accepting path of the two functions this
+package edits and none of their refusals (`analysis.md`, F2). The guards for
+the prototype's refusals are the tests in `src/state/tests/severance.rs`,
+`state::tests::apply_basics::invalid_signature_message_dropped`,
+`state::tests::gated_receive::gate_first_then_signature_check_unchanged`,
+`state::tests::membership::publisher_authorization_restricted_then_open` and
+`state::tests::fanout::publish_drops_failed_checks_without_record_effects_or_severance`.
+
+**Note**: the EXP text in T039 names the `DropCause::log_tag` strings as a
+place to look if the pin fails. They cannot make it fail: no log output
+reaches an output file (`analysis.md`, F2). A changed tag changes what an
+operator reads, and logs are not a test surface, so the prototype's tags are
+compared with the strings in the code before the change by reading the diff.
+If the pin fails after this package, look at the
+guard `state.recovery.is_some()` and at the order and number of the effects
+`record_and_fanout` returns.
 
 - [ ] T037 [US3] Tests first (through `apply`), failing for the right reason
       before T038: each check 0 to 6 yields its `DropCause` and no state
@@ -1367,12 +1443,10 @@ of `design/PLAN.md`:
 
 Within a group the order is fixed: tests, implementation, ADR, gates.
 
-Packages with no dependency between them may proceed side by side in
-separate checkouts, provided the one that merges second is first brought up
-to date with the other and the gates are run again on the result. From the
-table: WP02, WP03 and WP04 need only WP01; WP08 needs WP02 and WP03; WP10
-needs only WP04; WP19 needs only WP09; WP20 needs only WP05; WP26 needs only
-WP18; WP31 needs only WP15; WP37 needs only WP13.
+The packages are worked on one at a time, in the plan's order, in the one
+shared checkout (`design/PLAN.md`, rule 1; `spec.md`, Assumptions). The
+"Depends on" column says what must be merged first; it is not a licence to
+run packages side by side (`analysis.md`, F3).
 
 ## Implementation Strategy
 

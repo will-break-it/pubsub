@@ -2,7 +2,7 @@
 
 One file per structural decision (constitution, principle III): its context, the decision, the
 consequences and the alternatives rejected. A record is added to this index by the change that
-writes it. Numbers are never reused; there are no records 0026 and 0027.
+writes it. There is one file per number and there are no records 0026 and 0027.
 
 Numbers 0049 to 0063 belong to feature 018 (the CIP reference implementation) and are written by
 the work packages named in `specs/018-cip-reference-node/design/PLAN.md`; each is added here by

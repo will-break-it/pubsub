@@ -78,7 +78,9 @@ square root, rounding).
   property test against reference copies of the unchanged functions over
   random nonces, and WP03 a signed-bytes vector captured before the change —
   but those tests, not the pin, are the guard for those bytes. Stated in ADR
-  0064 and as notes on the WP02 and WP03 task groups.
+  0064 and as notes on the WP02 and WP03 task groups. The list was
+  incomplete: F1, F2 and F4 of the review addendum below extend it, and ADR
+  0064 holds the whole of it.
 - **G2 (LOW)** — DESIGN 3.1 lists four files in this directory. It also
   holds `design/` (WP01), `deviations.md` (created by the first package that
   corrects the design without an ADR of its own) and `correspondence.md`
@@ -142,14 +144,18 @@ square root, rounding).
   ADR 0064. The shipped smoke descriptions set no `bucket_count`, so they
   exercise no gate; the churn sweep is therefore an `m3` shape with the
   relay and the publisher seam both gated, which puts all four prototype
-  gate domains under the pin (each confirmed by changing it).
+  gate domains under the pin (each confirmed by changing it). In all three
+  only the honest class is gated, so that the acceptor's verification of
+  each gate is under the pin as well (F1 below; the first form of the
+  descriptions gated both classes).
 
 ### Duplication
 
 - **D1 (LOW)** — `tasks.md` restates `design/PLAN.md`. **Resolution**: its
   groups are generated from the plan and it says so; where they differ the
   plan wins. The check boxes and the notes from this ledger are what
-  `tasks.md` adds.
+  `tasks.md` adds. (It also added a rule the plan does not have; removed, F3
+  below.)
 
 ## Pass 2 — 2026-12-04 (WP01 implemented: claims verified against the tree)
 
@@ -166,7 +172,8 @@ Zero findings.
 - The pin fails when it should: each of the four gate domains, both
   pick-draw domains and the topic bytes in the gate and pick preimages were
   changed in turn, the sweeps named in ADR 0064 failed, and the source was
-  restored.
+  restored. (Repeated, with more changes, on the descriptions as they are
+  after the review: the addendum below.)
 - `../.github/workflows/pubsub-node-ci.yml`: the build and test steps carry
   `--all-features`; no other line changed. Both steps were run locally as CI
   runs them, with `RUSTFLAGS=-D warnings`.
@@ -187,3 +194,88 @@ Zero findings.
 - Gates at the end of WP01: formatting clean; clippy clean with all targets
   and all features; 378 tests pass (the 372 that existed and the six of the
   pin).
+
+## Addendum — 2026-12-04 (WP01 review findings F1–F5)
+
+The review of WP01 made five findings. All five were checked against the
+code before anything was changed, by the same method as Pass 2: one change to
+a scratch copy of the source at a time, the pin test run on it, the source
+restored.
+
+- **F1 (MEDIUM, test coverage)** — the pin did not see the acceptor's
+  verification of the gate. The three inline descriptions gated both
+  classes alike, so no acceptor was ever sent a request that fails the
+  predicate, and `Admission::RejectIllegitimate` decided no output byte:
+  with the verification switched off in
+  `src/strategies/acceptance/unified.rs` all six tests stayed green. WP06
+  edits that file and the builders that feed it. **Resolution**:
+  `bucket_count` is removed from the adversarial class in the three inline
+  sweeps (on both seams in `churn-detail`), so that honest acceptors are
+  sent requests that fail the gate. The digests of the three sweeps were
+  recorded again on a copy of the tree at the starting commit, and are the
+  same on the current tree; the three shipped smoke sweeps are untouched.
+  With the new descriptions the pin fails when the verification is switched
+  off for all four predicates (three tests) and for each alone (one test
+  each: `churn-detail` for the directional relay gate and for the publisher
+  gate, each symmetric sweep for its own). The caps still bind: switching
+  off the relay cap or the publisher cap fails `churn-detail`, and
+  switching off the symmetric budget fails both symmetric sweeps. The
+  earlier checks were repeated and hold (four gate domains, topic bytes in
+  the gate and pick preimages, both pick-draw domains). Test header, ADR
+  0064 (table, Decision, Consequences, Corrections), A2, T002 and T003
+  updated; note on the WP06 task group.
+- **F2 (LOW, coverage)** — the record of what the pin cannot see named two
+  things (G1). There are more. The sweeps start from registration state
+  written directly and drive the core with `Heartbeat`, `Publish` and
+  `MessageReceived` only, with correctly signed messages from authorised
+  publishers. Each of these single changes left all six tests green: the
+  epoch fold no longer refunds the admissions budget; the epoch fold
+  ignores the nonce; a `Rejected` answer no longer removes the pending
+  dial; a signature that does not verify is no longer dropped or severed;
+  publisher authorisation is skipped; the alias branch of `PeerId`'s
+  `Display` writes a constant (F4). The registry folds, `Synced`,
+  `Terminated` and `Shutdown` are not driven at all, and no log output
+  reaches an artifact. The whole test suite was run on each change to find
+  the tests that do fail; they exist for every one except two, the nonce's
+  byte order in the gate preimage and the signed bytes of a message, which
+  WP02 and WP03 cover with new tests as G1 says. The EXP hint of WP09 names
+  the `DropCause::log_tag` strings as a place to look if the pin fails;
+  they cannot make it fail. **Resolution**: the test header and ADR 0064
+  say what the pin sees and list what it does not, with the guarding test
+  for each entry; `tasks.md` states once, for every package, that those
+  tests are kept with what they assert, and carries notes naming them on
+  the WP02 (epoch fold), WP06 (publisher authorisation), WP07 (`Rejected`,
+  `Terminated`) and WP09 (signature failure, authorisation, log tags)
+  groups.
+- **F3 (LOW, inconsistency)** — `tasks.md` said that packages with no
+  dependency between them may proceed side by side in separate checkouts.
+  `design/PLAN.md` rule 1 says "One engineer, one sitting, one shared
+  checkout", and the Assumptions of `spec.md` say one package at a time in
+  the plan's order; D1 did not record the addition. The first pair the
+  paragraph named, WP02 and WP03, both edit the gate preimage in
+  `src/strategies/edge.rs` and the pick preimage in
+  `src/strategies/connection/selection.rs`. **Resolution**: the paragraph
+  and the sentence under "Format" are removed; `tasks.md` now restates the
+  plan's rule. Whether packages are ever worked on in parallel is the
+  owner's decision; if it is taken, pairs whose file lists overlap (WP02
+  and WP03 at least) are excluded.
+- **F4 (LOW, inconsistency)** — the EXP text of WP05, carried into T024,
+  says "The experiments' mock keys take the alias branch; the pin
+  confirms." They do not: the keys are 39 bytes, a seeded 32-byte draw
+  followed by `_public`, the draw is not valid UTF-8 for any key the pinned
+  sweeps write, and they are written by the hex fall-through. A constant in
+  the alias branch left all six tests green; a constant in the fall-through
+  failed all six. **Resolution**: note on the WP05 task group: the pin
+  guards the fall-through, beside which the new 32-byte branch is placed,
+  and `peer::tests::alias_round_trips_through_display` guards the alias
+  branch. The plan's text is left as it is (the copy under `design/` is
+  byte-identical to the design); where the note and the EXP text differ the
+  note is right.
+- **F5 (LOW, docs)** — the new `docs/decisions/README.md` said "Numbers are
+  never reused". ADR 0024's status line says it supersedes an earlier
+  decision recorded under the same number. **Resolution**: the sentence now
+  says only what is true: one file per number, and no records 0026 and
+  0027.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 378 tests pass.
