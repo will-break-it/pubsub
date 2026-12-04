@@ -58,5 +58,6 @@ its package.
 | [0048](0048-onchain-time-epoch-schedule.md) | On-chain time — the dissemination epoch as a slot schedule | Proposed |
 | [0049](0049-two-profiles-and-cip-encodings.md) | Two protocol profiles and the CIP encodings (amends ADR 0001: minimum Rust version 1.85) | Accepted |
 | [0050](0050-node-keys-key-files-text-forms.md) | Node keys, key files and text forms (amends ADR 0017: the string form of a 32-byte key) | Accepted |
+| [0057](0057-session-authentication-and-frame-integrity.md) | Session authentication and frame integrity | Accepted |
 | [0058](0058-message-store-stream-tracking-equivocation-ceiling.md) | Message store, stream tracking and the equivocation ceiling | Accepted |
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |
