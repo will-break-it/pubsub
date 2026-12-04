@@ -25,8 +25,11 @@
 //! validator sees the value, not the bytes. Everything else is refused:
 //! text, floats, simple values, any other tag, bytes after the value.
 //!
-//! An integer is held as an `i128`. A big integer outside that range is
-//! refused; no datum field is wider than 64 bits.
+//! An integer is held as an `i128`. A big integer beyond that range is
+//! well-formed and is held as the end of the range it lies beyond,
+//! `i128::MAX` or `i128::MIN`. No datum field is wider than 64 bits, so
+//! either end is out of range wherever a datum has an integer, and it is
+//! the field's own rule that answers it.
 //!
 //! [`encode`] writes one form: definite arrays and maps, shortest heads, the
 //! compact constructor tags where they exist, and a byte string longer than
@@ -86,7 +89,8 @@ const TAG_CONSTR_SEVENTH_LAST: u64 = 1400;
 pub enum PlutusData {
     /// A constructor: its index and its fields.
     Constr(u64, Vec<PlutusData>),
-    /// An integer.
+    /// An integer. Decoded, `i128::MAX` and `i128::MIN` also stand for
+    /// every integer beyond them.
     Int(i128),
     /// A byte string.
     Bytes(Vec<u8>),
@@ -415,24 +419,19 @@ impl<'a> Reader<'a> {
     }
 
     /// The magnitude of a big integer: a byte string read as a big-endian
-    /// number, leading zeros allowed, at most `i128::MAX`.
-    fn big_magnitude(&mut self) -> Result<i128, DatumError> {
+    /// number, leading zeros allowed. A number over `i128::MAX` is given as
+    /// `i128::MAX`, which the negative tag turns into `i128::MIN`.
+    fn big_magnitude(&mut self) -> Result<i128, CborFault> {
         let (MAJOR_BYTES, argument) = self.head()? else {
-            return Err(CborFault::Malformed.into());
+            return Err(CborFault::Malformed);
         };
-        let content = self.byte_string(argument)?;
-        let significant = content
+        let magnitude = self
+            .byte_string(argument)?
             .iter()
-            .position(|byte| *byte != 0)
-            .map_or(&[][..], |first| &content[first..]);
-        let out_of_range = DatumError::Range { what: "integer" };
-        if significant.len() > 16 {
-            return Err(out_of_range);
-        }
-        let magnitude = significant
-            .iter()
-            .fold(0_u128, |value, byte| value << 8 | u128::from(*byte));
-        i128::try_from(magnitude).map_err(|_| out_of_range)
+            .try_fold(0_i128, |value, byte| {
+                value.checked_mul(256)?.checked_add(i128::from(*byte))
+            });
+        Ok(magnitude.unwrap_or(i128::MAX))
     }
 }
 
@@ -1196,22 +1195,54 @@ mod tests {
         }
     }
 
+    /// An integer the type cannot hold is held as the end of the range it
+    /// lies beyond, and reading goes on after it.
     #[test]
-    fn a_big_integer_beyond_128_bits_is_refused() {
+    fn a_big_integer_beyond_128_bits_is_held_as_the_end_of_the_range() {
+        let ff_64 = "ff".repeat(64);
+        let zeros_25 = "00".repeat(25);
         let items = [
             // 2^127 and -2^127 - 1: one past either end.
-            "c25080000000000000000000000000000000",
-            "c35080000000000000000000000000000000",
-            // 2^128, and 64 bytes of ff.
-            "c2510100000000000000000000000000000000",
-            "c25840ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\
-             ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            ("c25080000000000000000000000000000000".to_owned(), i128::MAX),
+            ("c35080000000000000000000000000000000".to_owned(), i128::MIN),
+            // 2^128 - 1 and its negative: sixteen bytes, the top bit set.
+            ("c250ffffffffffffffffffffffffffffffff".to_owned(), i128::MAX),
+            ("c350ffffffffffffffffffffffffffffffff".to_owned(), i128::MIN),
+            // 2^128 and -2^128 - 1: seventeen bytes.
+            (
+                "c2510100000000000000000000000000000000".to_owned(),
+                i128::MAX,
+            ),
+            (
+                "c3510100000000000000000000000000000000".to_owned(),
+                i128::MIN,
+            ),
+            // 2^128 + 5: the low sixteen bytes alone would read as 5.
+            (
+                "c2510100000000000000000000000000000005".to_owned(),
+                i128::MAX,
+            ),
+            (
+                "c3510100000000000000000000000000000005".to_owned(),
+                i128::MIN,
+            ),
+            // 2^200, also after leading zeros and in chunks.
+            (format!("c2581a01{zeros_25}"), i128::MAX),
+            (format!("c3581a01{zeros_25}"), i128::MIN),
+            (format!("c2581c000001{zeros_25}"), i128::MAX),
+            (format!("c25f41004101 40 5819{zeros_25}ff"), i128::MAX),
+            // The longest big integer the ledger carries in one chunk.
+            (format!("c25840{ff_64}"), i128::MAX),
+            (format!("c35840{ff_64}"), i128::MIN),
         ];
-        for bytes in items {
+        for (bytes, expected) in items {
+            assert_eq!(decode(&unhex(&bytes)), Ok(Int(expected)), "{bytes}");
+            // As an element with a value after it.
+            let listed = format!("82 {bytes} 07");
             assert_eq!(
-                decode(&unhex(bytes)),
-                Err(DatumError::Range { what: "integer" }),
-                "{bytes}",
+                decode(&unhex(&listed)),
+                Ok(List(vec![Int(expected), Int(7)])),
+                "{listed}",
             );
         }
     }

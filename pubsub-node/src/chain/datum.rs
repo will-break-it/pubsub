@@ -1046,6 +1046,41 @@ mod tests {
         fn put(self, path: &[usize], value: PlutusData) -> Result<(), DatumError> {
             self.with(path, |node| *node = value)
         }
+
+        /// The fixture with the bytes of one item, in hexadecimal, in place
+        /// of the value at `path`: for an integer no `PlutusData` holds.
+        fn put_bytes(self, path: &[usize], item: &str) -> Result<(), DatumError> {
+            // An integer no fixture holds marks the place in the encoding.
+            let marker = Int(0x0bad_c0de_0bad_c0de);
+            let marker_bytes = plutus_data::encode(&marker);
+            let mut tree = self.tree();
+            *at(&mut tree, path) = marker;
+            let encoded = plutus_data::encode(&tree);
+            let places: Vec<usize> = (0..encoded.len())
+                .filter(|place| encoded[*place..].starts_with(&marker_bytes))
+                .collect();
+            let [place] = places[..] else {
+                panic!("the marker is in the encoding once, not at {places:?}");
+            };
+            let after = place + marker_bytes.len();
+            self.check(&[&encoded[..place], &unhex(item)[..], &encoded[after..]].concat())
+        }
+    }
+
+    /// Big integers that are not within 128 bits, as the bytes of one item.
+    fn integers_beyond_128_bits() -> Vec<(&'static str, String)> {
+        let zeros = |count: usize| "00".repeat(count);
+        vec![
+            ("2^127", format!("c25080{}", zeros(15))),
+            ("2^128 - 1", format!("c250{}", "ff".repeat(16))),
+            ("2^128", format!("c25101{}", zeros(16))),
+            ("2^200", format!("c2581a01{}", zeros(25))),
+            ("2^512 - 1", format!("c25840{}", "ff".repeat(64))),
+            ("-2^127 - 1", format!("c35080{}", zeros(15))),
+            ("-2^128 - 1", format!("c35101{}", zeros(16))),
+            ("-2^200 - 1", format!("c3581a01{}", zeros(25))),
+            ("-2^512", format!("c35840{}", "ff".repeat(64))),
+        ]
     }
 
     #[test]
@@ -1137,6 +1172,24 @@ mod tests {
                     datum.put(path, Int(value)),
                     Err(DatumError::Range { what }),
                     "{datum:?} {path:?} {value}",
+                );
+            }
+        }
+    }
+
+    /// An integer that `PlutusData` holds only as the end of its range is
+    /// refused like any other outside the field's range, under the field's
+    /// name.
+    #[test]
+    fn an_integer_beyond_128_bits_is_refused_in_every_field() {
+        for (datum, path, what) in INTEGERS {
+            // The bytes land on the field: one is a value every field takes.
+            assert_eq!(datum.put_bytes(path, "01"), Ok(()), "{datum:?} {path:?}");
+            for (name, integer) in integers_beyond_128_bits() {
+                assert_eq!(
+                    datum.put_bytes(path, &integer),
+                    Err(DatumError::Range { what }),
+                    "{datum:?} {path:?} {name}",
                 );
             }
         }
@@ -1924,6 +1977,61 @@ mod tests {
             ]);
             assert_eq!(around, Ok(vec![first.clone(), second.clone()]), "{name}");
             assert_eq!(endpoints_of(vec![malformed]), Ok(vec![]), "{name} alone");
+        }
+    }
+
+    /// The endpoints of the node fixture with its endpoint list replaced by
+    /// these items, each the bytes of one element in hexadecimal.
+    fn endpoints_of_items(items: &[&str]) -> Result<Vec<Endpoint>, DatumError> {
+        let count = u8::try_from(items.len()).expect("a short list");
+        assert!(count < 24, "the count is in the head's first byte");
+        let mut list = hex::encode([0x80 | count]);
+        list.push_str(&items.concat());
+        let mut node = NODE_ITEMS.to_vec();
+        assert_eq!(node[6], "82");
+        node.splice(6..9, [list.as_str()]);
+        decode_node(&unhex(&node.concat())).map(|node| node.endpoints)
+    }
+
+    /// An integer beyond 128 bits is well-formed Plutus Data that
+    /// `PlutusData` holds only as the end of its range, so these endpoints
+    /// are written as bytes. Wherever it stands in an element of the
+    /// endpoint list, the element is left out and the entry stays.
+    #[test]
+    fn an_endpoint_with_an_integer_beyond_128_bits_is_skipped() {
+        let [first, second] = [NODE_ITEMS[7], NODE_ITEMS[8]];
+        let kept = node_value().endpoints;
+        // The address 192.0.2.9 and what follows it as the port.
+        let with_port = |port: &str| format!("d87982d87a8144c0000209{port}");
+        let between = endpoints_of_items(&[first, &with_port("190fa2"), second]);
+        assert_eq!(
+            between.map(|endpoints| endpoints.len()),
+            Ok(3),
+            "a port of 4002 in the same place is an endpoint",
+        );
+        for (name, integer) in integers_beyond_128_bits() {
+            let malformed = [
+                ("the port", with_port(&integer)),
+                ("the host", format!("d87982d87a81{integer}190fa1")),
+                ("the host kind", format!("d87982{integer}190fa1")),
+                (
+                    "a third field",
+                    format!("d87983d87a8144c0000209190fa1{integer}"),
+                ),
+                ("the element", integer.clone()),
+            ];
+            for (place, element) in malformed {
+                assert_eq!(
+                    endpoints_of_items(&[first, &element, second]),
+                    Ok(kept.clone()),
+                    "{name} as {place}",
+                );
+                assert_eq!(
+                    endpoints_of_items(&[&element]),
+                    Ok(vec![]),
+                    "{name} as {place}, alone",
+                );
+            }
         }
     }
 

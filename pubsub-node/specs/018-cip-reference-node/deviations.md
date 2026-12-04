@@ -308,10 +308,23 @@ unedited, and no dependency was added.
   for its depth would pass a test that only asks for an error. With a
   string the tests would compare message text. A fixed set of faults also
   means no text is ever built from chain bytes.
-- A big integer outside 128 bits is `DatumError::Range { what: "integer" }`,
-  not a `Cbor` fault: it is well-formed Plutus Data that `Int(i128)` cannot
-  hold. No field of a datum is wider than 64 bits, so no datum that the
-  design accepts is refused by it.
+- A big integer beyond 128 bits is well-formed Plutus Data that
+  `Int(i128)` (the design's type) cannot hold. `decode` does not refuse
+  it: it gives the end of the range the integer lies beyond,
+  `Int(i128::MAX)` or `Int(i128::MIN)`. No field of a datum is wider than
+  64 bits, so each integer field refuses either end as `Range` under the
+  field's own name, and an element of the endpoint list that holds one, or
+  is one, is malformed and left out like any other (W10-4). What is lost
+  is which integer the datum held; nothing in the crate reads a decoded
+  `Int` as a number without first holding it to 64 bits or to a port.
+  **As first built** `decode` refused such an integer as
+  `Range { what: "integer" }`, and this entry said that no datum the
+  design accepts was refused by it. That was false for the endpoint list:
+  a node datum with an endpoint whose port is 2^127 was refused whole,
+  the same datum with a port of 2^127 − 1 kept with the endpoint left
+  out, against DESIGN 11.2 ("a malformed endpoint is skipped", and in
+  appendix B 2.4 "it does not invalidate the entry"). The review of the
+  package found it (`analysis.md`, F29).
 
 ### W10-2 — where the design documents differ, and which was followed
 
@@ -387,7 +400,9 @@ DESIGN 11.2 has one sentence. What was built, and tested, beyond it:
 - **A malformed endpoint** is any element of the endpoint list that is not
   `C0 [ C0 [name] | C1 [B4] | C2 [B16], port ]` with a name and a port
   within their rules: also an integer, a list, another constructor. It is
-  left out. If the endpoints field is not a list, or any item anywhere in
+  left out. An integer of any size is Plutus Data, so an element whose
+  port, host or own value is an integer beyond 128 bits is left out too
+  (W10-1). If the endpoints field is not a list, or any item anywhere in
   the datum is not Plutus Data (a host name as CBOR text, as the CIP's
   schema writes it), the datum is refused whole.
 - **Eight** are kept of the well-formed endpoints; a malformed one does
