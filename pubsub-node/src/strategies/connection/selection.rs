@@ -1054,6 +1054,7 @@ mod rules_and_cip_draw {
     use sha2::{Digest, Sha256};
 
     use super::Selection;
+    use crate::cip;
     use crate::crypto::PublicKey;
     use crate::epoch::EpochIndex;
     use crate::peer::PeerId;
@@ -1133,6 +1134,35 @@ mod rules_and_cip_draw {
         let on = |topic: &TopicId| links.iter().filter(|(_, t)| t == topic).count();
         assert_eq!(on(&small), 4);
         assert_eq!(on(&large), 3);
+    }
+
+    // The pick rule is looked up by the topic's population, as the bucket
+    // rule is, and not by the number of peers the gate leaves. Of the 59
+    // peers of a topic of 60 the gate at 8 buckets leaves node 0 no more
+    // than ten, which is how many a node picks in full on a small topic.
+    // The topic is not small, so the node picks its configured count among
+    // them.
+    #[test]
+    fn the_pick_rule_reads_the_population_and_not_the_gate_survivors() {
+        const MEMBERS: u16 = 60;
+        const BUCKETS: usize = 8;
+        const K: usize = 3;
+        let survivors: BTreeSet<u16> = (1..MEMBERS)
+            .filter(|n| cip::gate::holds(&ETA, &TOPIC, &cip_key(0), &cip_key(*n), BUCKETS as u64))
+            .collect();
+        assert!(
+            survivors.len() > K && survivors.len() <= 10,
+            "fixture: {} survivors",
+            survivors.len(),
+        );
+
+        let selection = Selection::new(cip_peer(0), SECRET)
+            .with_symmetric(true)
+            .with_bucket_count(Some(BUCKETS))
+            .with_pick_rule(PickRule::CipSmallTopic { k: K });
+        let picks = dialled(&selection, cip_profile(), 3, &ETA, MEMBERS);
+        assert_eq!(picks.len(), K);
+        assert!(picks.is_subset(&survivors));
     }
 
     // The seed of the CIP profile's draw, field by field:
