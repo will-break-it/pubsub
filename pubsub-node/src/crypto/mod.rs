@@ -12,10 +12,14 @@
 //! and the experiments run on it. [`ed25519`] is the CIP profile's pair:
 //! Ed25519 signing with strict verification, and the parser through which
 //! untrusted bytes become a public key.
+//!
+//! [`keyfile`] reads and writes the files a key is kept in. It performs file
+//! I/O and belongs to the shell: nothing in the node's core calls it.
 
 use std::fmt;
 
 pub mod ed25519;
+pub mod keyfile;
 pub mod mock;
 
 /// Write `bytes` to `f` as a contiguous lowercase hex string.

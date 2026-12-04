@@ -85,7 +85,14 @@ fn verifying_key(bytes: &[u8]) -> Result<VerifyingKey, Ed25519KeyError> {
 /// reduced, and a zero `x` with the sign bit set), and the point is not of
 /// small order.
 pub fn parse_public_key(bytes: &[u8]) -> Result<PublicKey, Ed25519KeyError> {
-    verifying_key(bytes).map(|key| PublicKey::new(key.to_bytes().to_vec()))
+    parse_public_key_bytes(bytes).map(|key| PublicKey::new(key.to_vec()))
+}
+
+/// [`parse_public_key`], returning the 32 bytes.
+pub(crate) fn parse_public_key_bytes(
+    bytes: &[u8],
+) -> Result<[u8; PUBLIC_KEY_LEN], Ed25519KeyError> {
+    verifying_key(bytes).map(|key| key.to_bytes())
 }
 
 /// Signs with an Ed25519 key held in memory.
@@ -140,6 +147,12 @@ impl Ed25519Signer {
         lp_into(&mut preimage, tag);
         lp_into(&mut preimage, self.key.as_bytes());
         Sha256::digest(preimage.as_slice()).into()
+    }
+
+    /// The seed, for the key-file writer only. The copy is overwritten when
+    /// it is dropped.
+    pub(crate) fn seed(&self) -> Zeroizing<[u8; SEED_LEN]> {
+        Zeroizing::new(self.key.to_bytes())
     }
 }
 
@@ -536,6 +549,13 @@ mod tests {
     }
 
     #[test]
+    fn the_seed_is_what_the_signer_was_made_from() {
+        for test in &RFC_8032 {
+            assert_eq!(*signer(test).seed(), array::<32>(test.seed));
+        }
+    }
+
+    #[test]
     fn the_selection_secret_vector() {
         // Computed independently for RFC 8032 test 1's seed.
         assert_eq!(
@@ -562,6 +582,8 @@ mod tests {
     fn generated_keys_are_distinct_and_sign() {
         let (first, second) = (Ed25519Signer::generate(), Ed25519Signer::generate());
         assert_ne!(first.public_key_bytes(), second.public_key_bytes());
+        assert_ne!(*first.seed(), *second.seed());
+        assert_ne!(*first.seed(), [0; 32]);
         let signature = first.sign(b"message");
         assert!(verifies(
             &first.public_key_bytes(),
@@ -698,6 +720,7 @@ mod tests {
                 parse_public_key(&signer.public_key_bytes()),
                 Ok(signer.public_key()),
             );
+            prop_assert_eq!(*signer.seed(), seed);
         }
 
         #[test]

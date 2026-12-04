@@ -31,6 +31,13 @@ pub const DATA_LEN: usize = 32;
 /// string. Longer input is refused before it is parsed.
 pub const MAX_TEXT_LEN: usize = 90;
 
+/// The characters 32 bytes take, five bits each: 256 bits and four of
+/// padding.
+const DATA_CHARS: usize = 52;
+
+/// The characters of a Bech32 checksum.
+const CHECKSUM_CHARS: usize = 6;
+
 /// Why a string was refused as the text form of a key.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum Bech32Error {
@@ -65,10 +72,15 @@ pub enum Bech32Error {
 /// that: the prefix is a constant of this crate.
 #[must_use]
 pub fn encode(hrp: &'static str, data: &[u8; DATA_LEN]) -> String {
-    let hrp = Hrp::parse(hrp).expect("the prefix is a constant and a valid Bech32 prefix");
+    let parsed = Hrp::parse(hrp).expect("the prefix is a constant and a valid Bech32 prefix");
+    // Allocated once, at the final size: the text may be that of a seed, and
+    // a buffer that grows leaves its earlier contents behind.
+    let mut out = String::with_capacity(hrp.len().saturating_add(1 + DATA_CHARS + CHECKSUM_CHARS));
     // A prefix is at most 83 characters, and 32 bytes add 59: far below the
-    // 1023 characters the checksum covers.
-    bech32::encode::<Bech32>(hrp, data).expect("the text of 32 bytes is within the code length")
+    // 1023 characters the checksum covers. Writing to a string cannot fail.
+    bech32::encode_lower_to_fmt::<Bech32, String>(&mut out, parsed, data)
+        .expect("the text of 32 bytes is within the code length");
+    out
 }
 
 /// Reads the 32 bytes that `text` carries under the prefix `expected_hrp`.

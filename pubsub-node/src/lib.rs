@@ -35,7 +35,8 @@
 //!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the prototype
 //!   profile's mock pair, [`crypto::ed25519`] the CIP profile's
 //!   [`Ed25519Signer`] and [`Ed25519Verifier`] with [`parse_public_key`], the
-//!   one way untrusted bytes become a key.
+//!   one way untrusted bytes become a key, and [`crypto::keyfile`] the key
+//!   files.
 //! - [`cip`] — the CIP's byte constructions as pure functions over raw bytes:
 //!   the domain tags, the length prefix, the published message (signature
 //!   input, hash, CBOR form), the relay gate, the bucket table with the
