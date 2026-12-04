@@ -205,7 +205,7 @@ say in ADR 0049 which check was made (`analysis.md`, U1). ADR 0049 also
 justifies `ed25519-dalek` and `bech32`, which arrive in WP05 (`analysis.md`,
 C2).
 
-- [ ] T017 [US2] Tests first, failing for the right reason before T018: the
+- [x] T017 [US2] Tests first, failing for the right reason before T018: the
       CIP message vector (150-byte preimage, hash `4f2a…906c`); the 186-byte
       CBOR; both gate vectors; the topic identifier vector; properties:
       `decode_cbor(encode_cbor(x)) == x`; a non-shortest integer, an
@@ -213,18 +213,26 @@ C2).
       (the last before allocation); arbitrary bytes never panic;
       `bucket_count` at every band edge and monotone; small-topic functions at
       `n_t` 0, 1, 11, 12, 40, 41; gate symmetric in its two keys; tags
-      pairwise distinct and their `LP` forms prefix-free.
-- [ ] T018 [US2] Implement. Scope: DESIGN 4.1, 4.3, 4.4, 4.5, 4.7, 18; App A
+      pairwise distinct and their `LP` forms prefix-free. Done: unit tests in
+      the files of `src/cip/`; those of the message, the gate, the table and
+      the topic identifier were run against empty bodies first. Then 37
+      single changes to the code, the length prefix and the tags among them:
+      36 fail a test and one changes no result (ADR 0049).
+- [x] T018 [US2] Implement. Scope: DESIGN 4.1, 4.3, 4.4, 4.5, 4.7, 18; App A
       3.4, 3.5. Adds `minicbor`, `blake2`, `hex`. All tags of both blocks are
       declared now so the distinctness test covers the final set. Check the
       crate still builds with Rust 1.75. Files: `Cargo.toml`, `Cargo.lock`,
       `src/cip/{mod,tags,lp,message,gate,table2,topic_id}.rs`, `src/lib.rs`,
-      `docs/decisions/0049-two-profiles-and-cip-encodings.md`.
-- [ ] T019 [US2] Write ADR 0049 (Two protocol profiles and the CIP encodings)
+      `docs/decisions/0049-two-profiles-and-cip-encodings.md`. Found: no 1.75
+      toolchain is installed, so the build with it was not made; none of
+      `minicbor` 0.25.1, `blake2` 0.10.6 and `hex` 0.4.3 declares a
+      `rust-version`, and the build script of `minicbor` uses the `cargo::`
+      instruction syntax of Cargo 1.77 (ADR 0049 has the whole record).
+- [x] T019 [US2] Write ADR 0049 (Two protocol profiles and the CIP encodings)
       in `docs/decisions/0049-two-profiles-and-cip-encodings.md`, in the
       existing ADR format, with the decision summarised in DESIGN 19, and add
       it to `docs/decisions/README.md`.
-- [ ] T020 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T020 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only; run the pin.
@@ -238,7 +246,10 @@ C2).
 **Story**: US2 · **Depends on**: WP04 · **Size**: M · **ADR**: 0050
 
 **Note**: Rust 1.75 check as in WP04, recorded in ADR 0050 (`analysis.md`,
-U1).
+U1). WP04 found that `ed25519-dalek` 2.2.0, the release `"2"` resolves to
+today, declares `rust-version = "1.81"`, above the crate's 1.75; release
+2.1.1 declares 1.60 (ADR 0049, "Minimum Rust version"). This package decides
+between holding the dependency below 2.2 and raising the crate's minimum.
 
 **Note**: the EXP text in T024 is wrong on one point (`analysis.md`, F4). The
 experiments' keys do not take the alias branch of `PeerId`'s `Display`: they

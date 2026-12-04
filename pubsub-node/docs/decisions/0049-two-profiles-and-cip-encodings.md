@@ -199,6 +199,36 @@ Whether CI should build with the minimum version is the owner's call
 (`specs/018-cip-reference-node/analysis.md`, U1). Until something builds
 with 1.75, the declared minimum is unverified for these dependencies.
 
+### Where the design documents differ, and what was built
+
+No byte, layout, limit or rule of the design was changed, and every vector
+it gives was reproduced. The design is `DESIGN.md` with appendix A beside
+it; the two differ in four places that touch this package, and `DESIGN.md`
+wins:
+
+- `minicbor` is built with the `alloc` feature (`DESIGN.md` section 18), not
+  with `std` (appendix A, section 3.1).
+- The tests are unit tests inside the files of `src/cip/`. Appendix A
+  (section 5.3) puts the vectors in `tests/cip_vectors.rs`; that file is in
+  neither the file list of `DESIGN.md` nor the plan's list for this package.
+  Every function under test is public, so the vectors can be moved behind
+  the public interface without changing them.
+- `cip::table2::CANDIDATE_PICK_COUNT` is kept from appendix A (section
+  3.4), which `DESIGN.md` (section 4.5) does not repeat. It is the pick
+  count Table 2 was sized for and nothing reads it: the node's pick count
+  is configured.
+- `cip/mod.rs` declares the modules and re-exports nothing (appendix A,
+  section 3.1, says "re-exports" without naming any). The functions are
+  named for their module (`message::preimage`, `gate::preimage`), so a flat
+  re-export would only fit the types, and no caller needs one yet.
+
+Two things were added to what the design lists. The topic identifier has a
+second pinned vector (transaction identifier `00 01 … 1f`, index
+`0x01020304`), computed independently, because in the CIP's vector the index
+is zero and so says nothing about its byte order. The tags are declared
+through a small macro that also produces the list the tests iterate, so that
+a tag added to the file cannot be left out of the distinctness checks.
+
 ## Consequences
 
 - The experiments are unaffected by this package: it adds a module nothing
@@ -206,6 +236,21 @@ with 1.75, the declared minimum is unverified for these dependencies.
   recorded digests.
 - A change to any CIP byte fails a vector test, and the vectors are the
   interoperability contract until a second implementation exists.
+- The tests of the message, the gate, the table and the topic identifier
+  were written first and seen to fail against bodies that return nothing.
+  The length prefix and the tags, a three-line function and constants, were
+  written with their tests. After the code was written, 37 single changes
+  were made to it, one at a time (a byte order, a missing length prefix,
+  the key order in the gate, each rule of the strict decoder, the band edge
+  rule, the choice of the seeding input, an edited or duplicated tag, and so
+  on). Thirty-six fail a test. One of those passed at first: with an
+  indefinite-length array accepted, another rule of the decoder still
+  refused the test's input, so the test was given the input that only the
+  array rule refuses.
+  The change that fails no test is not a defect: dropping "the gate is off"
+  from the pick-count rule changes no result, because with this table the
+  gate is off for every topic of at most eleven registrations. The
+  condition stays because the CIP states the rule that way.
 - The bucket table is code. A change to Table 2 in the CIP is a change to
   `cip::table2::BANDS` and to the test that writes the table out a second
   time, in one commit, and is a protocol change: nodes with different
@@ -216,6 +261,8 @@ with 1.75, the declared minimum is unverified for these dependencies.
 - `cip::lp::lp_into` panics for a field longer than `u32::MAX` bytes. No
   caller can reach that: every field is a tag, a fixed-size key or
   identifier, the epoch randomness, or a payload bounded at decoding.
+  `cip::message::encode_cbor` unwraps the result of writing into a `Vec`,
+  which cannot fail. Nothing else in the module can panic.
 - Three tags (`SELECTION_SECRET_V1`, `SELECTION_DRAW_V1`,
   `CATCHUP_OFFSET_V1`) are private to the crate and have no caller yet;
   each carries a `dead_code` allowance that the package adding its first
