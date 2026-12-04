@@ -50,6 +50,10 @@
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
 //!   made of the nonce's eight little-endian bytes, at index zero.
+//! - [`Profile`], [`CipProfile`], [`DeploymentId`] — the byte constructions a
+//!   node speaks: the prototype's own, which the experiments run on, or the
+//!   CIP's, bound to one deployment. [`Profile::message_hash`] and
+//!   [`Profile::sign_message`] hash and sign a [`PlainMessage`] under either.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
@@ -69,6 +73,7 @@ mod message;
 mod network;
 mod node;
 mod peer;
+mod profile;
 mod received;
 mod state;
 mod strategies;
@@ -92,6 +97,7 @@ pub use message::{
 pub use network::{InMemoryNetwork, Network, NetworkHandle};
 pub use node::Node;
 pub use peer::{PeerId, PeerIdError};
+pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile};
 pub use received::{Origin, ReceivedDelivery};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
