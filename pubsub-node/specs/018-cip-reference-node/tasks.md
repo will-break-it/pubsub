@@ -909,7 +909,7 @@ none (0062)
 package adds to `Cargo.lock` needs more than 1.85, by its declared
 `rust-version` and by its build script.
 
-- [ ] T074 [US5] Tests first, failing for the right reason before T075: the
+- [x] T074 [US5] Tests first, failing for the right reason before T075: the
       vectors (hello bytes, transcript, signature preimages, keys, a sealed
       frame); two in-memory parties derive matching keys; any flipped bit in
       Hello, Reply or Finish fails; wrong deployment, wrong responder, self as
@@ -918,22 +918,52 @@ package adds to `Cargo.lock` needs more than 1.85, by its declared
       new Hello fails; frames: wrong sequence, reorder, replay and truncation
       fail the tag; lengths 0 and above the maximum are refused before
       reading; property: seal then open round trips; `resolve_collision` makes
-      both sides keep the same session.
-- [ ] T075 [US5] Implement. Scope: DESIGN 13.1, 13.3 (the pure parts); App C
+      both sides keep the same session. Done: the tests were run against
+      bodies that return a constant. The frame layer: 30 of 32 failed; the
+      two that passed compare a helper that was not replaced (the tag from
+      its parts) and two outputs of the same sealer. The handshake: 36 of 39
+      failed; the three that passed read the constants and compare the
+      pinned inputs and values with the formulas held in the tests. After
+      T075, two properties over arbitrary bytes were added to the handshake
+      (41 tests), and single changes were made to the code, one at a time in
+      a copy outside the checkout: 38 to the frame layer and 50 to the
+      handshake; 87 fail a test and one changes no result (`Opener::open`
+      without the comparison of the length read with the length announced:
+      the tag refuses such a frame either way, the comparison saves the
+      hash). The vectors were also computed a second time outside the crate,
+      with another library, and agree.
+- [x] T075 [US5] Implement. Scope: DESIGN 13.1, 13.3 (the pure parts); App C
       2.4.6, 2.5 and its Appendix A vectors. Adds `x25519-dalek`; checks the
       build with Rust 1.75. Files: `Cargo.toml`, `Cargo.lock`,
       `src/network/tcp/{mod,session,frame}.rs`,
       `docs/decisions/0057-session-authentication-and-frame-integrity.md`.
-- [ ] T076 [US5] Write ADR 0057 (Session authentication and frame integrity)
+      Also changed: `src/network.rs`, which declares the `tcp` module; the
+      file is not moved to `src/network/mod.rs`, which is WP17's change
+      (`analysis.md`, I3). `Cargo.lock` gains `x25519-dalek` 2.0.1 and
+      `zeroize_derive` 1.5.0; their declared minimum Rust versions are 1.60
+      and 1.85, and neither has a build script. The two modules are
+      crate-internal and have no caller; outside the test build the `tcp`
+      module carries one `expect(dead_code)` that has to go when its last
+      function has a caller. Pure: no socket, clock or random number
+      generator is read; the ephemeral secret is passed in. Where the code
+      differs from DESIGN 13.1 and 13.3 and App C 2.4.6 and 2.5 is listed in
+      ADR 0057.
+- [x] T076 [US5] Write ADR 0057 (Session authentication and frame integrity)
       in `docs/decisions/0057-session-authentication-and-frame-integrity.md`,
       in the existing ADR format, with the decision summarised in DESIGN 19,
-      and add it to `docs/decisions/README.md`.
-- [ ] T077 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      and add it to `docs/decisions/README.md`. Done: the record also says
+      what an unauthenticated Hello can make a node spend, that sessions of
+      version 1 are not confidential, and that the handshake has not been
+      reviewed by a cryptographer.
+- [x] T077 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: 697 unit tests pass, 73 of them
+      new (the frame layer 32, the handshake 41); the pin passes with its
+      recorded digests; the corrections are in ADR 0057 under "Where the
+      design documents differ, and what was built".
 
 ---
 
