@@ -778,9 +778,10 @@ mod tests {
         hex::decode(text).expect("test vector is hex")
     }
 
-    /// The parameters fixture, item by item. The array of eleven and the
-    /// delay of two epochs after the deposit are what the withdrawal delay
-    /// added to the vector of the design's appendix B.
+    /// The parameters fixture, item by item.
+    // The array of eleven and the delay of two epochs after the deposit are
+    // what the withdrawal delay added to the vector of the design's
+    // appendix B.
     const PARAMETERS_ITEMS: [&str; 17] = [
         "d8798b",
         "d87982",
@@ -956,8 +957,9 @@ mod tests {
         assert_eq!(encode_topic(&indefinite), bytes_of(TOPIC));
     }
 
-    /// The vector of the design's appendix B, from before the withdrawal
-    /// delay: ten fields, the deposit followed by the beacon.
+    /// Parameters from before the withdrawal delay: ten fields, the deposit
+    /// followed by the beacon.
+    // This is the vector of the design's appendix B.
     #[test]
     fn parameters_without_a_withdrawal_delay_are_refused() {
         let mut items = PARAMETERS_ITEMS.to_vec();

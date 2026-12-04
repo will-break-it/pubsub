@@ -33,11 +33,8 @@
 //!
 //! [`encode`] writes one form: definite arrays and maps, shortest heads, the
 //! compact constructor tags where they exist, and a byte string longer than
-//! 64 bytes as an indefinite string of 64-byte chunks. The ledger's own
-//! decoder is understood to refuse a longer chunk (this could not be checked
-//! against the ledger's code here), so the encoder never writes one;
-//! [`decode`] takes a chunk or a definite string of any length the input
-//! holds, which only admits bytes the ledger would not have carried.
+//! 64 bytes as an indefinite string of chunks of at most 64 bytes. [`decode`]
+//! takes a chunk or a definite string of any length the input holds.
 
 /// The deepest nesting [`decode`] accepts. The value itself is at depth 1;
 /// a field, an element, a key or a value is one deeper than the constructor,
@@ -253,7 +250,8 @@ impl<'a> Reader<'a> {
 
     /// Reads one head: the major type and the argument.
     fn head(&mut self) -> Result<(u8, Argument), CborFault> {
-        let first = self.take(1)?[0];
+        let first = self.peek()?;
+        self.at += 1;
         let argument = match first & INFO_MASK {
             immediate @ 0..INFO_ONE_BYTE => Argument::Value(u64::from(immediate)),
             INFO_ONE_BYTE => Argument::Value(self.unsigned(1)?),
