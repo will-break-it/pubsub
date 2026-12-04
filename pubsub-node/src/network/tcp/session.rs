@@ -28,7 +28,8 @@
 //! Nothing here reads a socket, a clock or a random number generator. The
 //! caller reads exactly [`HELLO_LEN`], [`REPLY_LEN`] or [`FINISH_LEN`] bytes
 //! into an array and passes the ephemeral secret in. No length comes from
-//! the peer, and nothing is allocated whose size the peer chooses.
+//! the peer, nothing is allocated whose size the peer chooses, and where a
+//! field lies in a message is checked when this file is compiled.
 //!
 //! The order of the work, for the side that accepts a connection:
 //!
@@ -36,7 +37,9 @@
 //! 2. [`Hello::check_addressed_to`] compares the deployment and the two
 //!    identities. Up to here nothing but bytes was compared.
 //! 3. The caller's own policy (who may hold a session) comes next.
-//! 4. [`Responder::reply`] makes one ephemeral key and one signature.
+//! 4. [`Responder::reply`] makes the comparisons of step 2 itself, so that
+//!    the node's key signs no Hello they refuse whatever the caller did, and
+//!    then makes one ephemeral key and one signature.
 //! 5. [`Responder::on_finish`] verifies the initiator's signature, and only
 //!    then computes the Diffie–Hellman value and the keys.
 //!
@@ -51,7 +54,7 @@
 use std::fmt;
 
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::frame::KEY_LEN;
 use crate::cip::lp::lp_into;
@@ -179,18 +182,18 @@ impl Hello {
     /// copied out; a connection that is not speaking this protocol costs
     /// nothing more.
     pub(crate) fn decode(bytes: &[u8; HELLO_LEN]) -> Result<Self, SessionError> {
-        if bytes[..VERSION_AT] != MAGIC {
+        if field::<_, 0, { MAGIC.len() }>(bytes) != MAGIC {
             return Err(SessionError::BadMagic);
         }
-        let version = bytes[VERSION_AT];
+        let [version] = field::<_, VERSION_AT, 1>(bytes);
         if version != SESSION_VERSION {
             return Err(SessionError::UnsupportedVersion(version));
         }
         Ok(Self {
-            deployment: field(bytes, DEPLOYMENT_AT),
-            initiator: field(bytes, INITIATOR_AT),
-            responder: field(bytes, RESPONDER_AT),
-            eph_i: field(bytes, EPH_I_AT),
+            deployment: field::<_, DEPLOYMENT_AT, _>(bytes),
+            initiator: field::<_, INITIATOR_AT, _>(bytes),
+            responder: field::<_, RESPONDER_AT, _>(bytes),
+            eph_i: field::<_, EPH_I_AT, _>(bytes),
         })
     }
 
@@ -217,15 +220,20 @@ impl Hello {
     }
 }
 
-/// The `N` bytes of a fixed-size message that begin at `at`.
+/// The `N` bytes of a message of `M` bytes that begin at `AT`.
 ///
-/// The messages are arrays and every offset is a constant of this file, so
-/// the range is inside the message; a wrong constant fails every test that
-/// reads a message.
-fn field<const N: usize>(message: &[u8], at: usize) -> [u8; N] {
-    let mut out = [0; N];
-    out.copy_from_slice(&message[at..at + N]);
-    out
+/// That the field lies inside the message is checked when the function is
+/// compiled for a message, an offset and a length: one that does not is a
+/// build error. Nothing is indexed and nothing is added when it runs, so
+/// what the bytes are cannot matter, and the zeros that stand in for a
+/// field outside the message are never returned.
+fn field<const M: usize, const AT: usize, const N: usize>(message: &[u8; M]) -> [u8; N] {
+    const { assert!(AT <= M && N <= M - AT, "the field lies inside the message") };
+    message
+        .get(AT..)
+        .and_then(<[u8]>::first_chunk::<N>)
+        .copied()
+        .unwrap_or([0; N])
 }
 
 /// The transcript `T` of a handshake: what both signatures and both keys
@@ -255,8 +263,10 @@ pub(crate) fn signature_preimage(transcript: &[u8], role: Role) -> Vec<u8> {
 ///
 /// `send` is the key of the direction this side writes, `recv` of the
 /// direction it reads; the peer holds the same two the other way round. The
-/// keys are overwritten when the value is dropped, and `Debug` prints the
-/// session identifier alone.
+/// keys are overwritten when the value is dropped (the derived `Drop`
+/// overwrites every field that is not marked as skipped), and `Debug` prints
+/// the session identifier alone.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub(crate) struct SessionKeys {
     /// The key this side seals frames with.
     pub send: [u8; KEY_LEN],
@@ -264,14 +274,8 @@ pub(crate) struct SessionKeys {
     pub recv: [u8; KEY_LEN],
     /// A public name for the session, the same on both sides. For logs and
     /// statistics; nothing is decided by it.
+    #[zeroize(skip)]
     pub session_id: [u8; SESSION_ID_LEN],
-}
-
-impl Drop for SessionKeys {
-    fn drop(&mut self) {
-        self.send.zeroize();
-        self.recv.zeroize();
-    }
 }
 
 impl fmt::Debug for SessionKeys {
@@ -310,7 +314,7 @@ fn session_id(transcript: &[u8]) -> [u8; SESSION_ID_LEN] {
     lp_into(&mut preimage, tag);
     preimage.extend_from_slice(transcript);
     let digest: [u8; 32] = Sha256::digest(&preimage).into();
-    field(&digest, 0)
+    field::<_, 0, _>(&digest)
 }
 
 /// The keys of the side in `role`.
@@ -328,13 +332,30 @@ fn session_keys(dh: &x25519_dalek::SharedSecret, transcript: &[u8], role: Role) 
     }
 }
 
-/// An ephemeral secret and its public key. The bytes passed in are
-/// overwritten; the secret overwrites itself when it is dropped.
-fn ephemeral(mut secret: [u8; EPHEMERAL_LEN]) -> (x25519_dalek::StaticSecret, [u8; EPHEMERAL_LEN]) {
-    let held = x25519_dalek::StaticSecret::from(secret);
-    secret.zeroize();
+/// An ephemeral secret and its public key.
+///
+/// The 32 bytes arrive in a [`Zeroizing`] and are overwritten as soon as the
+/// secret is made from them; the secret overwrites itself when it is
+/// dropped. The caller draws the bytes into the `Zeroizing` it passes, so
+/// that no copy of them is left in a buffer of its own. What the compiler
+/// copies on the way into the library's type is not within reach of this
+/// file.
+fn ephemeral(
+    secret: Zeroizing<[u8; EPHEMERAL_LEN]>,
+) -> (x25519_dalek::StaticSecret, [u8; EPHEMERAL_LEN]) {
+    let held = x25519_dalek::StaticSecret::from(*secret);
+    // Overwritten here, before anything else is done with the handshake.
+    drop(secret);
     let public = x25519_dalek::PublicKey::from(&held).to_bytes();
     (held, public)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many Diffie–Hellman values this thread has computed in
+    /// [`shared_secret`]. The tests read it to hold the handshake to what it
+    /// says it spends, and when.
+    static DH_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The Diffie–Hellman value of this side's secret and the peer's ephemeral
@@ -344,6 +365,8 @@ fn shared_secret(
     secret: &x25519_dalek::StaticSecret,
     peer: &[u8; EPHEMERAL_LEN],
 ) -> Result<x25519_dalek::SharedSecret, SessionError> {
+    #[cfg(test)]
+    DH_COMPUTED.with(|count| count.set(count.get().saturating_add(1)));
     let dh = secret.diffie_hellman(&x25519_dalek::PublicKey::from(*peer));
     if dh.was_contributory() {
         Ok(dh)
@@ -395,12 +418,13 @@ pub(crate) struct Initiator {
 impl Initiator {
     /// Begins a handshake from `self_id` to `peer_id` and returns the Hello
     /// to write. `eph_secret` is 32 fresh random bytes, used for this
-    /// handshake and no other.
+    /// handshake and no other; it is taken in a [`Zeroizing`], which the
+    /// caller fills in place, and is overwritten before this returns.
     pub(crate) fn start(
         deployment: [u8; DEPLOYMENT_LEN],
         self_id: [u8; PUBLIC_KEY_LEN],
         peer_id: [u8; PUBLIC_KEY_LEN],
-        eph_secret: [u8; EPHEMERAL_LEN],
+        eph_secret: Zeroizing<[u8; EPHEMERAL_LEN]>,
     ) -> (Self, [u8; HELLO_LEN]) {
         let (secret, eph_i) = ephemeral(eph_secret);
         let hello = Hello {
@@ -421,8 +445,8 @@ impl Initiator {
     /// that fails gets no signature.
     ///
     /// `signer` must hold the key the Hello gave as the initiator;
-    /// otherwise the answer is [`SessionError::SignerMismatch`] and nothing
-    /// is signed.
+    /// otherwise the answer is [`SessionError::SignerMismatch`], whatever
+    /// the Reply is: nothing is verified, computed or signed.
     pub(crate) fn on_reply(
         self,
         reply: &[u8; REPLY_LEN],
@@ -430,8 +454,8 @@ impl Initiator {
         verifier: &dyn Verifier,
     ) -> Result<([u8; FINISH_LEN], SessionKeys), SessionError> {
         signer_is(signer, &self.hello.initiator)?;
-        let eph_r: [u8; EPHEMERAL_LEN] = field(reply, 0);
-        let sig_r: [u8; SIGNATURE_LEN] = field(reply, EPHEMERAL_LEN);
+        let eph_r: [u8; EPHEMERAL_LEN] = field::<_, 0, _>(reply);
+        let sig_r: [u8; SIGNATURE_LEN] = field::<_, EPHEMERAL_LEN, _>(reply);
         let transcript = transcript(&self.hello, &eph_r);
         verify(
             verifier,
@@ -453,24 +477,39 @@ pub(crate) struct Responder {
 }
 
 impl Responder {
-    /// Answers a Hello and returns the Reply to write. `eph_secret` is 32
-    /// fresh random bytes, used for this handshake and no other.
+    /// Answers a Hello and returns the Reply to write. `deployment` is this
+    /// node's; `eph_secret` is 32 fresh random bytes, used for this
+    /// handshake and no other, taken in a [`Zeroizing`] as
+    /// [`Initiator::start`] takes its own.
     ///
     /// The caller has decoded the Hello, has run
-    /// [`Hello::check_addressed_to`] and its own policy. This is the first
-    /// step that costs more than a comparison: one ephemeral key and one
-    /// signature. No Diffie–Hellman value is computed here.
+    /// [`Hello::check_addressed_to`] and its own policy. This is the only
+    /// place where a node's key signs as a responder, so it does not rely on
+    /// that: before anything is made or signed,
     ///
-    /// `signer` must hold the key the Hello names as the responder;
-    /// otherwise the answer is [`SessionError::SignerMismatch`] and nothing
-    /// is signed. A node's key therefore never signs, as a responder, a
-    /// transcript that names another responder.
+    /// - `signer` must hold the key the Hello names as the responder,
+    ///   otherwise the answer is [`SessionError::SignerMismatch`];
+    /// - the Hello must name `deployment`, otherwise it is
+    ///   [`SessionError::WrongDeployment`];
+    /// - the Hello must not claim that same key as its initiator, otherwise
+    ///   it is [`SessionError::SelfInitiator`].
+    ///
+    /// A node's key therefore never signs, as a responder, a transcript
+    /// that names another responder, another deployment or itself as the
+    /// peer. The three are comparisons of bytes, made a second time for a
+    /// caller that made them already.
+    ///
+    /// Then comes the first step that costs more than a comparison: one
+    /// ephemeral key and one signature. No Diffie–Hellman value is computed
+    /// here.
     pub(crate) fn reply(
         hello: Hello,
-        eph_secret: [u8; EPHEMERAL_LEN],
+        deployment: &[u8; DEPLOYMENT_LEN],
+        eph_secret: Zeroizing<[u8; EPHEMERAL_LEN]>,
         signer: &dyn Signer,
     ) -> Result<(Self, [u8; REPLY_LEN]), SessionError> {
         signer_is(signer, &hello.responder)?;
+        hello.check_addressed_to(deployment, &hello.responder)?;
         let (secret, eph_r) = ephemeral(eph_secret);
         let transcript = transcript(&hello, &eph_r);
         let sig_r = sign(signer, &signature_preimage(&transcript, Role::Responder))?;
@@ -543,12 +582,13 @@ mod tests {
     use proptest::prelude::*;
     use proptest::sample::Index;
     use sha2::{Digest, Sha256};
+    use zeroize::{Zeroize, Zeroizing};
 
     use super::super::frame::{Opener, Sealer};
     use super::{
         resolve_collision, shared_secret, signature_preimage, transcript, Collision, Hello,
-        Initiator, Responder, Role, SessionError, SessionKeys, DEPLOYMENT_LEN, EPHEMERAL_LEN,
-        FINISH_LEN, HELLO_LEN, MAGIC, REPLY_LEN, SESSION_ID_LEN, SESSION_VERSION,
+        Initiator, Responder, Role, SessionError, SessionKeys, DEPLOYMENT_LEN, DH_COMPUTED,
+        EPHEMERAL_LEN, FINISH_LEN, HELLO_LEN, MAGIC, REPLY_LEN, SESSION_ID_LEN, SESSION_VERSION,
     };
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
     use crate::crypto::mock::MockCryptoScheme;
@@ -640,6 +680,12 @@ mod tests {
 
     fn flip(bytes: &mut [u8], bit: usize) {
         bytes[bit / 8] ^= 1 << (bit % 8);
+    }
+
+    /// How many Diffie–Hellman values the handshake has computed on this
+    /// thread. The tests compare two readings.
+    fn dh_computed() -> usize {
+        DH_COMPUTED.with(std::cell::Cell::get)
     }
 
     // ---- the design's formulas, written a second time ----
@@ -737,7 +783,7 @@ mod tests {
                 self.deployment,
                 self.initiator_id(),
                 self.responder_id(),
-                self.eph_i,
+                Zeroizing::new(self.eph_i),
             )
         }
 
@@ -749,7 +795,18 @@ mod tests {
         ) -> Result<(Responder, [u8; REPLY_LEN]), SessionError> {
             let hello = Hello::decode(hello)?;
             hello.check_addressed_to(&self.deployment, &self.responder_id())?;
-            Responder::reply(hello, self.eph_r, &self.responder)
+            self.reply(hello, &self.responder)
+        }
+
+        /// The responder's answer to a decoded Hello, signed by `signer`,
+        /// without the caller's own check: what `Responder::reply` does when
+        /// it is all there is.
+        fn reply(
+            &self,
+            hello: Hello,
+            signer: &dyn Signer,
+        ) -> Result<(Responder, [u8; REPLY_LEN]), SessionError> {
+            Responder::reply(hello, &self.deployment, Zeroizing::new(self.eph_r), signer)
         }
 
         fn run(&self) -> Run {
@@ -1067,7 +1124,7 @@ mod tests {
             parties.deployment,
             parties.responder_id(),
             parties.responder_id(),
-            parties.eph_i,
+            Zeroizing::new(parties.eph_i),
         );
         assert_eq!(
             parties.answer(&hello).err(),
@@ -1199,7 +1256,7 @@ mod tests {
             parties.deployment,
             parties.initiator_id(),
             parties.responder_id(),
-            [0x42; 32],
+            Zeroizing::new([0x42; 32]),
         );
         assert_eq!(
             fresh
@@ -1215,7 +1272,7 @@ mod tests {
             other_deployment,
             parties.initiator_id(),
             parties.responder_id(),
-            parties.eph_i,
+            Zeroizing::new(parties.eph_i),
         );
         assert_eq!(
             elsewhere
@@ -1230,7 +1287,7 @@ mod tests {
             parties.deployment,
             third.public_key_bytes(),
             parties.responder_id(),
-            parties.eph_i,
+            Zeroizing::new(parties.eph_i),
         );
         assert_eq!(
             other.on_reply(&recorded, &third, &VERIFIER).err(),
@@ -1250,34 +1307,49 @@ mod tests {
         let recorded = parties.run();
         let hello = Hello::decode(&recorded.hello).expect("decodes");
         // The responder answers the recorded Hello again, with a fresh key.
-        let (responder, _) =
-            Responder::reply(hello.clone(), [0x42; 32], &parties.responder).expect("answered");
+        let (responder, _) = Responder::reply(
+            hello.clone(),
+            &parties.deployment,
+            Zeroizing::new([0x42; 32]),
+            &parties.responder,
+        )
+        .expect("answered");
         assert_eq!(
             responder.on_finish(&recorded.finish, &VERIFIER).err(),
             Some(SessionError::BadSignature),
         );
         // With the key it had, the recorded Finish completes it.
-        let (same, _) = Responder::reply(hello, parties.eph_r, &parties.responder).expect("ok");
+        let (same, _) = parties.reply(hello, &parties.responder).expect("ok");
         assert!(same.on_finish(&recorded.finish, &VERIFIER).is_ok());
     }
 
     #[test]
     fn a_signature_reflected_into_the_other_role_fails() {
-        // One key on both sides, which a node refuses before it answers
-        // (`SelfInitiator`); here the answer is made all the same, so that
-        // the role is all that tells the two signatures apart.
+        // One key on both sides, so that the role is all that tells the two
+        // signatures apart. A node refuses to answer such a Hello
+        // (`SelfInitiator`), so the responder's state is put together here
+        // as `Responder::reply` would leave it, with the signature it would
+        // have made.
         let mut parties = Parties::vector();
         parties.responder = Ed25519Signer::from_seed(&array(INITIATOR_SEED));
         let (initiator, hello) = parties.start();
         let decoded = Hello::decode(&hello).expect("decodes");
         assert_eq!(decoded.initiator, decoded.responder);
-        let (responder, reply) =
-            Responder::reply(decoded.clone(), parties.eph_r, &parties.responder).expect("ok");
+        assert_eq!(
+            parties.reply(decoded.clone(), &parties.responder).err(),
+            Some(SessionError::SelfInitiator),
+        );
+        let reply = parties.reply_with(&hello, &array(EPH_R));
+        let responder = || Responder {
+            hello: decoded.clone(),
+            transcript: transcript(&decoded, &array(EPH_R)),
+            secret: x25519_dalek::StaticSecret::from(parties.eph_r),
+        };
 
         // The responder's signature, sent back to it as the initiator's.
         let reflected: [u8; FINISH_LEN] = reply[32..].try_into().expect("64 bytes");
         assert_eq!(
-            responder.on_finish(&reflected, &VERIFIER).err(),
+            responder().on_finish(&reflected, &VERIFIER).err(),
             Some(SessionError::BadSignature),
         );
 
@@ -1296,9 +1368,7 @@ mod tests {
 
         // The same handshake completes when each signature stays in its
         // role: the refusals above are for the role alone.
-        let (responder, _) =
-            Responder::reply(decoded, parties.eph_r, &parties.responder).expect("ok");
-        assert!(responder.on_finish(&finish, &VERIFIER).is_ok());
+        assert!(responder().on_finish(&finish, &VERIFIER).is_ok());
     }
 
     #[test]
@@ -1343,28 +1413,66 @@ mod tests {
 
     #[test]
     fn an_initiator_identity_that_is_not_a_key_completes_nothing() {
+        use ed25519_dalek::Verifier as _;
+
         let parties = Parties::vector();
-        // The identity element of the curve: a point, canonically encoded,
-        // of small order. No signature verifies under it.
-        let mut not_a_key = [0; 32];
-        not_a_key[0] = 1;
-        let hello = Hello {
-            deployment: parties.deployment,
-            initiator: not_a_key,
-            responder: parties.responder_id(),
-            eph_i: array(EPH_I),
-        };
-        assert_eq!(
-            hello.check_addressed_to(&parties.deployment, &parties.responder_id()),
-            Ok(()),
-        );
-        for finish in [[0; FINISH_LEN], array(SIG_I)] {
-            let (responder, _) =
-                Responder::reply(hello.clone(), parties.eph_r, &parties.responder).expect("ok");
+        // Under the identity element of the curve as the key, the signature
+        // (R, S) with R the identity and S zero satisfies the verification
+        // equation for every message. It is the Finish that would complete
+        // a handshake in the name of such a key if verification were not
+        // strict.
+        let mut forged = [0; FINISH_LEN];
+        forged[0] = 1;
+
+        // The identity element in its canonical encoding, and the two other
+        // encodings the library reads as the same point: `y = p + 1`, and a
+        // zero `x` with the sign bit set.
+        let identity_encodings = [
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "0100000000000000000000000000000000000000000000000000000000000080",
+        ];
+        // `y = 2`, which is on no point of the curve.
+        let off_curve = "0200000000000000000000000000000000000000000000000000000000000000";
+
+        for (encoding, forgeable) in identity_encodings
+            .map(|encoding| (encoding, true))
+            .into_iter()
+            .chain([(off_curve, false)])
+        {
+            let not_a_key: [u8; 32] = array(encoding);
+            let hello = Hello {
+                deployment: parties.deployment,
+                initiator: not_a_key,
+                responder: parties.responder_id(),
+                eph_i: array(EPH_I),
+            };
+            // Nothing in the bytes of the Hello is refused.
             assert_eq!(
-                responder.on_finish(&finish, &VERIFIER).err(),
-                Some(SessionError::BadSignature),
+                hello.check_addressed_to(&parties.deployment, &parties.responder_id()),
+                Ok(()),
             );
+
+            // The forgery is one: a verifier that is not strict accepts it
+            // over this handshake's signature input.
+            let input = reference_signature_input(&reference_transcript(&hello, &array(EPH_R)), 0);
+            let accepted_when_not_strict = ed25519_dalek::VerifyingKey::from_bytes(&not_a_key)
+                .is_ok_and(|key| {
+                    key.verify(&input, &ed25519_dalek::Signature::from_bytes(&forged))
+                        .is_ok()
+                });
+            assert_eq!(accepted_when_not_strict, forgeable, "{encoding}");
+
+            for finish in [forged, [0; FINISH_LEN], array(SIG_I)] {
+                let (responder, _) = parties
+                    .reply(hello.clone(), &parties.responder)
+                    .expect("answered");
+                assert_eq!(
+                    responder.on_finish(&finish, &VERIFIER).err(),
+                    Some(SessionError::BadSignature),
+                    "{encoding}",
+                );
+            }
         }
     }
 
@@ -1464,8 +1572,7 @@ mod tests {
 
         let (initiator, hello) = parties.start();
         let decoded = Hello::decode(&hello).expect("decodes");
-        let (responder, reply) =
-            Responder::reply(decoded, parties.eph_r, &responder_signer).expect("answered");
+        let (responder, reply) = parties.reply(decoded, &responder_signer).expect("answered");
         assert_eq!(responder_signer.signed(), 1);
 
         // A Reply that does not verify gets no signature.
@@ -1495,13 +1602,13 @@ mod tests {
         // As the responder of a Hello that names another responder.
         let hello = Hello::decode(&honest.hello).expect("decodes");
         assert_eq!(
-            Responder::reply(hello.clone(), parties.eph_r, &stranger).err(),
+            parties.reply(hello.clone(), &stranger).err(),
             Some(SessionError::SignerMismatch),
         );
         // The initiator's key is not the responder's either.
         let initiator_key = CountingSigner::new(INITIATOR_SEED);
         assert_eq!(
-            Responder::reply(hello, parties.eph_r, &initiator_key).err(),
+            parties.reply(hello, &initiator_key).err(),
             Some(SessionError::SignerMismatch),
         );
 
@@ -1523,9 +1630,125 @@ mod tests {
             Some(SessionError::SignerMismatch),
         );
 
+        // The signer is looked at before the Reply: a Reply that does not
+        // verify, and one whose key exchange would be refused, are answered
+        // the same way.
+        let mut unsigned = honest.reply;
+        unsigned[95] ^= 1;
+        let small_order = parties.reply_with(&honest.hello, &array(SMALL_ORDER[0]));
+        for reply in [unsigned, small_order] {
+            let (initiator, _) = parties.start();
+            assert_eq!(
+                initiator.on_reply(&reply, &stranger, &VERIFIER).err(),
+                Some(SessionError::SignerMismatch),
+            );
+        }
+
         assert_eq!(stranger.signed(), 0);
         assert_eq!(initiator_key.signed(), 0);
         assert_eq!(responder_key.signed(), 0);
+    }
+
+    #[test]
+    fn the_responder_signs_no_hello_that_is_not_addressed_to_it() {
+        // `Responder::reply` alone, as a caller that skipped
+        // `check_addressed_to` would reach it.
+        let parties = Parties::vector();
+        let signer = CountingSigner::new(RESPONDER_SEED);
+        let addressed = Hello::decode(&array(HELLO)).expect("decodes");
+
+        // Another deployment, in its first bit and in its last.
+        for bit in [0, DEPLOYMENT_LEN * 8 - 1] {
+            let mut elsewhere = addressed.clone();
+            flip(&mut elsewhere.deployment, bit);
+            assert_eq!(
+                parties.reply(elsewhere, &signer).err(),
+                Some(SessionError::WrongDeployment),
+                "{bit}",
+            );
+        }
+        // The node's own identity as the initiator.
+        let from_self = Hello {
+            initiator: parties.responder_id(),
+            ..addressed.clone()
+        };
+        assert_eq!(
+            parties.reply(from_self.clone(), &signer).err(),
+            Some(SessionError::SelfInitiator),
+        );
+        // Both: the deployment is named, as `check_addressed_to` names it.
+        let mut both = from_self;
+        both.deployment[13] ^= 0x10;
+        assert_eq!(
+            parties.reply(both, &signer).err(),
+            Some(SessionError::WrongDeployment),
+        );
+        // Another responder: the signer is not the one named.
+        let to_another = Hello {
+            responder: parties.initiator_id(),
+            initiator: parties.responder_id(),
+            ..addressed.clone()
+        };
+        assert_eq!(
+            parties.reply(to_another, &signer).err(),
+            Some(SessionError::SignerMismatch),
+        );
+        assert_eq!(signer.signed(), 0);
+
+        // The Hello that is addressed to it gets its one signature.
+        assert!(parties.reply(addressed, &signer).is_ok());
+        assert_eq!(signer.signed(), 1);
+    }
+
+    #[test]
+    fn a_diffie_hellman_value_is_computed_only_for_a_peer_whose_signature_verified() {
+        let parties = Parties::vector();
+        let start = dh_computed();
+        let spent = || dh_computed() - start;
+
+        // The accepting side: none for the Hello, none for a Finish that
+        // does not verify, one for the Finish that does.
+        let (initiator, hello) = parties.start();
+        let (responder, reply) = parties.answer(&hello).expect("answered");
+        assert_eq!(spent(), 0);
+        let (finish, _) = initiator
+            .on_reply(&reply, &parties.initiator, &VERIFIER)
+            .expect("accepted");
+        assert_eq!(spent(), 1, "the dialling side, for the Reply it accepted");
+        let mut unsigned = finish;
+        unsigned[0] ^= 1;
+        assert!(responder.on_finish(&unsigned, &VERIFIER).is_err());
+        assert_eq!(spent(), 1);
+        let (responder, _) = parties.answer(&hello).expect("answered");
+        assert_eq!(spent(), 1);
+        assert!(responder.on_finish(&finish, &VERIFIER).is_ok());
+        assert_eq!(spent(), 2);
+
+        // The dialling side: none for a Reply that does not verify, and none
+        // where its own signer is not the identity it dialled as.
+        let mut unsigned = reply;
+        unsigned[40] ^= 1;
+        let (initiator, _) = parties.start();
+        assert!(initiator
+            .on_reply(&unsigned, &parties.initiator, &VERIFIER)
+            .is_err());
+        let (initiator, _) = parties.start();
+        assert!(initiator
+            .on_reply(&reply, &parties.responder, &VERIFIER)
+            .is_err());
+        assert_eq!(spent(), 2);
+
+        // One is spent where the signature holds and the key exchange is
+        // refused: the value has to be computed to be found all-zero.
+        let (initiator, hello) = parties.start();
+        let small_order = parties.reply_with(&hello, &array(SMALL_ORDER[0]));
+        assert_eq!(
+            initiator
+                .on_reply(&small_order, &parties.initiator, &VERIFIER)
+                .err(),
+            Some(SessionError::NonContributory),
+        );
+        assert_eq!(spent(), 3);
     }
 
     #[test]
@@ -1537,7 +1760,7 @@ mod tests {
 
         let hello = Hello::decode(&honest.hello).expect("decodes");
         assert_eq!(
-            Responder::reply(hello, parties.eph_r, &mock).err(),
+            parties.reply(hello, &mock).err(),
             Some(SessionError::SignerMismatch),
         );
         let (initiator, _) = parties.start();
@@ -1558,7 +1781,7 @@ mod tests {
             };
             let hello = Hello::decode(&honest.hello).expect("decodes");
             assert_eq!(
-                Responder::reply(hello, parties.eph_r, &responder).err(),
+                parties.reply(hello, &responder).err(),
                 Some(SessionError::BadSignerOutput),
                 "{len}",
             );
@@ -1579,6 +1802,27 @@ mod tests {
     }
 
     // ---- keys ----
+
+    /// Fails to compile if the keys of a session are not overwritten when
+    /// the value is dropped.
+    #[test]
+    fn the_session_keys_are_overwritten_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<SessionKeys>();
+    }
+
+    #[test]
+    fn overwriting_the_session_keys_clears_both_and_keeps_the_session_id() {
+        // What is overwritten on drop is every field that is not marked as
+        // skipped, and the same marks decide what `zeroize` overwrites.
+        let mut keys = Parties::vector().run().initiator;
+        assert_eq!(keys.send, array::<32>(K_I2R));
+        assert_eq!(keys.recv, array::<32>(K_R2I));
+        keys.zeroize();
+        assert_eq!(keys.send, [0; 32]);
+        assert_eq!(keys.recv, [0; 32]);
+        assert_eq!(keys.session_id, array::<16>(SESSION_ID));
+    }
 
     #[test]
     fn the_keys_are_not_printed() {
