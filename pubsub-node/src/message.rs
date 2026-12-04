@@ -30,7 +30,11 @@ pub(crate) fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
 /// message, whereas a `PeerId` names the network neighbour that forwarded it.
 /// The compiler keeps the two roles from being used interchangeably even when
 /// they wrap the same bytes.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+///
+/// `Ord`/`PartialOrd` are those of the key: its raw bytes, lexicographically.
+/// The order holds publishers in ordered collections and carries no
+/// protocol meaning.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PublisherId(PublicKey);
 
 impl PublisherId {
@@ -822,6 +826,29 @@ mod tests {
             expected.extend(lp(name.as_bytes()));
             expected.push(0x01);
             prop_assert_eq!(control.signed_bytes(HandshakeKind::Publisher), expected);
+        }
+    }
+
+    // The order holds publishers in ordered collections; it is the order of
+    // the key's bytes, a shorter key before any key it begins.
+    #[test]
+    fn publisher_ids_order_as_their_key_bytes() {
+        let id = |bytes: &[u8]| PublisherId::new(PublicKey::new(bytes.to_vec()));
+        assert!(id(&[0x00, 0xff]) < id(&[0x01, 0x00]));
+        assert!(id(&[0x01]) < id(&[0x01, 0x00]));
+        assert!(id(&[]) < id(&[0x00]));
+    }
+
+    proptest! {
+        #[test]
+        fn two_publisher_ids_compare_as_their_keys(
+            a in proptest::collection::vec(any::<u8>(), 0..40),
+            b in proptest::collection::vec(any::<u8>(), 0..40),
+        ) {
+            let left = PublisherId::new(PublicKey::new(a.clone()));
+            let right = PublisherId::new(PublicKey::new(b.clone()));
+            prop_assert_eq!(left.cmp(&right), a.cmp(&b));
+            prop_assert_eq!(left.partial_cmp(&right), Some(a.cmp(&b)));
         }
     }
 }

@@ -149,7 +149,11 @@ impl fmt::Display for Signature {
 /// A fixed-width 32-byte content hash.
 ///
 /// `Display` renders the 32 bytes as 64 lowercase hex characters.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+///
+/// `Ord`/`PartialOrd` order by the bytes, the first byte the most
+/// significant. The order holds hashes in ordered collections and carries no
+/// protocol meaning.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MessageHash([u8; 32]);
 
 impl MessageHash {
@@ -265,7 +269,9 @@ pub trait Verifier: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{PrivateKey, PublicKey};
+    use proptest::prelude::*;
+
+    use super::{MessageHash, PrivateKey, PublicKey};
 
     const KEY_1: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
@@ -295,5 +301,31 @@ mod tests {
     fn private_key_debug_redacts_bytes() {
         let key = PrivateKey::new(vec![1, 2, 3]);
         assert_eq!(format!("{key:?}"), "PrivateKey([REDACTED])");
+    }
+
+    // The order holds hashes in ordered collections; it is the order of the
+    // bytes, the first byte the most significant.
+    #[test]
+    fn message_hashes_order_as_their_bytes_first_byte_first() {
+        let mut low = [0u8; 32];
+        low[31] = 0xff;
+        let mut high = [0u8; 32];
+        high[0] = 0x01;
+        assert!(MessageHash::new(low) < MessageHash::new(high));
+        assert!(MessageHash::ZERO < MessageHash::new(low));
+    }
+
+    proptest! {
+        #[test]
+        fn two_message_hashes_compare_as_their_byte_arrays(
+            a in any::<[u8; 32]>(),
+            b in any::<[u8; 32]>(),
+        ) {
+            prop_assert_eq!(MessageHash::new(a).cmp(&MessageHash::new(b)), a.cmp(&b));
+            prop_assert_eq!(
+                MessageHash::new(a).partial_cmp(&MessageHash::new(b)),
+                Some(a.cmp(&b))
+            );
+        }
     }
 }
