@@ -332,7 +332,9 @@ unedited, and no dependency was added.
   and 11.1). Appendix B 2.1 and 2.5 put them beside the chain source. The
   schedule, the beacons and the slot clock of WP11 need them, and the
   source arrives with WP13. `ChainError` and `ChainSource` are not built
-  here (WP13).
+  here (WP13). WP11 has since defined `ChainError`, in
+  `src/chain/source.rs`, because its nonce source returns it (ADR 0053);
+  `ChainSource` is still WP13's.
 - `Hash28` and `Hash32` are defined in `types.rs` (DESIGN 11.1), not in
   `datum.rs` (appendix B 2.4). The output reference is `OutputRef`,
   re-exported from `cip::topic_id` (DESIGN 3.2); there is no `OutRef`.
