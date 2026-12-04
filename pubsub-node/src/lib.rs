@@ -50,6 +50,10 @@
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
 //!   made of the nonce's eight little-endian bytes, at index zero.
+//! - [`recovery`] — the values of message recovery: a stream
+//!   ([`StreamKey`]), a range of sequence numbers ([`SeqRange`]), what the
+//!   application is told ([`AppNotification`], through a
+//!   [`NotificationSink`]) and the settings ([`RecoveryConfig`]).
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
@@ -70,6 +74,7 @@ mod network;
 mod node;
 mod peer;
 mod received;
+pub mod recovery;
 mod state;
 mod strategies;
 mod subscription_registry;
@@ -93,6 +98,11 @@ pub use network::{InMemoryNetwork, Network, NetworkHandle};
 pub use node::Node;
 pub use peer::{PeerId, PeerIdError};
 pub use received::{Origin, ReceivedDelivery};
+pub use recovery::{
+    AppNotification, ChainCheck, Delivery, DeliveryRecord, DeliverySource, EquivocationEvidence,
+    GapEntry, NotificationSink, PersistenceMode, RecoveryConfig, RecoveryConfigError,
+    RecoveryStatus, SeqRange, StreamKey, UnrecoverableReason,
+};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
     selection_seed_bytes, AcceptanceParams, NodeStrategies, SelectionParams, StrategyConfigError,
