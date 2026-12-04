@@ -7,12 +7,15 @@
 //! parameters and define no associated types — implementations are stored
 //! behind `Arc<dyn Verifier>` on a node.
 //!
-//! Concrete implementations live in [`mock`]. The mock pair mirrors the shape
-//! of real asymmetric crypto without imposing its security properties; real
-//! authenticity arrives in a later feature.
+//! Two implementations live here. [`mock`] is the prototype profile's pair:
+//! it mirrors the shape of asymmetric crypto without its security properties,
+//! and the experiments run on it. [`ed25519`] is the CIP profile's pair:
+//! Ed25519 signing with strict verification, and the parser through which
+//! untrusted bytes become a public key.
 
 use std::fmt;
 
+pub mod ed25519;
 pub mod mock;
 
 /// Write `bytes` to `f` as a contiguous lowercase hex string.

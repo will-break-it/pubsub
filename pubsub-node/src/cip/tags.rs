@@ -72,8 +72,6 @@ tags! {
     /// The digest of the operator's published profile values.
     pub const PROFILE_DIGEST_V1: &[u8] = b"pubsub-node/profile/v1";
     /// The node's private selection secret, derived from its key seed.
-    // Not read until the key code that derives the secret exists.
-    #[allow(dead_code)]
     pub(crate) const SELECTION_SECRET_V1: &[u8] = b"pubsub-node/selection-secret/v1";
     /// The seed of the node's private pick order.
     // Not read until the CIP-profile selection strategy exists.

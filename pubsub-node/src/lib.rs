@@ -32,7 +32,10 @@
 //!   [`Node::downstream_publishers`].
 //! - [`crypto`] — the [`Signer`]/[`Verifier`] trait pair and the byte-newtype
 //!   types they operate over ([`PublicKey`], [`PrivateKey`], [`Signature`],
-//!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the test crypto.
+//!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the prototype
+//!   profile's mock pair, [`crypto::ed25519`] the CIP profile's
+//!   [`Ed25519Signer`] and [`Ed25519Verifier`] with [`parse_public_key`], the
+//!   one way untrusted bytes become a key.
 //! - [`cip`] — the CIP's byte constructions as pure functions over raw bytes:
 //!   the domain tags, the length prefix, the published message (signature
 //!   input, hash, CBOR form), the relay gate, the bucket table with the
@@ -64,6 +67,7 @@ mod topic;
 mod topic_registry;
 
 pub use connection_state::{LinkKey, LinkKind, LinkState};
+pub use crypto::ed25519::{parse_public_key, Ed25519KeyError, Ed25519Signer, Ed25519Verifier};
 pub use crypto::mock::{derive_public, KeyPair, MockCryptoScheme, TestSigner, TestVerifier};
 pub use crypto::{
     MessageHash, PrivateKey, PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError,
