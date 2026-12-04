@@ -1,6 +1,6 @@
 # ADR 0001: Async runtime — tokio
 
-**Status**: Accepted
+**Status**: Accepted. **Amended by ADR 0049**: the minimum Rust version, 1.75 below, is 1.85.
 **Date**: 2026-05-20
 **Feature**: 001-minimal-node-scaffold
 **Source**: `specs/001-minimal-node-scaffold/research.md` §1

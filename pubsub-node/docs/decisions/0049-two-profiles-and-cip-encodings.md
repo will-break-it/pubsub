@@ -4,6 +4,7 @@
 **Date**: 2026-12-04
 **Feature**: 018-cip-reference-node (written by work package WP04; also the record for WP02, WP03 and WP06)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 1, 3.2, 4, 18 and 19; `design/encodings-keys-profile.md` decisions D1 to D4, D7 and D8, sections 3.4 and 3.5
+**Amends**: ADR 0001 (the minimum Rust version, 1.75 there, is 1.85; see "Minimum Rust version" below)
 
 ## Context
 
@@ -151,53 +152,90 @@ In `Cargo.lock` the three crates of this package add `subtle` (through the
 `minicbor-derive`, an optional dependency of `minicbor` that is locked and
 not compiled.
 
-### Minimum Rust version: the check that was made
+### Minimum Rust version: raised to 1.85
 
-The crate declares `rust-version = "1.75"`. The design asks this package to
-check that the crate still builds with Rust 1.75. No 1.75 toolchain is
-installed where the package was built, so **that build was not made**. Two
-weaker checks were made instead.
+The crate declared `rust-version = "1.75"` (ADR 0001: the first version with
+`async fn` in traits). The design asks this package to check that the crate
+still builds with 1.75 and to raise the minimum by ADR if it does not
+(`DESIGN.md` section 21, item 9). It does not, for two separate reasons, and
+**the declared minimum is now 1.85**, the lowest version that builds the
+committed `Cargo.lock`.
 
-1. The `rust-version` each crate declares in its published manifest (the
-   cargo registry source), and what its documentation says:
+Only the current stable toolchain is installed where the package was built,
+and none is to be added (`specs/018-cip-reference-node/analysis.md`, U1), so
+**no build with an older toolchain was made**. What follows was read from
+the published sources of the crates and of Cargo (the `cargo` crate at
+0.76.0, 0.77.0 and 0.78.0, the Cargo of Rust 1.75, 1.76 and 1.77).
 
-   | Crate, locked version | Declared `rust-version` | Stated elsewhere |
-   |---|---|---|
-   | `minicbor` 0.25.1 | none | nothing |
-   | `blake2` 0.10.6 | none | README: 1.41 |
-   | `hex` 0.4.3 | none | nothing |
-   | `subtle` 2.6.1 (transitive) | none | README: 1.41 |
+1. **The dependency this package adds needs Cargo 1.77.** The build script
+   of `minicbor` 0.25.1 prints `cargo::rustc-check-cfg=cfg(atomic64,
+   atomic32)` on every target and `cargo::rustc-cfg=atomic64` on 64-bit
+   targets, x86-64 and AArch64 among them. Cargo 1.75 and 1.76 stop the
+   build at any build-script line that begins `cargo::` ("unsupported
+   output in build script … a `cargo::key=value` build directive which is
+   reserved for future use"; `src/cargo/core/compiler/custom_build.rs`, the
+   same file in both). Cargo 1.77 is the first to accept the form; the
+   `rustc-check-cfg` instruction, not yet stable there, it passes over
+   without a warning. The `minicbor` releases 0.24.3, 0.24.4, 0.25.0,
+   0.25.1 and 0.26.0 all print this form; 0.24.2 prints `cargo:`.
+2. **The committed lock file needs 1.85, and did before this feature.**
+   `Cargo.lock` holds six releases in the node's build that declare
+   `rust-version = "1.85"` and edition 2024: `clap` 4.6.1, `clap_builder`
+   4.6.0, `clap_derive` 4.6.1, `clap_lex` 1.1.0, `indexmap` 2.14.0 (through
+   `toml`) and `hashbrown` 0.17.1 (through `indexmap`); the test build adds
+   `proptest` 1.11.0 and `getrandom` 0.4.2 (through `tempfile`). These
+   entries have not changed since the lock file's commit of 2026-07-20,
+   before this feature began. A Cargo older than 1.85 cannot read an
+   edition 2024 manifest, and Cargo refuses to compile a dependency whose
+   declared minimum is above the toolchain. So `cargo build --locked`, which
+   is what the gates and CI run, already failed with 1.75: the declared
+   minimum was not true of the lock file this package started from.
 
-   None of the four declares a minimum, so the comparison with 1.75 finds no
-   conflict and proves little.
-2. Clippy's `incompatible_msrv` lint on a scratch copy of each of
-   `minicbor` (feature `alloc`), `blake2` and `hex` with
-   `rust-version = "1.75"` written into its manifest: no use of a standard
-   library item newer than 1.75 was reported. The lint looks at library
-   items only, not at language features. The same lint runs on this crate
-   in the lint gate.
+The manifest's requirements alone (`clap = "4"`, `toml = "0.8"`,
+`proptest = "1"`) admit older releases, so a lock file resolved for an old
+toolchain could build with 1.77, the floor that `minicbor` sets. The
+declared minimum is nevertheless the lock file's, because the locked build
+is the one that is tested: a minimum of 1.77 would replace one number that
+build cannot meet with another.
 
-One thing was found. The build script of `minicbor` 0.25.1 prints its
-instructions in the `cargo::` form (`cargo::rustc-check-cfg`,
-`cargo::rustc-cfg`), which Cargo understands from 1.77. A current Cargo
-refuses that form for a package declaring a lower minimum (seen on the
-scratch copy), and `minicbor` declares none. What Cargo 1.75 does with those
-lines was not observed here. The script's only effect is to set a
-configuration flag that enables the codec implementations for atomic
-integer types, which this crate does not use; if Cargo 1.75 ignores the
-lines, the build loses those implementations and nothing else, but that is
-an expectation, not a result.
+What 1.85 rests on:
 
-For the two crates that arrive in WP05, as they resolve today:
-`ed25519-dalek` 2.2.0 declares `rust-version = "1.81"`, above the crate's
-minimum; `ed25519-dalek` 2.1.1 declares 1.60. `bech32` 0.11.1 declares
-none and its README states 1.48. WP05 therefore has to either hold
-`ed25519-dalek` below 2.2 or raise the crate's minimum, and records its
-choice in ADR 0050.
+- Of the packages `Cargo.lock` gives the build on Linux, macOS and Windows
+  (78; 99 with the tests), the highest declared `rust-version` is 1.85. The
+  entries that declare 1.87 are built for WebAssembly targets only. 19 of
+  the 78 (26 of the 99) declare no minimum, the three crates of this
+  package among them:
 
-Whether CI should build with the minimum version is the owner's call
-(`specs/018-cip-reference-node/analysis.md`, U1). Until something builds
-with 1.75, the declared minimum is unverified for these dependencies.
+  | Crate, locked version | Declared `rust-version` | Stated elsewhere |
+  |---|---|---|
+  | `minicbor` 0.25.1 | none | nothing |
+  | `blake2` 0.10.6 | none | README: 1.41 |
+  | `hex` 0.4.3 | none | nothing |
+  | `subtle` 2.6.1 (transitive) | none | README: 1.41 |
+
+- Clippy's `incompatible_msrv` lint, which reports any use of a standard
+  library item newer than the declared minimum, runs on this crate in the
+  lint gate, now against 1.85. On a scratch copy of each of `minicbor`
+  (feature `alloc`), `blake2` and `hex` it was run against 1.75 and
+  reported nothing. The lint looks at library items, not at language
+  features.
+- Not made: a build with a 1.85 toolchain. CI builds with the current
+  stable toolchain only; whether it should also build with the minimum is
+  the owner's call (U1).
+
+What the raise changes:
+
+- Clippy applies the lints it holds back below a given Rust version. One
+  fired: `Option::map_or(true, f)` in `src/experiments/metrics.rs` is now
+  written `Option::is_none_or(f)`, which is the same function (stable since
+  1.82). The pin test (ADR 0064) passes with its recorded digests.
+- `ed25519-dalek` 2.2.0, the release `"2"` resolves to today and the one
+  WP05 adds, declares `rust-version = "1.81"`; 2.1.1 declares 1.60. Both
+  are within the new minimum, so WP05 has nothing to hold back. `bech32`
+  0.11.1 declares none and its README states 1.48.
+- A lower minimum remains possible and is the owner's to choose: it means
+  holding the lock file at older releases of the eight crates above, and
+  either 1.77 as the floor or `minicbor` held at `=0.24.2`.
 
 ### Where the design documents differ, and what was built
 
@@ -302,3 +340,9 @@ a tag added to the file cannot be left out of the distinctness checks.
 - **Hand-written hex and BLAKE2b.** Both are a few dozen lines, and both are
   where a transcription error produces an identifier that no other
   implementation derives.
+- **Raise the minimum Rust version to 1.77 only**, the floor the new
+  dependency sets. The committed lock file does not build below 1.85, so
+  the declared minimum would still not be true of the build the gates make.
+- **Hold `minicbor` at `=0.24.2`**, the last release whose build script
+  Cargo 1.75 accepts. It departs from the design's dependency list to keep
+  a minimum that the lock file has not met since before this feature.
