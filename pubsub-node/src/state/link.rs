@@ -27,16 +27,17 @@
 //! not: a message of another epoch is what an honest peer sends while the
 //! two nodes are in different epochs.
 //!
-//! A `Request` then faces the acceptance strategy, which checks membership
-//! (3), answers a link already held (4), verifies the gate (5) and compares
-//! the admissions spent with the budget (6), and the admission set, which
-//! decides what an admission is ([`request`]).
+//! A `Request` is then dropped unless the node is ready, its registry
+//! snapshots folded. A ready node puts it to the acceptance strategy, which
+//! checks membership (3), answers a link already held (4), verifies the gate
+//! (5) and compares the admissions spent with the budget (6), and to the
+//! admission set, which decides what an admission is ([`request`]).
 
 use std::sync::Arc;
 
 use super::handlers::{
-    accepted_reply, drop_rejected_dial, log_unsolicited, reject_over_capacity, remove_terminated,
-    silent_refusal, symmetric,
+    accepted_reply, drop_rejected_dial, gate_synced, log_unsolicited, reject_over_capacity,
+    remove_terminated, silent_refusal, symmetric,
 };
 use super::{Effect, NodeState};
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
@@ -143,6 +144,10 @@ pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) ->
 
 /// A verified `Request` of the node's epoch: checks 3 to 6.
 ///
+/// A node that has not yet folded its registry snapshots drops the request
+/// without a reply: its view of the topic is partial, and membership, the
+/// gate and the budget are all read from that view.
+///
 /// The acceptance strategy decides membership (3), re-accepts a link
 /// already held (4), verifies the gate (5) and compares the admissions
 /// spent with the budget (6). A failure of 3 or 5 is dropped without a
@@ -167,6 +172,9 @@ pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) ->
 /// Nothing but a change of epoch removes a peer from the set: the budget is
 /// counted as granted and is not restored when a link is closed.
 fn request(state: &mut NodeState, emitter: PeerId, topic: TopicId) -> Vec<Effect> {
+    if !gate_synced(state, &emitter, &topic) {
+        return Vec::new();
+    }
     let key = LinkKey::new(topic.clone(), emitter.clone(), LinkKind::Relay);
     let crossing = state.upstream.get(&key) == Some(&LinkState::AwaitingAccept);
     let held = state.downstream.contains_key(&key);

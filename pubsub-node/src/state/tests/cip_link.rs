@@ -1021,6 +1021,30 @@ fn a_request_on_another_topic_is_dropped_silently() {
     assert_eq!(snapshot(&state), before);
 }
 
+// A request that arrives before the node has folded its registry snapshots
+// is dropped without a reply. Until then the node's view of the topic is
+// partial, and a gate or a budget read from a partial view grants what the
+// full view refuses. The same request after the readiness signal is granted.
+#[test]
+fn a_request_before_the_node_is_synced_is_dropped_silently() {
+    let mut state = cip_state(NODE, strategies(Some(0), None, None));
+    for event in registry_events(2) {
+        if !matches!(event, Event::Synced) {
+            let _ = apply(&mut state, event);
+        }
+    }
+    let before = snapshot(&state);
+    assert!(!before.synced, "the fixture stops short of readiness");
+
+    assert!(apply(&mut state, request(1)).is_empty());
+    assert_eq!(snapshot(&state), before);
+
+    let _ = apply(&mut state, Event::Synced);
+    let effects = apply(&mut state, request(1));
+    assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    assert!(is_linked(&state, 1));
+}
+
 /// Whether the pair (node, `n`) passes the CIP's gate at `buckets` under
 /// the randomness of the prototype epoch of `nonce`.
 fn gate_holds(nonce: u64, n: u16, buckets: u64) -> bool {
