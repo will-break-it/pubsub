@@ -599,3 +599,120 @@ Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 624 unit tests pass (72 for recovery, 45 of them the store's),
 the six of the pin with their recorded digests, and the five documentation
 tests.
+
+## Addendum 7 — 2026-12-04 (WP20 review findings F37–F46)
+
+The review of WP20 made ten findings. Each was checked against the code,
+DESIGN 13.1 to 13.3 and 17, appendix C (decision D3, sections 2.4.6 and
+2.5), `design/PLAN.md` (WP22 to WP24) and, for F45, the CIP ("Link
+handshake": "A transport-independent handshake must also authenticate the
+recipient and deployment bindings"). All are confirmed and all are
+resolved. None was a fault a peer could reach at the reviewed commit: the
+two modules have no caller, and the code F40 is about was right. The
+record of the decisions is ADR 0057.
+
+- **F37 (LOW, test coverage)** — the test of an initiator identity that is
+  not a key offered two Finish values that verify under no verifier, so it
+  would have passed with a verifier that accepts keys of small order.
+  **Resolution**: the test offers the Finish that satisfies the
+  verification equation under the identity element (R the identity, S
+  zero), under the canonical encoding of the identity element and the two
+  others the library reads as the same point, and asserts in the test that
+  a verifier that is not strict accepts it; a key on no point of the curve
+  is added. With the crate's verifier made permissive the test fails.
+- **F38 (LOW, underspecification)** — `Initiator::start` and
+  `Responder::reply` took the ephemeral secret as `[u8; 32]`, which is
+  `Copy`: the overwriting reached the innermost copy only, while the
+  documentation and ADR 0057 said the bytes passed in are overwritten.
+  **Resolution**: both take `Zeroizing<[u8; 32]>` by value. The caller
+  (WP22) draws the bytes into the `Zeroizing` it passes. No test can show
+  an overwritten buffer without unsafe code; the guarantee is the type of
+  the argument.
+- **F39 (LOW, inconsistency)** — ADR 0057 gave `limits.rs` to WP23 and the
+  pending-handshake table, the admission policy and the accept rate to
+  "WP22 and WP23". `design/PLAN.md` gives all four to WP24.
+  **Resolution**: ADR 0057 names WP24 for those, WP22 for the registered
+  check and the deadlines, and WP23 for the collision rule in the manager
+  (it said WP22 there).
+- **F40 (MEDIUM, reported as major; test coverage and a wrong record)** —
+  the comparison in `Opener::open` of the length of what follows the
+  header with the length
+  the header announces had no test, and T074 and ADR 0057 recorded its
+  removal as changing no result, "the tag would fail in any case". The tag
+  is computed over the header and whatever precedes the last sixteen
+  bytes, and the peer holds the key: it can tag a payload of another
+  length than its header states, and without the comparison `open` returns
+  it, above the cap where the peer wants it so. The code was right.
+  **Resolution**: an example (a header of four with five and with three
+  bytes of payload under a cap of four, tagged over what is passed) and a
+  property (a frame tagged by the holder of the key opens exactly when the
+  header states the payload's length); both fail without the comparison.
+  ADR 0057, T074 and the documentation of `open` say what the comparison
+  is for.
+- **F41 (LOW, test coverage)** — two properties of the frame layer drew the
+  length field from all of `u32`, so the side of each that accepts was
+  generated in about one case in ten thousand, or never.
+  **Resolution**: the property over `expect` draws half of its lengths
+  from zero to a little above the cap; the property over arbitrary bytes
+  takes its header as any four bytes, a length the cap admits, or the
+  length that agrees with what follows. With `expect` refusing every
+  length both fail; with the tag not looked at the second fails.
+- **F42 (LOW, test coverage)** — `SessionKeys` overwrote its keys in a
+  `Drop` written by hand that no test held. **Resolution**: it derives
+  `Zeroize` and `ZeroizeOnDrop`, the session identifier left out. One test
+  does not compile without the overwriting on drop, as for the signing key
+  (`crypto::ed25519`); one shows which fields the derive overwrites.
+  `zeroize` declares its `derive` feature, which `x25519-dalek` had on;
+  `Cargo.lock` is unchanged.
+- **F43 (LOW, test coverage)** — nothing showed that `Responder::reply`
+  computes no Diffie–Hellman value, one test alone that `on_finish`
+  computes it after the signature, and nothing that the dialling side
+  looks at its signer first. **Resolution**: the computations are counted
+  in the test build and asserted: none for a Hello, none for a Finish or a
+  Reply that does not verify or where the signer is not the dialling
+  side's identity, one for a peer whose signature verified; a wrong signer
+  with a Reply that does not verify is `SignerMismatch`. A count taken in
+  the crate's own function would miss a call of the library from another
+  place, so the secret became `EphemeralSecret`, private to a module of
+  `session.rs`, whose one operation computes the value and takes the
+  secret by value: a value computed in `reply` does not build.
+- **F44 (LOW, constitution: no panic or unchecked arithmetic on untrusted
+  bytes)** — `field` copied peer bytes with a slice index and an addition
+  that could panic, safe only because every caller passed an array and a
+  constant. **Resolution**: the length of the message, the offset and the
+  length of the field are parameters of the type; a constant assertion
+  refuses a field outside its message when the crate is built, and the
+  function indexes nothing and adds nothing when it runs. The magic and
+  the version of the Hello are read the same way.
+- **F45 (LOW at the reviewed commit, inconsistency with the CIP for a
+  caller that errs)** — `Responder::reply`, the one function in which a
+  node's key signs as a responder, compared its signer with the responder
+  named and nothing else. The deployment and the Hello's own initiator
+  were checked only if the caller ran `Hello::check_addressed_to`. A
+  caller that did not would have signed a transcript naming another
+  deployment, and a peer registered in both could have completed a
+  session across them; ADR 0057 rejected a typestate on the ground that
+  the signer check covers "the case that matters". **Resolution**:
+  `reply(hello, deployment, eph_secret, signer)` makes the three
+  comparisons itself before anything is made or signed. The test first:
+  another deployment and the node's own identity as the initiator are
+  refused with nothing signed; it fails without the comparisons. The test
+  of a signature reflected into the other role puts the responder's state
+  together itself, since such a Hello is no longer answered. The change
+  of the signature against appendix C 2.4.6 is recorded in ADR 0057.
+- **F46 (LOW, docs)** — ADR 0057 described the attack on appendix C's
+  collision rule with the order of the keys reversed: "Hellos in the name
+  of the larger key". Under D3 the session initiated by the smaller key
+  survives, so the forged Hello that makes the victim drop its own attempt
+  claims the smaller key of the pair. **Resolution**: corrected, with the
+  clause for an attempt that is still resolving or connecting; noted for
+  WP23, whose test of a forged Hello has to be written in that direction.
+
+One sentence of the commit that adds the frame tests is wider than what
+was run: with the tag not looked at, the property over arbitrary bytes
+fails and the one over `expect` does not (it does not open a frame). The
+lane's history is not rewritten; ADR 0057 and F41 above have it right.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 703 unit tests pass (79 in `network::tcp`: the frame layer
+34, the handshake 45), the six of the pin with their recorded digests.

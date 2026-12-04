@@ -2,7 +2,7 @@
 
 **Status**: Accepted
 **Date**: 2026-12-04
-**Feature**: 018-cip-reference-node (work package WP20; the listener, the dial procedure and the tasks that run a session are built under this record by WP22 and WP23)
+**Feature**: 018-cip-reference-node (work package WP20; the listener, the dial procedure and the tasks that run a session are built under this record by WP22 and WP23, the pending-handshake table and the limits by WP24)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 13.1 to 13.3, 17, 18 and 19; `design/transport-wire.md` decisions D6 to D9, sections 2.4, 2.5, 4.1, 4.2 and its appendix A
 
 ## Context
@@ -103,17 +103,42 @@ The order of the work, and why:
    deployment, then the responder named, then that the initiator is not the
    node itself. Up to here bytes were compared and nothing else was done.
 2. The caller's policy comes next: who may hold a session (DESIGN 13.2
-   and 13.4; WP22 and WP23, recorded in ADR 0056).
-3. `Responder::reply` makes one ephemeral key and one signature. An
+   and 13.4). The check that the initiator is registered is WP22's; the
+   admission policy and the pending-handshake table are WP24's, recorded
+   in ADR 0056.
+3. `Responder::reply` makes the comparisons of step 1 on the deployment
+   and the initiator a second time, and compares its signer with the
+   responder named; then it makes one ephemeral key and one signature. An
    unauthenticated Hello that passed the comparisons and the policy costs
    that much and no more.
 4. `Responder::on_finish` verifies the initiator's signature, and only when
    it holds computes `dh`. No Diffie–Hellman value is computed for a peer
    that has not proven its identity.
-5. The dialling side, in `Initiator::on_reply`, verifies the responder's
-   signature under the identity it dialled, then computes `dh` and refuses
-   the all-zero value, and only then signs. A Reply that fails gets no
-   signature.
+5. The dialling side, in `Initiator::on_reply`, compares its signer with
+   the identity it dialled as, verifies the responder's signature under
+   the identity it dialled, then computes `dh` and refuses the all-zero
+   value, and only then signs. A Reply that fails gets no signature.
+
+`Responder::reply` is the one place where a node's key signs as a
+responder, so the binding of a session to a deployment does not rest on
+its caller: it takes the node's deployment and refuses, before anything
+is made or signed, a Hello that names another (`WrongDeployment`) or that
+claims the responder's own key as its initiator (`SelfInitiator`). Were
+the deployment checked by the caller alone, a caller that left the check
+out would sign a transcript naming another deployment, and a peer whose
+key is registered in both could complete a session across them, carrying
+dissemination and recovery frames that have no binding of their own.
+
+How the order is held. That `reply` computes no Diffie–Hellman value is a
+matter of types: the ephemeral secret is an `EphemeralSecret`, private to
+a module of `session.rs`, whose one operation computes the value and
+takes the secret by value; `reply` hands the secret on to `on_finish`, so
+it has computed nothing with it, and the library's function is not
+reachable from the handshake. That `on_finish` and `on_reply` compute the
+value only after the signature verified, and that `on_reply` looks at its
+signer first, is held by tests: the computations are counted in the test
+build, in that one operation, and a wrong signer is answered
+`SignerMismatch` also where the Reply does not verify.
 
 No length in the handshake comes from the peer. The messages are arrays of
 129, 96 and 64 bytes that the caller fills, the transcript and the signature
@@ -125,17 +150,27 @@ The handshake signs and verifies through the `Signer` and `Verifier` traits
 key and verification is strict: an initiator identity that is not a valid
 key (off the curve, not canonical, of small order) has no signature that
 verifies, so its handshake ends at the Finish with `BadSignature`. The
-mock pair of the prototype profile cannot complete a handshake, because its
-keys are not 32 bytes. TCP sessions are for the CIP profile only.
+strictness is what decides it. Under the identity element of the curve as
+the key, the signature with R the identity and S zero satisfies the
+verification equation for every message; the test offers that Finish under
+the identity element's canonical encoding and the two others the library
+reads as the same point, shows that a verifier that is not strict accepts
+it, and that the handshake does not. The mock pair of the prototype
+profile cannot complete a handshake, because its keys are not 32 bytes.
+TCP sessions are for the CIP profile only.
 
 The ephemeral secret is passed in as 32 bytes; the handshake reads no
 random number generator and no clock, so every rule is tested as a function.
-The secret is held in an `x25519_dalek::StaticSecret`, which overwrites
-itself when dropped, and is used for one Diffie–Hellman computation: the
-state that holds it is consumed by the step that uses it. The copy passed in
-is overwritten, the buffer the keys are hashed from is overwritten, and
-`SessionKeys` overwrites both keys when dropped and prints only the session
-identifier.
+The bytes are taken as `Zeroizing<[u8; 32]>`, by value: the caller draws
+them into the `Zeroizing` it passes, and they are overwritten as soon as
+the secret is made from them. An array would be copied at each call and
+only the innermost copy could be overwritten. The secret is held in an
+`x25519_dalek::StaticSecret`, which overwrites itself when dropped, inside
+the `EphemeralSecret` described above, and is used for one Diffie–Hellman
+computation. The buffer the keys are hashed from is overwritten, and
+`SessionKeys` derives `ZeroizeOnDrop`, which overwrites both keys when the
+value is dropped; it prints only the session identifier. What the compiler
+copies when a value is moved is not tracked by any of this.
 
 ### An unauthenticated Hello touches nothing else
 
@@ -146,7 +181,7 @@ state; none of them has an argument through which another connection could
 be reached, and `resolve_collision` takes two identities, which the manager
 has only for sessions whose handshakes have both completed.
 
-The rule the manager follows with it (DESIGN 13.2; built in WP22): an
+The rule the manager follows with it (DESIGN 13.2; built in WP23): an
 inbound Hello never cancels, delays or otherwise touches the node's own
 outbound attempt to the identity it claims. Both handshakes run to
 completion. Only when the node holds two authenticated sessions with one
@@ -159,7 +194,12 @@ Appendix C (decision D3, and step 5 of its responder procedure) applied the
 rule earlier, between an inbound Hello and an outbound attempt in progress.
 The review of the design found that this lets anyone who can connect
 suppress sessions between two honest nodes by sending Hellos in the name of
-the larger key; DESIGN 13.2 replaced it, and that is what is recorded here.
+the smaller key of the pair (or of either key while the victim's outbound
+attempt is still resolving or connecting): under that rule the session
+initiated by the smaller key survives, so a forged Hello that claims it
+makes the victim drop its own attempt, and one that claims the larger key
+loses the tie. DESIGN 13.2 replaced the rule, and that is what is recorded
+here.
 
 ### Frames
 
@@ -184,8 +224,11 @@ payload = type (1 byte) ‖ data
   reads or allocates anything more. A length of zero or above the cap is
   refused there; the answer is otherwise how many bytes follow, at most
   the cap plus sixteen. `Opener::open` checks the length again, so a frame
-  cannot be opened past a refused length, and compares the tag in constant
-  time.
+  cannot be opened past a refused length, refuses what follows the header
+  unless it is exactly as long as the header announces, and compares the
+  tag in constant time. The comparison of the lengths is not implied by
+  the tag: the peer holds the key and can tag a payload of another length
+  than its header states.
 - What a failure means, for the code that reads the socket: a refused
   length and a failed tag close the connection and are not held against the
   peer, because anyone on the path can cause them. A payload that passed
@@ -258,6 +301,7 @@ arbitrary inputs.
 | Crate | Version and features | Used for |
 |---|---|---|
 | `x25519-dalek` | 2, default features (`alloc`, `precomputed-tables`, `zeroize`) plus `static_secrets` | the ephemeral keys and the Diffie–Hellman value, in `session.rs` only |
+| `zeroize` (in the tree since ADR 0050) | 1, now with `derive` | `SessionKeys` derives `Zeroize` and `ZeroizeOnDrop` |
 
 `static_secrets` gives the type that is built from 32 bytes passed in; the
 crate's ephemeral type draws its own randomness, which a pure function
@@ -267,7 +311,9 @@ constant-time one of the `digest` crate.
 
 Two entries are added to `Cargo.lock`: `x25519-dalek` 2.0.1, and
 `zeroize_derive` 1.5.0, a procedural macro that `x25519-dalek` asks of
-`zeroize` (its secrets derive their overwriting). `curve25519-dalek` 4.1.3
+`zeroize` (its secrets derive their overwriting). The crate now declares
+that feature of `zeroize` itself, since `SessionKeys` uses it; nothing is
+added to `Cargo.lock` by that. `curve25519-dalek` 4.1.3
 is shared with `ed25519-dalek`, so the curve arithmetic is compiled once; a
 major version of one of the two forces the other.
 
@@ -311,9 +357,14 @@ gives was reproduced. Beyond that:
   reuse a sequence number under one key. No session reaches it; the rule is
   there so that the arithmetic on a counter the peer drives is checked.
 - **`Opener::open` refuses a `rest` whose length is not what the header
-  announces** with `BadTag`, before it computes anything. The tag would
-  fail in any case, since the length is under it; the comparison keeps the
-  work bounded by the announced length.
+  announces** with `BadTag`, before it computes anything. The comparison
+  is what holds the opener to the announced length and to the cap. The tag
+  is computed over the header and whatever precedes the last sixteen
+  bytes of `rest`, and the peer holds the key: it can make a tag that
+  verifies for a payload longer or shorter than its header states. Without
+  the comparison `open` would return that payload, longer than the cap
+  where the peer wants it so. A reader that reads exactly what `expect`
+  answered never passes such a `rest`; the opener does not rely on that.
 - **`parse_payload` on an empty payload is `BadControl`.** `Opener::open`
   never returns one (`len` is at least 1); the function is total all the
   same. A Close whose reason byte is above 5 is `BadControl` too.
@@ -324,14 +375,36 @@ gives was reproduced. Beyond that:
   a node's key never signs, as a responder, a transcript that names another
   responder, whatever the caller did; it is also where the mock signer
   stops.
-- **`check_addressed_to` stays a step of its own**, as the appendix has
-  it, and is not folded into `Responder::reply`: the policy step sits
-  between the two and belongs to the manager.
+- **`Responder::reply` takes the node's deployment and repeats the
+  comparisons of `check_addressed_to`**: `reply(hello, deployment,
+  eph_secret, signer)`, where appendix C has `reply(hello, eph_secret,
+  signer)` and leaves all three comparisons to the caller. The signer check
+  covered a Hello addressed to another node and nothing else; the
+  deployment and the Hello's own initiator are now refused by the function
+  that signs. `check_addressed_to` stays a step of its own, as the
+  appendix has it, and stays the caller's first: the policy step sits
+  between the two and belongs to the manager, and a Hello for another
+  deployment should be refused before any policy is asked. `reply` repeats
+  three comparisons of bytes for a caller that made them.
+- **`Initiator::start` and `Responder::reply` take the ephemeral secret as
+  `Zeroizing<[u8; 32]>`**, where appendix C has `[u8; 32]`. An array is
+  `Copy`; overwriting the copy that arrived in the innermost function left
+  the caller's and the one in between as they were.
+- **`EphemeralSecret`** is added, private to `session.rs`: the secret with
+  the one operation that computes the Diffie–Hellman value and uses the
+  secret up. The appendix's `shared_secret(secret, peer)` is that
+  operation.
+- **Where a field lies in a message is checked at build time.** The
+  private `field` takes the length of the message, the offset and the
+  length of the field as parameters of the type and asserts in a constant
+  that the field lies inside the message; it indexes nothing and adds
+  nothing when it runs. A wrong offset does not build.
 - **Added constants and derives**: `DEPLOYMENT_LEN`, `EPHEMERAL_LEN`,
   `SESSION_ID_LEN` and `frame::KEY_LEN` beside the appendix's lengths;
   `Collision` and `FramePayload` derive `Debug`, `Clone`, `Copy`,
   `PartialEq` and `Eq`; `SessionKeys` has a `Debug` that prints the session
-  identifier alone, and a `Drop` that overwrites the keys.
+  identifier alone, and derives `Zeroize` and `ZeroizeOnDrop` with the
+  session identifier left out.
 - **`MAX_FRAME_PAYLOAD` is not declared here.** DESIGN 12 gives it to the
   wire codec (WP19). The sealer and the opener take the cap as a parameter,
   as appendix C's `Opener::new` does, and the tests use 1,048,576.
@@ -342,9 +415,11 @@ gives was reproduced. Beyond that:
   which signature a link fixture carries is the wire codec's concern.
 - **Not built here**, because the plan gives them to later packages:
   `limits.rs` (appendix C's commit 3 has it with these two files; the plan
-  puts it in WP23), `TcpNetwork`, `TcpConfig`, `TcpSender` and
-  `TransportError` (WP22), and with them every deadline, the pending table
-  and the registered check of DESIGN 13.2.
+  puts it in WP24, with the pending-handshake table, the admission policy
+  and the limits), `TcpNetwork`, `TcpConfig`, `TcpSender` and
+  `TransportError` (WP22, with the deadlines and the registered check of
+  DESIGN 13.2), and the collision and replacement rule in the manager
+  (WP23).
 
 ## Consequences
 
@@ -369,17 +444,36 @@ gives was reproduced. Beyond that:
   they begin with the magic and the version; arbitrary bytes as a Reply or
   a Finish complete no handshake), and single changes were made to the
   code, one at a time, in a copy outside the checkout: 38 to the frame
-  layer and 50 to the handshake. 87 fail a test. One changes no result:
+  layer and 50 to the handshake. 87 failed a test. One passed every test:
   `Opener::open` without the comparison of the length of what was read with
-  the announced length. The tag covers the length, so such a frame is
-  refused either way; the comparison is there so that the refusal costs no
-  hash.
+  the announced length. It was recorded here as changing no result, on the
+  ground that the tag covers the length. That was wrong, as the review of
+  the package showed: no test offered a frame whose tag is right for
+  another length than its header states, which the peer can make. The
+  tests now do, and the change fails two of them.
+- The review of the package (`analysis.md`, F37 to F46) changed the code
+  in the ways listed above under "Where the design documents differ": the
+  comparisons in `Responder::reply`, the `Zeroizing` secret,
+  `EphemeralSecret`, the derived overwriting of `SessionKeys`, and `field`.
+  It also found behaviour that no test held; the single changes that show
+  it were made in a copy outside the checkout, fifteen in all.
+  Eleven fail a test: `open` without the comparison of the lengths;
+  `expect` refusing every length, and the tag not looked at (each now
+  fails a property whose accepting side was next to never generated); a
+  verifier that is not strict; `reply` without its comparisons; either key
+  of `SessionKeys` left out of the overwriting; the Diffie–Hellman value
+  computed before the signature in `on_finish`; the signer compared after
+  the Reply's signature, after the key exchange, or not at all. Four do
+  not build: `SessionKeys` without `ZeroizeOnDrop`, a field one byte
+  further on, and a Diffie–Hellman value computed in `reply`, by the
+  secret's own operation or by the library's function. The frame layer has
+  34 tests, the handshake 45.
 - A handshake costs the accepting side one X25519 key generation and one
   signature before the peer has proven anything, and one verification and
   one Diffie–Hellman computation after. The first two are what an
-  unauthenticated Hello can make a node spend; DESIGN 13.2 bounds how often
-  (the accept rate, the pending table, the deadline for the Hello), in
-  WP22 and WP23.
+  unauthenticated Hello can make a node spend; DESIGN 13.2 bounds how often:
+  by the deadline for the Hello, in WP22, and by the accept rate and the
+  pending-handshake table, in WP24.
 - A frame costs 20 bytes and one keyed hash on each side. The sealer and
   the opener key the hash again for every frame; keeping the keyed state
   would save one compression per frame and is left until a measurement asks
@@ -435,5 +529,8 @@ gives was reproduced. Beyond that:
 - **A typestate for a checked Hello** (a second type that only
   `check_addressed_to` returns and `Responder::reply` takes). It would make
   the order unskippable, at the price of a name the design does not have
-  for later packages to learn. The signer check in `reply` covers the case
-  that matters, a Hello addressed to another node.
+  for later packages to learn. `reply` making the comparisons itself gives
+  the same guarantee where it is needed, at the signature, for one more
+  argument; the first version of this record relied on the signer check
+  alone, which covers a Hello addressed to another node and not one for
+  another deployment.

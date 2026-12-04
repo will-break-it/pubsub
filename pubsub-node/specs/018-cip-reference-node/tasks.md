@@ -909,6 +909,23 @@ none (0062)
 package adds to `Cargo.lock` needs more than 1.85, by its declared
 `rust-version` and by its build script.
 
+**Note**: after the review of this package (`analysis.md`, F37 to F46; ADR
+0057) the code differs from the texts of T074 to T077 below in these ways.
+`Responder::reply` takes the node's deployment, `reply(hello, deployment,
+eph_secret, signer)`, and refuses a Hello for another deployment or with
+the responder's own key as its initiator before it signs; the caller still
+runs `Hello::check_addressed_to` first, ahead of its policy.
+`Initiator::start` and `Responder::reply` take the ephemeral secret as
+`Zeroizing<[u8; 32]>`: WP22 draws the 32 bytes into the `Zeroizing` it
+passes. The secret is an `EphemeralSecret` whose one Diffie–Hellman
+computation uses it up. `SessionKeys` derives its overwriting, and `zeroize`
+declares its `derive` feature (`Cargo.lock` unchanged). A field's place in
+a message is checked at build time. `Opener::open` without the comparison
+of the lengths is not harmless, as T074 said: the tests now hold it. And
+the counts: 703 unit tests, 79 of them this package's (the frame layer 34,
+the handshake 45). For WP23: the forged Hello that the first rule of
+appendix C let through claims the smaller key of the pair, not the larger.
+
 - [x] T074 [US5] Tests first, failing for the right reason before T075: the
       vectors (hello bytes, transcript, signature preimages, keys, a sealed
       frame); two in-memory parties derive matching keys; any flipped bit in
@@ -927,11 +944,14 @@ package adds to `Cargo.lock` needs more than 1.85, by its declared
       T075, two properties over arbitrary bytes were added to the handshake
       (41 tests), and single changes were made to the code, one at a time in
       a copy outside the checkout: 38 to the frame layer and 50 to the
-      handshake; 87 fail a test and one changes no result (`Opener::open`
-      without the comparison of the length read with the length announced:
-      the tag refuses such a frame either way, the comparison saves the
-      hash). The vectors were also computed a second time outside the crate,
-      with another library, and agree.
+      handshake; 87 fail a test and one passed every test (`Opener::open`
+      without the comparison of the length read with the length announced).
+      That one was recorded here as changing no result. It does change one:
+      the peer holds the key and can tag a payload of another length than
+      its header states, and the comparison is what refuses it; the review
+      found it and the tests now hold it (`analysis.md`, F40). The vectors
+      were also computed a second time outside the crate, with another
+      library, and agree.
 - [x] T075 [US5] Implement. Scope: DESIGN 13.1, 13.3 (the pure parts); App C
       2.4.6, 2.5 and its Appendix A vectors. Adds `x25519-dalek`; checks the
       build with Rust 1.75. Files: `Cargo.toml`, `Cargo.lock`,
