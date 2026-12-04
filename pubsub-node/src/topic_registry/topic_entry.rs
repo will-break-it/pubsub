@@ -2,24 +2,31 @@
 //!
 //! A registered topic's node-facing facts are "who may publish to it": its
 //! [`PublicationPolicy`], open or restricted to a list of keys. The entry
-//! wraps the policy behind intention-revealing predicates —
-//! [`is_open`](TopicEntry::is_open) and
-//! [`is_publisher_authorized`](TopicEntry::is_publisher_authorized) — so the
-//! message-accept path reads as `entry.is_publisher_authorized(key)` rather than
-//! an inline `set.is_empty() || set.contains(key)` idiom whose "empty ⇒ open"
-//! meaning is easy to misread. It is the home future per-topic governance fields
+//! holds the policy and answers the message-accept path from it, through
+//! [`policy`](TopicEntry::policy) and
+//! [`is_publisher_authorized`](TopicEntry::is_publisher_authorized), so that
+//! path reads as `entry.is_publisher_authorized(key)` rather than an inline
+//! `set.is_empty() || set.contains(key)` idiom whose "empty ⇒ open" meaning
+//! is easy to misread. It is the home future per-topic governance fields
 //! (owners, admins, …) attach to without reshaping call sites (the 012
 //! consumer). Crate-internal: the node's projection representation, distinct
 //! from the public `TopicRegistryEvent`, which keeps carrying a bare
 //! `BTreeSet<PublicKey>`.
 //!
-//! Two sources fill an entry. The prototype's registry stream carries a set
-//! of keys in which **the empty set means open**:
-//! [`from_publishers`](TopicEntry::from_publishers) and
-//! [`apply_publishers_diff`](TopicEntry::apply_publishers_diff) keep that
-//! reading. A CIP topic entry states its policy outright, and there a
-//! restricted policy with an empty list authorises nobody:
-//! [`from_policy`](TopicEntry::from_policy) takes the policy as it is.
+//! Two sources fill an entry, and an entry remembers which one filled it.
+//!
+//! The prototype's registry stream carries a set of keys in which **the
+//! empty set means open**. [`from_publishers`](TopicEntry::from_publishers)
+//! builds an entry of the stream, and
+//! [`apply_publishers_diff`](TopicEntry::apply_publishers_diff) changes one
+//! in that reading: a set the diff leaves empty is an open topic again.
+//!
+//! A CIP topic entry states its policy outright, and there a restricted
+//! policy with an empty list authorises nobody.
+//! [`from_policy`](TopicEntry::from_policy) takes the policy as it is, and
+//! the stream's diff does not change such an entry: read as the stream reads
+//! it, removing the last listed key would open a topic whose policy keeps it
+//! restricted. A stated policy changes only by being stated again.
 
 use std::collections::BTreeSet;
 
@@ -63,17 +70,36 @@ impl PublicationPolicy {
     }
 }
 
-/// A registered topic's publication policy.
+/// Which source filled an entry, and so whether the registry stream's diff
+/// applies to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Source {
+    /// The registry stream's set of keys, in which the empty set means open.
+    Stream,
+    /// A policy stated outright.
+    Stated,
+}
+
+/// A registered topic's publication policy, with the source that gave it.
+/// Two entries are equal when both are.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TopicEntry {
     policy: PublicationPolicy,
+    source: Source,
 }
 
 impl TopicEntry {
     /// Build an entry from a stated policy. A restricted policy with an
-    /// empty list is kept as it is and authorises nobody.
+    /// empty list is kept as it is and authorises nobody, and
+    /// [`apply_publishers_diff`](Self::apply_publishers_diff) leaves the
+    /// entry as it is.
+    // Its first caller outside the tests is the install of an epoch's topics.
+    #[allow(dead_code)]
     pub(crate) fn from_policy(policy: PublicationPolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            source: Source::Stated,
+        }
     }
 
     /// The topic's publication policy.
@@ -84,7 +110,10 @@ impl TopicEntry {
     /// Build an entry from an authorized-publisher set (as carried on a
     /// `TopicRegistryEvent::Registered`). An empty set is an open topic.
     pub(crate) fn from_publishers(publishers: BTreeSet<PublicKey>) -> Self {
-        Self::from_policy(policy_of_set(publishers))
+        Self {
+            policy: policy_of_set(publishers),
+            source: Source::Stream,
+        }
     }
 
     /// Whether the topic is **open** — no publisher restriction, any publisher
@@ -106,11 +135,21 @@ impl TopicEntry {
     /// Apply a `PublishersChanged` diff to the authorized set, in the
     /// registry stream's reading: an open topic is the empty set, and a set
     /// the diff leaves empty is an open topic again.
+    ///
+    /// That reading is for an entry of the stream
+    /// ([`from_publishers`](Self::from_publishers)) and for no other. An
+    /// entry whose policy was stated ([`from_policy`](Self::from_policy)) is
+    /// left exactly as it is, whatever the diff carries: the stream neither
+    /// lists a key on it nor removes one, and above all does not open a
+    /// restricted topic by emptying its list.
     pub(crate) fn apply_publishers_diff(
         &mut self,
         added: BTreeSet<PublicKey>,
         removed: &BTreeSet<PublicKey>,
     ) {
+        if self.source == Source::Stated {
+            return;
+        }
         let mut publishers = match std::mem::replace(&mut self.policy, PublicationPolicy::Open) {
             PublicationPolicy::Open => BTreeSet::new(),
             PublicationPolicy::Restricted(publishers) => publishers,
@@ -260,12 +299,12 @@ mod tests {
     #[test]
     fn from_publishers_reads_the_empty_set_as_open() {
         assert_eq!(
-            TopicEntry::from_publishers(BTreeSet::new()),
-            TopicEntry::from_policy(PublicationPolicy::Open),
+            TopicEntry::from_publishers(BTreeSet::new()).policy(),
+            &PublicationPolicy::Open,
         );
         assert_eq!(
-            TopicEntry::from_publishers(keys(&[b"k1"])),
-            TopicEntry::from_policy(PublicationPolicy::Restricted(keys(&[b"k1"]))),
+            TopicEntry::from_publishers(keys(&[b"k1"])).policy(),
+            &PublicationPolicy::Restricted(keys(&[b"k1"])),
         );
     }
 
@@ -283,6 +322,85 @@ mod tests {
         assert!(!entry.is_publisher_authorized(&pk(b"k2")));
     }
 
+    // The stream's diff reads an emptied set as an open topic. A policy that
+    // was stated outright is not the stream's to change: no diff, of any
+    // content, makes `Restricted(∅)` open, and removing the last listed key
+    // of a restricted policy does not open it either.
+    #[test]
+    fn a_diff_does_not_open_a_topic_whose_policy_was_stated_as_restricted() {
+        let nodes = keys(&[b"node"]);
+
+        let nobody = PublicationPolicy::Restricted(BTreeSet::new());
+        // What each diff adds, then what it removes.
+        let diffs = [
+            (keys(&[]), keys(&[])),
+            (keys(&[]), keys(&[b"absent"])),
+            (keys(&[b"k1"]), keys(&[])),
+            (keys(&[b"k1"]), keys(&[b"k1"])),
+        ];
+        for (added, removed) in diffs {
+            let mut entry = TopicEntry::from_policy(nobody.clone());
+            entry.apply_publishers_diff(added, &removed);
+            assert_eq!(entry.policy(), &nobody);
+            assert!(!entry.is_publisher_authorized(&pk(b"anyone")));
+            assert!(!entry
+                .policy()
+                .authorises(&pk(b"node"), OpenRule::RegisteredNodes(&nodes)));
+        }
+
+        // The last listed key removed, at once and then key by key.
+        let listed = PublicationPolicy::Restricted(keys(&[b"k1", b"k2"]));
+        let mut entry = TopicEntry::from_policy(listed.clone());
+        entry.apply_publishers_diff(BTreeSet::new(), &keys(&[b"k1", b"k2"]));
+        assert_ne!(entry.policy(), &PublicationPolicy::Open);
+        assert!(!entry.is_publisher_authorized(&pk(b"anyone")));
+        assert!(!entry
+            .policy()
+            .authorises(&pk(b"node"), OpenRule::RegisteredNodes(&nodes)));
+
+        let mut entry = TopicEntry::from_policy(listed);
+        entry.apply_publishers_diff(BTreeSet::new(), &keys(&[b"k1"]));
+        entry.apply_publishers_diff(BTreeSet::new(), &keys(&[b"k2"]));
+        assert_ne!(entry.policy(), &PublicationPolicy::Open);
+        assert!(!entry.is_publisher_authorized(&pk(b"anyone")));
+    }
+
+    // A stated policy is left exactly as it was stated: the diff adds no
+    // key to a restricted list, removes none, and restricts no open topic.
+    #[test]
+    fn a_diff_leaves_a_stated_policy_as_it_was_stated() {
+        for policy in [
+            PublicationPolicy::Open,
+            PublicationPolicy::Restricted(BTreeSet::new()),
+            PublicationPolicy::Restricted(keys(&[b"k1"])),
+            PublicationPolicy::Restricted(keys(&[b"k1", b"k2"])),
+        ] {
+            let mut entry = TopicEntry::from_policy(policy.clone());
+            entry.apply_publishers_diff(keys(&[b"k3"]), &keys(&[b"k1"]));
+            assert_eq!(entry.policy(), &policy);
+            assert_eq!(entry, TopicEntry::from_policy(policy));
+        }
+    }
+
+    // An entry of the stream and an entry of a stated policy are different
+    // entries even where the policy is the same, because a diff changes the
+    // one and not the other.
+    #[test]
+    fn an_entry_of_the_stream_is_not_an_entry_of_a_stated_policy() {
+        let mut of_stream = TopicEntry::from_publishers(keys(&[b"k1"]));
+        let mut stated = TopicEntry::from_policy(PublicationPolicy::Restricted(keys(&[b"k1"])));
+        assert_eq!(of_stream.policy(), stated.policy());
+        assert_ne!(of_stream, stated);
+
+        of_stream.apply_publishers_diff(BTreeSet::new(), &keys(&[b"k1"]));
+        stated.apply_publishers_diff(BTreeSet::new(), &keys(&[b"k1"]));
+        assert_eq!(of_stream.policy(), &PublicationPolicy::Open);
+        assert_eq!(
+            stated.policy(),
+            &PublicationPolicy::Restricted(keys(&[b"k1"])),
+        );
+    }
+
     fn any_key() -> impl Strategy<Value = PublicKey> {
         // A small alphabet, so that sets drawn from it overlap.
         (0u8..12).prop_map(|byte| PublicKey::new(vec![byte]))
@@ -290,6 +408,13 @@ mod tests {
 
     fn any_keys() -> impl Strategy<Value = BTreeSet<PublicKey>> {
         proptest::collection::btree_set(any_key(), 0..8)
+    }
+
+    fn any_policy() -> impl Strategy<Value = PublicationPolicy> {
+        prop_oneof![
+            Just(PublicationPolicy::Open),
+            any_keys().prop_map(PublicationPolicy::Restricted),
+        ]
     }
 
     proptest! {
@@ -342,6 +467,31 @@ mod tests {
                     set.is_empty() || set.contains(&probe),
                 );
                 prop_assert_eq!(&entry, &TopicEntry::from_publishers(set.clone()));
+            }
+        }
+
+        // No sequence of diffs changes a policy that was stated, and so
+        // none widens it: whoever it authorised before, under either rule
+        // for an open topic, it authorises after, and nobody else.
+        #[test]
+        fn no_diff_changes_a_stated_policy(
+            policy in any_policy(),
+            diffs in proptest::collection::vec((any_keys(), any_keys()), 0..6),
+            probe in any_key(),
+            nodes in any_keys(),
+        ) {
+            let mut entry = TopicEntry::from_policy(policy.clone());
+            for (added, removed) in diffs {
+                entry.apply_publishers_diff(added, &removed);
+                prop_assert_eq!(entry.policy(), &policy);
+                prop_assert_eq!(
+                    entry.is_publisher_authorized(&probe),
+                    policy.authorises(&probe, OpenRule::AnyKey),
+                );
+                prop_assert_eq!(
+                    entry.policy().authorises(&probe, OpenRule::RegisteredNodes(&nodes)),
+                    policy.authorises(&probe, OpenRule::RegisteredNodes(&nodes)),
+                );
             }
         }
     }
