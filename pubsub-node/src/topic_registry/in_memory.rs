@@ -133,8 +133,10 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
 }
 
 // The trait is async for I/O-backed registries; this in-memory
-// implementation completes synchronously under its mutex.
-#[allow(clippy::unused_async_trait_impl)]
+// implementation completes synchronously under its mutex. The lint exists
+// from clippy 1.98 on; `unknown_lints` keeps older toolchains from failing
+// on its name.
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl TopicRegistry for InMemoryTopicRegistry {
     async fn watch(&self) -> Result<(TopicSnapshot, TopicRegistryWatch), TopicRegistryError> {
         let (tx, rx) = unbounded_channel();
@@ -156,8 +158,9 @@ impl TopicRegistry for InMemoryTopicRegistry {
     }
 }
 
-// Synchronous under the mutex, like the registry impl above.
-#[allow(clippy::unused_async_trait_impl)]
+// Synchronous under the mutex, like the registry impl above (and the same
+// reason for `unknown_lints`).
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl TopicRegistryControl for InMemoryTopicRegistry {
     async fn set_topic(
         &self,
