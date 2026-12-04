@@ -80,29 +80,55 @@ CI builds and tests with all features so that it runs on every push.**
 ## Consequences
 
 - The pin is exactly as wide as the experiments' output. Each of the
-  following was changed on purpose, one at a time, and the named tests
-  failed:
+  following was changed on purpose, one at a time, on a copy of the source,
+  and the named tests failed:
   - the four gate domains (the directional relay gate and the publisher
     gate move `churn-detail`; the unordered and the ordered symmetric gate
     move their own sweep), and the topic bytes in the gate preimage (the
     three inline sweeps);
+  - the dialer's evaluation of the gate, switched off for each predicate
+    alone (the directional relay gate and the publisher gate:
+    `churn-detail`; the unordered and the ordered symmetric gate: its own
+    sweep);
   - the acceptor's verification of the gate, switched off for all four
     predicates together (the three inline sweeps) and for each alone (the
-    directional relay gate and the publisher gate: `churn-detail`; the
-    unordered and the ordered symmetric gate: its own sweep);
+    same tests as on the dialer's side);
   - the accept cap, switched off on the relay seam and on the publisher
     seam (`churn-detail`) and for the symmetric admissions budget (both
     symmetric sweeps);
+  - the over-capacity refusal, made a silent drop (the three inline
+    sweeps);
   - the relay pick-draw domain and the topic bytes in the pick preimage
     (all six), and the publisher pick-draw domain (`m3-smoke`, `m5-smoke`,
     `churn-detail`);
+  - relay-link formation: the acceptor no longer records the link it
+    admits (`m2-smoke`, `m3-smoke`, `m5-smoke`, `churn-detail`);
+  - fan-out without the split-horizon exclusion, under `forward-to-relays`
+    (the five sweeps whose honest class uses it: all but `m5-smoke`) and
+    under `forward-to-all` (`m5-smoke`);
+  - fan-out withheld: altogether (all six), on relay links under
+    `forward-to-relays` (the same five), on publisher links under
+    `forward-to-all` (`m5-smoke`). These three fail in another way than
+    every other entry of this list. The sweep stops at the instrument's own
+    check that the drain reached every node the link graph reaches, and the
+    test fails there, before a digest is compared;
+  - seeding over publisher links, withheld under `forward-to-relays`
+    (`m3-smoke`, `churn-detail`);
+  - the churn draw, skipped (`churn-detail`);
+  - the second publish of a run: dropped everywhere as a duplicate of the
+    first, by a content hash that is the same for every message, and not
+    made at all (`churn-detail` both times);
+  - one column of the per-node detail rows (`churn-detail`, in its detail
+    files only);
+  - the manifest's strings: the seed-derivation text (all six, in
+    `manifest.json` only) and the topic name (all six, in every file, since
+    a run takes its topic from the same field);
   - the hex text form of a key (all six).
 - The sweeps start from registration state written directly and drive the
   core with `Heartbeat`, `Publish` and `MessageReceived` only, carrying
   correctly signed messages from authorised publishers. Whatever that does
   not exercise, or does not carry to an output file, the pin cannot see.
-  Each of the following was changed alone, or is never executed, and all
-  six tests stayed green:
+  Each of the following was changed alone and all six tests stayed green:
 
   | Not seen by the pin | Why | Guard |
   |---|---|---|
@@ -112,8 +138,8 @@ CI builds and tests with all features so that it runs on every push.**
   | Removal of the pending dial on `Rejected` | a pending dial is in no artifact | `rejected_dial_removes_pending_upstream`, `publisher_rejected_removes_the_pending_publisher_dial`, `symmetric_rejected_drops_the_pending_dial` under `state::tests` |
   | Drop and severance on a signature that does not verify | no such message is sent | `state::tests::severance`, `state::tests::apply_basics::invalid_signature_message_dropped` |
   | Publisher authorisation | every publisher is authorised | `state::tests::membership::publisher_authorization_restricted_then_open` |
-  | Registry folds, `Synced`, `Terminated`, `Shutdown` | not driven | the tests of those events in `src/state/tests/` |
-  | Log output, drop-cause tags included | logs are not written to an artifact, and are not a test surface | none |
+  | Registry folds (membership, topic registry), `Synced`, `Shutdown`, receipt of `Terminated`: each made to do nothing | not driven | the tests of those events in `src/state/tests/` and the integration tests that start from the folds; each of the five changes fails some of them |
+  | Log output: the drop-cause tags on the paths the sweeps run (`illegitimate_request`, `downstream_capacity_reached`, `duplicate`, `not_connected`) and the receive trace, all renamed | logs are not written to an artifact, and are not a test surface | none: the whole suite stays green too |
   | The alias branch of a peer id's text form | experiment keys are 39-byte mock keys whose 32-byte prefix is not UTF-8; they are written as hex | `peer::tests::alias_round_trips_through_display` |
 
   The tests in the last column are part of what "prototype unchanged"
@@ -183,6 +209,17 @@ CI builds and tests with all features so that it runs on every push.**
   plan is not edited; `specs/018-cip-reference-node/tasks.md` carries a
   note on each of those task groups, and `analysis.md` (G1, F2, F4) the
   evidence.
+- The header of the pin test said of every entry of its two lists that it
+  had been changed, while the record of changes covered the gate, the caps,
+  the pick draws and the key form only; link formation, fan-out, seeding,
+  the refusal, churn, the second publish, the detail rows and the manifest
+  were argued from the shape of the sweeps, and the registry folds,
+  `Synced`, `Shutdown`, `Terminated` and log output from their not being
+  driven. Those were then changed too, and the dialer's side of each gate
+  alone, and every earlier change was repeated on the same tree; the two
+  lists under Consequences are that record. One thing came out of it that
+  the header had not said: withheld fan-out fails the test at the
+  instrument's cross-check and not on a digest.
 - The feature directory was written by hand from the Spec Kit templates
   rather than by running the Spec Kit commands, which create branches and
   ask questions; `specs/018-cip-reference-node/analysis.md` records what

@@ -75,12 +75,15 @@ C3).
       fails and prints the digests.
 - [x] T003 [US1] Record the digests taken on the unmodified tree in
       `tests/experiments_pin.rs`. Show that the test can fail: change, one at
-      a time, each of the four gate domains, the acceptor's verification of
-      each of the four gates, the accept cap of each seam and the symmetric
-      budget, the two pick-draw domains and the topic bytes in the gate and
-      pick preimages, see the named sweeps fail, restore. Note what the pin
-      cannot see (the list in ADR 0064, each entry checked by a change that
-      left the pin green).
+      a time, each of the four gate domains, the dialer's evaluation and the
+      acceptor's verification of each of the four gates, the accept cap of
+      each seam and the symmetric budget, the over-capacity refusal, the two
+      pick-draw domains, the topic bytes in the gate and pick preimages,
+      relay-link formation, fan-out, seeding over publisher links, the churn
+      draw, the second publish, a detail column, the manifest's strings and
+      the hex form of a key; see the named sweeps fail, restore. Note what
+      the pin cannot see (the list in ADR 0064, each entry checked by a
+      change that left the pin green).
 - [x] T004 [US1] Make the lint gate pass on toolchains on both sides of clippy
       1.98: add `unknown_lints` to the four allowances in
       `src/subscription_registry/in_memory.rs` and

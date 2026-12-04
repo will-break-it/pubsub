@@ -14,17 +14,26 @@
 //! needs its own decision record, which replaces the affected digests and
 //! says why.
 //!
-//! The six sweeps, and the prototype inputs whose change moves their
-//! digests (each was changed in turn, and the tests named for it failed):
+//! The six sweeps, and the prototype inputs whose change fails their tests.
+//! Every entry of the last column was changed in turn, alone, and the tests
+//! of the rows that name it failed; ADR 0064 lists each change with the
+//! tests it failed:
 //!
-//! | Sweep | Source | Moves when this changes |
+//! | Sweep | Source | Fails when this changes |
 //! |---|---|---|
 //! | `m2-smoke` | shipped file | the relay pick draw (its domain and the topic bytes in its preimage), relay-link formation and fan-out, the manifest's strings |
 //! | `m3-smoke` | shipped file | the above, and the publisher pick draw and seeding over publisher links |
-//! | `m5-smoke` | shipped file | the above, with forwarding over both link kinds |
+//! | `m5-smoke` | shipped file | the two pick draws, relay-link formation and the manifest's strings as above; forwarding over both link kinds |
 //! | `symmetric-gated-capped` | inline, 120 nodes | the unordered symmetric gate (its domain and the topic bytes in its preimage), as the dialer evaluates it and as the acceptor verifies it; the admissions budget and the explicit refusal |
 //! | `symmetric-ordered` | inline, 120 nodes | the ordered symmetric gate, on both sides likewise; the admissions budget |
 //! | `churn-detail` | inline, 120 nodes | the directional relay gate and the publisher gate, each on both sides; the accept cap of each seam; honest churn, a second publish per run, the per-node detail files |
+//!
+//! All but one kind of those failures is a moved digest. When fan-out is
+//! withheld (altogether, on relay links, or on publisher links where both
+//! kinds forward), the sweep stops at the instrument's own check that the
+//! drain reached every node the link graph reaches, and the test fails
+//! there, before a digest is compared. Fan-out that still reaches every
+//! node but sends differently (no split horizon) moves the digests.
 //!
 //! In the three inline sweeps the honest class dials through the gate and the
 //! adversarial class sets no `bucket_count`: it dials outside the gate, so
@@ -53,8 +62,10 @@
 //! - the removal of a pending dial when the peer answers `Rejected`;
 //! - the drop and severance on a signature that does not verify, and the
 //!   publisher-authorisation check (no such message is ever sent);
-//! - the registry folds, `Synced`, `Terminated` and `Shutdown` (not driven);
-//! - log output of any kind, drop causes included;
+//! - the registry folds, `Synced`, `Shutdown` and the receipt of
+//!   `Terminated` (not driven; each was made to do nothing);
+//! - log output: the drop-cause tags on the paths the sweeps do run, and the
+//!   receive trace (no log reaches an artifact);
 //! - the alias branch of a peer id's text form (experiment keys are 39-byte
 //!   mock keys whose prefix is not UTF-8; they are written as hex).
 //!

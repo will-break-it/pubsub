@@ -279,3 +279,49 @@ restored.
 
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 378 tests pass.
+
+## Addendum 2 — 2026-12-04 (the check of the WP01 fixes: F6–F8)
+
+The check of the fixes for F1–F5 made three findings, all about what the
+record says was done. Method as before: one change to a scratch copy of the
+source at a time, the pin test run on it, the source restored. This time
+every change of the earlier passes was repeated on the same tree, so that
+one run covers both lists of ADR 0064: 51 changes, 35 that fail the pin and
+16 that leave it green.
+
+- **F6 (LOW, docs)** — the header of `tests/experiments_pin.rs` said of
+  every entry of its sweep table that it "was changed in turn, and the
+  tests named for it failed". The recorded changes covered the gate
+  domains, the gate's topic bytes, the acceptor's verification, the caps
+  and the budget, the pick draws and the hex key form. Relay-link
+  formation, fan-out, the manifest's strings, seeding over publisher
+  links, forwarding over both link kinds, the explicit refusal, honest
+  churn, the second publish and the detail files had no change behind
+  them. **Resolution**: each was changed, and so was the dialer's side of
+  each gate alone. All fail the tests of the rows that name them. Three of
+  the changes fail them otherwise than on a digest: with fan-out withheld
+  (altogether, on relay links, or on publisher links under
+  `forward-to-all`) the sweep stops at the instrument's check that the
+  drain reached every node the link graph reaches. The header says so now,
+  its `m5-smoke` row no longer inherits the seeding rule of
+  `forward-to-relays`, which that sweep does not run, and ADR 0064 lists
+  every change with the tests it failed.
+- **F7 (LOW, docs)** — the header and T003 said of the list of what the pin
+  does not see that each entry was changed and the pin stayed green. Two
+  entries were argued and not changed: the registry folds with `Synced`,
+  `Terminated` and `Shutdown`, and log output. **Resolution**: the
+  membership fold, the topic-registry fold, `Synced`, `Shutdown` and the
+  receipt of `Terminated` were each made to do nothing, and the drop-cause
+  tags on the paths the sweeps run were renamed together with the receive
+  trace; all six tests stayed green every time. The whole suite was run on
+  each of the six: the five behaviour changes fail between 5 and 94 tests,
+  the renamed log output fails none. Header, ADR 0064 and T003 now say the
+  same thing, and it is what was done.
+- **F8 (NIT, history)** — the ADR text of commit `ed74294` refers to F2 and
+  F4 of this ledger and to notes in `tasks.md` that arrive one commit
+  later, in `93ca3f5`. **Resolution**: none. The tree is consistent from
+  `93ca3f5` on, and the order of two commits cannot be changed without
+  rewriting history.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 378 tests pass.
