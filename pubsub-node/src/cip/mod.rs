@@ -1,7 +1,7 @@
 //! The CIP's exact bytes: preimages, hashes and encodings as pure functions.
 //!
 //! Everything in this module maps fixed-size arrays and byte slices to bytes
-//! (and, for the bucket table, populations to parameters). It knows nothing of the
+//! (and, for [`table2`], populations to parameters). It knows nothing of the
 //! node's state, its message types, peers or topics, so each function is a
 //! conformance target on its own: it can be checked against a vector with no
 //! node running, and a second implementation can be compared with it function
@@ -21,8 +21,11 @@
 //!   hash, and the message's deterministic CBOR form with a strict decoder.
 //! - [`gate`]: the relay gate of the evaluated hash baseline: the sorted-pair
 //!   preimage, the draw and the predicate.
+//! - [`table2`]: the bucket table (Table 2) and the small-topic rule, as
+//!   functions of a topic's population.
 
 pub mod gate;
 pub mod lp;
 pub mod message;
+pub mod table2;
 pub mod tags;
