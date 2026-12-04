@@ -281,7 +281,7 @@ goes between the two. The guard for the alias branch is
 name nodes by alias; the guard for the fall-through is the pin, with
 `peer::tests::non_alias_key_displays_as_hex`.
 
-- [ ] T021 [US2] Tests first, failing for the right reason before T022: RFC
+- [x] T021 [US2] Tests first, failing for the right reason before T022: RFC
       8032 tests 1 and 2; the signature over the CIP message vector; link v3
       vector (167 bytes and signature); registration proof vector; Bech32
       vectors, Bech32m and wrong prefix or length rejected; `parse_public_key`
@@ -289,24 +289,56 @@ name nodes by alias; the guard for the fall-through is the pin, with
       verification rejects a malleated signature; key file: refuses to
       overwrite, mode 0600, refuses a secret file readable by others, round
       trip; `Debug` shows no key material; property: sign then verify
-      succeeds, and fails under any other key or message.
-- [ ] T022 [US2] Implement. Scope: DESIGN 5, 4.6, 4.8; App A 3.3, 3.4, 3.5.
+      succeeds, and fails under any other key or message. Done: unit tests
+      in the files they test (`src/crypto/{ed25519,keyfile,mod}.rs`,
+      `src/cip/{bech32,link,registration}.rs`, `src/peer.rs`), each group
+      run first against bodies that return nothing or a constant: 98 of the
+      111 failed, and the 13 that passed are accounted for in ADR 0050
+      ("Consequences"). Every vector was computed by a script independent
+      of the crate before it was written into a test. Then 65 single
+      changes to the code: 62 fail a test and three change no result (ADR
+      0050). Three tests were added after the first round because a change
+      left the tests green without them. The malleated signature (the group
+      order added to the scalar) is refused by the library's permissive
+      verification too, so it does not tell strict from permissive; a
+      signature whose point has small order does, and is pinned beside it.
+- [x] T022 [US2] Implement. Scope: DESIGN 5, 4.6, 4.8; App A 3.3, 3.4, 3.5.
       Adds `ed25519-dalek`, `bech32`. Files: `Cargo.toml`, `Cargo.lock`,
       `src/crypto/{mod,ed25519,keyfile}.rs`,
       `src/cip/{bech32,registration,link}.rs`, `src/peer.rs`,
-      `docs/decisions/0050-node-keys-key-files-text-forms.md`.
-- [ ] T023 [US2] Write ADR 0050 (Node keys, key files and text forms) in
+      `docs/decisions/0050-node-keys-key-files-text-forms.md`. Found: three
+      files outside that list change, `src/cip/mod.rs` (the three modules
+      declared), `src/cip/tags.rs` (one lint allowance removed, the tag now
+      has a reader) and `src/lib.rs` (the Ed25519 names at the crate root).
+      `zeroize` is added as a direct dependency beside the two named: it was
+      in the tree already through `ed25519-dalek`, and the seed copies the
+      key files make need it. `Cargo.lock` gains 14 entries; none declares a
+      minimum above 1.85 (`zeroize` 1.9.2 and `base64ct` 1.8.3 declare
+      exactly 1.85), and the one build script among them, that of
+      `curve25519-dalek` 4.1.3, prints only instructions an older Cargo
+      reads. No older toolchain is installed, so no build with one was made.
+      The corrections to the design are in ADR 0050 ("Where the design
+      documents differ, and what was built"): the Bech32 functions are over 32 bytes, not over a slice;
+      the decoder adds the 90-character limit and refuses text that is not
+      what the encoder writes (the library ignores the padding bits); the
+      seed accessor returns a zeroizing buffer; `write_public` checks the
+      key and never overwrites; the draft link preimage is not built.
+- [x] T023 [US2] Write ADR 0050 (Node keys, key files and text forms) in
       `docs/decisions/0050-node-keys-key-files-text-forms.md`, in the existing
       ADR format, with the decision summarised in DESIGN 19, and add it to
       `docs/decisions/README.md`.
-- [ ] T024 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T024 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: `PeerId`'s `Display` gains a
       branch for 32-byte keys after the existing alias rule. The experiments'
       mock keys take the alias branch; the pin confirms. Record any correction
       to the design in this package's ADR, or in `deviations.md` if it has
-      none; `git status` clean.
+      none; `git status` clean. Done: the three gates pass at every commit
+      of the package, 568 tests at the last; the pin passes with its
+      recorded digests. The experiments' keys take the hex fall-through, not
+      the alias branch (the note above); the new rule sits between the two
+      and applies to neither. The corrections are in ADR 0050.
 
 ---
 
