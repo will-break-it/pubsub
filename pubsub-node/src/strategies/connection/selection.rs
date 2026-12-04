@@ -13,7 +13,7 @@ use crate::connection_state::LinkKind;
 use crate::epoch::EpochContext;
 use crate::message::push_len_prefixed;
 use crate::peer::PeerId;
-use crate::strategies::edge::{publisher_edge_at, relay_edge_at, sym_edge_at, sym_ordered_edge_at};
+use crate::strategies::edge::{edge_holds, EdgeDraw};
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
 
@@ -169,34 +169,10 @@ impl Selection {
         Sha256::digest(&preimage).into()
     }
 
-    /// Whether the gate admits `candidate` on `topic` at `buckets` — the
-    /// seam's edge predicate under the instance's hash domain.
-    fn gate_admits(
-        &self,
-        epoch: &EpochContext,
-        topic: &TopicId,
-        candidate: &PeerId,
-        buckets: usize,
-    ) -> bool {
-        let randomness = epoch.randomness.as_bytes();
-        if self.symmetric {
-            if self.symmetric_ordered {
-                // ADR 0043: the dial side draws its own direction only —
-                // the far end's draw reaches this node as its inbound dial.
-                sym_ordered_edge_at(randomness, topic, &self.self_id, candidate, buckets)
-            } else {
-                sym_edge_at(randomness, topic, &self.self_id, candidate, buckets)
-            }
-        } else {
-            match self.kind {
-                LinkKind::Relay => {
-                    relay_edge_at(randomness, topic, &self.self_id, candidate, buckets)
-                }
-                LinkKind::Publisher => {
-                    publisher_edge_at(randomness, topic, &self.self_id, candidate, buckets)
-                }
-            }
-        }
+    /// The gate draw this instance evaluates: its link kind's, or the pair
+    /// draw (and its ordered comparison arm) under the symmetric switch.
+    fn draw(&self) -> EdgeDraw {
+        EdgeDraw::select(self.kind, self.symmetric, self.symmetric_ordered)
     }
 }
 
@@ -212,7 +188,21 @@ impl ConnectionStrategy for Selection {
                 None => view.candidates_for(topic).collect(),
                 Some(buckets) => view
                     .candidates_for(topic)
-                    .filter(|candidate| self.gate_admits(&view.epoch, topic, candidate, buckets))
+                    .filter(|candidate| {
+                        // The node is the requester of its own dials. Under
+                        // the ordered comparison arm (ADR 0043) that is the
+                        // dial side drawing its own direction only: the far
+                        // end's draw reaches this node as its inbound dial.
+                        edge_holds(
+                            view.profile,
+                            self.draw(),
+                            &view.epoch,
+                            topic,
+                            &self.self_id,
+                            candidate,
+                            buckets,
+                        )
+                    })
                     .collect(),
             };
             match self.pick_count {
@@ -523,6 +513,106 @@ mod tests {
             selection.expected_links(&view_with_nonce(&subs, &cands, no_links(), n)) != at_zero
         });
         assert!(diverges, "the epoch nonce must vary the gate");
+    }
+}
+
+/// The gate of a view that is not in the prototype profile: the selection
+/// evaluates whatever gate the view's profile has, through the one entry
+/// point.
+#[cfg(test)]
+mod profile_gate {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use super::Selection;
+    use crate::cip;
+    use crate::connection_state::LinkKind;
+    use crate::crypto::PublicKey;
+    use crate::epoch::{EpochContext, EpochIndex, EpochRandomness};
+    use crate::peer::PeerId;
+    use crate::profile::{CipProfile, DeploymentId, Profile};
+    use crate::strategies::connection::ConnectionStrategy;
+    use crate::strategies::test_support::view_under;
+    use crate::topic::TopicId;
+
+    const ETA: [u8; 32] = [0x5e; 32];
+    const TOPIC: [u8; 32] = [0x70; 32];
+
+    fn cip() -> Profile {
+        Profile::Cip(CipProfile {
+            deployment: DeploymentId::from_script_hash([7; DeploymentId::LEN]),
+        })
+    }
+
+    /// The 32-byte key whose first two bytes spell `n`.
+    fn key(n: u16) -> [u8; 32] {
+        let mut bytes = [0xc0; 32];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        bytes
+    }
+
+    fn id(n: u16) -> PeerId {
+        PeerId::new(PublicKey::new(key(n).to_vec()))
+    }
+
+    /// What `selection` dials as node 0 of a topic of nodes `0..members`,
+    /// under `profile`, as the numbers of the dialled nodes.
+    fn dialled(selection: &Selection, profile: Profile, members: u16) -> BTreeSet<u16> {
+        let topic = TopicId::from_id(TOPIC);
+        let subs = BTreeSet::from([topic.clone()]);
+        let cands = BTreeMap::from([(topic.clone(), Arc::new((0..members).map(id).collect()))]);
+        let epoch = EpochContext {
+            index: EpochIndex::new(3),
+            randomness: EpochRandomness::from_bytes(&ETA).expect("32 bytes"),
+        };
+        let self_id = id(0);
+        let view = view_under(profile, epoch, &self_id, &subs, &cands);
+        let links = selection.expected_links(&view);
+        assert!(links.iter().all(|(_, t)| *t == topic));
+        (1..members)
+            .filter(|n| links.contains(&(id(*n), topic.clone())))
+            .collect()
+    }
+
+    // Under the CIP profile a symmetric selection dials exactly the peers
+    // the CIP's gate admits for the pair, at the bucket count it was given.
+    #[test]
+    fn a_symmetric_selection_dials_the_survivors_of_the_cip_gate() {
+        for buckets in [2usize, 4, 8] {
+            let selection = Selection::new(id(0), [9; 32])
+                .with_symmetric(true)
+                .with_bucket_count(Some(buckets));
+            let survivors: BTreeSet<u16> = (1..200)
+                .filter(|n| cip::gate::holds(&ETA, &TOPIC, &key(0), &key(*n), buckets as u64))
+                .collect();
+            assert!(!survivors.is_empty() && survivors.len() < 199, "fixture");
+            assert_eq!(dialled(&selection, cip(), 200), survivors, "{buckets}");
+            // The prototype profile gates the same view otherwise.
+            assert_ne!(
+                dialled(&selection, Profile::Prototype, 200),
+                survivors,
+                "{buckets}"
+            );
+        }
+    }
+
+    // The CIP has no directional gate: a selection that is not symmetric,
+    // of either kind or of the ordered arm, finds no pair legal under the
+    // CIP profile once a bucket count asks the gate.
+    #[test]
+    fn a_selection_that_is_not_the_pair_draw_dials_nobody_under_the_cip_gate() {
+        let directional = [
+            Selection::new(id(0), [9; 32]),
+            Selection::new(id(0), [9; 32]).for_kind(LinkKind::Publisher),
+            Selection::new(id(0), [9; 32])
+                .with_symmetric(true)
+                .with_symmetric_ordered(true),
+        ];
+        for selection in directional {
+            let gated = selection.with_bucket_count(Some(2));
+            assert_eq!(dialled(&gated, cip(), 60), BTreeSet::new());
+            assert!(!dialled(&gated, Profile::Prototype, 60).is_empty());
+        }
     }
 }
 

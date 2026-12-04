@@ -4,7 +4,7 @@
 use super::{admit_prelude, Admission, ConnectionAcceptanceStrategy};
 use crate::connection_state::LinkKind;
 use crate::peer::PeerId;
-use crate::strategies::edge::{publisher_edge_at, relay_edge_at, sym_edge_at, sym_ordered_edge_at};
+use crate::strategies::edge::{edge_holds, EdgeDraw};
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
 
@@ -140,25 +140,18 @@ impl ConnectionAcceptanceStrategy for UnifiedAcceptance {
         // node the candidate. `None` means no verification: the seam is
         // ungated, or the operator opted out at the edge.
         if let Some(buckets) = self.gate {
-            let randomness = view.epoch.randomness.as_bytes();
-            let valid = if self.symmetric {
-                if self.symmetric_ordered {
-                    // ADR 0043: verify the DIALER's directional draw —
-                    // emitter → self — under the ordered domain.
-                    sym_ordered_edge_at(randomness, topic, emitter, &self.self_id, buckets)
-                } else {
-                    sym_edge_at(randomness, topic, emitter, &self.self_id, buckets)
-                }
-            } else {
-                match self.kind {
-                    LinkKind::Relay => {
-                        relay_edge_at(randomness, topic, emitter, &self.self_id, buckets)
-                    }
-                    LinkKind::Publisher => {
-                        publisher_edge_at(randomness, topic, emitter, &self.self_id, buckets)
-                    }
-                }
-            };
+            // Under the ordered comparison arm (ADR 0043) this verifies the
+            // DIALER's directional draw, emitter → self.
+            let draw = EdgeDraw::select(self.kind, self.symmetric, self.symmetric_ordered);
+            let valid = edge_holds(
+                view.profile,
+                draw,
+                &view.epoch,
+                topic,
+                emitter,
+                &self.self_id,
+                buckets,
+            );
             if !valid {
                 return Admission::RejectIllegitimate;
             }
@@ -559,5 +552,114 @@ mod tests {
             policy.admit(&peer(&sym_passes), &t, &view(&subs, &cands, no_links())),
             Admission::Accept,
         );
+    }
+}
+
+/// The gate of a view that is not in the prototype profile: the acceptance
+/// verifies whatever gate the view's profile has, through the one entry
+/// point the selection dials by.
+#[cfg(test)]
+mod profile_gate {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use super::UnifiedAcceptance;
+    use crate::cip;
+    use crate::connection_state::LinkKind;
+    use crate::crypto::PublicKey;
+    use crate::epoch::{EpochContext, EpochIndex, EpochRandomness};
+    use crate::peer::PeerId;
+    use crate::profile::{CipProfile, DeploymentId, Profile};
+    use crate::strategies::acceptance::{Admission, ConnectionAcceptanceStrategy};
+    use crate::strategies::test_support::view_under;
+    use crate::topic::TopicId;
+
+    const ETA: [u8; 32] = [0x5e; 32];
+    const TOPIC: [u8; 32] = [0x70; 32];
+    const MEMBERS: u16 = 200;
+
+    fn cip() -> Profile {
+        Profile::Cip(CipProfile {
+            deployment: DeploymentId::from_script_hash([7; DeploymentId::LEN]),
+        })
+    }
+
+    /// The 32-byte key whose first two bytes spell `n`.
+    fn key(n: u16) -> [u8; 32] {
+        let mut bytes = [0xc0; 32];
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        bytes
+    }
+
+    fn id(n: u16) -> PeerId {
+        PeerId::new(PublicKey::new(key(n).to_vec()))
+    }
+
+    /// What `policy`, as node 0 of a topic of nodes `0..MEMBERS`, answers a
+    /// request from each other node, under `profile`.
+    fn answers(policy: &UnifiedAcceptance, profile: Profile) -> Vec<Admission> {
+        let topic = TopicId::from_id(TOPIC);
+        let subs = BTreeSet::from([topic.clone()]);
+        let cands = BTreeMap::from([(topic.clone(), Arc::new((0..MEMBERS).map(id).collect()))]);
+        let epoch = EpochContext {
+            index: EpochIndex::new(3),
+            randomness: EpochRandomness::from_bytes(&ETA).expect("32 bytes"),
+        };
+        let self_id = id(0);
+        let view = view_under(profile, epoch, &self_id, &subs, &cands);
+        (1..MEMBERS)
+            .map(|n| policy.admit(&id(n), &topic, &view))
+            .collect()
+    }
+
+    // Under the CIP profile a symmetric acceptance admits a request exactly
+    // when the CIP's gate admits the pair at its bucket count, and refuses
+    // the others silently.
+    #[test]
+    fn a_symmetric_acceptance_verifies_the_cip_gate() {
+        for buckets in [2usize, 4, 8] {
+            let policy = UnifiedAcceptance::new(id(0))
+                .with_symmetric(true)
+                .with_gate(Some(buckets));
+            let expected: Vec<Admission> = (1..MEMBERS)
+                .map(|n| {
+                    if cip::gate::holds(&ETA, &TOPIC, &key(n), &key(0), buckets as u64) {
+                        Admission::Accept
+                    } else {
+                        Admission::RejectIllegitimate
+                    }
+                })
+                .collect();
+            assert!(expected.contains(&Admission::Accept), "fixture");
+            assert!(expected.contains(&Admission::RejectIllegitimate), "fixture");
+            assert_eq!(answers(&policy, cip()), expected, "{buckets} buckets");
+            // The prototype profile verifies another gate over the same view.
+            assert_ne!(
+                answers(&policy, Profile::Prototype),
+                expected,
+                "{buckets} buckets"
+            );
+        }
+    }
+
+    // The CIP has no directional gate: an acceptance that is not symmetric,
+    // of either kind or of the ordered arm, finds no request legal under
+    // the CIP profile once a bucket count asks the gate.
+    #[test]
+    fn an_acceptance_that_is_not_the_pair_draw_admits_nobody_under_the_cip_gate() {
+        let directional = [
+            UnifiedAcceptance::new(id(0)),
+            UnifiedAcceptance::new(id(0)).for_kind(LinkKind::Publisher),
+            UnifiedAcceptance::new(id(0))
+                .with_symmetric(true)
+                .with_symmetric_ordered(true),
+        ];
+        for policy in directional {
+            let gated = policy.with_gate(Some(2));
+            assert!(answers(&gated, cip())
+                .iter()
+                .all(|answer| *answer == Admission::RejectIllegitimate));
+            assert!(answers(&gated, Profile::Prototype).contains(&Admission::Accept));
+        }
     }
 }

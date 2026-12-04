@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
 use crate::epoch::EpochContext;
 use crate::peer::PeerId;
+use crate::profile::Profile;
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
 
@@ -94,6 +95,7 @@ pub(crate) fn view_with_nonce<'a>(
         upstream: no_links(),
         downstream: down,
         epoch: EpochContext::prototype(epoch_nonce),
+        profile: Profile::Prototype,
         admitted_counts: no_admissions(),
     }
 }
@@ -120,6 +122,7 @@ pub(crate) fn view_with_admitted<'a>(
         upstream: no_links(),
         downstream: down,
         epoch: EpochContext::prototype(0),
+        profile: Profile::Prototype,
         admitted_counts: admitted,
     }
 }
@@ -139,6 +142,29 @@ pub(crate) fn view_with_upstream<'a>(
         upstream: up,
         downstream: down,
         epoch: EpochContext::prototype(0),
+        profile: Profile::Prototype,
+        admitted_counts: no_admissions(),
+    }
+}
+
+/// A [`NodeView`] for the node `self_id` under an explicit profile and epoch,
+/// with no links held and no admission spent: the fixture of the tests that
+/// leave the prototype profile.
+pub(crate) fn view_under<'a>(
+    profile: Profile,
+    epoch: EpochContext,
+    self_id: &'a PeerId,
+    subs: &'a BTreeSet<TopicId>,
+    cands: &'a BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
+) -> NodeView<'a> {
+    NodeView {
+        subscriptions: subs,
+        self_id,
+        candidates: cands,
+        upstream: no_links(),
+        downstream: no_links(),
+        epoch,
+        profile,
         admitted_counts: no_admissions(),
     }
 }

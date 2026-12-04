@@ -38,6 +38,26 @@ fn strategies(
     }
 }
 
+// A state built by `NodeState::new` is in the prototype profile, whatever
+// its strategies and its genesis, and that is the profile its strategies
+// are shown; an `Epoch` event does not change it.
+#[test]
+fn a_new_state_is_in_the_prototype_profile_and_its_view_says_so() {
+    use crate::profile::Profile;
+
+    for gate in Gate::ALL {
+        let dial = gate.selection(peer("self"), [0u8; 32]);
+        let accept: Arc<dyn ConnectionAcceptanceStrategy> =
+            Arc::new(gate.acceptance(peer("self"), 2));
+        let mut state = state_at(7, strategies(gate, dial, accept), &[]);
+        assert_eq!(state.profile, Profile::Prototype, "{gate:?}");
+        assert_eq!(state.view().profile, Profile::Prototype, "{gate:?}");
+        apply(&mut state, Event::Epoch { nonce: 9 });
+        assert_eq!(state.profile, Profile::Prototype, "{gate:?}");
+        assert_eq!(state.view().profile, Profile::Prototype, "{gate:?}");
+    }
+}
+
 /// A node `self` at `genesis`, subscribed to the one topic with `members`
 /// other members, not yet synced.
 fn state_at(genesis: u64, strategies: NodeStrategies, members: &[PeerId]) -> NodeState {

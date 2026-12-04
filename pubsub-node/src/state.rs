@@ -25,6 +25,7 @@ use crate::message::{
     SignedMessage,
 };
 use crate::peer::PeerId;
+use crate::profile::Profile;
 use crate::received::{Origin, ReceivedDelivery};
 use crate::strategies::acceptance::ConnectionAcceptanceStrategy;
 use crate::strategies::config::NodeStrategies;
@@ -90,6 +91,11 @@ pub(crate) struct NodeState {
     /// the `Heartbeat` dial tick: heartbeats within one epoch re-dial the same
     /// expected set.
     epoch: EpochContext,
+    /// The protocol profile: which byte constructions the node speaks. A
+    /// state built by [`NodeState::new`] is in the prototype profile. The
+    /// strategy seams read it through the view, to evaluate the profile's
+    /// gate and derive its pick seed.
+    profile: Profile,
     /// The node's signing identity: signs the control messages it emits
     /// (`Request`/`Accepted`/`Terminated`). Rides along as an immutable service
     /// handle beside the verifier; the transition signs inside the pure core so
@@ -174,6 +180,7 @@ impl NodeState {
             upstream: BTreeMap::new(),
             downstream: BTreeMap::new(),
             epoch: EpochContext::prototype(genesis),
+            profile: Profile::Prototype,
             signer,
             connection_strategy: strategies.relay_connection,
             fanout_strategy,
@@ -197,6 +204,7 @@ impl NodeState {
             upstream: &self.upstream,
             downstream: &self.downstream,
             epoch: self.epoch,
+            profile: self.profile,
             admitted_counts: &self.admitted_counts,
         }
     }
