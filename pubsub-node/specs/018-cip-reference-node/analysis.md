@@ -372,3 +372,51 @@ of Cargo and of the crates.
 
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 454 tests pass, the six of the pin among them.
+
+## Addendum 4 — 2026-12-04 (the check of the WP04 fixes: F13–F15)
+
+The check of the fixes for F9–F12 made three findings, all about the
+record. No code changes.
+
+- **F13 (LOW, inconsistency)** — after F9 the design still names the old
+  minimum of 1.75: `design/DESIGN.md` section 18 and section 21, item 9;
+  the WP04 and WP20 sections of `design/PLAN.md`, and with them the bodies
+  of T018 and T075; appendix A, section 5.4; appendix E, E9; `spec.md`,
+  Assumptions. **Resolution**: in part. `spec.md` is this feature's own
+  text and now says 1.85. The seven files under `design/` are not edited:
+  they are kept byte-identical to the documents they were copied from
+  (pass 2; the digests in its table still hold), and a correction to the
+  design is recorded in the package's ADR, not written into the design. The
+  bodies of T018 and T075 are not edited either: the task groups carry the
+  plan's texts word for word (pass 1, D1) and a correction is a note on the
+  group, as with F4; the WP04, WP05 and WP20 groups have that note. ADR
+  0049 now lists every place and says to read 1.85 there. **For the
+  owner**: item 9 of DESIGN 21 has been used, and the next revision of the
+  design should name 1.85 in the places listed.
+- **F14 (LOW, scope)** — `design/PLAN.md` gives WP04 as "EXP: new module
+  only", and the fix for F9 changes a line of
+  `src/experiments/metrics.rs` (`map_or(true, f)` to `is_none_or(f)`).
+  Checked: with the old form restored, the lint gate fails on that line
+  (`clippy::unnecessary_map_or`) and on nothing else; the two forms are the
+  same function; the pin passes on its recorded digests. **Resolution**:
+  the edit stands. ADR 0049 now names it as the one exception to the plan's
+  EXP text, with the alternatives (an `allow` at the line changes the same
+  file; switching the lint off, or giving clippy an older minimum than the
+  manifest, weakens the gate for the whole crate), and a note on the WP04
+  task group says the same. Recorded for the merge: code written on another
+  branch against 1.75 can meet a lint of the same kind once merged with
+  this change; the answer there is the form clippy names.
+- **F15 (NIT, docs)** — ADR 0049 counted "78; 99 with the tests" packages
+  in the build "on Linux, macOS and Windows". Those are the figures for
+  Linux alone with the crate itself counted. `cargo tree` on the lock file,
+  with all features, for x86-64 and AArch64 targets of the three systems:
+  77 dependencies (98 with the tests) on Linux, 77 (97) on macOS, 78 (97)
+  on Windows, 81 (102) over the three together. **Resolution**: the ADR
+  gives the corrected figures. What rests on the count is unchanged and was
+  recomputed from `cargo metadata` over the 102: the highest declared
+  `rust-version` is 1.85, the entries that declare 1.87 are in none of the
+  three builds, and 19 (26 with the tests) declare no minimum, the same
+  ones on every platform.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 454 tests pass, the six of the pin among them.

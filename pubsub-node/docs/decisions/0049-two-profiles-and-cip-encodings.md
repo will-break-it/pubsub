@@ -201,10 +201,13 @@ build cannot meet with another.
 What 1.85 rests on:
 
 - Of the packages `Cargo.lock` gives the build on Linux, macOS and Windows
-  (78; 99 with the tests), the highest declared `rust-version` is 1.85. The
-  entries that declare 1.87 are built for WebAssembly targets only. 19 of
-  the 78 (26 of the 99) declare no minimum, the three crates of this
-  package among them:
+  (81 beside the crate itself; 102 with the tests), the highest declared
+  `rust-version` is 1.85. No one platform builds all of them: `cargo tree`
+  on the lock file, with all features, gives 77 (98 with the tests) for
+  Linux, 77 (97) for macOS and 78 (97) for Windows, on x86-64 and on
+  AArch64 alike. The entries that declare 1.87 are built for WebAssembly
+  targets only. 19 of the 81 (26 of the 102) declare no minimum, the same
+  ones on every platform, the three crates of this package among them:
 
   | Crate, locked version | Declared `rust-version` | Stated elsewhere |
   |---|---|---|
@@ -228,7 +231,27 @@ What the raise changes:
 - Clippy applies the lints it holds back below a given Rust version. One
   fired: `Option::map_or(true, f)` in `src/experiments/metrics.rs` is now
   written `Option::is_none_or(f)`, which is the same function (stable since
-  1.82). The pin test (ADR 0064) passes with its recorded digests.
+  1.82). The pin test (ADR 0064) passes with its recorded digests. The plan
+  gives this package as "EXP: new module only", and this line is the one
+  exception: with the old form the lint gate fails
+  (`clippy::unnecessary_map_or`), and the other ways to pass it either
+  change the same file (an `allow` at the line) or weaken the gate for the
+  whole crate (the lint switched off, or clippy told an older minimum than
+  the manifest declares).
+- Code written on another branch while the minimum was 1.75 can pass the
+  lint gate there and fail it once merged with this change, on a lint of
+  the same kind. The answer at the merge is the form clippy names, not a
+  lower minimum.
+- The design still names 1.75 and is left as written, because the files
+  under `specs/018-cip-reference-node/design/` are kept byte-identical to
+  the documents they were copied from (`analysis.md`, pass 2). The places
+  are `DESIGN.md` section 18 (its last paragraph) and section 21, item 9;
+  the WP04 and WP20 sections of `PLAN.md`, which `tasks.md` carries word
+  for word in T018 and T075; appendix A, section 5.4; and appendix E, E9,
+  whose argument holds with 1.85 as well (it rejects a function that is
+  stable since 1.89). Read 1.85 in each. Item 9 of section 21 is on the
+  owner's list, and its rule ("raise it by ADR if not") has now been used:
+  the next revision of the design should say 1.85.
 - `ed25519-dalek` 2.2.0, the release `"2"` resolves to today and the one
   WP05 adds, declares `rust-version = "1.81"`; 2.1.1 declares 1.60. Both
   are within the new minimum, so WP05 has nothing to hold back. `bech32`
@@ -278,9 +301,11 @@ a tag added to the file cannot be left out of the distinctness checks.
 
 ## Consequences
 
-- The experiments are unaffected by this package: it adds a module nothing
-  in the prototype profile calls. The pin test (ADR 0064) passes with its
-  recorded digests.
+- The experiments' output is unaffected by this package. It adds a module
+  nothing in the prototype profile calls, and the one line it changes in
+  their source (`src/experiments/metrics.rs`, see "Minimum Rust version")
+  is the same function under its newer name. The pin test (ADR 0064)
+  passes with its recorded digests.
 - A change to any CIP byte fails a vector test, and the vectors are the
   interoperability contract until a second implementation exists.
 - The tests of the message, the gate, the table and the topic identifier

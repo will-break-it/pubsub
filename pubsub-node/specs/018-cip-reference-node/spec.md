@@ -620,8 +620,10 @@ reader of this specification needs:
 - Frames are authenticated, not encrypted; denial of service below the
   handshake and identity cost beyond the refundable deposit are out of scope
   for version 1 (DESIGN 17).
-- The minimum supported Rust version stays 1.75 unless a dependency forces
-  otherwise, in which case an ADR raises it (DESIGN 21, item 9).
+- The minimum supported Rust version is 1.85. It was 1.75 when the feature
+  began, to stay unless a dependency forced otherwise, in which case an ADR
+  raises it (DESIGN 21, item 9). WP04 found that the build needs more, and
+  ADR 0049 raised it; the design's own text still reads 1.75.
 - The open items of DESIGN 21 (degraded-mode defaults, payload limit,
   confirmation depth, late delivery, a mandatory second indexer, which
   testnet, `fresh_start`, acceptance rate constants) are the owner's to

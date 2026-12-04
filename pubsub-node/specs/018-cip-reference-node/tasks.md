@@ -203,9 +203,12 @@ their guard; capture it from the unchanged code first.
 installed, compare each new dependency's declared `rust-version` with 1.75 and
 say in ADR 0049 which check was made (`analysis.md`, U1). That comparison
 was not enough here: the dependency that fails declares no `rust-version`
-(`analysis.md`, F9). ADR 0049 also
-justifies `ed25519-dalek` and `bech32`, which arrive in WP05 (`analysis.md`,
-C2).
+(`analysis.md`, F9). The task texts below are the plan's, word for word, and
+so still name 1.75; the minimum is 1.85 since this package. "EXP: new module
+only" has one exception, a line of `src/experiments/metrics.rs` rewritten
+for a lint the new minimum turns on (`analysis.md`, F13 and F14). ADR 0049
+also justifies `ed25519-dalek` and `bech32`, which arrive in WP05
+(`analysis.md`, C2).
 
 - [x] T017 [US2] Tests first, failing for the right reason before T018: the
       CIP message vector (150-byte preimage, hash `4f2a…906c`); the 186-byte
