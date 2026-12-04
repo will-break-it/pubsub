@@ -6,7 +6,9 @@
 //! - [`Node`] — a network participant that originates and observes messages.
 //! - [`Network`], [`InMemoryNetwork`], [`NetworkHandle`] — the routing layer
 //!   that connects nodes within a single process.
-//! - [`PeerId`] — the identity type for addressing peers.
+//! - [`PeerId`] — the identity type for addressing peers: an alias-derived
+//!   mock key in the prototype profile, a raw Ed25519 public key in the CIP
+//!   profile ([`PeerId::from_ed25519`], [`PeerId::from_bech32`]).
 //! - [`TopicId`] — the topic carried on every [`Message`]; opaque newtype
 //!   parallel to [`PeerId`].
 //! - [`Message`], [`SignedMessage`], [`PlainMessage`], [`MessagePayload`] —
@@ -40,8 +42,9 @@
 //! - [`cip`] — the CIP's byte constructions as pure functions over raw bytes:
 //!   the domain tags, the length prefix, the published message (signature
 //!   input, hash, CBOR form), the relay gate, the bucket table with the
-//!   small-topic rule, and the topic identifier derivation. Nothing in the
-//!   prototype profile calls them.
+//!   small-topic rule, the topic identifier derivation, the link handshake's
+//!   signature input, the registration proof, and the Bech32 text form of a
+//!   key. None of the prototype profile's protocol bytes pass through them.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by

@@ -135,9 +135,8 @@ pub fn encode_public_key(key: &[u8; DATA_LEN]) -> String {
 }
 
 /// Reads a public key from its display form. The bytes are accepted only if
-/// they are a valid Ed25519 public key
-/// ([`parse_public_key`](crate::crypto::ed25519::parse_public_key)), so a
-/// text form never yields a key the node would refuse elsewhere.
+/// they are a valid Ed25519 public key ([`parse_public_key`]), so a text
+/// form never yields a key the node would refuse elsewhere.
 pub fn decode_public_key(text: &str) -> Result<[u8; DATA_LEN], Bech32Error> {
     let key = decode(NODE_HRP, text)?;
     parse_public_key(&key)?;
