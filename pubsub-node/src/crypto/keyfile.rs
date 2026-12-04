@@ -20,13 +20,25 @@
 //!   secret is written.
 //! - It is refused on reading if its mode grants anything to group or
 //!   other. The mode is read from the open file, not from the path.
-//! - A reader takes at most a fixed number of bytes from the file, whatever
-//!   its size.
 //! - Every buffer that holds the seed or its text is overwritten when it is
-//!   dropped, and no error carries any part of a file's content.
+//!   dropped.
+//!
+//! Rules for both files:
+//!
+//! - Only a regular file is read. A directory, a socket, a device or a
+//!   named pipe at the path is refused, and it is refused before it is
+//!   opened, because opening a named pipe waits for a writer.
+//! - A file longer than a key file can be is refused. A reader takes at
+//!   most one byte more than that limit from the file, whatever its size,
+//!   into a fixed buffer.
+//! - No error carries any part of a file's content. The one exception is a
+//!   constant: the error for a file that holds a key of the other kind
+//!   names that kind's prefix, `pubsub` or `pubsub_sk`.
 //!
 //! The mode rules apply on Unix. Elsewhere files are created with the
-//! platform's default permissions and the mode check is not made.
+//! platform's default permissions and the mode check is not made. Who owns
+//! a secret file is not checked on any platform: a process that may open
+//! other users' files reads a secret file of mode `0600` whoever owns it.
 //!
 //! These functions perform file I/O. They belong to the shell and are never
 //! called from the node's core.
@@ -39,7 +51,7 @@ use zeroize::Zeroizing;
 
 use super::ed25519::{parse_public_key_bytes, Ed25519Signer};
 use super::PublicKey;
-use crate::cip::bech32::{self, Bech32Error, MAX_TEXT_LEN};
+use crate::cip::bech32::{self, Bech32Error, MAX_TEXT_LEN, NODE_HRP};
 
 /// The human-readable prefix of a secret seed.
 pub const SECRET_HRP: &str = "pubsub_sk";
@@ -50,14 +62,15 @@ const SECRET_MODE: u32 = 0o600;
 /// The mode a public key file is created with.
 const PUBLIC_MODE: u32 = 0o644;
 
-/// The most a reader takes from a key file: the longest Bech32 string and a
-/// line end of two bytes.
+/// The longest a key file can be: the longest Bech32 string and a line end
+/// of two bytes. A longer file is refused.
 const MAX_FILE_LEN: usize = MAX_TEXT_LEN + 2;
 
 /// Why a key file could not be written or read.
 #[derive(Debug, thiserror::Error)]
 pub enum KeyFileError {
-    /// The file could not be created, opened, written or read.
+    /// The file could not be created, opened, written or read, or what is
+    /// at the path is not a regular file.
     #[error("cannot access key file {}: {source}", path.display())]
     Io {
         /// The file.
@@ -106,14 +119,17 @@ pub fn write_new_secret(path: &Path, signer: &Ed25519Signer) -> Result<(), KeyFi
     let mut line = Zeroizing::new(String::with_capacity(text.len().saturating_add(1)));
     line.push_str(&text);
     line.push('\n');
-    write_new(path, SECRET_MODE, Privacy::Secret, line.as_bytes())
+    write_new(path, SECRET_MODE, Privacy::Secret, |file| {
+        file.write_all(line.as_bytes())
+    })
 }
 
 /// Reads a secret key file.
 ///
-/// On Unix the file is refused if its mode grants anything to group or
-/// other. One trailing `\n` or `\r\n` is accepted; the rest must be the
-/// Bech32 text of 32 bytes under `pubsub_sk`.
+/// Only a regular file is read. On Unix the file is refused if its mode
+/// grants anything to group or other. One trailing `\n` or `\r\n` is
+/// accepted; the rest must be the Bech32 text of 32 bytes under
+/// `pubsub_sk`.
 pub fn read_secret(path: &Path) -> Result<Ed25519Signer, KeyFileError> {
     read_line(path, Privacy::Secret, |line| {
         let seed = Zeroizing::new(bech32::decode(SECRET_HRP, line)?);
@@ -134,12 +150,14 @@ pub fn write_public(path: &Path, key: &PublicKey) -> Result<(), KeyFileError> {
     })?;
     let mut line = bech32::encode_public_key(&key);
     line.push('\n');
-    write_new(path, PUBLIC_MODE, Privacy::Public, line.as_bytes())
+    write_new(path, PUBLIC_MODE, Privacy::Public, |file| {
+        file.write_all(line.as_bytes())
+    })
 }
 
-/// Reads a public key file: one trailing `\n` or `\r\n` is accepted, and
-/// the rest must be the Bech32 text of a valid Ed25519 public key under
-/// `pubsub`.
+/// Reads a public key file. Only a regular file is read; one trailing `\n`
+/// or `\r\n` is accepted, and the rest must be the Bech32 text of a valid
+/// Ed25519 public key under `pubsub`.
 pub fn read_public(path: &Path) -> Result<PublicKey, KeyFileError> {
     read_line(path, Privacy::Public, |line| {
         bech32::decode_public_key(line).map(|key| PublicKey::new(key.to_vec()))
@@ -160,26 +178,65 @@ fn io_error(path: &Path, source: io::Error) -> KeyFileError {
     }
 }
 
-/// The permission bits of an open file that grant anything to group or
-/// other, if it has any: `Some(mode)` is a file a secret must not be in.
+/// What is at the path is not a regular file.
+fn not_a_regular_file(path: &Path) -> KeyFileError {
+    io_error(
+        path,
+        io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+    )
+}
+
+/// The permission bits of a file that grant anything to group or other, if
+/// it has any: `Some(mode)` is a file a secret must not be in.
 #[cfg(unix)]
-fn open_to_others(file: &File) -> io::Result<Option<u32>> {
+fn open_to_others(metadata: &fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    let mode = file.metadata()?.permissions().mode() & 0o7777;
-    Ok((mode & 0o077 != 0).then_some(mode))
+    let mode = metadata.permissions().mode() & 0o7777;
+    (mode & 0o077 != 0).then_some(mode)
 }
 
 /// Without Unix permission bits there is nothing to check.
 #[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)] // the signature of the Unix version
-fn open_to_others(_: &File) -> io::Result<Option<u32>> {
-    Ok(None)
+fn open_to_others(_: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// The refusal of a file that is to hold a secret, or holds one, and whose
+/// mode grants anything to group or other. `metadata` is that of the open
+/// file, not of whatever the path names now.
+fn refuse_open_to_others(metadata: &fs::Metadata, path: &Path) -> Result<(), KeyFileError> {
+    match open_to_others(metadata) {
+        Some(mode) => Err(KeyFileError::Permissions {
+            path: path.to_path_buf(),
+            mode,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// An error of a key file's text with nothing of the file in it but one of
+/// the two prefixes. The prefix of a Bech32 string is everything before its
+/// last `1`, so the prefix a damaged or crafted file is found to have can be
+/// most of its content; it is named only when it says that the file holds a
+/// key of the other kind.
+fn without_content(error: Bech32Error) -> Bech32Error {
+    match error {
+        Bech32Error::WrongPrefix { found, .. } if found != NODE_HRP && found != SECRET_HRP => {
+            Bech32Error::Invalid
+        }
+        other => other,
+    }
 }
 
 /// Creates the file at `path` with `mode`, failing if anything is there, and
-/// writes `content` to it. If writing fails, the file this call created is
-/// removed again.
-fn write_new(path: &Path, mode: u32, privacy: Privacy, content: &[u8]) -> Result<(), KeyFileError> {
+/// has `write` fill it. If that fails, the file this call created is removed
+/// again.
+fn write_new(
+    path: &Path,
+    mode: u32,
+    privacy: Privacy,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), KeyFileError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -200,19 +257,7 @@ fn write_new(path: &Path, mode: u32, privacy: Privacy, content: &[u8]) -> Result
         }
     })?;
 
-    let written = (|| {
-        if privacy == Privacy::Secret {
-            if let Some(mode) = open_to_others(&file).map_err(|source| io_error(path, source))? {
-                return Err(KeyFileError::Permissions {
-                    path: path.to_path_buf(),
-                    mode,
-                });
-            }
-        }
-        file.write_all(content)
-            .and_then(|()| file.sync_all())
-            .map_err(|source| io_error(path, source))
-    })();
+    let written = fill(&mut file, path, privacy, write);
     if written.is_err() {
         // The file is this call's own: `create_new` made it. Nothing useful
         // can be done if removing it fails as well.
@@ -222,10 +267,29 @@ fn write_new(path: &Path, mode: u32, privacy: Privacy, content: &[u8]) -> Result
     written
 }
 
-/// Opens the file at `path`, applies the mode rule of a secret, reads at
-/// most [`MAX_FILE_LEN`] bytes, strips one line end and hands the line to
-/// `parse`. The bytes read are held in a buffer that is overwritten when it
-/// is dropped.
+/// Has `write` fill the open, empty `file` and syncs it. For a secret the
+/// file's mode is read back first, and `write` does not run if the mode
+/// grants anything to group or other: nothing secret reaches such a file.
+fn fill(
+    file: &mut File,
+    path: &Path,
+    privacy: Privacy,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), KeyFileError> {
+    if privacy == Privacy::Secret {
+        let metadata = file.metadata().map_err(|source| io_error(path, source))?;
+        refuse_open_to_others(&metadata, path)?;
+    }
+    write(file)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| io_error(path, source))
+}
+
+/// Opens the regular file at `path`, applies the mode rule of a secret,
+/// reads it, strips one line end and hands the line to `parse`. A file
+/// longer than [`MAX_FILE_LEN`] bytes is refused; to tell, at most one byte
+/// more than that is read. The bytes read are held in a fixed buffer that
+/// is overwritten when it is dropped.
 fn read_line<T>(
     path: &Path,
     privacy: Privacy,
@@ -236,14 +300,23 @@ fn read_line<T>(
         source: Bech32Error::Invalid,
     };
 
+    // What the path names is looked at before it is opened: opening a named
+    // pipe waits until something opens it for writing, which would stop the
+    // caller for good. The open file is looked at again, because the path
+    // can name something else by then. (If it names a pipe by then, the
+    // open does wait; putting one there between the two calls takes write
+    // access to the directory.)
+    let named = fs::metadata(path).map_err(|source| io_error(path, source))?;
+    if !named.is_file() {
+        return Err(not_a_regular_file(path));
+    }
     let mut file = File::open(path).map_err(|source| io_error(path, source))?;
+    let opened = file.metadata().map_err(|source| io_error(path, source))?;
+    if !opened.is_file() {
+        return Err(not_a_regular_file(path));
+    }
     if privacy == Privacy::Secret {
-        if let Some(mode) = open_to_others(&file).map_err(|source| io_error(path, source))? {
-            return Err(KeyFileError::Permissions {
-                path: path.to_path_buf(),
-                mode,
-            });
-        }
+        refuse_open_to_others(&opened, path)?;
     }
 
     // One byte more than a key file can hold, so that a longer file is told
@@ -269,14 +342,14 @@ fn read_line<T>(
         .unwrap_or(text);
     parse(line).map_err(|source| KeyFileError::Encoding {
         path: path.to_path_buf(),
-        source,
+        source: without_content(source),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::ErrorKind;
+    use std::io::{self, ErrorKind, Write};
     #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
@@ -284,11 +357,10 @@ mod tests {
     use proptest::prelude::*;
     use tempfile::TempDir;
 
+    use super::{fill, write_new, Privacy};
     use super::{
         read_public, read_secret, write_new_secret, write_public, KeyFileError, SECRET_HRP,
     };
-    #[cfg(unix)]
-    use super::{write_new, Privacy};
     use crate::cip::bech32::{self, Bech32Error};
     use crate::crypto::ed25519::{Ed25519KeyError, Ed25519Signer, Ed25519Verifier};
     use crate::crypto::mock::MockCryptoScheme;
@@ -384,15 +456,73 @@ mod tests {
     }
 
     /// A file system that does not give the mode asked for is stood in for
-    /// by asking for a wider one: the content is not written to a file that
-    /// group or other can open, and the file the call made is removed again.
+    /// by a file whose mode was widened after it was created. The mode is
+    /// read back before anything is written: the writer of the content does
+    /// not run and the file stays empty.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_to_a_secret_file_open_to_others() {
+        let dir = dir();
+        for mode in [0o644, 0o640, 0o604, 0o660, 0o666, 0o601] {
+            let path = private_file(&dir, &format!("node-{mode:o}.sk"), b"");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("set the mode");
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open the file");
+            let mut ran = false;
+            let result = fill(&mut file, &path, Privacy::Secret, |file| {
+                ran = true;
+                file.write_all(b"the seed\n")
+            });
+            let error = result.expect_err("refused");
+            assert!(
+                matches!(&error, KeyFileError::Permissions { path: named, mode: found }
+                    if *named == path && *found == mode),
+                "mode {mode:o}: {error:?}",
+            );
+            assert!(!ran, "mode {mode:o}: the content was written");
+            assert_eq!(fs::read(&path).expect("readable"), b"");
+        }
+    }
+
+    /// The same file private to its owner is written, and so is a public
+    /// file of any mode: the rule is the secret's alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_secret_file_and_any_public_file_are_filled() {
+        let dir = dir();
+        for (name, mode, privacy) in [
+            ("private.sk", 0o600, Privacy::Secret),
+            ("open.pub", 0o666, Privacy::Public),
+            ("usual.pub", 0o644, Privacy::Public),
+        ] {
+            let path = private_file(&dir, name, b"");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("set the mode");
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open the file");
+            fill(&mut file, &path, privacy, |file| file.write_all(b"text\n")).expect("written");
+            assert_eq!(fs::read(&path).expect("readable"), b"text\n", "{name}");
+        }
+    }
+
+    /// The file a refused secret was to go to is removed again. The refusal
+    /// is brought about by asking for a mode wider than a secret may have,
+    /// which works unless this process's creation mask keeps group and other
+    /// out by itself.
     #[cfg(unix)]
     #[test]
     fn a_secret_is_not_left_in_a_file_open_to_others() {
         let dir = dir();
         let path = dir.path().join("node.sk");
         let granted = 0o666 & !creation_mask(&dir);
-        let result = write_new(&path, 0o666, Privacy::Secret, b"not a seed\n");
+        let mut ran = false;
+        let result = write_new(&path, 0o666, Privacy::Secret, |file| {
+            ran = true;
+            file.write_all(b"not a seed\n")
+        });
         let group_and_other = granted & 0o077;
         if group_and_other == 0 {
             // This process's creation mask keeps group and other out already.
@@ -410,20 +540,49 @@ mod tests {
         };
         assert_eq!(reported, &path);
         assert_eq!(*mode, granted);
+        assert!(!ran, "the content was written");
         assert!(
             fs::symlink_metadata(&path).is_err(),
             "the file is removed again"
         );
     }
 
-    /// The same request for a public file is written: the rule is the
-    /// secret's alone.
+    /// Whatever the creation mask: a file whose content could not be
+    /// written is removed again, and the error is the writer's.
+    #[test]
+    fn a_failed_write_leaves_no_file() {
+        let dir = dir();
+        for (name, mode, privacy) in [
+            ("node.sk", 0o600, Privacy::Secret),
+            ("node.pub", 0o644, Privacy::Public),
+        ] {
+            let path = dir.path().join(name);
+            let result = write_new(&path, mode, privacy, |file| {
+                file.write_all(b"half of a ke")?;
+                Err(io::Error::new(ErrorKind::StorageFull, "no space"))
+            });
+            assert!(
+                matches!(&result, Err(KeyFileError::Io { path: named, source })
+                    if *named == path && source.kind() == ErrorKind::StorageFull),
+                "{result:?}",
+            );
+            assert!(
+                fs::symlink_metadata(&path).is_err(),
+                "{name} is removed again"
+            );
+        }
+    }
+
+    /// A public file may be created open to others.
     #[cfg(unix)]
     #[test]
     fn a_public_file_may_be_open_to_others() {
         let dir = dir();
         let path = dir.path().join("node.pk");
-        write_new(&path, 0o666, Privacy::Public, b"text\n").expect("written");
+        write_new(&path, 0o666, Privacy::Public, |file| {
+            file.write_all(b"text\n")
+        })
+        .expect("written");
         assert_eq!(mode_of(&path), 0o666 & !creation_mask(&dir));
         assert_eq!(fs::read(&path).expect("readable"), b"text\n");
     }
@@ -589,16 +748,115 @@ mod tests {
         ));
     }
 
+    /// Whether `result` is the refusal of something that is not a regular
+    /// file, naming `path`.
+    fn is_not_a_regular_file(result: &Result<(), KeyFileError>, path: &Path) -> bool {
+        matches!(result, Err(KeyFileError::Io { path: named, source })
+            if named == path && source.kind() == ErrorKind::InvalidInput)
+    }
+
+    fn secret_read(path: &Path) -> Result<(), KeyFileError> {
+        read_secret(path).map(|_| ())
+    }
+
+    fn public_read(path: &Path) -> Result<(), KeyFileError> {
+        read_public(path).map(|_| ())
+    }
+
     #[test]
     fn a_directory_is_not_a_key_file() {
         let dir = dir();
+        for read in [secret_read, public_read] {
+            let attempt = read(dir.path());
+            assert!(is_not_a_regular_file(&attempt, dir.path()), "{attempt:?}");
+        }
+        // Whatever its mode: a directory private to its owner is not told to
+        // restrict its permissions.
+        #[cfg(unix)]
+        {
+            let private = dir.path().join("private");
+            fs::create_dir(&private).expect("create the directory");
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).expect("set the mode");
+            let attempt = secret_read(&private);
+            assert!(is_not_a_regular_file(&attempt, &private), "{attempt:?}");
+        }
+        assert_eq!(
+            secret_read(dir.path())
+                .expect_err("a directory")
+                .to_string(),
+            format!(
+                "cannot access key file {}: not a regular file",
+                dir.path().display()
+            ),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_not_a_key_file() {
+        let dir = dir();
+        let path = dir.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind the socket");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set the mode");
+        for read in [secret_read, public_read] {
+            let attempt = read(&path);
+            assert!(is_not_a_regular_file(&attempt, &path), "{attempt:?}");
+        }
+    }
+
+    /// Opening a named pipe for reading waits until something opens it for
+    /// writing. A reader that opened whatever is at the path would wait
+    /// there for ever; this one answers at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_is_refused_without_waiting_for_a_writer() {
+        let dir = dir();
+        let path = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "mkfifo made the pipe");
+
+        for read in [secret_read, public_read] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let reader = {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let _ = sender.send(read(&path));
+                })
+            };
+            let answer = receiver.recv_timeout(std::time::Duration::from_secs(5));
+            if answer.is_err() {
+                // The reader is waiting in `open`. A writer lets it go, so
+                // that the test fails and does not hang.
+                drop(fs::OpenOptions::new().write(true).open(&path));
+            }
+            reader.join().expect("the reader ends");
+            let attempt = answer.expect("the reader answers without a writer");
+            assert!(is_not_a_regular_file(&attempt, &path), "{attempt:?}");
+        }
+    }
+
+    /// The path is followed, as before: a link to a key file is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_to_a_key_file_is_read() {
+        let dir = dir();
+        let secret = dir.path().join("node.sk");
+        write_new_secret(&secret, &signer_1()).expect("written");
+        let link = dir.path().join("link.sk");
+        std::os::unix::fs::symlink(&secret, &link).expect("create the link");
+        let read = read_secret(&link).expect("read through the link");
+        assert_eq!(read.public_key_bytes(), signer_1().public_key_bytes());
+
+        let dangling = dir.path().join("dangling.sk");
+        std::os::unix::fs::symlink(dir.path().join("absent"), &dangling).expect("create the link");
         assert!(matches!(
-            read_secret(dir.path()),
-            Err(KeyFileError::Io { .. } | KeyFileError::Permissions { .. }),
-        ));
-        assert!(matches!(
-            read_public(dir.path()),
-            Err(KeyFileError::Io { .. })
+            read_secret(&dangling),
+            Err(KeyFileError::Io { source, .. }) if source.kind() == ErrorKind::NotFound,
         ));
     }
 
@@ -699,7 +957,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_prefix_is_named_only_if_it_is_one_of_the_two() {
+        let dir = dir();
+        // The text of key 1 under the prefix `pubsuc`: well-formed, and a
+        // key file of neither kind.
+        let other = private_file(
+            &dir,
+            "other",
+            b"pubsuc16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq24pnmq\n",
+        );
+        assert_eq!(encoding_error(read_secret(&other)), Bech32Error::Invalid);
+        assert_eq!(encoding_error(read_public(&other)), Bech32Error::Invalid);
+        // The whole text of a seed can stand where a prefix does.
+        let crafted = private_file(&dir, "crafted", seed_text_as_a_prefix().as_bytes());
+        assert_eq!(encoding_error(read_secret(&crafted)), Bech32Error::Invalid);
+        assert_eq!(encoding_error(read_public(&crafted)), Bech32Error::Invalid);
+    }
+
     // ---- no key material in errors ----
+
+    /// A well-formed Bech32 string whose prefix is the whole text of seed 1:
+    /// that text, the separator, no data, and the checksum that fits. The
+    /// prefix of a Bech32 string is everything before its last `1`.
+    fn seed_text_as_a_prefix() -> String {
+        let hrp = ::bech32::Hrp::parse(SEED_1_TEXT).expect("68 characters a prefix may hold");
+        let text = ::bech32::encode::<::bech32::Bech32>(hrp, &[]).expect("short");
+        assert_eq!(
+            text,
+            "pubsub_sk1n4smr800l4dxpw5yft6f9mpvc3zyn3tf0vexjxts8wkqx89w0asqd4pt741u7mwuy",
+        );
+        assert_eq!(
+            bech32::decode(SECRET_HRP, &text),
+            Err(Bech32Error::WrongPrefix {
+                expected: SECRET_HRP,
+                found: SEED_1_TEXT.to_owned(),
+            }),
+            "the text decoder names the prefix it found",
+        );
+        text
+    }
 
     /// An error and its whole source chain, in both formats.
     fn shown(error: &KeyFileError) -> String {
@@ -730,6 +1027,9 @@ mod tests {
             errors.push(read_secret(&path).expect_err("not a valid secret"));
             errors.push(read_public(&path).expect_err("not a public key"));
         }
+        let crafted = private_file(&dir, "crafted", seed_text_as_a_prefix().as_bytes());
+        errors.push(read_secret(&crafted).expect_err("not a valid secret"));
+        errors.push(read_public(&crafted).expect_err("not a public key"));
         let valid = private_file(&dir, "valid", format!("{SEED_1_TEXT}\n").as_bytes());
         errors.push(read_public(&valid).expect_err("a secret is not a public key"));
         errors.push(write_new_secret(&valid, &signer_1()).expect_err("exists"));
@@ -859,18 +1159,15 @@ mod tests {
             at in any::<prop::sample::Index>(),
             flip in 1_u8..,
         ) {
-            // Any one byte of the text changed: the file is refused, or
-            // (when the change only swaps the case of a letter in an
-            // otherwise caseless string, or turns the line feed into
-            // another byte) it is not read as another key.
+            // Any one byte of the file changed, the line feed included. A
+            // changed letter cannot pass as the same text in the other
+            // case: the prefix has letters, so the text becomes mixed-case.
             let dir = dir();
             let mut content = format!("{}\n", bech32::encode(SECRET_HRP, &seed)).into_bytes();
             let at = at.index(content.len());
             content[at] ^= flip;
             let path = private_file(&dir, "k.sk", &content);
-            if let Ok(read) = read_secret(&path) {
-                prop_assert_eq!(*read.seed(), seed);
-            }
+            prop_assert!(read_secret(&path).is_err(), "{:?} was read", content);
         }
     }
 }
