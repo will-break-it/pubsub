@@ -11,12 +11,14 @@
 //!   output states them, and the registration cutoff of an epoch.
 //! - [`beacon`]: the two sources of epoch randomness, the slot at which
 //!   each fixes an epoch's randomness, and the derivation of the randomness.
+//! - [`clock`]: the wall clock and the slot a time falls in.
 //!
 //! The schedule and the beacons are pure functions over numbers read from
 //! the chain, apart from the ledger epoch nonce, which a beacon asks its
 //! source for. Nothing here knows the node's state.
 
 pub mod beacon;
+pub mod clock;
 mod context;
 pub mod schedule;
 
@@ -25,5 +27,6 @@ pub use beacon::{
     derive_eta_ledger, Beacon, BeaconError, BeaconValue, DeterministicBeacon, LedgerNonceBeacon,
     LedgerNonceSource,
 };
+pub use clock::{ClockError, ManualClock, SlotClock, SystemClock, WallClock};
 pub use context::{EpochContext, EpochIndex, EpochRandomness};
 pub use schedule::{cutoff_slot, max_cutoff_lead, EpochSchedule, ScheduleError};

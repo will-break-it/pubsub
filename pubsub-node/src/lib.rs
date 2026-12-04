@@ -59,7 +59,8 @@
 //! - [`epoch`] — beside those three: the schedule that says which slots each
 //!   epoch covers and where its registration cutoff lies, the two sources of
 //!   epoch randomness (a deterministic one for a devnet, the ledger epoch
-//!   nonce for a Cardano network) and the derivation of the randomness.
+//!   nonce for a Cardano network) with the derivation of the randomness, and
+//!   the wall clock with the slot a time falls in.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
