@@ -332,48 +332,68 @@ fn session_keys(dh: &x25519_dalek::SharedSecret, transcript: &[u8], role: Role) 
     }
 }
 
-/// An ephemeral secret and its public key.
-///
-/// The 32 bytes arrive in a [`Zeroizing`] and are overwritten as soon as the
-/// secret is made from them; the secret overwrites itself when it is
-/// dropped. The caller draws the bytes into the `Zeroizing` it passes, so
-/// that no copy of them is left in a buffer of its own. What the compiler
-/// copies on the way into the library's type is not within reach of this
-/// file.
-fn ephemeral(
-    secret: Zeroizing<[u8; EPHEMERAL_LEN]>,
-) -> (x25519_dalek::StaticSecret, [u8; EPHEMERAL_LEN]) {
-    let held = x25519_dalek::StaticSecret::from(*secret);
-    // Overwritten here, before anything else is done with the handshake.
-    drop(secret);
-    let public = x25519_dalek::PublicKey::from(&held).to_bytes();
-    (held, public)
-}
+/// The secret of an ephemeral key, in a module of its own so that the
+/// handshake reaches the library's Diffie–Hellman function by one way only.
+mod ephemeral {
+    use zeroize::Zeroizing;
 
-#[cfg(test)]
-thread_local! {
-    /// How many Diffie–Hellman values this thread has computed in
-    /// [`shared_secret`]. The tests read it to hold the handshake to what it
-    /// says it spends, and when.
-    static DH_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
+    use super::{SessionError, EPHEMERAL_LEN};
 
-/// The Diffie–Hellman value of this side's secret and the peer's ephemeral
-/// key, refused when it is all-zero: that is what a key of small order
-/// gives, whatever the secret.
-fn shared_secret(
-    secret: &x25519_dalek::StaticSecret,
-    peer: &[u8; EPHEMERAL_LEN],
-) -> Result<x25519_dalek::SharedSecret, SessionError> {
     #[cfg(test)]
-    DH_COMPUTED.with(|count| count.set(count.get().saturating_add(1)));
-    let dh = secret.diffie_hellman(&x25519_dalek::PublicKey::from(*peer));
-    if dh.was_contributory() {
-        Ok(dh)
-    } else {
-        Err(SessionError::NonContributory)
+    thread_local! {
+        /// How many Diffie–Hellman values this thread has computed. The
+        /// tests read it to hold the handshake to what it says it spends,
+        /// and when.
+        pub(super) static DH_COMPUTED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// The secret of an ephemeral key.
+    ///
+    /// It is good for one Diffie–Hellman computation:
+    /// [`shared_secret`](Self::shared_secret) takes the value, and there is
+    /// no other way to the library's function from outside this module. A
+    /// step that keeps the secret for a later one has therefore computed
+    /// nothing with it. The secret overwrites itself when it is dropped.
+    pub(super) struct EphemeralSecret(x25519_dalek::StaticSecret);
+
+    impl EphemeralSecret {
+        /// The secret made from 32 random bytes, and its public key.
+        ///
+        /// The bytes arrive in a [`Zeroizing`] and are overwritten as soon
+        /// as the secret is made from them. The caller draws the bytes into
+        /// the `Zeroizing` it passes, so that no copy of them is left in a
+        /// buffer of its own. What the compiler copies on the way into the
+        /// library's type is not within reach of this file.
+        pub(super) fn new(bytes: Zeroizing<[u8; EPHEMERAL_LEN]>) -> (Self, [u8; EPHEMERAL_LEN]) {
+            let held = x25519_dalek::StaticSecret::from(*bytes);
+            // Overwritten here, before anything else is done with the
+            // handshake.
+            drop(bytes);
+            let public = x25519_dalek::PublicKey::from(&held).to_bytes();
+            (Self(held), public)
+        }
+
+        /// The Diffie–Hellman value of this secret and the peer's ephemeral
+        /// key, refused when it is all-zero: that is what a key of small
+        /// order gives, whatever the secret.
+        pub(super) fn shared_secret(
+            self,
+            peer: &[u8; EPHEMERAL_LEN],
+        ) -> Result<x25519_dalek::SharedSecret, SessionError> {
+            #[cfg(test)]
+            DH_COMPUTED.with(|count| count.set(count.get().saturating_add(1)));
+            let dh = self.0.diffie_hellman(&x25519_dalek::PublicKey::from(*peer));
+            if dh.was_contributory() {
+                Ok(dh)
+            } else {
+                Err(SessionError::NonContributory)
+            }
+        }
     }
 }
+
+use ephemeral::EphemeralSecret;
 
 /// `Ok` iff the signer's key is `id`.
 fn signer_is(signer: &dyn Signer, id: &[u8; PUBLIC_KEY_LEN]) -> Result<(), SessionError> {
@@ -412,7 +432,7 @@ fn verify(
 /// The dialling side of a handshake, after its Hello.
 pub(crate) struct Initiator {
     hello: Hello,
-    secret: x25519_dalek::StaticSecret,
+    secret: EphemeralSecret,
 }
 
 impl Initiator {
@@ -426,7 +446,7 @@ impl Initiator {
         peer_id: [u8; PUBLIC_KEY_LEN],
         eph_secret: Zeroizing<[u8; EPHEMERAL_LEN]>,
     ) -> (Self, [u8; HELLO_LEN]) {
-        let (secret, eph_i) = ephemeral(eph_secret);
+        let (secret, eph_i) = EphemeralSecret::new(eph_secret);
         let hello = Hello {
             deployment,
             initiator: self_id,
@@ -463,7 +483,7 @@ impl Initiator {
             &signature_preimage(&transcript, Role::Responder),
             &sig_r,
         )?;
-        let dh = shared_secret(&self.secret, &eph_r)?;
+        let dh = self.secret.shared_secret(&eph_r)?;
         let finish = sign(signer, &signature_preimage(&transcript, Role::Initiator))?;
         Ok((finish, session_keys(&dh, &transcript, Role::Initiator)))
     }
@@ -473,7 +493,7 @@ impl Initiator {
 pub(crate) struct Responder {
     hello: Hello,
     transcript: Vec<u8>,
-    secret: x25519_dalek::StaticSecret,
+    secret: EphemeralSecret,
 }
 
 impl Responder {
@@ -501,7 +521,8 @@ impl Responder {
     ///
     /// Then comes the first step that costs more than a comparison: one
     /// ephemeral key and one signature. No Diffie–Hellman value is computed
-    /// here.
+    /// here: computing one uses the secret up, and the secret is kept for
+    /// [`on_finish`](Self::on_finish).
     pub(crate) fn reply(
         hello: Hello,
         deployment: &[u8; DEPLOYMENT_LEN],
@@ -510,7 +531,7 @@ impl Responder {
     ) -> Result<(Self, [u8; REPLY_LEN]), SessionError> {
         signer_is(signer, &hello.responder)?;
         hello.check_addressed_to(deployment, &hello.responder)?;
-        let (secret, eph_r) = ephemeral(eph_secret);
+        let (secret, eph_r) = EphemeralSecret::new(eph_secret);
         let transcript = transcript(&hello, &eph_r);
         let sig_r = sign(signer, &signature_preimage(&transcript, Role::Responder))?;
         let mut reply = [0; REPLY_LEN];
@@ -542,7 +563,7 @@ impl Responder {
             &signature_preimage(&self.transcript, Role::Initiator),
             finish,
         )?;
-        let dh = shared_secret(&self.secret, &self.hello.eph_i)?;
+        let dh = self.secret.shared_secret(&self.hello.eph_i)?;
         Ok(session_keys(&dh, &self.transcript, Role::Responder))
     }
 }
@@ -586,9 +607,10 @@ mod tests {
 
     use super::super::frame::{Opener, Sealer};
     use super::{
-        resolve_collision, shared_secret, signature_preimage, transcript, Collision, Hello,
-        Initiator, Responder, Role, SessionError, SessionKeys, DEPLOYMENT_LEN, DH_COMPUTED,
-        EPHEMERAL_LEN, FINISH_LEN, HELLO_LEN, MAGIC, REPLY_LEN, SESSION_ID_LEN, SESSION_VERSION,
+        ephemeral::DH_COMPUTED, resolve_collision, signature_preimage, transcript, Collision,
+        EphemeralSecret, Hello, Initiator, Responder, Role, SessionError, SessionKeys,
+        DEPLOYMENT_LEN, EPHEMERAL_LEN, FINISH_LEN, HELLO_LEN, MAGIC, REPLY_LEN, SESSION_ID_LEN,
+        SESSION_VERSION,
     };
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
     use crate::crypto::mock::MockCryptoScheme;
@@ -680,6 +702,11 @@ mod tests {
 
     fn flip(bytes: &mut [u8], bit: usize) {
         bytes[bit / 8] ^= 1 << (bit % 8);
+    }
+
+    /// The ephemeral secret made from `bytes`.
+    fn secret(bytes: [u8; EPHEMERAL_LEN]) -> EphemeralSecret {
+        EphemeralSecret::new(Zeroizing::new(bytes)).0
     }
 
     /// How many Diffie–Hellman values the handshake has computed on this
@@ -1024,10 +1051,12 @@ mod tests {
 
     #[test]
     fn the_shared_secret_of_the_vector_is_that_of_rfc_7748() {
-        let i = x25519_dalek::StaticSecret::from(array::<32>(EPH_I_SECRET));
-        let r = x25519_dalek::StaticSecret::from(array::<32>(EPH_R_SECRET));
-        let from_i = shared_secret(&i, &array(EPH_R)).expect("contributory");
-        let from_r = shared_secret(&r, &array(EPH_I)).expect("contributory");
+        let (i, eph_i) = EphemeralSecret::new(Zeroizing::new(array(EPH_I_SECRET)));
+        let (r, eph_r) = EphemeralSecret::new(Zeroizing::new(array(EPH_R_SECRET)));
+        assert_eq!(eph_i, array::<32>(EPH_I));
+        assert_eq!(eph_r, array::<32>(EPH_R));
+        let from_i = i.shared_secret(&eph_r).expect("contributory");
+        let from_r = r.shared_secret(&eph_i).expect("contributory");
         assert_eq!(from_i.as_bytes(), &array::<32>(DH));
         assert_eq!(from_r.as_bytes(), &array::<32>(DH));
     }
@@ -1343,7 +1372,7 @@ mod tests {
         let responder = || Responder {
             hello: decoded.clone(),
             transcript: transcript(&decoded, &array(EPH_R)),
-            secret: x25519_dalek::StaticSecret::from(parties.eph_r),
+            secret: secret(parties.eph_r),
         };
 
         // The responder's signature, sent back to it as the initiator's.
@@ -1483,10 +1512,9 @@ mod tests {
         let keys = small_order_keys();
         assert_eq!(keys.len(), 14);
         for key in &keys {
-            for secret in [array(EPH_I_SECRET), array(EPH_R_SECRET), [0x42; 32]] {
-                let secret = x25519_dalek::StaticSecret::from(secret);
+            for bytes in [array(EPH_I_SECRET), array(EPH_R_SECRET), [0x42; 32]] {
                 assert_eq!(
-                    shared_secret(&secret, key).err(),
+                    secret(bytes).shared_secret(key).err(),
                     Some(SessionError::NonContributory),
                     "{}",
                     hex::encode(key),
