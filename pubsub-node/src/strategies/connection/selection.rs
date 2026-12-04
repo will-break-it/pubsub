@@ -694,3 +694,106 @@ mod seed_properties {
         assert_eq!(picks_at(&selection, nonce), expected);
     }
 }
+
+/// The pick-draw seed against its reference copy
+/// (`strategies::prototype_reference`). The experiments keep the epoch nonce
+/// at zero, so these comparisons over non-zero nonces, with the layout pin in
+/// `seed_properties`, are what holds the nonce's bytes in the seed preimage.
+#[cfg(test)]
+mod reference_seed {
+    use proptest::prelude::*;
+
+    use super::Selection;
+    use crate::connection_state::LinkKind;
+    use crate::crypto::PublicKey;
+    use crate::peer::PeerId;
+    use crate::strategies::prototype_reference::{hex, pick_seed, NONCES};
+    use crate::strategies::test_support::peer;
+    use crate::topic::TopicId;
+
+    const KINDS: [LinkKind; 2] = [LinkKind::Relay, LinkKind::Publisher];
+
+    /// The seed the production code derives for `self_id` on the topic named
+    /// `name` at the prototype epoch of `nonce`.
+    fn production_seed(
+        kind: LinkKind,
+        seed: [u8; 32],
+        self_id: &PeerId,
+        nonce: u64,
+        name: &str,
+    ) -> [u8; 32] {
+        let topic: TopicId = name.parse().expect("valid topic id");
+        Selection::new(self_id.clone(), seed)
+            .for_kind(kind)
+            .topic_seed(nonce, &topic)
+    }
+
+    #[test]
+    fn topic_seed_equals_the_reference_at_the_fixed_nonces() {
+        let self_id = peer("pin");
+        for kind in KINDS {
+            for nonce in NONCES {
+                assert_eq!(
+                    production_seed(kind, [7u8; 32], &self_id, nonce, "t0"),
+                    pick_seed(
+                        kind,
+                        &[7u8; 32],
+                        self_id.as_public_key().as_bytes(),
+                        nonce,
+                        b"t0"
+                    ),
+                    "{kind:?} at nonce {nonce:#018x}",
+                );
+            }
+        }
+    }
+
+    // Literal seeds at a nonce whose eight bytes are pairwise distinct,
+    // computed before the epoch context replaced the nonce.
+    #[test]
+    fn topic_seed_matches_the_recorded_values() {
+        let nonce = 0x0102_0304_0506_0708;
+        assert_eq!(
+            hex(&production_seed(
+                LinkKind::Relay,
+                [7u8; 32],
+                &peer("self"),
+                nonce,
+                "t0"
+            )),
+            "27b3e52ba457d818ab4c8565df188d9ce09b011a31bf2312e2b0b96c68ca8aaa",
+        );
+        assert_eq!(
+            hex(&production_seed(
+                LinkKind::Publisher,
+                [7u8; 32],
+                &peer("self"),
+                nonce,
+                "t0"
+            )),
+            "e0c118c558b7498c6903338924c8cb95b90a773e67e78c134b4c3e6dea5c557e",
+        );
+    }
+
+    proptest! {
+        // For any seam, seed, identity, nonce and topic the seed equals the
+        // reference copy's.
+        #[test]
+        fn topic_seed_equals_the_reference(
+            kind in proptest::sample::select(KINDS.to_vec()),
+            seed in any::<[u8; 32]>(),
+            key in proptest::collection::vec(any::<u8>(), 1..48),
+            nonce in prop_oneof![
+                3 => any::<u64>(),
+                1 => proptest::sample::select(NONCES.to_vec()),
+            ],
+            name in "[^\\x00]{1,24}",
+        ) {
+            let self_id = PeerId::new(PublicKey::new(key.clone()));
+            prop_assert_eq!(
+                production_seed(kind, seed, &self_id, nonce, &name),
+                pick_seed(kind, &seed, &key, nonce, name.as_bytes()),
+            );
+        }
+    }
+}
