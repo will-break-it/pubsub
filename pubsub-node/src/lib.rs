@@ -33,6 +33,11 @@
 //!   Read the topology per class via [`Node::upstream_relays`] /
 //!   [`Node::downstream_relays`] / [`Node::upstream_publishers`] /
 //!   [`Node::downstream_publishers`].
+//! - [`NodeStrategies`], [`BucketRule`], [`PickRule`], [`CapRule`],
+//!   [`CipStrategyParams`] — the strategy set a node is built with. A seam's
+//!   bucket count, pick count and admission budget are each a fixed value or
+//!   looked up from the topic's population; [`NodeStrategies::cip`] builds
+//!   the CIP profile's set, with the CIP's bucket table and small-topic rule.
 //! - [`crypto`] — the [`Signer`]/[`Verifier`] trait pair and the byte-newtype
 //!   types they operate over ([`PublicKey`], [`PrivateKey`], [`Signature`],
 //!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the prototype
@@ -101,13 +106,15 @@ pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile};
 pub use received::{Origin, ReceivedDelivery};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
-    selection_seed_bytes, AcceptanceParams, NodeStrategies, SelectionParams, StrategyConfigError,
+    selection_seed_bytes, AcceptanceParams, CipStrategyParams, NodeStrategies, SelectionParams,
+    StrategyConfigError,
 };
 pub use strategies::connection::{ConnectionStrategy, Selection};
 pub use strategies::edge::{is_valid_edge, is_valid_edge_publisher, is_valid_edge_sym};
 pub use strategies::fanout::{
     FanoutStrategy, FanoutStrategyKind, ForwardToAll, ForwardToRelays, UnknownFanoutStrategy,
 };
+pub use strategies::rules::{BucketRule, CapRule, PickRule};
 pub use strategies::view::NodeView;
 pub use subscription_registry::{
     InMemorySubscriptionRegistry, MembershipEvent, MembershipSnapshot, MembershipWatch,

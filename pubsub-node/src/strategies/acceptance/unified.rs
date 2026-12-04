@@ -1,10 +1,15 @@
 //! The unified inbound-acceptance policy: [`UnifiedAcceptance`] — gate
 //! verification and the serving cap as two independent dimensions.
+//!
+//! Each dimension is held as a rule ([`BucketRule`], [`CapRule`]) and
+//! resolved per topic against the topic's population. The count builders set
+//! the fixed rules, which resolve to their value on every topic.
 
 use super::{admit_prelude, Admission, ConnectionAcceptanceStrategy};
 use crate::connection_state::LinkKind;
 use crate::peer::PeerId;
 use crate::strategies::edge::{edge_holds, EdgeDraw};
+use crate::strategies::rules::{BucketRule, CapRule};
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
 
@@ -50,8 +55,8 @@ pub struct UnifiedAcceptance {
     kind: LinkKind,
     symmetric: bool,
     symmetric_ordered: bool,
-    gate: Option<usize>,
-    accept_cap: Option<usize>,
+    gate: BucketRule,
+    accept_cap: CapRule,
 }
 
 impl UnifiedAcceptance {
@@ -65,8 +70,8 @@ impl UnifiedAcceptance {
             kind: LinkKind::Relay,
             symmetric: false,
             symmetric_ordered: false,
-            gate: None,
-            accept_cap: None,
+            gate: BucketRule::Fixed(None),
+            accept_cap: CapRule::Fixed(None),
         }
     }
 
@@ -75,18 +80,40 @@ impl UnifiedAcceptance {
     /// `None` (the constructor default) admits without predicate
     /// verification — the edge maps the verification opt-out here, so the
     /// opt-out is a construction-time resolution.
+    ///
+    /// This is [`with_bucket_rule`](Self::with_bucket_rule) with the fixed
+    /// rule: the same count on every topic.
     #[must_use]
-    pub fn with_gate(mut self, gate: Option<usize>) -> Self {
-        self.gate = gate;
+    pub fn with_gate(self, gate: Option<usize>) -> Self {
+        self.with_bucket_rule(BucketRule::Fixed(gate))
+    }
+
+    /// Configure how the bucket count the gate verifies at is found for
+    /// each topic: a fixed count, or the CIP's table looked up by the
+    /// topic's population. It must be the rule the dialers select by.
+    #[must_use]
+    pub fn with_bucket_rule(mut self, rule: BucketRule) -> Self {
+        self.gate = rule;
         self
     }
 
     /// Configure the absolute per-topic admissions bound for the instance's
     /// link kind. `None` (the constructor default) is unbounded; `Some(0)`
     /// refuses every fresh link with the explicit over-capacity rejection.
+    ///
+    /// This is [`with_cap_rule`](Self::with_cap_rule) with the fixed rule:
+    /// the same bound on every topic.
     #[must_use]
-    pub fn with_accept_cap(mut self, accept_cap: Option<usize>) -> Self {
-        self.accept_cap = accept_cap;
+    pub fn with_accept_cap(self, accept_cap: Option<usize>) -> Self {
+        self.with_cap_rule(CapRule::Fixed(accept_cap))
+    }
+
+    /// Configure how the admissions bound is found for each topic: a fixed
+    /// bound, or the CIP's configured budget raised to the number of the
+    /// node's peers where the gate is off.
+    #[must_use]
+    pub fn with_cap_rule(mut self, rule: CapRule) -> Self {
+        self.accept_cap = rule;
         self
     }
 
@@ -134,12 +161,15 @@ impl ConnectionAcceptanceStrategy for UnifiedAcceptance {
             Ok(count) => count,
             Err(decision) => return decision,
         };
+        // Both dimensions are resolved for this topic. A fixed rule is its
+        // value; a CIP rule is looked up by the topic's population.
+        let population = view.population(topic);
         // Gate: verify against the same edge predicate and bucket count the
         // dialer used (the agreement condition — one per-seam value feeds
         // both sides at construction). The emitter is the requester, this
         // node the candidate. `None` means no verification: the seam is
         // ungated, or the operator opted out at the edge.
-        if let Some(buckets) = self.gate {
+        if let Some(buckets) = self.gate.resolve(population) {
             // Under the ordered comparison arm (ADR 0043) this verifies the
             // DIALER's directional draw, emitter → self.
             let draw = EdgeDraw::select(self.kind, self.symmetric, self.symmetric_ordered);
@@ -161,7 +191,7 @@ impl ConnectionAcceptanceStrategy for UnifiedAcceptance {
         // symmetric instance bounds the per-epoch admitted-count — never the
         // link scan, which counts both roles of every mirrored edge
         // (ADR 0042); a directional instance's scan IS its admitted set.
-        if let Some(cap) = self.accept_cap {
+        if let Some(cap) = self.accept_cap.resolve(population) {
             let spent = if self.symmetric {
                 view.admitted_count(self.kind, topic)
             } else {
@@ -560,53 +590,30 @@ mod tests {
 /// point the selection dials by.
 #[cfg(test)]
 mod profile_gate {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
+    use std::collections::BTreeSet;
 
     use super::UnifiedAcceptance;
     use crate::cip;
     use crate::connection_state::LinkKind;
-    use crate::crypto::PublicKey;
-    use crate::epoch::{EpochContext, EpochIndex, EpochRandomness};
-    use crate::peer::PeerId;
-    use crate::profile::{CipProfile, DeploymentId, Profile};
+    use crate::profile::Profile;
     use crate::strategies::acceptance::{Admission, ConnectionAcceptanceStrategy};
-    use crate::strategies::test_support::view_under;
+    use crate::strategies::test_support::{
+        cip_epoch, cip_key as key, cip_members, cip_peer as id, cip_profile as cip, view_under,
+    };
     use crate::topic::TopicId;
 
     const ETA: [u8; 32] = [0x5e; 32];
     const TOPIC: [u8; 32] = [0x70; 32];
     const MEMBERS: u16 = 200;
 
-    fn cip() -> Profile {
-        Profile::Cip(CipProfile {
-            deployment: DeploymentId::from_script_hash([7; DeploymentId::LEN]),
-        })
-    }
-
-    /// The 32-byte key whose first two bytes spell `n`.
-    fn key(n: u16) -> [u8; 32] {
-        let mut bytes = [0xc0; 32];
-        bytes[..2].copy_from_slice(&n.to_be_bytes());
-        bytes
-    }
-
-    fn id(n: u16) -> PeerId {
-        PeerId::new(PublicKey::new(key(n).to_vec()))
-    }
-
     /// What `policy`, as node 0 of a topic of nodes `0..MEMBERS`, answers a
     /// request from each other node, under `profile`.
     fn answers(policy: &UnifiedAcceptance, profile: Profile) -> Vec<Admission> {
         let topic = TopicId::from_id(TOPIC);
         let subs = BTreeSet::from([topic.clone()]);
-        let cands = BTreeMap::from([(topic.clone(), Arc::new((0..MEMBERS).map(id).collect()))]);
-        let epoch = EpochContext {
-            index: EpochIndex::new(3),
-            randomness: EpochRandomness::from_bytes(&ETA).expect("32 bytes"),
-        };
+        let cands = cip_members(&topic, MEMBERS);
         let self_id = id(0);
-        let view = view_under(profile, epoch, &self_id, &subs, &cands);
+        let view = view_under(profile, cip_epoch(3, &ETA), &self_id, &subs, &cands);
         (1..MEMBERS)
             .map(|n| policy.admit(&id(n), &topic, &view))
             .collect()
@@ -661,5 +668,163 @@ mod profile_gate {
                 .all(|answer| *answer == Admission::RejectIllegitimate));
             assert!(answers(&gated, Profile::Prototype).contains(&Admission::Accept));
         }
+    }
+}
+
+/// The two dimensions as rules.
+#[cfg(test)]
+mod rules {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::UnifiedAcceptance;
+    use crate::cip;
+    use crate::connection_state::LinkKind;
+    use crate::strategies::acceptance::{Admission, ConnectionAcceptanceStrategy};
+    use crate::strategies::rules::{BucketRule, CapRule};
+    use crate::strategies::test_support::{
+        cip_epoch, cip_key, cip_members, cip_peer, cip_profile, peer, view_under_with_admitted,
+    };
+    use crate::topic::TopicId;
+
+    const ETA: [u8; 32] = [0x5e; 32];
+    const TOPIC: [u8; 32] = [0x70; 32];
+
+    /// What `policy`, as node 0 of a topic of nodes `0..members` with
+    /// `admitted` admissions spent, answers a request from node `emitter`,
+    /// under the CIP profile.
+    fn answer(
+        policy: &UnifiedAcceptance,
+        members: u16,
+        admitted: usize,
+        emitter: u16,
+    ) -> Admission {
+        let topic = TopicId::from_id(TOPIC);
+        let subs = BTreeSet::from([topic.clone()]);
+        let cands = cip_members(&topic, members);
+        let spent = BTreeMap::from([((topic.clone(), LinkKind::Relay), admitted)]);
+        let self_id = cip_peer(0);
+        let view = view_under_with_admitted(
+            cip_profile(),
+            cip_epoch(3, &ETA),
+            &self_id,
+            &subs,
+            &cands,
+            &spent,
+        );
+        policy.admit(&cip_peer(emitter), &topic, &view)
+    }
+
+    /// The acceptance side of the CIP profile with admission budget `c`.
+    fn cip_acceptance(c: usize) -> UnifiedAcceptance {
+        UnifiedAcceptance::new(cip_peer(0))
+            .with_symmetric(true)
+            .with_bucket_rule(BucketRule::CipTable2)
+            .with_cap_rule(CapRule::CipSmallTopic { c })
+    }
+
+    /// The first node of `1..members` for which the CIP gate, at `buckets`,
+    /// answers `holds` for the pair with node 0.
+    fn first_peer(members: u16, buckets: u64, holds: bool) -> u16 {
+        (1..members)
+            .find(|n| cip::gate::holds(&ETA, &TOPIC, &cip_key(*n), &cip_key(0), buckets) == holds)
+            .expect("the fixture has a peer on each side of the gate")
+    }
+
+    // The experiments build their acceptance through the count builders.
+    // Those set the fixed rules, also over a rule set before, and a new
+    // policy starts at the fixed rules with no count.
+    #[test]
+    fn the_count_builders_set_the_fixed_rules() {
+        let fresh = UnifiedAcceptance::new(peer("self"));
+        assert_eq!(fresh.gate, BucketRule::Fixed(None));
+        assert_eq!(fresh.accept_cap, CapRule::Fixed(None));
+
+        let built = fresh
+            .with_bucket_rule(BucketRule::CipTable2)
+            .with_cap_rule(CapRule::CipSmallTopic { c: 3 })
+            .with_gate(Some(7))
+            .with_accept_cap(Some(2));
+        assert_eq!(built.gate, BucketRule::Fixed(Some(7)));
+        assert_eq!(built.accept_cap, CapRule::Fixed(Some(2)));
+
+        let cleared = built.with_gate(None).with_accept_cap(None);
+        assert_eq!(cleared.gate, BucketRule::Fixed(None));
+        assert_eq!(cleared.accept_cap, CapRule::Fixed(None));
+    }
+
+    // Up to 40 members the table gives one bucket: every member's request
+    // passes the gate, and the budget is raised so that the node can serve
+    // every one of its peers, whatever the configured budget.
+    #[test]
+    fn with_the_gate_off_the_budget_covers_every_peer() {
+        // (members, configured budget, the budget that applies)
+        let cases = [
+            (2u16, 0usize, 1usize),
+            (2, 2, 2),
+            (11, 0, 10),
+            (11, 2, 10),
+            (12, 2, 11),
+            (40, 0, 39),
+            (40, 2, 39),
+        ];
+        for (members, c, budget) in cases {
+            let policy = cip_acceptance(c);
+            for emitter in 1..members {
+                assert_eq!(
+                    answer(&policy, members, budget - 1, emitter),
+                    Admission::Accept,
+                    "{members} members, budget {c}, emitter {emitter}",
+                );
+            }
+            // The raised budget is still a budget.
+            assert_eq!(
+                answer(&policy, members, budget, 1),
+                Admission::RejectOverCapacity,
+                "{members} members, budget {c}",
+            );
+        }
+        // A configured budget above the number of peers stands.
+        let roomy = cip_acceptance(50);
+        assert_eq!(answer(&roomy, 40, 49, 1), Admission::Accept);
+        assert_eq!(answer(&roomy, 40, 50, 1), Admission::RejectOverCapacity);
+    }
+
+    // From 41 members on the table's gate is verified, at the table's
+    // bucket count for the population, and the budget is the configured
+    // one.
+    #[test]
+    fn with_the_gate_on_the_table_count_is_verified_and_the_budget_is_as_configured() {
+        // (members, the bucket count of Table 2)
+        for (members, buckets) in [(41u16, 2u64), (80, 2), (81, 4), (200, 8)] {
+            let policy = cip_acceptance(2);
+            let inside = first_peer(members, buckets, true);
+            let outside = first_peer(members, buckets, false);
+            assert_eq!(
+                answer(&policy, members, 0, outside),
+                Admission::RejectIllegitimate
+            );
+            assert_eq!(answer(&policy, members, 0, inside), Admission::Accept);
+            assert_eq!(answer(&policy, members, 1, inside), Admission::Accept);
+            assert_eq!(
+                answer(&policy, members, 2, inside),
+                Admission::RejectOverCapacity,
+                "{members} members",
+            );
+            // Every member's answer is the gate's at that bucket count.
+            for emitter in 1..members {
+                let holds = cip::gate::holds(&ETA, &TOPIC, &cip_key(emitter), &cip_key(0), buckets);
+                assert_eq!(
+                    answer(&policy, members, 0, emitter) == Admission::Accept,
+                    holds,
+                    "{members} members, emitter {emitter}",
+                );
+            }
+        }
+        // A budget of zero is as configured where the gate is on.
+        let none = cip_acceptance(0);
+        assert_eq!(
+            answer(&none, 41, 0, first_peer(41, 2, true)),
+            Admission::RejectOverCapacity,
+        );
     }
 }

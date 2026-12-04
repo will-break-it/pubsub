@@ -74,8 +74,6 @@ tags! {
     /// The node's private selection secret, derived from its key seed.
     pub(crate) const SELECTION_SECRET_V1: &[u8] = b"pubsub-node/selection-secret/v1";
     /// The seed of the node's private pick order.
-    // Not read until the CIP-profile selection strategy exists.
-    #[allow(dead_code)]
     pub(crate) const SELECTION_DRAW_V1: &[u8] = b"pubsub-node/selection/v1";
     /// The per-round start offset among the peers asked during catch-up.
     // Not read until catch-up exists.
