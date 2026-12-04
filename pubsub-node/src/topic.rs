@@ -222,6 +222,36 @@ mod tests {
             .prop_map(|chars| chars.into_iter().collect())
     }
 
+    /// Two names: unrelated, the same, one the start of the other (in
+    /// either position), or two that start alike.
+    fn name_pair() -> impl Strategy<Value = (String, String)> {
+        let unrelated = (valid_name(), valid_name());
+        let same = valid_name().prop_map(|a| (a.clone(), a));
+        let extended = (valid_name(), valid_name()).prop_map(|(a, suffix)| {
+            let longer = format!("{a}{suffix}");
+            (a, longer)
+        });
+        let shortened = (valid_name(), valid_name()).prop_map(|(a, suffix)| {
+            let longer = format!("{a}{suffix}");
+            (longer, a)
+        });
+        let common_start = (valid_name(), valid_name(), valid_name())
+            .prop_map(|(start, a, b)| (format!("{start}{a}"), format!("{start}{b}")));
+        prop_oneof![unrelated, same, extended, shortened, common_start]
+    }
+
+    /// Text for the hex parser: anything; 64 hexadecimal digits in either
+    /// case; hexadecimal digits a few short of or beyond 64; and 64
+    /// characters among which some are almost surely not digits.
+    fn hex_like_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            any::<String>(),
+            "[0-9a-fA-F]{64}",
+            "[0-9a-fA-F]{60,68}",
+            "[0-9a-fA-Fg-zG-Z ]{64}",
+        ]
+    }
+
     fn named(name: &str) -> TopicId {
         TopicId::from_str(name).expect("valid name")
     }
@@ -371,9 +401,11 @@ mod tests {
         }
 
         // Two names order as their strings do, so a state that holds only
-        // names iterates its topics in the order it always did.
+        // names iterates its topics in the order it always did. The pairs
+        // include equal names and a name with its own beginning, which two
+        // names drawn apart almost never are.
         #[test]
-        fn two_names_order_as_their_strings(a in valid_name(), b in valid_name()) {
+        fn two_names_order_as_their_strings((a, b) in name_pair()) {
             prop_assert_eq!(named(&a).cmp(&named(&b)), a.cmp(&b));
             prop_assert_eq!(named(&a).partial_cmp(&named(&b)), Some(a.cmp(&b)));
             prop_assert_eq!(named(&a) == named(&b), a == b);
@@ -418,11 +450,12 @@ mod tests {
             }
         }
 
-        // Arbitrary text is either the hex of an identifier, which then
-        // prints back as that text in lowercase, or it is refused; it never
-        // panics.
+        // Text is either the hex of an identifier, which then prints back as
+        // that text in lowercase, or it is refused; it never panics. The
+        // text is drawn so that both happen: arbitrary strings are never 64
+        // hexadecimal digits.
         #[test]
-        fn text_is_an_identifier_only_as_64_hex_digits(text in any::<String>()) {
+        fn text_is_an_identifier_only_as_64_hex_digits(text in hex_like_text()) {
             let is_hex = text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
             match TopicId::from_id_hex(&text) {
                 Ok(topic) => {
