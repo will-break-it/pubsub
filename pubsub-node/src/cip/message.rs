@@ -754,6 +754,32 @@ mod tests {
 
     // ---- properties ----
 
+    /// The signature input laid out from the table in the module
+    /// documentation, field by field from the message, not through
+    /// `fields()`, `preimage` or the length-prefix function. The signature
+    /// is not read.
+    fn reference_preimage(message: &DecodedMessage) -> Vec<u8> {
+        let payload_len = u32::try_from(message.payload.len()).expect("a test payload is short");
+        [
+            &[0, 0, 0, 17][..],
+            b"pubsub/message/v1",
+            &[0, 0, 0, 32],
+            &message.topic,
+            &[0, 0, 0, 32],
+            &message.publisher,
+            &message.parent,
+            &message.sequence.to_be_bytes(),
+            &message.timestamp_ms.to_be_bytes(),
+            &payload_len.to_be_bytes(),
+            &message.payload,
+        ]
+        .concat()
+    }
+
+    fn reference_hash(message: &DecodedMessage) -> [u8; 32] {
+        Sha256::digest(reference_preimage(message)).into()
+    }
+
     /// Integers spread over the five CBOR head widths.
     fn any_integer() -> impl Strategy<Value = u64> {
         prop_oneof![
@@ -802,6 +828,73 @@ mod tests {
                     }
                 },
             )
+    }
+
+    /// The encoding of `message` with the head of one item (0 the array, 1
+    /// to 7 the fields in order) written with a `width`-byte argument. Wider
+    /// than the shortest form, that is a well-formed encoding which is not
+    /// the deterministic one; narrower, the argument is cut and the bytes
+    /// say something else.
+    fn with_a_head_of_width(message: &DecodedMessage, item: usize, width: usize) -> Vec<u8> {
+        let string = |content: &[u8]| {
+            let mut out = head_of_width(BYTES, content.len() as u64, width);
+            out.extend_from_slice(content);
+            out
+        };
+        let mut items = Items::of(message);
+        match item {
+            0 => items.array = head_of_width(ARRAY, 7, width),
+            1 => items.topic = string(&message.topic),
+            2 => items.publisher = string(&message.publisher),
+            3 => items.parent = string(&message.parent),
+            4 => items.sequence = head_of_width(UNSIGNED, message.sequence, width),
+            5 => items.timestamp = head_of_width(UNSIGNED, message.timestamp_ms, width),
+            6 => items.payload = string(&message.payload),
+            _ => items.signature = string(&message.signature),
+        }
+        items.concat()
+    }
+
+    /// Bytes as a peer might send them, weighted towards inputs that get
+    /// past the decoder's first checks. Bytes drawn uniformly are refused at
+    /// the array head 255 times in 256, so four of the five kinds start
+    /// from something the decoder reads further into.
+    fn any_untrusted_bytes() -> impl Strategy<Value = Vec<u8>> {
+        let noise = || proptest::collection::vec(any::<u8>(), 0..400);
+        let overwrites = proptest::collection::vec((any::<usize>(), any::<u8>()), 1..=8);
+        let tail = proptest::collection::vec(any::<u8>(), 0..80);
+        let width = prop_oneof![Just(1_usize), Just(2), Just(4), Just(8)];
+        prop_oneof![
+            // Anything at all.
+            1 => noise(),
+            // The array head of a message, then anything.
+            1 => noise().prop_map(|mut bytes| {
+                bytes.insert(0, 0x87);
+                bytes
+            }),
+            // A valid encoding with up to eight bytes overwritten: every
+            // item is reached, with a wrong head, length or content
+            // somewhere.
+            3 => (any_message(), overwrites).prop_map(|(message, overwrites)| {
+                let mut bytes = encode(&message);
+                for (at, value) in overwrites {
+                    let at = at % bytes.len();
+                    bytes[at] = value;
+                }
+                bytes
+            }),
+            // A valid encoding cut anywhere and continued with anything.
+            3 => (any_message(), any::<usize>(), tail).prop_map(|(message, keep, tail)| {
+                let mut bytes = encode(&message);
+                bytes.truncate(keep % (bytes.len() + 1));
+                bytes.extend_from_slice(&tail);
+                bytes
+            }),
+            // A valid encoding with one head in another width: read to the
+            // end, and refused only by the comparison with its own encoding.
+            2 => (any_message(), 0_usize..8, width)
+                .prop_map(|(message, item, width)| with_a_head_of_width(&message, item, width)),
+        ]
     }
 
     /// The signed fields a single change can hit.
@@ -881,10 +974,23 @@ mod tests {
         }
 
         #[test]
-        fn hash_ignores_the_signature(message in any_message(), signature in any::<[u8; 32]>()) {
+        fn copies_that_differ_only_in_signature_have_one_hash(
+            message in any_message(),
+            at in 0_usize..64,
+            flip in 1_u8..,
+        ) {
+            // The same signed fields under two signatures, each copy read
+            // back from its own bytes: the copies differ, and the hash of
+            // either is the hash of what was signed.
             let mut resigned = message.clone();
-            resigned.signature[..32].copy_from_slice(&signature);
-            prop_assert_eq!(hash(&message.fields()), hash(&resigned.fields()));
+            resigned.signature[at] ^= flip;
+            let (first, second) = (encode(&message), encode(&resigned));
+            prop_assert_ne!(&first, &second);
+            let first = decode_cbor(&first).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let second = decode_cbor(&second).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_ne!(first.signature, second.signature);
+            prop_assert_eq!(hash(&first.fields()), reference_hash(&message));
+            prop_assert_eq!(hash(&second.fields()), reference_hash(&message));
         }
 
         #[test]
@@ -923,33 +1029,25 @@ mod tests {
         }
 
         #[test]
-        fn arbitrary_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
-            if let Ok(decoded) = decode_cbor(&bytes) {
-                prop_assert_eq!(encode(&decoded), bytes);
-            }
-        }
-
-        #[test]
-        fn arbitrary_bytes_behind_a_valid_start_never_panic(
-            message in any_message(),
-            keep in any::<usize>(),
-            tail in proptest::collection::vec(any::<u8>(), 0..80),
-        ) {
-            // A valid encoding cut somewhere and continued with anything:
-            // reaches every item of the decoder with unexpected input.
-            let mut bytes = encode(&message);
-            bytes.truncate(keep % (bytes.len() + 1));
-            bytes.extend_from_slice(&tail);
-            if let Ok(decoded) = decode_cbor(&bytes) {
-                prop_assert_eq!(encode(&decoded), bytes);
-            }
-        }
-
-        #[test]
         fn a_strict_prefix_is_malformed(message in any_message(), keep in any::<usize>()) {
             let bytes = encode(&message);
             let keep = keep % bytes.len();
             prop_assert_eq!(decode_cbor(&bytes[..keep]), Err(MessageDecodeError::Malformed));
+        }
+    }
+
+    proptest! {
+        // Five kinds of input share this property, so it runs four times
+        // the default number of cases.
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        #[test]
+        fn arbitrary_bytes_never_panic(bytes in any_untrusted_bytes()) {
+            // Whatever is accepted is the one encoding of what it decodes
+            // to; everything else is an error, never a panic.
+            if let Ok(decoded) = decode_cbor(&bytes) {
+                prop_assert_eq!(encode(&decoded), bytes);
+            }
         }
     }
 }
