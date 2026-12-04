@@ -35,8 +35,9 @@
 //!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the test crypto.
 //! - [`cip`] — the CIP's byte constructions as pure functions over raw bytes:
 //!   the domain tags, the length prefix, the published message (signature
-//!   input, hash, CBOR form), the relay gate, and the bucket table with the
-//!   small-topic rule. Nothing in the prototype profile calls them.
+//!   input, hash, CBOR form), the relay gate, the bucket table with the
+//!   small-topic rule, and the topic identifier derivation. Nothing in the
+//!   prototype profile calls them.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by

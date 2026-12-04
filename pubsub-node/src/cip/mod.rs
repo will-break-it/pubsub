@@ -23,9 +23,12 @@
 //!   preimage, the draw and the predicate.
 //! - [`table2`]: the bucket table (Table 2) and the small-topic rule, as
 //!   functions of a topic's population.
+//! - [`topic_id`]: the derivation of a topic identifier from the creating
+//!   transaction's smallest spending input.
 
 pub mod gate;
 pub mod lp;
 pub mod message;
 pub mod table2;
 pub mod tags;
+pub mod topic_id;
