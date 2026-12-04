@@ -70,6 +70,22 @@ pub struct CipProfile {
     pub deployment: DeploymentId,
 }
 
+/// Why a node cannot be put in the CIP profile.
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub enum ProfileError {
+    /// The node's relay links are not symmetric. The CIP has one link role:
+    /// a link carries a topic in both directions.
+    #[error("the CIP profile requires symmetric relay links")]
+    RequiresSymmetricLinks,
+    /// The node has a publisher-link strategy. The CIP has no publisher
+    /// links.
+    #[error("the CIP profile has no publisher links")]
+    PublisherLinksUnsupported,
+    /// The node's identity is not a valid Ed25519 public key.
+    #[error("the node identity is not a valid Ed25519 public key")]
+    IdentityNotEd25519,
+}
+
 /// The byte constructions a node speaks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
@@ -149,8 +165,6 @@ impl Profile {
     }
 
     /// The deployment the profile is bound to: `Some` in the CIP profile.
-    // Not read until the CIP-profile link handshake exists.
-    #[allow(dead_code)]
     pub(crate) fn deployment(&self) -> Option<&DeploymentId> {
         match self {
             Self::Prototype => None,

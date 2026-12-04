@@ -146,10 +146,38 @@ fn cip_gate_survivors(members: usize, buckets: u64) -> BTreeSet<PeerId> {
         .collect()
 }
 
+/// The peers `effects` send a `Request` to, in the handshake vocabulary of
+/// either profile, and whether every effect is a link message.
+fn requested_in_either_vocabulary(effects: &[Effect]) -> (BTreeSet<PeerId>, bool) {
+    let mut requested = BTreeSet::new();
+    let mut all_links = true;
+    for effect in effects {
+        let Effect::Send { to, message } = effect else {
+            panic!("a dial pass only sends");
+        };
+        let action = match message {
+            Message::Link(link) => &link.plain.action,
+            other => {
+                all_links = false;
+                &other
+                    .connection_parts()
+                    .expect("a dial pass only sends control messages")
+                    .1
+                    .plain
+                    .action
+            }
+        };
+        assert!(matches!(action, ConnectionAction::Request { .. }));
+        requested.insert(to.clone());
+    }
+    (requested, all_links)
+}
+
 // Through `apply`: the readiness dial of a state in the CIP profile goes to
-// the survivors of the CIP's gate. The same state in the prototype profile,
-// in the same epoch, dials by the prototype's pair gate instead, so it is
-// the state's profile that the selection was shown.
+// the survivors of the CIP's gate, in the link vocabulary. The same state
+// in the prototype profile, in the same epoch, dials by the prototype's
+// pair gate instead and in the prototype's vocabulary, so it is the state's
+// profile that the selection was shown.
 #[test]
 fn a_state_in_the_cip_profile_dials_the_survivors_of_the_cip_gate() {
     const MEMBERS: usize = 80;
@@ -164,10 +192,9 @@ fn a_state_in_the_cip_profile_dials_the_survivors_of_the_cip_gate() {
     let dialled = |profile: Profile| -> BTreeSet<PeerId> {
         let mut state = state_under(profile, strategies(), MEMBERS);
         let effects = apply(&mut state, Event::Synced);
-        request_sends(&effects, &me)
-            .into_iter()
-            .map(|(to, _)| to)
-            .collect()
+        let (requested, all_links) = requested_in_either_vocabulary(&effects);
+        assert_eq!(all_links, profile != Profile::Prototype);
+        requested
     };
 
     let survivors = cip_gate_survivors(MEMBERS, BUCKETS as u64);
@@ -179,9 +206,10 @@ fn a_state_in_the_cip_profile_dials_the_survivors_of_the_cip_gate() {
     assert_ne!(dialled(Profile::Prototype), survivors);
 }
 
-// Through `apply`: a state in the CIP profile admits a symmetric request
-// exactly when the pair passes the CIP's gate, and refuses the others in
-// silence. In the prototype profile the same requests meet another gate.
+// Through `apply`: a state in the CIP profile admits a request exactly
+// when the pair passes the CIP's gate, and refuses the others in silence.
+// In the prototype profile the requests of the same peers meet another
+// gate. Each state is asked in the handshake vocabulary of its profile.
 #[test]
 fn a_state_in_the_cip_profile_admits_by_the_cip_gate() {
     const MEMBERS: usize = 80;
@@ -196,21 +224,42 @@ fn a_state_in_the_cip_profile_admits_by_the_cip_gate() {
             .with_gate(Some(BUCKETS));
         NodeStrategies::relay_only(Arc::new(dial), Arc::new(accept)).with_symmetric_edges(true)
     };
-    let request_from_node = |n: usize| {
+    let request_from_node = |profile: Profile, n: usize| {
         let emitter = key32_alias(n);
-        let plain = PlainConnection {
-            emitter: peer(&emitter),
-            action: ConnectionAction::Request {
-                topic: id_topic.clone(),
-            },
+        let action = ConnectionAction::Request {
+            topic: id_topic.clone(),
         };
-        let signature = alias_signer(&emitter).sign(&plain.signed_bytes(HandshakeKind::Symmetric));
+        let message = match profile {
+            Profile::Prototype => {
+                let plain = PlainConnection {
+                    emitter: peer(&emitter),
+                    action,
+                };
+                let signature =
+                    alias_signer(&emitter).sign(&plain.signed_bytes(HandshakeKind::Symmetric));
+                Message::connection(
+                    HandshakeKind::Symmetric,
+                    ConnectionMessage { plain, signature },
+                )
+            }
+            // The link message of the state's epoch, signed for the node in
+            // the profile's deployment.
+            Profile::Cip(cip) => {
+                let plain = PlainLink {
+                    emitter: peer(&emitter),
+                    action,
+                    epoch: EpochIndex::new(3),
+                };
+                let preimage = plain
+                    .signed_bytes(&cip.deployment, &peer(&me))
+                    .expect("32-byte keys and an identifier topic");
+                let signature = alias_signer(&emitter).sign(&preimage);
+                Message::Link(LinkMessage { plain, signature })
+            }
+        };
         Event::MessageReceived {
             from: peer(&emitter),
-            message: Message::connection(
-                HandshakeKind::Symmetric,
-                ConnectionMessage { plain, signature },
-            ),
+            message,
         }
     };
     let admitted = |profile: Profile| -> BTreeSet<PeerId> {
@@ -219,7 +268,7 @@ fn a_state_in_the_cip_profile_admits_by_the_cip_gate() {
         let mut admitted = BTreeSet::new();
         for n in 1..MEMBERS {
             let emitter = peer(&key32_alias(n));
-            let effects = apply(&mut state, request_from_node(n));
+            let effects = apply(&mut state, request_from_node(profile, n));
             if is_accepted(&effects, &emitter) {
                 admitted.insert(emitter);
             } else {
@@ -275,14 +324,16 @@ fn request_in(gate: Gate, emitter: &PeerId) -> Event {
     }
 }
 
-/// Whether `effects` is exactly one `Accepted` sent to `emitter`.
+/// Whether `effects` is exactly one `Accepted` sent to `emitter`, in the
+/// handshake vocabulary of either profile.
 fn is_accepted(effects: &[Effect], emitter: &PeerId) -> bool {
     match effects {
         [Effect::Send { to, message }] => {
-            to == emitter
-                && message.connection_parts().is_some_and(|(_, cm)| {
-                    matches!(cm.plain.action, ConnectionAction::Accepted { .. })
-                })
+            let action = match message {
+                Message::Link(link) => Some(&link.plain.action),
+                other => other.connection_parts().map(|(_, cm)| &cm.plain.action),
+            };
+            to == emitter && matches!(action, Some(ConnectionAction::Accepted { .. }))
         }
         _ => false,
     }

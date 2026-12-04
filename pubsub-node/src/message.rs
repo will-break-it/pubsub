@@ -2,8 +2,11 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cip;
 use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
+use crate::epoch::EpochIndex;
 use crate::peer::PeerId;
+use crate::profile::DeploymentId;
 use crate::topic::TopicId;
 
 /// Append `bytes` to `out` as a `u32` big-endian length prefix followed by the
@@ -110,7 +113,10 @@ impl MessagePayload {
 /// without interrogating a kind field (ADR 0034). All variants are signed;
 /// the handshake kind is bound into the control preimage (see
 /// [`PlainConnection::signed_bytes`]), so a message cannot be replayed across
-/// vocabularies. The enum is `#[non_exhaustive]` so future protocol-message
+/// vocabularies. The three connection variants are the prototype profile's
+/// vocabulary; the CIP profile's link handshake is the one variant
+/// [`Link`](Self::Link), and a node drops the vocabulary of the profile it
+/// is not in. The enum is `#[non_exhaustive]` so future protocol-message
 /// kinds (peer sampling, registry lookups, …) can be added as sibling
 /// variants without breaking external consumers — pattern-matches outside
 /// this crate must include a catch-all arm.
@@ -129,6 +135,11 @@ pub enum Message {
     /// a bidirectional relay-class link — one handshake establishes the link
     /// in both directions on both ends (M4).
     SymmetricConnection(ConnectionMessage),
+    /// A signed link-handshake message of the **CIP profile**: the one
+    /// handshake that profile has, for its one link role. Its signature
+    /// binds the deployment, the emitter, the recipient, the action, the
+    /// topic and the epoch (see [`PlainLink::signed_bytes`]).
+    Link(LinkMessage),
 }
 
 impl Message {
@@ -144,13 +155,14 @@ impl Message {
     }
 
     /// The handshake kind and control content of a connection variant, or
-    /// `None` for a dissemination message — the variant→kind inverse, used
+    /// `None` for a dissemination message and for the CIP profile's link
+    /// message, which has no handshake kind — the variant→kind inverse, used
     /// by tests that assert on emitted control effects and by the
     /// experiments driver's kind-agnostic message routing.
     #[cfg(any(test, feature = "experiments"))]
     pub(crate) fn connection_parts(&self) -> Option<(HandshakeKind, &ConnectionMessage)> {
         match self {
-            Self::Dissemination(_) => None,
+            Self::Dissemination(_) | Self::Link(_) => None,
             Self::RelayConnection(m) => Some((HandshakeKind::Relay, m)),
             Self::PublisherConnection(m) => Some((HandshakeKind::Publisher, m)),
             Self::SymmetricConnection(m) => Some((HandshakeKind::Symmetric, m)),
@@ -397,6 +409,60 @@ impl PlainConnection {
     }
 }
 
+/// A complete signed link-handshake message of the CIP profile: the
+/// signed-over [`PlainLink`] content together with the emitter's
+/// [`Signature`] over [`PlainLink::signed_bytes`].
+///
+/// The recipient and the deployment the signature binds are not carried:
+/// the receiver verifies against its own identity and its own deployment, so
+/// a message made for another node or another deployment does not verify.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkMessage {
+    /// The signed-over content.
+    pub plain: PlainLink,
+    /// The emitter's signature over the content's signature input.
+    pub signature: Signature,
+}
+
+/// The signed-over content of a CIP-profile link-handshake message.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlainLink {
+    /// The node that emitted (and signs) this message.
+    pub emitter: PeerId,
+    /// The handshake action and its topic.
+    pub action: ConnectionAction,
+    /// The dissemination epoch the emitter is in. A receiver accepts the
+    /// message in that epoch only.
+    pub epoch: EpochIndex,
+}
+
+impl PlainLink {
+    /// The bytes the emitter signs: the link signature input of
+    /// [`cip::link::preimage_v3`], for the deployment `deployment` and
+    /// addressed to `recipient`.
+    ///
+    /// `None` when the message has no CIP form: the emitter or the recipient
+    /// is not a 32-byte key, or the topic is a name and not a 32-byte
+    /// identifier.
+    #[must_use]
+    pub fn signed_bytes(&self, deployment: &DeploymentId, recipient: &PeerId) -> Option<Vec<u8>> {
+        let (action, topic) = match &self.action {
+            ConnectionAction::Request { topic } => (cip::link::Action::Request, topic),
+            ConnectionAction::Accepted { topic } => (cip::link::Action::Accepted, topic),
+            ConnectionAction::Terminated { topic } => (cip::link::Action::Terminated, topic),
+            ConnectionAction::Rejected { topic } => (cip::link::Action::Rejected, topic),
+        };
+        Some(cip::link::preimage_v3(
+            deployment.as_bytes(),
+            self.emitter.ed25519_bytes()?,
+            recipient.ed25519_bytes()?,
+            action,
+            topic.id()?,
+            self.epoch.get(),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
@@ -406,12 +472,15 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        ConnectionAction, HandshakeKind, MessagePayload, PlainConnection, PlainMessage, PublisherId,
+        ConnectionAction, HandshakeKind, LinkMessage, Message, MessagePayload, PlainConnection,
+        PlainLink, PlainMessage, PublisherId,
     };
     use crate::crypto::mock::MockCryptoScheme;
     use crate::crypto::mock::TestVerifier;
-    use crate::crypto::{MessageHash, PublicKey, Signer, Timestamp, Verifier};
+    use crate::crypto::{MessageHash, PublicKey, Signature, Signer, Timestamp, Verifier};
+    use crate::epoch::EpochIndex;
     use crate::peer::PeerId;
+    use crate::profile::DeploymentId;
     use crate::topic::TopicId;
 
     fn peer(s: &str) -> PeerId {
@@ -744,6 +813,214 @@ mod tests {
                 request(by_id.clone()).signed_bytes(kind),
             );
         }
+    }
+
+    // ---- the CIP profile's link message ----
+
+    /// `first, first + 1, …`.
+    fn counting<const N: usize>(first: u8) -> [u8; N] {
+        let mut out = [0; N];
+        for (byte, value) in out.iter_mut().zip(first..) {
+            *byte = value;
+        }
+        out
+    }
+
+    /// The public keys of RFC 8032 tests 1 and 2.
+    const KEY_1: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const KEY_2: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+
+    fn key_peer(hex_key: &str) -> PeerId {
+        PeerId::new(PublicKey::new(hex::decode(hex_key).expect("hex")))
+    }
+
+    /// The pinned link vector of `cip::link`, field by field: deployment
+    /// `c0 … db`, emitter RFC 8032 test 1's key, recipient test 2's, a
+    /// Request, topic `00 … 1f`, epoch 7.
+    const LINK_VECTOR_LINES: [&str; 7] = [
+        "0000000e7075627375622f6c696e6b2f7633",
+        "0000001cc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadb",
+        "00000020d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "000000203d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "00",
+        "00000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        "0000000000000007",
+    ];
+
+    fn vector_deployment() -> DeploymentId {
+        DeploymentId::from_script_hash(counting(0xc0))
+    }
+
+    fn vector_link() -> PlainLink {
+        PlainLink {
+            emitter: key_peer(KEY_1),
+            action: ConnectionAction::Request {
+                topic: TopicId::from_id(counting(0x00)),
+            },
+            epoch: EpochIndex::new(7),
+        }
+    }
+
+    // The link message signs the 167 bytes of the pinned vector: the
+    // deployment, the emitter, the recipient, the action, the topic and the
+    // epoch, each in its place.
+    #[test]
+    fn a_link_signs_the_pinned_v3_vector() {
+        let expected = hex::decode(LINK_VECTOR_LINES.concat()).expect("hex");
+        assert_eq!(expected.len(), 167);
+        assert_eq!(
+            vector_link().signed_bytes(&vector_deployment(), &key_peer(KEY_2)),
+            Some(expected),
+        );
+    }
+
+    // Each of the six inputs reaches the signed bytes at its offset, and the
+    // emitter and the recipient are not interchangeable.
+    #[test]
+    fn every_input_of_a_link_reaches_its_signed_bytes() {
+        let base = vector_link()
+            .signed_bytes(&vector_deployment(), &key_peer(KEY_2))
+            .expect("the vector has a CIP form");
+        let changed_at = |other: Option<Vec<u8>>| -> Vec<usize> {
+            let other = other.expect("still has a CIP form");
+            assert_eq!(other.len(), base.len());
+            (0..base.len()).filter(|i| base[*i] != other[*i]).collect()
+        };
+
+        let deployment = DeploymentId::from_script_hash(counting(0x10));
+        let at = changed_at(vector_link().signed_bytes(&deployment, &key_peer(KEY_2)));
+        assert!(
+            !at.is_empty() && at.iter().all(|i| (22..50).contains(i)),
+            "{at:?}"
+        );
+
+        let mut link = vector_link();
+        link.emitter = key_peer(KEY_2);
+        let at = changed_at(link.signed_bytes(&vector_deployment(), &key_peer(KEY_2)));
+        assert!(
+            !at.is_empty() && at.iter().all(|i| (54..86).contains(i)),
+            "{at:?}"
+        );
+
+        let at = changed_at(vector_link().signed_bytes(&vector_deployment(), &key_peer(KEY_1)));
+        assert!(
+            !at.is_empty() && at.iter().all(|i| (90..122).contains(i)),
+            "{at:?}"
+        );
+
+        let mut link = vector_link();
+        link.action = ConnectionAction::Request {
+            topic: TopicId::from_id(counting(0x80)),
+        };
+        let at = changed_at(link.signed_bytes(&vector_deployment(), &key_peer(KEY_2)));
+        assert!(
+            !at.is_empty() && at.iter().all(|i| (127..159).contains(i)),
+            "{at:?}"
+        );
+
+        let mut link = vector_link();
+        link.epoch = EpochIndex::new(0x0102_0304_0506_0708);
+        let signed = link
+            .signed_bytes(&vector_deployment(), &key_peer(KEY_2))
+            .expect("still has a CIP form");
+        assert_eq!(signed[..159], base[..159]);
+        assert_eq!(signed[159..], [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let swapped = PlainLink {
+            emitter: key_peer(KEY_2),
+            ..vector_link()
+        }
+        .signed_bytes(&vector_deployment(), &key_peer(KEY_1));
+        assert_ne!(swapped, Some(base));
+    }
+
+    // The action is the one byte at offset 122, with the values of the link
+    // preimage: Request 0, Accepted 1, Terminated 2, Rejected 3.
+    #[test]
+    fn each_link_action_signs_as_its_byte() {
+        let topic = TopicId::from_id(counting(0x00));
+        let table = [
+            (
+                ConnectionAction::Request {
+                    topic: topic.clone(),
+                },
+                0x00,
+            ),
+            (
+                ConnectionAction::Accepted {
+                    topic: topic.clone(),
+                },
+                0x01,
+            ),
+            (
+                ConnectionAction::Terminated {
+                    topic: topic.clone(),
+                },
+                0x02,
+            ),
+            (ConnectionAction::Rejected { topic }, 0x03),
+        ];
+        let base = vector_link()
+            .signed_bytes(&vector_deployment(), &key_peer(KEY_2))
+            .expect("the vector has a CIP form");
+        for (action, byte) in table {
+            let link = PlainLink {
+                action,
+                ..vector_link()
+            };
+            let signed = link
+                .signed_bytes(&vector_deployment(), &key_peer(KEY_2))
+                .expect("has a CIP form");
+            assert_eq!(signed[122], byte);
+            assert_eq!(signed[..122], base[..122]);
+            assert_eq!(signed[123..], base[123..]);
+        }
+    }
+
+    // A link has signed bytes only in the CIP's terms: both keys 32 bytes
+    // and the topic an identifier. A name of 32 bytes is not an identifier.
+    #[test]
+    fn a_link_without_a_cip_form_has_no_signed_bytes() {
+        let deployment = vector_deployment();
+        let recipient = key_peer(KEY_2);
+
+        for name in ["t1", "0123456789abcdef0123456789abcdef"] {
+            let link = PlainLink {
+                action: ConnectionAction::Request { topic: topic(name) },
+                ..vector_link()
+            };
+            assert_eq!(link.signed_bytes(&deployment, &recipient), None, "{name}");
+        }
+
+        for len in [0, 31, 33, 39] {
+            let other = PeerId::new(PublicKey::new(vec![7; len]));
+            let link = PlainLink {
+                emitter: other.clone(),
+                ..vector_link()
+            };
+            assert_eq!(
+                link.signed_bytes(&deployment, &recipient),
+                None,
+                "emitter {len}"
+            );
+            assert_eq!(
+                vector_link().signed_bytes(&deployment, &other),
+                None,
+                "recipient {len}",
+            );
+        }
+        let alias = peer("a");
+        assert_eq!(vector_link().signed_bytes(&deployment, &alias), None);
+    }
+
+    // A link message is not a connection message of any handshake kind.
+    #[test]
+    fn a_link_message_has_no_connection_parts() {
+        let message = Message::Link(LinkMessage {
+            plain: vector_link(),
+            signature: Signature::new(vec![0; 64]),
+        });
+        assert!(message.connection_parts().is_none());
     }
 
     fn valid_name() -> impl Strategy<Value = String> {

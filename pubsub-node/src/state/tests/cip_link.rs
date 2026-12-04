@@ -1,0 +1,1360 @@
+//! The link handshake of the CIP profile, through `apply`.
+//!
+//! The states are built by [`cip_state`]: real Ed25519 keys, a topic given
+//! by its identifier, the node's membership fed by the registry events, the
+//! epoch by `Event::Epoch`. A message is delivered as the network would
+//! deliver it, with the sender it authenticated beside it.
+//!
+//! What a test reads back is the state and the effects. A reply is only
+//! counted as one if it is a link message from the node, at the index of its
+//! epoch, whose signature verifies for the peer it is sent to (see
+//! [`link_sends`]).
+
+use std::sync::{Mutex, OnceLock};
+
+use super::super::*;
+use super::*;
+use crate::cip;
+use crate::crypto::{Signature, VerifyError};
+use crate::epoch::EpochIndex;
+use crate::strategies::config::CipStrategyParams;
+
+/// The node under test is node 0; its peers are numbered from 1.
+const NODE: u16 = 0;
+
+/// How many numbered nodes the tests draw on.
+const CAST: u16 = 48;
+
+/// An Ed25519 signer that remembers what it signed.
+///
+/// An Ed25519 signature is a function of the key and the message, so a
+/// remembered signature is the signature. The tests sign the same few
+/// messages many times over, and without optimisation each signature costs
+/// milliseconds.
+struct RememberingSigner {
+    inner: Ed25519Signer,
+    signed: Mutex<HashMap<Vec<u8>, Signature>>,
+}
+
+impl Signer for RememberingSigner {
+    fn public_key(&self) -> PublicKey {
+        self.inner.public_key()
+    }
+
+    fn sign(&self, msg: &[u8]) -> Signature {
+        let mut signed = self.signed.lock().expect("not poisoned");
+        signed
+            .entry(msg.to_vec())
+            .or_insert_with(|| self.inner.sign(msg))
+            .clone()
+    }
+}
+
+/// The Ed25519 verifier, remembering its verdicts.
+///
+/// A verdict is a function of the key, the message and the signature, all
+/// three of which are the key it is remembered under: the first time a
+/// triple is seen it is verified by [`Ed25519Verifier`], and that verdict is
+/// the one given from then on.
+struct RememberingVerifier {
+    verdicts: Mutex<HashMap<Verified, bool>>,
+}
+
+/// What a verdict is remembered under: the key, the message, the signature.
+type Verified = (PublicKey, Vec<u8>, Vec<u8>);
+
+impl Verifier for RememberingVerifier {
+    fn verify(&self, key: &PublicKey, msg: &[u8], sig: &Signature) -> Result<(), VerifyError> {
+        let mut verdicts = self.verdicts.lock().expect("not poisoned");
+        let valid = *verdicts
+            .entry((key.clone(), msg.to_vec(), sig.as_bytes().to_vec()))
+            .or_insert_with(|| Ed25519Verifier.verify(key, msg, sig).is_ok());
+        if valid {
+            Ok(())
+        } else {
+            Err(VerifyError::Invalid)
+        }
+    }
+}
+
+/// The one remembering verifier of the tests.
+fn remembering_verifier() -> Arc<RememberingVerifier> {
+    static VERIFIER: OnceLock<Arc<RememberingVerifier>> = OnceLock::new();
+    Arc::clone(VERIFIER.get_or_init(|| {
+        Arc::new(RememberingVerifier {
+            verdicts: Mutex::new(HashMap::new()),
+        })
+    }))
+}
+
+/// One numbered node: its signer and its identity.
+struct Member {
+    signer: Arc<RememberingSigner>,
+    id: PeerId,
+}
+
+/// The numbered nodes, made once: deriving a key from its seed is the
+/// costly part of a signer.
+fn cast() -> &'static [Member] {
+    static CAST_MEMBERS: OnceLock<Vec<Member>> = OnceLock::new();
+    CAST_MEMBERS.get_or_init(|| {
+        (0..CAST)
+            .map(|n| Member {
+                signer: Arc::new(RememberingSigner {
+                    inner: cip_signer(n),
+                    signed: Mutex::new(HashMap::new()),
+                }),
+                id: cip_node(n),
+            })
+            .collect()
+    })
+}
+
+fn member(n: u16) -> &'static Member {
+    &cast()[usize::from(n)]
+}
+
+/// The identity of node `n`.
+fn id(n: u16) -> PeerId {
+    member(n).id.clone()
+}
+
+/// The raw key of node `n`.
+fn key(n: u16) -> [u8; 32] {
+    *member(n).id.ed25519_bytes().expect("a 32-byte key")
+}
+
+/// The topic every test here is on.
+const TOPIC_ID: [u8; 32] = [0x77; 32];
+
+fn topic_t() -> TopicId {
+    TopicId::from_id(TOPIC_ID)
+}
+
+fn link_key(n: u16) -> LinkKey {
+    LinkKey::new(topic_t(), id(n), LinkKind::Relay)
+}
+
+/// Symmetric relay strategies for the node, built by hand so that a test
+/// states each knob: how many of the gate's survivors the node dials
+/// (`None`: all of them, `Some(0)`: nobody), the bucket count of the gate on
+/// both seams (`None`: no gate), and the admission budget (`None`: no
+/// bound).
+fn strategies(
+    pick: Option<usize>,
+    buckets: Option<usize>,
+    budget: Option<usize>,
+) -> NodeStrategies {
+    let dial = Selection::new(id(NODE), [0x33; 32])
+        .with_symmetric(true)
+        .with_bucket_count(buckets)
+        .with_pick_count(pick);
+    let accept = UnifiedAcceptance::new(id(NODE))
+        .with_symmetric(true)
+        .with_gate(buckets)
+        .with_accept_cap(budget);
+    NodeStrategies::relay_only(Arc::new(dial), Arc::new(accept)).with_symmetric_edges(true)
+}
+
+/// The registry events that put `node` on the topic with the peers
+/// `1..=peers`, and then the readiness signal.
+fn registry_events(peers: u16) -> Vec<Event> {
+    let mut events = vec![Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
+        topic: topic_t(),
+        publishers: BTreeSet::new(),
+    })];
+    for n in 0..=peers {
+        events.push(Event::MembershipUpdate(MembershipEvent::Joined {
+            node: id(n),
+            topics: BTreeSet::from([topic_t()]),
+        }));
+    }
+    events.push(Event::Synced);
+    events
+}
+
+/// The node's state in the CIP profile on the topic with the peers
+/// `1..=peers`, synced. The effects are those of the readiness dial.
+fn on_topic(strategies: NodeStrategies, peers: u16) -> (NodeState, Vec<Effect>) {
+    synced_on_topic(cip_state(NODE, strategies), peers)
+}
+
+fn synced_on_topic(mut state: NodeState, peers: u16) -> (NodeState, Vec<Effect>) {
+    let mut effects = Vec::new();
+    for event in registry_events(peers) {
+        effects = apply(&mut state, event);
+    }
+    (state, effects)
+}
+
+/// What a link message is signed for, beside what it carries.
+#[derive(Clone)]
+struct Binding {
+    deployment: DeploymentId,
+    recipient: PeerId,
+    epoch: u64,
+}
+
+impl Binding {
+    /// The binding the node accepts in the epoch `Event::Epoch` puts it in:
+    /// its own deployment, itself, index zero.
+    fn valid() -> Self {
+        Self {
+            deployment: cip_deployment(),
+            recipient: id(NODE),
+            epoch: 0,
+        }
+    }
+
+    fn at_epoch(epoch: u64) -> Self {
+        Self {
+            epoch,
+            ..Self::valid()
+        }
+    }
+}
+
+/// A link message from node `emitter` carrying `action` at the epoch of
+/// `binding`, signed by the emitter for that binding.
+fn link_message(emitter: u16, action: ConnectionAction, binding: &Binding) -> LinkMessage {
+    let plain = PlainLink {
+        emitter: id(emitter),
+        action,
+        epoch: EpochIndex::new(binding.epoch),
+    };
+    let preimage = plain
+        .signed_bytes(&binding.deployment, &binding.recipient)
+        .expect("the fixture's messages have a CIP form");
+    let signature = member(emitter).signer.sign(&preimage);
+    LinkMessage { plain, signature }
+}
+
+/// `message` as delivered by node `from`.
+fn delivered(from: u16, message: LinkMessage) -> Event {
+    Event::MessageReceived {
+        from: id(from),
+        message: Message::Link(message),
+    }
+}
+
+/// The four actions of the handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    Request,
+    Accepted,
+    Terminated,
+    Rejected,
+}
+
+const ACTS: [Act; 4] = [Act::Request, Act::Accepted, Act::Terminated, Act::Rejected];
+
+impl Act {
+    fn action(self) -> ConnectionAction {
+        let topic = topic_t();
+        match self {
+            Self::Request => ConnectionAction::Request { topic },
+            Self::Accepted => ConnectionAction::Accepted { topic },
+            Self::Terminated => ConnectionAction::Terminated { topic },
+            Self::Rejected => ConnectionAction::Rejected { topic },
+        }
+    }
+}
+
+/// A valid message of `act` from node `emitter`, delivered by the emitter.
+fn valid(emitter: u16, act: Act) -> Event {
+    delivered(
+        emitter,
+        link_message(emitter, act.action(), &Binding::valid()),
+    )
+}
+
+fn request(emitter: u16) -> Event {
+    valid(emitter, Act::Request)
+}
+
+fn accepted(emitter: u16) -> Event {
+    valid(emitter, Act::Accepted)
+}
+
+fn terminated(emitter: u16) -> Event {
+    valid(emitter, Act::Terminated)
+}
+
+fn rejected(emitter: u16) -> Event {
+    valid(emitter, Act::Rejected)
+}
+
+/// What a batch of effects sends, as `(to, action)`.
+///
+/// Every effect must be a link message from the node, at the index of its
+/// epoch, whose signature verifies for the peer it is sent to in the node's
+/// deployment: the message that peer would accept. Anything else fails the
+/// test.
+fn link_sends(state: &NodeState, effects: &[Effect]) -> Vec<(PeerId, ConnectionAction)> {
+    effects
+        .iter()
+        .map(|effect| {
+            let Effect::Send {
+                to,
+                message: Message::Link(link),
+            } = effect
+            else {
+                panic!("an effect that is not a link message");
+            };
+            assert_eq!(link.plain.emitter, state.self_id, "the emitter");
+            assert_eq!(link.plain.epoch, state.epoch.index, "the epoch index");
+            let preimage = link
+                .plain
+                .signed_bytes(&cip_deployment(), to)
+                .expect("a sent link message has a CIP form");
+            assert!(
+                remembering_verifier()
+                    .verify(state.self_id.as_public_key(), &preimage, &link.signature)
+                    .is_ok(),
+                "the signature, for the peer the message is sent to",
+            );
+            (to.clone(), link.plain.action.clone())
+        })
+        .collect()
+}
+
+/// The peers a batch of effects sends a `Request` on the topic to, and
+/// nothing else.
+fn dialled(state: &NodeState, effects: &[Effect]) -> BTreeSet<PeerId> {
+    link_sends(state, effects)
+        .into_iter()
+        .map(|(to, action)| {
+            assert_eq!(action, Act::Request.action());
+            to
+        })
+        .collect()
+}
+
+fn is_reply(state: &NodeState, effects: &[Effect], to: u16, act: Act) -> bool {
+    link_sends(state, effects) == vec![(id(to), act.action())]
+}
+
+/// Whether `effects` is the one report of an attributable violation by node
+/// `peer` on the topic.
+fn is_violation_by(effects: &[Effect], peer: u16) -> bool {
+    matches!(
+        effects,
+        [Effect::Misbehaved { peer: reported, topic, kind: LinkKind::Relay, .. }]
+            if *reported == id(peer) && *topic == topic_t()
+    )
+}
+
+/// Everything of a state a transition can change, for "nothing changed".
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    upstream: BTreeMap<LinkKey, LinkState>,
+    downstream: BTreeMap<LinkKey, LinkState>,
+    admitted: BTreeMap<TopicId, BTreeSet<PeerId>>,
+    admitted_counts: BTreeMap<(TopicId, LinkKind), usize>,
+    refused_dials: BTreeSet<(TopicId, PeerId)>,
+    epoch: EpochContext,
+    profile: Profile,
+    subscriptions: BTreeSet<TopicId>,
+    candidates: BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
+    synced: bool,
+    received: usize,
+    seen: usize,
+}
+
+fn snapshot(state: &NodeState) -> Snapshot {
+    Snapshot {
+        upstream: state.upstream.clone(),
+        downstream: state.downstream.clone(),
+        admitted: state.admitted.clone(),
+        admitted_counts: state.admitted_counts.clone(),
+        refused_dials: state.refused_dials.clone(),
+        epoch: state.epoch,
+        profile: state.profile,
+        subscriptions: state.subscriptions.clone(),
+        candidates: state.candidates.clone(),
+        synced: state.synced,
+        received: state.received.len(),
+        seen: state.seen.len(),
+    }
+}
+
+/// The peers admitted on the topic in this epoch.
+fn admitted(state: &NodeState) -> BTreeSet<PeerId> {
+    state.admitted.get(&topic_t()).cloned().unwrap_or_default()
+}
+
+/// The count the acceptance strategy reads for the topic.
+fn admitted_count(state: &NodeState) -> usize {
+    state.view().admitted_count(LinkKind::Relay, &topic_t())
+}
+
+/// Whether the node holds the link with node `n` in both directions.
+fn is_linked(state: &NodeState, n: u16) -> bool {
+    state.upstream.get(&link_key(n)) == Some(&LinkState::Active)
+        && state.downstream.get(&link_key(n)) == Some(&LinkState::Active)
+}
+
+/// Whether the node holds nothing for node `n`, in either direction.
+fn holds_nothing_for(state: &NodeState, n: u16) -> bool {
+    !state.upstream.contains_key(&link_key(n)) && !state.downstream.contains_key(&link_key(n))
+}
+
+fn ids(numbers: impl IntoIterator<Item = u16>) -> BTreeSet<PeerId> {
+    numbers.into_iter().map(id).collect()
+}
+
+// ---- entering the CIP profile ----------------------------------------------
+
+/// `NodeState::new` over the fixture's verifier and fan-out, for the tests
+/// of `into_cip`.
+fn prototype_state(
+    self_id: PeerId,
+    signer: Arc<dyn Signer>,
+    strategies: NodeStrategies,
+) -> NodeState {
+    NodeState::new(
+        self_id,
+        BTreeSet::new(),
+        0,
+        Arc::new(Ed25519Verifier),
+        signer,
+        strategies,
+        Arc::new(ForwardToAll),
+    )
+}
+
+fn node_signer() -> Arc<dyn Signer> {
+    Arc::new(cip_signer(NODE))
+}
+
+fn cip_parts() -> CipParts {
+    CipParts {
+        profile: CipProfile {
+            deployment: cip_deployment(),
+        },
+    }
+}
+
+#[test]
+fn into_cip_puts_a_symmetric_ed25519_state_in_the_cip_profile() {
+    let state = prototype_state(id(NODE), node_signer(), strategies(None, None, None));
+    assert_eq!(state.profile, Profile::Prototype);
+
+    let state = state.into_cip(cip_parts()).expect("fits the profile");
+    let expected = Profile::Cip(CipProfile {
+        deployment: cip_deployment(),
+    });
+    assert_eq!(state.profile, expected);
+    assert_eq!(state.view().profile, expected);
+    assert_eq!(state.epoch_context(), Some(&EpochContext::prototype(0)));
+}
+
+#[test]
+fn into_cip_takes_the_strategy_set_of_the_cip_profile() {
+    let set = NodeStrategies::cip(CipStrategyParams {
+        self_id: id(NODE),
+        pick_count: 10,
+        admission_budget: 23,
+        selection_secret: cip_signer(NODE).selection_secret(),
+    })
+    .expect("a valid set");
+    assert!(prototype_state(id(NODE), node_signer(), set)
+        .into_cip(cip_parts())
+        .is_ok());
+}
+
+#[test]
+fn into_cip_refuses_relay_links_that_are_not_symmetric() {
+    let directional = strategies(None, None, None).with_symmetric_edges(false);
+    let refused = prototype_state(id(NODE), node_signer(), directional).into_cip(cip_parts());
+    assert_eq!(refused.err(), Some(ProfileError::RequiresSymmetricLinks));
+}
+
+#[test]
+fn into_cip_refuses_publisher_strategies() {
+    let dial: Arc<dyn ConnectionStrategy> =
+        Arc::new(Selection::new(id(NODE), [0; 32]).for_kind(LinkKind::Publisher));
+    let accept: Arc<dyn ConnectionAcceptanceStrategy> =
+        Arc::new(UnifiedAcceptance::new(id(NODE)).for_kind(LinkKind::Publisher));
+
+    let cases = [
+        (Some(Arc::clone(&dial)), None),
+        (None, Some(Arc::clone(&accept))),
+        (Some(dial), Some(accept)),
+    ];
+    for (publisher_connection, publisher_acceptance) in cases {
+        let mut set = strategies(None, None, None);
+        set.publisher_connection = publisher_connection;
+        set.publisher_acceptance = publisher_acceptance;
+        let refused = prototype_state(id(NODE), node_signer(), set).into_cip(cip_parts());
+        assert_eq!(refused.err(), Some(ProfileError::PublisherLinksUnsupported));
+    }
+}
+
+#[test]
+fn into_cip_refuses_an_identity_that_is_not_an_ed25519_key() {
+    // The identity point: 32 bytes, on the curve, of small order.
+    let mut small_order = [0u8; 32];
+    small_order[0] = 1;
+    // 32 bytes that decode to no point of the curve.
+    let mut off_curve = [0u8; 32];
+    off_curve[0] = 2;
+
+    let identities = [
+        peer("node-a"),
+        // An alias whose mock key happens to be 32 bytes long.
+        peer("0123456789abcdef012345678"),
+        PeerId::new(PublicKey::new(vec![7; 31])),
+        PeerId::new(PublicKey::new(vec![7; 33])),
+        PeerId::new(PublicKey::new(Vec::new())),
+        PeerId::new(PublicKey::new(small_order.to_vec())),
+        PeerId::new(PublicKey::new(off_curve.to_vec())),
+    ];
+    for identity in identities {
+        let refused = prototype_state(
+            identity.clone(),
+            node_signer(),
+            strategies(None, None, None),
+        )
+        .into_cip(cip_parts());
+        assert_eq!(
+            refused.err(),
+            Some(ProfileError::IdentityNotEd25519),
+            "{identity}",
+        );
+    }
+}
+
+// ---- building ---------------------------------------------------------------
+
+// The readiness dial of a CIP-profile state speaks the link vocabulary: one
+// Request per selected peer, signed for that peer at the index of the
+// node's epoch (`dialled` checks each), and a pending entry for each.
+#[test]
+fn the_dial_pass_sends_link_requests_signed_for_each_peer() {
+    let (state, effects) = on_topic(strategies(None, None, None), 3);
+    assert_eq!(dialled(&state, &effects), ids(1..=3));
+    for n in 1..=3 {
+        assert_eq!(
+            state.upstream.get(&link_key(n)),
+            Some(&LinkState::AwaitingAccept)
+        );
+        assert!(!state.downstream.contains_key(&link_key(n)));
+    }
+}
+
+// The messages a node builds carry the index of the epoch it is in.
+#[test]
+fn built_messages_carry_the_index_of_the_nodes_epoch() {
+    let (mut state, _) = on_topic(strategies(None, None, None), 2);
+    state.epoch.index = EpochIndex::new(5);
+
+    let effects = apply(&mut state, Event::Heartbeat);
+    assert_eq!(dialled(&state, &effects), ids(1..=2));
+    for effect in &effects {
+        let Effect::Send {
+            message: Message::Link(link),
+            ..
+        } = effect
+        else {
+            panic!("not a link message");
+        };
+        assert_eq!(link.plain.epoch, EpochIndex::new(5));
+    }
+
+    // A request at that index is answered at that index (`is_reply` checks
+    // it); one at the index the node was in before is not answered.
+    let earlier = delivered(3, link_message(3, Act::Request.action(), &Binding::valid()));
+    let (mut state, _) = on_topic(strategies(Some(0), None, None), 3);
+    state.epoch.index = EpochIndex::new(5);
+    assert!(apply(&mut state, earlier).is_empty());
+    let current = delivered(
+        3,
+        link_message(3, Act::Request.action(), &Binding::at_epoch(5)),
+    );
+    let effects = apply(&mut state, current);
+    assert!(is_reply(&state, &effects, 3, Act::Accepted));
+}
+
+// A node that shuts down tells each peer it holds a link with, in the link
+// vocabulary, and holds nothing afterwards.
+#[test]
+fn shutdown_sends_a_link_terminated_for_each_link() {
+    let (mut state, _) = on_topic(strategies(Some(0), None, None), 3);
+    apply(&mut state, request(1));
+    apply(&mut state, request(2));
+    // A dial of the node's own that is still pending is a link it holds.
+    state
+        .upstream
+        .insert(link_key(3), LinkState::AwaitingAccept);
+
+    let effects = apply(&mut state, Event::Shutdown);
+    let sent = link_sends(&state, &effects);
+    assert_eq!(
+        sent.iter()
+            .map(|(to, _)| to.clone())
+            .collect::<BTreeSet<_>>(),
+        ids(1..=3),
+    );
+    assert_eq!(sent.len(), 3, "one notice per link");
+    assert!(sent
+        .iter()
+        .all(|(_, action)| *action == Act::Terminated.action()));
+    assert!(state.upstream.is_empty() && state.downstream.is_empty());
+}
+
+// ---- the checks every message passes ----------------------------------------
+
+/// A state in which a valid message of `act` from node 1 changes
+/// something: a Request is granted, an Accepted completes a pending dial, a
+/// Terminated removes a held link, a Rejected removes a pending dial and is
+/// remembered.
+fn primed(act: Act) -> NodeState {
+    match act {
+        Act::Request => on_topic(strategies(Some(0), None, None), 3).0,
+        Act::Accepted | Act::Rejected => on_topic(strategies(None, None, None), 3).0,
+        Act::Terminated => {
+            let mut state = on_topic(strategies(Some(0), None, None), 3).0;
+            apply(&mut state, request(1));
+            state
+        }
+    }
+}
+
+/// Apply `event` to the state primed for `act` and require that nothing
+/// changed. The effects are the caller's to judge.
+fn changes_nothing(act: Act, event: Event) -> Vec<Effect> {
+    let mut state = primed(act);
+    let before = snapshot(&state);
+    let effects = apply(&mut state, event);
+    assert_eq!(snapshot(&state), before, "{act:?}");
+    effects
+}
+
+// The control of the tests below: in the primed state the valid message of
+// each action does change the state.
+#[test]
+fn a_valid_message_of_each_action_changes_the_primed_state() {
+    for act in ACTS {
+        let mut state = primed(act);
+        let before = snapshot(&state);
+        let effects = apply(&mut state, valid(1, act));
+        assert_ne!(snapshot(&state), before, "{act:?}");
+        match act {
+            Act::Request => assert!(is_reply(&state, &effects, 1, Act::Accepted)),
+            Act::Accepted | Act::Terminated | Act::Rejected => assert!(effects.is_empty()),
+        }
+    }
+}
+
+// Check 1a: the emitter a message carries must be the peer that delivered
+// it. A valid message of node 1 delivered by node 2 (a replay by a third
+// party: same recipient, same deployment, same epoch) changes nothing, and
+// node 2 is reported.
+#[test]
+fn a_message_delivered_by_another_peer_than_its_emitter_is_dropped() {
+    for act in ACTS {
+        let relayed = delivered(2, link_message(1, act.action(), &Binding::valid()));
+        let effects = changes_nothing(act, relayed);
+        assert!(is_violation_by(&effects, 2), "{act:?}");
+    }
+}
+
+// Check 1b: the emitter must not be the node itself. A state no transition
+// produces holds entries for the node's own identity, so that the check is
+// what stands between the message and a change: without it the Accepted
+// would complete the entry, the Terminated and the Rejected remove it. (A
+// Request of the node's own is refused by the membership check as well.)
+#[test]
+fn a_message_emitted_by_the_node_itself_is_dropped() {
+    for act in ACTS {
+        let (mut state, _) = on_topic(strategies(Some(0), None, None), 3);
+        match act {
+            Act::Request => {}
+            Act::Accepted | Act::Rejected => {
+                state
+                    .upstream
+                    .insert(link_key(NODE), LinkState::AwaitingAccept);
+            }
+            Act::Terminated => {
+                state.upstream.insert(link_key(NODE), LinkState::Active);
+                state.downstream.insert(link_key(NODE), LinkState::Active);
+            }
+        }
+        let before = snapshot(&state);
+        let effects = apply(&mut state, valid(NODE, act));
+        assert_eq!(snapshot(&state), before, "{act:?}");
+        assert!(effects.is_empty(), "{act:?}");
+    }
+}
+
+/// Check 1c for one message from node 1 that is otherwise valid: it changes
+/// nothing and node 1 is reported.
+fn fails_the_signature_check(act: Act, message: LinkMessage, what: &str) {
+    let effects = changes_nothing(act, delivered(1, message));
+    assert!(is_violation_by(&effects, 1), "{act:?}: {what}");
+}
+
+// Check 1c: a signature made for another recipient does not verify here.
+#[test]
+fn a_signature_made_for_another_recipient_is_refused() {
+    for act in ACTS {
+        let elsewhere = Binding {
+            recipient: id(2),
+            ..Binding::valid()
+        };
+        fails_the_signature_check(
+            act,
+            link_message(1, act.action(), &elsewhere),
+            "another recipient",
+        );
+    }
+}
+
+// Check 1c: a signature made in another deployment does not verify here.
+#[test]
+fn a_signature_made_for_another_deployment_is_refused() {
+    for act in ACTS {
+        let mut hash = *cip_deployment().as_bytes();
+        hash[27] ^= 0x01;
+        let elsewhere = Binding {
+            deployment: DeploymentId::from_script_hash(hash),
+            ..Binding::valid()
+        };
+        fails_the_signature_check(
+            act,
+            link_message(1, act.action(), &elsewhere),
+            "another deployment",
+        );
+    }
+}
+
+// Check 1c: the signature covers everything the message carries. A message
+// signed at one epoch and carrying another, signed for one action or topic
+// and carrying another, signed by another key, or with a signature of no
+// valid shape, is refused.
+#[test]
+fn a_signature_that_does_not_cover_the_message_is_refused() {
+    for act in ACTS {
+        // Signed at epoch 1, carried as epoch 0, which is the node's.
+        let mut message = link_message(1, act.action(), &Binding::at_epoch(1));
+        message.plain.epoch = EpochIndex::ZERO;
+        fails_the_signature_check(act, message, "another epoch signed");
+
+        // Signed as another action.
+        let other = ACTS[(ACTS.iter().position(|a| *a == act).expect("listed") + 1) % 4];
+        let mut message = link_message(1, other.action(), &Binding::valid());
+        message.plain.action = act.action();
+        fails_the_signature_check(act, message, "another action signed");
+
+        // Signed by node 2 in node 1's name.
+        let mut message = link_message(2, act.action(), &Binding::valid());
+        message.plain.emitter = id(1);
+        fails_the_signature_check(act, message, "another key");
+
+        // One bit of the signature changed; and no signature at all.
+        let mut message = link_message(1, act.action(), &Binding::valid());
+        let mut bytes = message.signature.as_bytes().to_vec();
+        bytes[40] ^= 0x10;
+        message.signature = Signature::new(bytes);
+        fails_the_signature_check(act, message, "a changed signature");
+
+        let mut message = link_message(1, act.action(), &Binding::valid());
+        message.signature = Signature::new(Vec::new());
+        fails_the_signature_check(act, message, "an empty signature");
+    }
+
+    // Signed for another topic. The topic carried is one the node is on, so
+    // only the signature stands in the way.
+    let other_topic = ConnectionAction::Request {
+        topic: cip_topic(0x78),
+    };
+    let mut message = link_message(1, other_topic, &Binding::valid());
+    message.plain.action = Act::Request.action();
+    fails_the_signature_check(Act::Request, message, "another topic signed");
+}
+
+// Check 1c: a message with no CIP form has no bytes a signature could
+// cover. A topic given by a name is refused, whatever is signed.
+#[test]
+fn a_message_with_no_cip_form_is_refused() {
+    let named = ConnectionAction::Request { topic: topic("t1") };
+    let plain = PlainLink {
+        emitter: id(1),
+        action: named,
+        epoch: EpochIndex::ZERO,
+    };
+    let signature = member(1).signer.sign(b"whatever");
+    let mut state = primed(Act::Request);
+    let before = snapshot(&state);
+    let effects = apply(&mut state, delivered(1, LinkMessage { plain, signature }));
+    assert_eq!(snapshot(&state), before);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Misbehaved { peer, .. }] if *peer == id(1)
+    ));
+}
+
+// Check 2: the epoch a message carries must be the node's. A message
+// validly signed at another index changes nothing and is not misbehaviour:
+// its emitter may simply be in another epoch.
+#[test]
+fn a_message_of_another_epoch_is_dropped() {
+    for act in ACTS {
+        for epoch in [1, 2, u64::MAX] {
+            let other = delivered(1, link_message(1, act.action(), &Binding::at_epoch(epoch)));
+            let effects = changes_nothing(act, other);
+            assert!(effects.is_empty(), "{act:?} at {epoch}");
+        }
+    }
+
+    // The node in epoch 3: the index before, the index after and the index
+    // it started in are all refused, and its own is taken.
+    for act in ACTS {
+        for epoch in [0, 2, 4] {
+            let mut state = primed(act);
+            state.epoch.index = EpochIndex::new(3);
+            let before = snapshot(&state);
+            let other = delivered(1, link_message(1, act.action(), &Binding::at_epoch(epoch)));
+            assert!(apply(&mut state, other).is_empty(), "{act:?} at {epoch}");
+            assert_eq!(snapshot(&state), before, "{act:?} at {epoch}");
+        }
+        let mut state = primed(act);
+        state.epoch.index = EpochIndex::new(3);
+        let before = snapshot(&state);
+        let own = delivered(1, link_message(1, act.action(), &Binding::at_epoch(3)));
+        apply(&mut state, own);
+        assert_ne!(snapshot(&state), before, "{act:?} at the node's epoch");
+    }
+}
+
+// The order of the checks decides what a refusal reveals. A message that
+// fails both the signature and the epoch is a signature failure: reported.
+// A message of another epoch from the node itself is a self message.
+#[test]
+fn the_signature_is_checked_before_the_epoch() {
+    let mut message = link_message(1, Act::Request.action(), &Binding::at_epoch(1));
+    message.signature = Signature::new(vec![0; 64]);
+    let effects = changes_nothing(Act::Request, delivered(1, message));
+    assert!(is_violation_by(&effects, 1));
+}
+
+// ---- Request ------------------------------------------------------------------
+
+// A valid Request from a member is granted: the link is held in both
+// directions, the reply is Accepted, and the peer is the one admission
+// spent.
+#[test]
+fn a_valid_request_is_accepted_and_the_link_is_active() {
+    let (mut state, dial) = on_topic(strategies(Some(0), None, Some(2)), 3);
+    assert!(dial.is_empty(), "the node dials nobody");
+
+    let effects = apply(&mut state, request(1));
+
+    assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    assert!(is_linked(&state, 1));
+    assert_eq!(admitted(&state), ids([1]));
+    assert_eq!(admitted_count(&state), 1);
+    assert!(state.refused_dials.is_empty());
+}
+
+// Once the budget is spent, a request from a peer the node did not select
+// and has not admitted is answered Rejected: no link, nothing spent.
+#[test]
+fn a_request_over_the_budget_is_rejected() {
+    let (mut state, _) = on_topic(strategies(Some(0), None, Some(2)), 4);
+    for n in [1, 2] {
+        let effects = apply(&mut state, request(n));
+        assert!(is_reply(&state, &effects, n, Act::Accepted));
+    }
+    let before = snapshot(&state);
+
+    for n in [3, 4, 3] {
+        let effects = apply(&mut state, request(n));
+        assert!(is_reply(&state, &effects, n, Act::Rejected), "{n}");
+        assert!(holds_nothing_for(&state, n));
+    }
+    assert_eq!(snapshot(&state), before);
+    assert_eq!(admitted(&state), ids([1, 2]));
+    assert_eq!(admitted_count(&state), 2);
+}
+
+// A budget of zero admits nobody, and says so.
+#[test]
+fn a_budget_of_zero_rejects_every_admission() {
+    let (mut state, _) = on_topic(strategies(Some(0), None, Some(0)), 2);
+    for n in [1, 2] {
+        let effects = apply(&mut state, request(n));
+        assert!(is_reply(&state, &effects, n, Act::Rejected));
+    }
+    assert!(admitted(&state).is_empty());
+    assert!(state.upstream.is_empty() && state.downstream.is_empty());
+}
+
+// A request that answers the node's own pending dial is a crossing: it is
+// completed whatever the budget, and spends nothing.
+#[test]
+fn a_crossing_request_is_accepted_without_spending() {
+    // Budget zero: nothing but a crossing can be granted.
+    let (mut state, dial) = on_topic(strategies(None, None, Some(0)), 3);
+    assert_eq!(dialled(&state, &dial), ids(1..=3));
+
+    for n in 1..=3 {
+        let effects = apply(&mut state, request(n));
+        assert!(is_reply(&state, &effects, n, Act::Accepted), "{n}");
+        assert!(is_linked(&state, n));
+    }
+    assert!(admitted(&state).is_empty());
+    assert_eq!(admitted_count(&state), 0);
+
+    // With a budget of one, three crossings leave it whole for the peer the
+    // node did not select.
+    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 3);
+    for n in 1..=3 {
+        apply(&mut state, request(n));
+    }
+    apply(
+        &mut state,
+        Event::MembershipUpdate(MembershipEvent::Joined {
+            node: id(4),
+            topics: BTreeSet::from([topic_t()]),
+        }),
+    );
+    let effects = apply(&mut state, request(4));
+    assert!(is_reply(&state, &effects, 4, Act::Accepted));
+    assert_eq!(admitted(&state), ids([4]));
+}
+
+// The link the node selected itself and the peer accepted is held. A
+// Request for it is answered Accepted again and is no admission: the node's
+// own selections are never charged against the budget.
+#[test]
+fn a_request_for_a_link_the_node_selected_and_holds_spends_nothing() {
+    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
+    assert!(apply(&mut state, accepted(1)).is_empty());
+    assert!(is_linked(&state, 1));
+
+    for _ in 0..3 {
+        let effects = apply(&mut state, request(1));
+        assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    }
+    assert!(admitted(&state).is_empty());
+    assert_eq!(admitted_count(&state), 0);
+    assert!(is_linked(&state, 1));
+}
+
+// A Request for a link already held after an admission is answered
+// Accepted again, which repairs a lost reply, and spends nothing more.
+#[test]
+fn a_repeated_request_is_accepted_again_and_spends_once() {
+    let (mut state, _) = on_topic(strategies(Some(0), None, Some(2)), 3);
+    for _ in 0..4 {
+        let effects = apply(&mut state, request(1));
+        assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    }
+    assert_eq!(admitted(&state), ids([1]));
+    assert_eq!(admitted_count(&state), 1);
+}
+
+// The budget is not restored when a link is closed, and the peer that was
+// admitted is not charged again: after Terminated its next Request is
+// granted even though the budget is spent, while another peer is refused.
+#[test]
+fn an_admitted_peer_is_granted_again_after_terminating_and_the_budget_is_not_restored() {
+    let (mut state, _) = on_topic(strategies(Some(0), None, Some(1)), 2);
+    apply(&mut state, request(1));
+
+    assert!(apply(&mut state, terminated(1)).is_empty());
+    assert!(holds_nothing_for(&state, 1));
+    assert_eq!(
+        admitted(&state),
+        ids([1]),
+        "closing a link restores nothing"
+    );
+    assert_eq!(admitted_count(&state), 1);
+
+    let effects = apply(&mut state, request(2));
+    assert!(is_reply(&state, &effects, 2, Act::Rejected));
+
+    let effects = apply(&mut state, request(1));
+    assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    assert!(is_linked(&state, 1));
+    assert_eq!(admitted(&state), ids([1]));
+    assert_eq!(admitted_count(&state), 1);
+}
+
+// A request from a node that is not on the topic is dropped without a
+// reply, also when the budget is spent: a refusal for capacity is only
+// given to a request that is valid for the epoch.
+#[test]
+fn a_request_from_a_non_member_is_dropped_silently() {
+    for budget in [Some(0), Some(2), None] {
+        let (mut state, _) = on_topic(strategies(Some(0), None, budget), 2);
+        let before = snapshot(&state);
+        // Node 3 has a key and a valid signature, and is not on the topic.
+        assert!(apply(&mut state, request(3)).is_empty());
+        assert_eq!(snapshot(&state), before);
+    }
+}
+
+// A request on a topic the node is not on is dropped without a reply.
+#[test]
+fn a_request_on_another_topic_is_dropped_silently() {
+    let (mut state, _) = on_topic(strategies(Some(0), None, None), 2);
+    let before = snapshot(&state);
+    let elsewhere = ConnectionAction::Request {
+        topic: cip_topic(0x78),
+    };
+    let event = delivered(1, link_message(1, elsewhere, &Binding::valid()));
+    assert!(apply(&mut state, event).is_empty());
+    assert_eq!(snapshot(&state), before);
+}
+
+/// Whether the pair (node, `n`) passes the CIP's gate at `buckets` under
+/// the randomness of the prototype epoch of `nonce`.
+fn gate_holds(nonce: u64, n: u16, buckets: u64) -> bool {
+    cip::gate::holds(
+        &nonce.to_le_bytes(),
+        &TOPIC_ID,
+        &key(NODE),
+        &key(n),
+        buckets,
+    )
+}
+
+// A request from a member whose pair fails the gate is dropped without a
+// reply, whatever the budget; one whose pair passes is granted.
+#[test]
+fn a_request_that_fails_the_gate_is_dropped_silently() {
+    let peers = 24;
+    let passing: Vec<u16> = (1..=peers).filter(|n| gate_holds(0, *n, 3)).collect();
+    let failing: Vec<u16> = (1..=peers).filter(|n| !gate_holds(0, *n, 3)).collect();
+    assert!(passing.len() >= 2 && failing.len() >= 2, "both kinds occur");
+
+    // Budget one: the first passing peer spends it.
+    let (mut state, _) = on_topic(strategies(Some(0), Some(3), Some(1)), peers);
+    for n in &failing {
+        let before = snapshot(&state);
+        assert!(apply(&mut state, request(*n)).is_empty(), "{n}");
+        assert_eq!(snapshot(&state), before, "{n}");
+    }
+    let effects = apply(&mut state, request(passing[0]));
+    assert!(is_reply(&state, &effects, passing[0], Act::Accepted));
+    let effects = apply(&mut state, request(passing[1]));
+    assert!(is_reply(&state, &effects, passing[1], Act::Rejected));
+    // The budget spent, a pair that fails the gate still gets no reply.
+    for n in &failing {
+        assert!(apply(&mut state, request(*n)).is_empty(), "{n}");
+    }
+}
+
+// ---- Accepted, Terminated, Rejected ---------------------------------------------
+
+// An Accepted that answers the node's own dial completes the link in both
+// directions; one that answers nothing creates nothing.
+#[test]
+fn an_accepted_completes_the_nodes_own_dial() {
+    let (mut state, _) = on_topic(strategies(None, None, None), 2);
+    assert!(apply(&mut state, accepted(1)).is_empty());
+    assert!(is_linked(&state, 1));
+    assert_eq!(
+        state.upstream.get(&link_key(2)),
+        Some(&LinkState::AwaitingAccept)
+    );
+    assert!(admitted(&state).is_empty(), "the node's own pick");
+
+    let (mut state, _) = on_topic(strategies(Some(0), None, None), 2);
+    let before = snapshot(&state);
+    assert!(apply(&mut state, accepted(1)).is_empty());
+    assert_eq!(snapshot(&state), before, "an unsolicited Accepted");
+}
+
+// A Terminated removes the link in both directions, and a pending dial as
+// well; one for a link that is not held changes nothing. It is never
+// answered.
+#[test]
+fn a_terminated_removes_the_link_in_both_directions() {
+    let (mut state, _) = on_topic(strategies(Some(0), None, None), 2);
+    apply(&mut state, request(1));
+    assert!(is_linked(&state, 1));
+    assert!(apply(&mut state, terminated(1)).is_empty());
+    assert!(holds_nothing_for(&state, 1));
+
+    let before = snapshot(&state);
+    assert!(apply(&mut state, terminated(1)).is_empty());
+    assert!(apply(&mut state, terminated(2)).is_empty());
+    assert_eq!(snapshot(&state), before);
+
+    let (mut state, _) = on_topic(strategies(None, None, None), 2);
+    assert!(apply(&mut state, terminated(1)).is_empty());
+    assert!(holds_nothing_for(&state, 1));
+    assert_eq!(
+        state.upstream.get(&link_key(2)),
+        Some(&LinkState::AwaitingAccept)
+    );
+}
+
+// A Rejected answer to the node's own dial removes the pending entry and is
+// remembered: the next dial pass skips that peer and still dials the
+// others.
+#[test]
+fn a_rejected_answer_is_remembered_and_the_next_dial_pass_skips_that_peer() {
+    let (mut state, dial) = on_topic(strategies(None, None, None), 3);
+    assert_eq!(dialled(&state, &dial), ids(1..=3));
+
+    assert!(apply(&mut state, rejected(2)).is_empty());
+    assert!(holds_nothing_for(&state, 2));
+    assert_eq!(state.refused_dials, BTreeSet::from([(topic_t(), id(2))]));
+
+    for _ in 0..3 {
+        let effects = apply(&mut state, Event::Heartbeat);
+        assert_eq!(dialled(&state, &effects), ids([1, 3]));
+        assert!(holds_nothing_for(&state, 2));
+    }
+}
+
+// The control of the test above: a peer whose pending dial was closed by a
+// Terminated, not refused, is dialled again by the next pass.
+#[test]
+fn a_peer_that_did_not_reject_is_dialled_again() {
+    let (mut state, _) = on_topic(strategies(None, None, None), 3);
+    apply(&mut state, terminated(2));
+    assert!(holds_nothing_for(&state, 2));
+    assert!(state.refused_dials.is_empty());
+
+    let effects = apply(&mut state, Event::Heartbeat);
+    assert_eq!(dialled(&state, &effects), ids(1..=3));
+}
+
+// A Rejected that answers no pending dial is not remembered: a peer cannot
+// take itself off the node's dial list before it was asked, and the set
+// only ever holds dials the node made.
+#[test]
+fn an_unsolicited_rejected_is_not_remembered() {
+    // Nothing pending at all.
+    let (mut state, _) = on_topic(strategies(Some(0), None, None), 2);
+    let before = snapshot(&state);
+    assert!(apply(&mut state, rejected(1)).is_empty());
+    assert_eq!(snapshot(&state), before);
+
+    // A link that is already active is not a pending dial.
+    let (mut state, _) = on_topic(strategies(None, None, None), 2);
+    apply(&mut state, accepted(1));
+    let before = snapshot(&state);
+    assert!(apply(&mut state, rejected(1)).is_empty());
+    assert_eq!(snapshot(&state), before);
+    assert!(is_linked(&state, 1));
+}
+
+// A refusal holds for the epoch it was given in. The admission budget
+// likewise: both are forgotten when the epoch changes.
+#[test]
+fn a_new_epoch_forgets_refusals_and_refunds_the_budget() {
+    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
+    apply(&mut state, rejected(2));
+    apply(&mut state, terminated(1));
+    apply(&mut state, request(1));
+    assert_eq!(admitted(&state), ids([1]));
+    assert_eq!(state.refused_dials.len(), 1);
+
+    assert!(apply(&mut state, Event::Epoch { nonce: 9 }).is_empty());
+    assert!(admitted(&state).is_empty());
+    assert_eq!(admitted_count(&state), 0);
+    assert!(state.refused_dials.is_empty());
+
+    let effects = apply(&mut state, Event::Heartbeat);
+    assert_eq!(dialled(&state, &effects), ids([2]), "dialled again");
+}
+
+// ---- the two vocabularies -----------------------------------------------------
+
+/// A prototype-vocabulary control message from node `emitter`, signed with
+/// its Ed25519 key over the prototype's bytes: a message the prototype
+/// handlers of a state with the fixture's verifier would take.
+fn prototype_control(emitter: u16, kind: HandshakeKind, act: Act) -> Event {
+    let plain = PlainConnection {
+        emitter: id(emitter),
+        action: act.action(),
+    };
+    let signature = member(emitter).signer.sign(&plain.signed_bytes(kind));
+    Event::MessageReceived {
+        from: id(emitter),
+        message: Message::connection(kind, ConnectionMessage { plain, signature }),
+    }
+}
+
+/// The fixture's state left in the prototype profile: the same identity,
+/// keys, strategies and membership as [`on_topic`], without `into_cip`.
+fn on_topic_in_the_prototype_profile(strategies: NodeStrategies, peers: u16) -> NodeState {
+    let mut state = prototype_state(id(NODE), node_signer(), strategies);
+    for event in registry_events(peers) {
+        apply(&mut state, event);
+    }
+    state
+}
+
+// A CIP-profile state drops the prototype's three connection vocabularies:
+// no action of any of them changes it or is answered.
+#[test]
+fn prototype_connection_messages_are_dropped_by_a_cip_state() {
+    let kinds = [
+        HandshakeKind::Relay,
+        HandshakeKind::Publisher,
+        HandshakeKind::Symmetric,
+    ];
+    for kind in kinds {
+        for act in ACTS {
+            let effects = changes_nothing(act, prototype_control(1, kind, act));
+            assert!(effects.is_empty(), "{kind:?} {act:?}");
+        }
+    }
+}
+
+// The control of the test above: the same symmetric messages, to the same
+// state left in the prototype profile, are taken. So it is the profile that
+// drops them, not their signature or the membership.
+#[test]
+fn the_same_prototype_messages_are_taken_by_a_prototype_state() {
+    let kind = HandshakeKind::Symmetric;
+
+    let mut state = on_topic_in_the_prototype_profile(strategies(Some(0), None, None), 3);
+    let effects = apply(&mut state, prototype_control(1, kind, Act::Request));
+    assert_eq!(effects.len(), 1);
+    assert!(is_linked(&state, 1));
+    apply(&mut state, prototype_control(1, kind, Act::Terminated));
+    assert!(holds_nothing_for(&state, 1));
+
+    let mut state = on_topic_in_the_prototype_profile(strategies(None, None, None), 3);
+    apply(&mut state, prototype_control(1, kind, Act::Accepted));
+    assert!(is_linked(&state, 1));
+    apply(&mut state, prototype_control(2, kind, Act::Rejected));
+    assert!(holds_nothing_for(&state, 2));
+}
+
+// A prototype-profile state drops the link message: no action changes it or
+// is answered, in a state where the prototype's own message of that action
+// would be taken (the test above).
+#[test]
+fn a_link_message_is_dropped_by_a_prototype_state() {
+    for act in ACTS {
+        let mut state = match act {
+            Act::Request => on_topic_in_the_prototype_profile(strategies(Some(0), None, None), 3),
+            Act::Accepted | Act::Rejected => {
+                on_topic_in_the_prototype_profile(strategies(None, None, None), 3)
+            }
+            Act::Terminated => {
+                let mut state =
+                    on_topic_in_the_prototype_profile(strategies(Some(0), None, None), 3);
+                apply(
+                    &mut state,
+                    prototype_control(1, HandshakeKind::Symmetric, Act::Request),
+                );
+                state
+            }
+        };
+        let before = snapshot(&state);
+        let effects = apply(&mut state, valid(1, act));
+        assert!(effects.is_empty(), "{act:?}");
+        assert_eq!(snapshot(&state), before, "{act:?}");
+    }
+}
+
+// The prototype profile keeps its admission counter as it was: there a peer
+// that requests, terminates and requests again is charged each time. This
+// is the behaviour the CIP profile's admission set replaces, held here so
+// that the replacement is seen not to reach the prototype.
+#[test]
+fn the_prototype_profile_keeps_its_counter() {
+    let kind = HandshakeKind::Symmetric;
+    let mut state = on_topic_in_the_prototype_profile(strategies(Some(0), None, Some(2)), 3);
+    for _ in 0..2 {
+        let effects = apply(&mut state, prototype_control(1, kind, Act::Request));
+        assert_eq!(effects.len(), 1);
+        assert!(is_linked(&state, 1));
+        apply(&mut state, prototype_control(1, kind, Act::Terminated));
+    }
+    assert_eq!(admitted_count(&state), 2);
+    assert!(state.admitted.is_empty(), "the set is the CIP profile's");
+    apply(&mut state, prototype_control(2, kind, Act::Request));
+    assert!(
+        holds_nothing_for(&state, 2),
+        "refused: the counter is spent"
+    );
+}
+
+// ---- the strategy set of the CIP profile ------------------------------------------
+
+/// The node's state under `NodeStrategies::cip` with pick count 1 and the
+/// budget given, on the topic with the peers `1..=peers`.
+fn under_the_cip_set(budget: usize, peers: u16) -> (NodeState, BTreeSet<PeerId>) {
+    let set = NodeStrategies::cip(CipStrategyParams {
+        self_id: id(NODE),
+        pick_count: 1,
+        admission_budget: budget,
+        selection_secret: cip_signer(NODE).selection_secret(),
+    })
+    .expect("a valid set");
+    let (state, dial) = on_topic(set, peers);
+    let picked = dialled(&state, &dial);
+    (state, picked)
+}
+
+// On a topic of 41 the table's gate is on at two buckets and the budget is
+// the configured one: a pair that fails the gate is refused silently, the
+// first `budget` passing peers are admitted, the next is rejected, and the
+// peer the node picked itself is completed whatever the budget.
+#[test]
+fn on_a_topic_of_41_the_cip_set_gates_at_two_buckets_and_caps_at_the_budget() {
+    let peers = 40;
+    let (mut state, picked) = under_the_cip_set(2, peers);
+    assert_eq!(picked.len(), 1, "the pick count");
+    let passing: Vec<u16> = (1..=peers)
+        .filter(|n| gate_holds(0, *n, 2) && !picked.contains(&id(*n)))
+        .collect();
+    let failing: Vec<u16> = (1..=peers).filter(|n| !gate_holds(0, *n, 2)).collect();
+    assert!(passing.len() >= 3 && failing.len() >= 3, "both kinds occur");
+    assert!(picked
+        .iter()
+        .all(|peer| !failing.iter().any(|n| id(*n) == *peer)));
+
+    for n in &failing {
+        let before = snapshot(&state);
+        assert!(apply(&mut state, request(*n)).is_empty(), "{n}");
+        assert_eq!(snapshot(&state), before, "{n}");
+    }
+    for n in &passing[..2] {
+        let effects = apply(&mut state, request(*n));
+        assert!(is_reply(&state, &effects, *n, Act::Accepted), "{n}");
+    }
+    for n in &passing[2..] {
+        let effects = apply(&mut state, request(*n));
+        assert!(is_reply(&state, &effects, *n, Act::Rejected), "{n}");
+    }
+    assert_eq!(admitted(&state), ids(passing[..2].iter().copied()));
+
+    let own = (1..=peers)
+        .find(|n| picked.contains(&id(*n)))
+        .expect("picked among the peers");
+    let effects = apply(&mut state, request(own));
+    assert!(is_reply(&state, &effects, own, Act::Accepted));
+    assert_eq!(admitted(&state).len(), 2, "a crossing spends nothing");
+}
+
+// On a topic of 40 the gate is off and the budget is raised to the number
+// of the node's peers: every peer is admitted, whatever the configured
+// budget.
+#[test]
+fn on_a_topic_of_40_the_cip_set_admits_every_peer() {
+    let peers = 39;
+    let (mut state, picked) = under_the_cip_set(2, peers);
+    for n in 1..=peers {
+        let effects = apply(&mut state, request(n));
+        assert!(is_reply(&state, &effects, n, Act::Accepted), "{n}");
+        assert!(is_linked(&state, n));
+    }
+    assert_eq!(
+        admitted(&state).len() + picked.len(),
+        usize::from(peers),
+        "every peer but the node's own pick is an admission",
+    );
+}

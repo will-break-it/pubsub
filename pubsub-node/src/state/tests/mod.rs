@@ -8,6 +8,7 @@
 //! re-exported `pub(crate)` so each submodule picks them up via `use super::*`.
 
 mod apply_basics;
+mod cip_link;
 mod connection;
 mod epoch_context;
 mod fanout;
@@ -28,11 +29,13 @@ pub(crate) use crate::connection_state::test_support::{
     symmetric_rejected_from, symmetric_request_from, symmetric_terminated_from,
     tampered_payload_from, terminated_from, ConnectionScript,
 };
+pub(crate) use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
 pub(crate) use crate::crypto::mock::{MockCryptoScheme, TestSigner, TestVerifier};
 pub(crate) use crate::crypto::PublicKey;
 pub(crate) use crate::crypto::{Signer, Timestamp};
 pub(crate) use crate::message::HandshakeKind;
 pub(crate) use crate::message::{MessagePayload, PlainMessage, SignedMessage};
+pub(crate) use crate::profile::DeploymentId;
 pub(crate) use crate::strategies::acceptance::UnifiedAcceptance;
 pub(crate) use crate::strategies::connection::Selection;
 pub(crate) use crate::strategies::fanout::{ForwardToAll, ForwardToRelays};
@@ -96,6 +99,77 @@ fn node_state(self_id: &str, subscriptions: HashSet<TopicId>) -> NodeState {
             .insert(t, TopicEntry::from_publishers(BTreeSet::new()));
     }
     state
+}
+
+// ---- CIP-profile fixtures --------------------------------------------------
+//
+// Until the node has a constructor for the CIP profile, a state in that
+// profile is built here and nowhere else. Its nodes are numbered and hold
+// real Ed25519 keys; its topics are 32-byte identifiers.
+
+/// The deployment every CIP-profile test state is bound to.
+fn cip_deployment() -> DeploymentId {
+    DeploymentId::from_script_hash([0xd1; DeploymentId::LEN])
+}
+
+/// The signer of the numbered CIP-profile test node: an Ed25519 key from a
+/// seed that spells the number.
+fn cip_signer(n: u16) -> Ed25519Signer {
+    let mut seed = [0x5e; 32];
+    seed[..2].copy_from_slice(&n.to_be_bytes());
+    Ed25519Signer::from_seed(&seed)
+}
+
+/// The identity of the numbered CIP-profile test node.
+fn cip_node(n: u16) -> PeerId {
+    PeerId::from_ed25519(&cip_signer(n).public_key_bytes()).expect("a signer's key is valid")
+}
+
+/// A topic given by its 32-byte identifier, every byte `fill`.
+fn cip_topic(fill: u8) -> TopicId {
+    TopicId::from_id([fill; 32])
+}
+
+/// A state in the CIP profile for the numbered test node, with its own
+/// Ed25519 signer, the Ed25519 verifier and the strategies given. It
+/// subscribes to nothing, knows no topic and is not synced: a test feeds it
+/// the registry events it needs.
+///
+/// # Panics
+///
+/// If `strategies` are not ones the CIP profile takes (see
+/// [`NodeState::into_cip`]).
+fn cip_state(n: u16, strategies: NodeStrategies) -> NodeState {
+    cip_state_with(
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(n)),
+        strategies,
+    )
+}
+
+/// [`cip_state`] for the node whose key `signer` holds, verifying with
+/// `verifier`: for a test that hands the state a verifier or a signer of
+/// its own.
+fn cip_state_with(
+    verifier: Arc<dyn Verifier>,
+    signer: Arc<dyn Signer>,
+    strategies: NodeStrategies,
+) -> NodeState {
+    NodeState::new(
+        PeerId::new(signer.public_key()),
+        BTreeSet::new(),
+        0,
+        verifier,
+        signer,
+        strategies,
+        Arc::new(ForwardToAll),
+    )
+    .into_cip(CipParts {
+        profile: CipProfile {
+            deployment: cip_deployment(),
+        },
+    })
+    .expect("the fixture's identity and strategies fit the CIP profile")
 }
 
 fn sorted(mut v: Vec<TopicId>) -> Vec<TopicId> {

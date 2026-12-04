@@ -22,7 +22,10 @@
 //!   [`Message::PublisherConnection`] / [`Message::SymmetricConnection`])
 //!   carries a [`ConnectionMessage`] (a signed [`PlainConnection`] — the
 //!   carried emitter plus a [`ConnectionAction`]; the handshake kind is bound
-//!   into the preimage).
+//!   into the preimage). Those three are the prototype profile's handshakes.
+//!   The CIP profile has one, [`Message::Link`], carrying a [`LinkMessage`]
+//!   (a signed [`PlainLink`]: the emitter, a [`ConnectionAction`] and the
+//!   epoch index, signed for one recipient in one deployment).
 //! - [`LinkKind`], [`LinkKey`], [`LinkState`],
 //!   [`ConnectionStrategy`], [`Selection`],
 //!   [`ConnectionAcceptanceStrategy`], [`UnifiedAcceptance`] —
@@ -64,7 +67,7 @@
 //! - [`ReceivedDelivery`] — one observed delivery returned by
 //!   [`Node::received_messages`].
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
-//!   [`TopicIdError`] — typed failure modes.
+//!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
 
 pub mod cip;
 mod connection_state;
@@ -96,13 +99,13 @@ pub use epoch::{EpochContext, EpochIndex, EpochRandomness};
 pub use error::{ConfigError, NetworkError, NodeError};
 pub use event::{Event, EventQueue};
 pub use message::{
-    ConnectionAction, ConnectionMessage, HandshakeKind, Message, MessagePayload, PlainConnection,
-    PlainMessage, PublisherId, SignedMessage,
+    ConnectionAction, ConnectionMessage, HandshakeKind, LinkMessage, Message, MessagePayload,
+    PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,
 };
 pub use network::{InMemoryNetwork, Network, NetworkHandle};
 pub use node::Node;
 pub use peer::{PeerId, PeerIdError};
-pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile};
+pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};
 pub use received::{Origin, ReceivedDelivery};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{

@@ -17,15 +17,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
+use crate::crypto::ed25519::parse_public_key;
 use crate::crypto::{MessageHash, Signer, Verifier};
 use crate::epoch::EpochContext;
 use crate::event::Event;
 use crate::message::{
-    ConnectionAction, ConnectionMessage, HandshakeKind, Message, PlainConnection, PlainMessage,
-    SignedMessage,
+    ConnectionAction, ConnectionMessage, HandshakeKind, LinkMessage, Message, PlainConnection,
+    PlainLink, PlainMessage, SignedMessage,
 };
 use crate::peer::PeerId;
-use crate::profile::Profile;
+use crate::profile::{CipProfile, Profile, ProfileError};
 use crate::received::{Origin, ReceivedDelivery};
 use crate::strategies::acceptance::ConnectionAcceptanceStrategy;
 use crate::strategies::config::NodeStrategies;
@@ -92,9 +93,11 @@ pub(crate) struct NodeState {
     /// expected set.
     epoch: EpochContext,
     /// The protocol profile: which byte constructions the node speaks. A
-    /// state built by [`NodeState::new`] is in the prototype profile. The
-    /// strategy seams read it through the view, to evaluate the profile's
-    /// gate and derive its pick seed.
+    /// state built by [`NodeState::new`] is in the prototype profile, and
+    /// [`NodeState::into_cip`] is the only way out of it. The strategy seams
+    /// read it through the view, to evaluate the profile's gate and derive
+    /// its pick seed; the message dispatch reads it to choose the handshake
+    /// vocabulary the node speaks.
     profile: Profile,
     /// The node's signing identity: signs the control messages it emits
     /// (`Request`/`Accepted`/`Terminated`). Rides along as an immutable service
@@ -150,7 +153,35 @@ pub(crate) struct NodeState {
     /// re-accepts spend nothing; never decremented on severance (the
     /// direction-erased link set cannot attribute a severed link to a past
     /// admission); cleared by the `Epoch` fold — the budget is per-epoch.
+    ///
+    /// In the CIP profile it is not a counter of its own: it mirrors the
+    /// size of `admitted` for the topic, so that the acceptance strategy
+    /// reads the same view field in both profiles.
     admitted_counts: BTreeMap<(TopicId, LinkKind), usize>,
+    /// CIP profile: the peers granted an admission on each topic in this
+    /// epoch. The admission budget of a topic is the size of its set: a peer
+    /// enters it when a request it initiated is granted, at most once, and
+    /// leaves it only when the epoch changes. A request from a peer already
+    /// in the set is granted again without spending, so a peer that requests,
+    /// terminates and requests again spends one admission, once. Empty in
+    /// the prototype profile, which keeps its counter.
+    admitted: BTreeMap<TopicId, BTreeSet<PeerId>>,
+    /// CIP profile: the `(topic, peer)` pairs whose dial the peer answered
+    /// with `Rejected` in this epoch. The dial pass skips them: a rejected
+    /// dialler does not retry that peer within the epoch. Bounded by the
+    /// node's own dials (an entry is made only for a dial that was pending);
+    /// cleared when the epoch changes. Empty in the prototype profile.
+    refused_dials: BTreeSet<(TopicId, PeerId)>,
+}
+
+/// What a state needs, beyond what [`NodeState::new`] takes, to be in the
+/// CIP profile. It grows with the parts the CIP profile gains; a state can
+/// never be put in that profile without all of them.
+// Built by the tests only until the node's CIP constructor exists.
+#[allow(dead_code)]
+pub(crate) struct CipParts {
+    /// What the profile is bound to: the deployment.
+    pub(crate) profile: CipProfile,
 }
 
 impl NodeState {
@@ -191,6 +222,85 @@ impl NodeState {
             seen: HashSet::new(),
             synced: false,
             admitted_counts: BTreeMap::new(),
+            admitted: BTreeMap::new(),
+            refused_dials: BTreeSet::new(),
+        }
+    }
+
+    /// Put the state in the CIP profile: the only way to leave the prototype
+    /// configuration [`NodeState::new`] builds.
+    ///
+    /// # Errors
+    ///
+    /// The CIP has one link role, and its identities are Ed25519 keys:
+    /// [`ProfileError::RequiresSymmetricLinks`] unless the relay links are
+    /// symmetric, [`ProfileError::PublisherLinksUnsupported`] if either
+    /// publisher strategy is present, and
+    /// [`ProfileError::IdentityNotEd25519`] unless the node's identity is a
+    /// valid Ed25519 public key.
+    // Called by the tests only until the node's CIP constructor exists.
+    #[allow(dead_code)]
+    // The parts are the state's to keep: those to come are not `Copy`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub(crate) fn into_cip(mut self, parts: CipParts) -> Result<Self, ProfileError> {
+        if !self.symmetric_edges {
+            return Err(ProfileError::RequiresSymmetricLinks);
+        }
+        if self.publisher_strategy.is_some() || self.publisher_acceptance.is_some() {
+            return Err(ProfileError::PublisherLinksUnsupported);
+        }
+        if parse_public_key(self.self_id.as_public_key().as_bytes()).is_err() {
+            return Err(ProfileError::IdentityNotEd25519);
+        }
+        // Taken apart by name, so that a part added later cannot be left
+        // out of the state.
+        let CipParts { profile } = parts;
+        self.profile = Profile::Cip(profile);
+        Ok(self)
+    }
+
+    /// The dissemination epoch the node is in, if it is in one. The link
+    /// handshake of the CIP profile builds and accepts messages at this
+    /// epoch's index only, and does neither without one.
+    // Always `Some` so far: `None` is for a CIP-profile node between epochs,
+    // which no state can be until epochs are installed from snapshots.
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn epoch_context(&self) -> Option<&EpochContext> {
+        Some(&self.epoch)
+    }
+
+    /// A signed control message for `to` carrying `action`, in the
+    /// vocabulary of the node's profile.
+    ///
+    /// Prototype: the connection message of the `kind` handshake, always
+    /// `Some`. CIP: a [`Message::Link`] at the index of the current epoch,
+    /// signed for `to` in the node's deployment; `kind` is not read, the CIP
+    /// having one handshake. `None` in the CIP profile when the node is in
+    /// no epoch, or when the message has no CIP form (`to` is not a 32-byte
+    /// key, or the topic is not a 32-byte identifier).
+    fn control_message(
+        &self,
+        to: &PeerId,
+        kind: HandshakeKind,
+        action: ConnectionAction,
+    ) -> Option<Message> {
+        match self.profile {
+            Profile::Prototype => Some(signed_connection(
+                &self.self_id,
+                self.signer.as_ref(),
+                kind,
+                action,
+            )),
+            Profile::Cip(cip) => {
+                let plain = PlainLink {
+                    emitter: self.self_id.clone(),
+                    action,
+                    epoch: self.epoch_context()?.index,
+                };
+                let preimage = plain.signed_bytes(&cip.deployment, to)?;
+                let signature = self.signer.sign(&preimage);
+                Some(Message::Link(LinkMessage { plain, signature }))
+            }
         }
     }
 
@@ -497,6 +607,12 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
 /// entry. `handle_synced` flips the flag before its readiness dial, so the
 /// production path is unaffected; only an injected pre-sync heartbeat is
 /// dropped.
+///
+/// The requests are built by [`NodeState::control_message`], in the
+/// vocabulary of the node's profile. In the CIP profile the pass dials
+/// inside an epoch only, and skips a peer that answered `Rejected` on the
+/// topic in this epoch: a rejected dialler does not retry that peer within
+/// the epoch.
 fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
     if !state.synced {
         tracing::info!(
@@ -505,6 +621,10 @@ fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
             cause = "not_synced",
             self_id = %state.self_id,
         );
+        return Vec::new();
+    }
+    let cip = matches!(state.profile, Profile::Cip(_));
+    if cip && state.epoch_context().is_none() {
         return Vec::new();
     }
     let view = state.view();
@@ -516,10 +636,6 @@ fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
         .publisher_strategy
         .as_ref()
         .map(|strategy| strategy.expected_links(&view));
-    // Clone the immutable bits the request builder needs so the loop can mutate
-    // the link maps without aliasing the whole struct.
-    let self_id = state.self_id.clone();
-    let signer = Arc::clone(&state.signer);
     // A symmetric node's relay picks are dialed under the symmetric
     // vocabulary — one handshake establishes the link in both directions
     // (ADR 0034); the stored entries stay relay-class either way.
@@ -533,38 +649,43 @@ fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
     // Relay pass: dials land in `upstream` (the node will receive).
     for (peer, topic) in expected_relay {
         let key = LinkKey::new(topic.clone(), peer.clone(), LinkKind::Relay);
-        match state.upstream.get(&key).copied() {
-            Some(LinkState::Active) => continue,
-            Some(LinkState::AwaitingAccept) => {}
-            None => {
-                state.upstream.insert(key, LinkState::AwaitingAccept);
-            }
+        let held = state.upstream.get(&key).copied();
+        if held == Some(LinkState::Active) {
+            continue;
         }
-        let message = signed_connection(
-            &self_id,
-            signer.as_ref(),
-            relay_handshake,
-            ConnectionAction::Request { topic },
-        );
+        if cip && state.refused_dials.contains(&(topic.clone(), peer.clone())) {
+            continue;
+        }
+        // The request first, the pending entry after: a dial that has no
+        // message in the node's profile leaves nothing behind.
+        let Some(message) =
+            state.control_message(&peer, relay_handshake, ConnectionAction::Request { topic })
+        else {
+            continue;
+        };
+        if held.is_none() {
+            state.upstream.insert(key, LinkState::AwaitingAccept);
+        }
         effects.push(Effect::Send { to: peer, message });
     }
     // Publisher pass: dials land in `downstream` (the node will send its own
     // publications). Same diff-and-retry semantics as the relay pass.
     for (peer, topic) in expected_publish.into_iter().flatten() {
         let key = LinkKey::new(topic.clone(), peer.clone(), LinkKind::Publisher);
-        match state.downstream.get(&key).copied() {
-            Some(LinkState::Active) => continue,
-            Some(LinkState::AwaitingAccept) => {}
-            None => {
-                state.downstream.insert(key, LinkState::AwaitingAccept);
-            }
+        let held = state.downstream.get(&key).copied();
+        if held == Some(LinkState::Active) {
+            continue;
         }
-        let message = signed_connection(
-            &self_id,
-            signer.as_ref(),
+        let Some(message) = state.control_message(
+            &peer,
             HandshakeKind::Publisher,
             ConnectionAction::Request { topic },
-        );
+        ) else {
+            continue;
+        };
+        if held.is_none() {
+            state.downstream.insert(key, LinkState::AwaitingAccept);
+        }
         effects.push(Effect::Send { to: peer, message });
     }
     effects
@@ -598,12 +719,18 @@ fn handle_epoch(state: &mut NodeState, nonce: u64) -> Vec<Effect> {
     state.epoch = EpochContext::prototype(nonce);
     // The admissions budget is per-epoch (ADR 0042): rotation refunds it.
     state.admitted_counts.clear();
+    // So are the CIP profile's admitted peers and refused dials, both empty
+    // in the prototype profile.
+    state.admitted.clear();
+    state.refused_dials.clear();
     Vec::new()
 }
 
-/// Build a control message signed by the node's own signer, with the node's
-/// own id as the carried emitter, wrapped in the `kind` handshake's message
-/// variant (the signature binds emitter, action, topic, and handshake kind).
+/// Build a prototype-profile control message signed by the node's own
+/// signer, with the node's own id as the carried emitter, wrapped in the
+/// `kind` handshake's message variant (the signature binds emitter, action,
+/// topic, and handshake kind). Reached through
+/// [`NodeState::control_message`].
 fn signed_connection(
     self_id: &PeerId,
     signer: &dyn Signer,
@@ -626,10 +753,9 @@ fn signed_connection(
 /// held in both directions (every symmetric link, by construction) is one
 /// link and gets one notice — the counterpart's teardown removes both halves
 /// either way. A peer holding links of both kinds still gets one notice per
-/// kind (distinct keys).
+/// kind (distinct keys). The notices are built by
+/// [`NodeState::control_message`], in the vocabulary of the node's profile.
 fn handle_shutdown(state: &mut NodeState) -> Vec<Effect> {
-    let self_id = state.self_id.clone();
-    let signer = Arc::clone(&state.signer);
     // Each notice speaks the vocabulary its link was established under: on a
     // symmetric node the relay-class links are symmetric-handshake links.
     let symmetric = state.symmetric_edges;
@@ -639,15 +765,15 @@ fn handle_shutdown(state: &mut NodeState) -> Vec<Effect> {
             LinkKind::Relay => HandshakeKind::Relay,
             LinkKind::Publisher => HandshakeKind::Publisher,
         };
-        Effect::Send {
+        let message = state.control_message(
+            &key.peer,
+            handshake,
+            ConnectionAction::Terminated { topic: key.topic },
+        )?;
+        Some(Effect::Send {
             to: key.peer,
-            message: signed_connection(
-                &self_id,
-                signer.as_ref(),
-                handshake,
-                ConnectionAction::Terminated { topic: key.topic },
-            ),
-        }
+            message,
+        })
     };
 
     let keys: BTreeSet<LinkKey> = state
@@ -656,7 +782,7 @@ fn handle_shutdown(state: &mut NodeState) -> Vec<Effect> {
         .chain(state.downstream.keys())
         .cloned()
         .collect();
-    let effects: Vec<Effect> = keys.into_iter().map(terminate).collect();
+    let effects: Vec<Effect> = keys.into_iter().filter_map(terminate).collect();
 
     state.upstream.clear();
     state.downstream.clear();
@@ -865,6 +991,11 @@ fn handle_membership_update(state: &mut NodeState, event: MembershipEvent) -> Ve
 /// vocabulary — the connection variants route straight to their handshake's
 /// handler module (ADR 0034), so no handler recovers the handshake kind by
 /// testing a field mid-flight.
+///
+/// A node speaks the handshake vocabulary of its profile and drops the
+/// other: a CIP-profile node drops the three prototype connection variants
+/// here, before their handlers, and a prototype-profile node drops
+/// [`Message::Link`] in the link handler.
 fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message) -> Vec<Effect> {
     tracing::debug!(
         target: "pubsub_node::node",
@@ -874,6 +1005,21 @@ fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message
 
     match message {
         Message::Dissemination(signed) => handle_dissemination(state, from, signed),
+        Message::Link(message) => link::handle(state, &from, message),
+        Message::RelayConnection(_)
+        | Message::PublisherConnection(_)
+        | Message::SymmetricConnection(_)
+            if matches!(state.profile, Profile::Cip(_)) =>
+        {
+            tracing::info!(
+                target: "pubsub_node::node",
+                event = "message_dropped",
+                cause = "prototype_vocabulary_disabled",
+                self_id = %state.self_id,
+                from = %from,
+            );
+            Vec::new()
+        }
         Message::RelayConnection(connection) => handlers::relay::handle(state, connection),
         Message::PublisherConnection(connection) => handlers::publisher::handle(state, connection),
         Message::SymmetricConnection(connection) => handlers::symmetric::handle(state, connection),
@@ -1135,6 +1281,9 @@ fn handle_dissemination(state: &mut NodeState, from: PeerId, signed: SignedMessa
 // Per-handshake connection-control handlers (relay / publisher / symmetric),
 // dispatched by message vocabulary from `handle_message_received` (ADR 0034).
 mod handlers;
+
+// The link handshake of the CIP profile.
+mod link;
 
 // Synchronous state-machine tests: construct a NodeState, apply scripted
 // events, assert on state and returned effects after each step. No async
