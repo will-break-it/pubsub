@@ -325,3 +325,50 @@ one run covers both lists of ADR 0064: 51 changes, 35 that fail the pin and
 
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 378 tests pass.
+
+## Addendum 3 — 2026-12-04 (WP04 review findings F9–F12)
+
+The review of WP04 made four findings (one of them reported twice). Each
+was checked against the code, the design and, for F9, the published sources
+of Cargo and of the crates.
+
+- **F9 (HIGH, inconsistency; settles U1 for WP04)** — `Cargo.toml` declared
+  `rust-version = "1.75"` and the crate does not build with it. ADR 0049
+  recorded the opposite expectation for the build script of `minicbor`
+  0.25.1 (that Cargo 1.75 would ignore its `cargo::` lines) and called the
+  minimum "unverified". Cargo 1.75 and 1.76 stop the build at such a line;
+  1.77 is the first to accept it. Checking that turned up a second cause
+  the review had not named: the committed `Cargo.lock` holds releases that
+  declare 1.85 and edition 2024 (`clap` 4.6.1 and its three companion
+  crates, `indexmap` 2.14.0, `hashbrown` 0.17.1; `proptest` 1.11.0 and
+  `getrandom` 0.4.2 for the tests), unchanged since before this feature, so
+  the `--locked` build of the gates has needed 1.85 all along. U1's
+  fallback, comparing each new dependency's declared `rust-version` with
+  the minimum, could find neither: `minicbor` declares none, and the lock
+  file's other entries are not new dependencies. **Resolution**:
+  `rust-version = "1.85"`, the lowest version that builds the committed
+  lock file; ADR 0049 has the record and amends ADR 0001; one line of
+  `src/experiments/metrics.rs` changes for a lint the new minimum turns on,
+  with the pin green on its recorded digests; notes on the WP05 and WP20
+  task groups; `plan.md` updated. Still open, and the owner's: no build
+  with the minimum toolchain has been made anywhere, and a lower minimum
+  would need the lock file held at older releases.
+- **F10 (LOW, inconsistency)** — Appendix A (section 3.4) declares a
+  test-only tag `LINK_V2_DRAFT` in `cip::tags`; `DESIGN.md` (section 4.1)
+  does not list it, WP04 did not declare it, and ADR 0049 did not say so,
+  although the test that compares the declared tags with the design's list
+  fails on any addition. **Resolution**: a fifth entry in ADR 0049's list
+  of differences, saying what WP05 does if it keeps the draft preimage.
+- **F11 (LOW, test coverage)** — the property `hash_ignores_the_signature`
+  compared `hash` of the same fields twice and could not fail.
+  **Resolution**: replaced by a property over two encoded and decoded
+  copies under different signatures, compared with a hash computed by hand.
+- **F12 (LOW, test coverage)** — the property `arbitrary_bytes_never_panic`
+  drew uniform bytes, which reach past the array head once in 256 cases.
+  **Resolution**: one property under the plan's name over five kinds of
+  input, the former companion property merged in, 1024 cases; a panic
+  placed at each of seven places in the decoder, from the array head to
+  the comparison with its own encoding, fails it.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 454 tests pass, the six of the pin among them.

@@ -241,7 +241,7 @@ What the raise changes:
 
 No byte, layout, limit or rule of the design was changed, and every vector
 it gives was reproduced. The design is `DESIGN.md` with appendix A beside
-it; the two differ in four places that touch this package, and `DESIGN.md`
+it; the two differ in five places that touch this package, and `DESIGN.md`
 wins:
 
 - `minicbor` is built with the `alloc` feature (`DESIGN.md` section 18), not
@@ -259,6 +259,15 @@ wins:
   section 3.1, says "re-exports" without naming any). The functions are
   named for their module (`message::preimage`, `gate::preimage`), so a flat
   re-export would only fit the types, and no caller needs one yet.
+- `cip::tags` has no `LINK_V2_DRAFT`. Appendix A (section 3.4) declares
+  that tag (`pubsub/link/v2`, test builds only) for a test-only preimage of
+  the CIP's draft link handshake, which pins how version 3 differs from it;
+  the tag list of `DESIGN.md` (section 4.1) has twenty tags and not this
+  one, and the test `the_declared_set_is_the_design_set` fails on a
+  twenty-first. If WP05 keeps the draft preimage as a comparison vector,
+  it declares the tag in `cip::tags` under `#[cfg(test)]` and adds it to
+  that test's list in the same commit, with the reason recorded in ADR
+  0051; it does not write the tag's bytes anywhere else.
 
 Two things were added to what the design lists. The topic identifier has a
 second pinned vector (transaction identifier `00 01 … 1f`, index
@@ -289,6 +298,21 @@ a tag added to the file cannot be left out of the distinctness checks.
   from the pick-count rule changes no result, because with this table the
   gate is off for every topic of at most eleven registrations. The
   condition stays because the CIP states the rule that way.
+- The review of the package found two of the message properties too weak,
+  and both were rewritten. "The hash ignores the signature" compared a
+  value with itself; it now encodes one message under two signatures,
+  decodes both and compares each hash with SHA-256 of the signature input
+  laid out by hand. "Arbitrary bytes never panic" drew uniform bytes, which
+  are refused at the array head 255 times in 256; it now draws five kinds
+  of input, four of them built from a valid encoding. Twelve further single
+  changes (a panic at seven places in the decoder, from the array head to
+  the comparison with its own encoding; a non-deterministic encoding
+  accepted; a signature byte taken into a signed field, three ways; a
+  little-endian sequence) each fail the rewritten property they were aimed
+  at. A thirteenth passes the hash property: a signature bit that
+  `fields()` XORs into the timestamp cancels between encoding and decoding.
+  It fails ten other tests of the file, the comparison with the reference
+  encoder among them.
 - The bucket table is code. A change to Table 2 in the CIP is a change to
   `cip::table2::BANDS` and to the test that writes the table out a second
   time, in one commit, and is a protocol change: nodes with different

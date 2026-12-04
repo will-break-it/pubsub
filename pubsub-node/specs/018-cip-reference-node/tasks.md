@@ -201,7 +201,9 @@ their guard; capture it from the unchanged code first.
 
 **Note**: the build check with Rust 1.75 needs that toolchain; where it is not
 installed, compare each new dependency's declared `rust-version` with 1.75 and
-say in ADR 0049 which check was made (`analysis.md`, U1). ADR 0049 also
+say in ADR 0049 which check was made (`analysis.md`, U1). That comparison
+was not enough here: the dependency that fails declares no `rust-version`
+(`analysis.md`, F9). ADR 0049 also
 justifies `ed25519-dalek` and `bech32`, which arrive in WP05 (`analysis.md`,
 C2).
 
@@ -217,17 +219,26 @@ C2).
       the files of `src/cip/`; those of the message, the gate, the table and
       the topic identifier were run against empty bodies first. Then 37
       single changes to the code, the length prefix and the tags among them:
-      36 fail a test and one changes no result (ADR 0049).
+      36 fail a test and one changes no result (ADR 0049). After the review
+      two message properties were rewritten because they could not fail on
+      what they name (`analysis.md`, F11 and F12).
 - [x] T018 [US2] Implement. Scope: DESIGN 4.1, 4.3, 4.4, 4.5, 4.7, 18; App A
       3.4, 3.5. Adds `minicbor`, `blake2`, `hex`. All tags of both blocks are
       declared now so the distinctness test covers the final set. Check the
       crate still builds with Rust 1.75. Files: `Cargo.toml`, `Cargo.lock`,
       `src/cip/{mod,tags,lp,message,gate,table2,topic_id}.rs`, `src/lib.rs`,
-      `docs/decisions/0049-two-profiles-and-cip-encodings.md`. Found: no 1.75
-      toolchain is installed, so the build with it was not made; none of
-      `minicbor` 0.25.1, `blake2` 0.10.6 and `hex` 0.4.3 declares a
-      `rust-version`, and the build script of `minicbor` uses the `cargo::`
-      instruction syntax of Cargo 1.77 (ADR 0049 has the whole record).
+      `docs/decisions/0049-two-profiles-and-cip-encodings.md`. Found: the
+      crate does not build with 1.75, and `rust-version` is raised to 1.85
+      (ADR 0049, amending ADR 0001). No older toolchain is installed, so no
+      build with one was made; the result is read from the sources. The
+      build script of `minicbor` 0.25.1 prints `cargo::` instructions, at
+      which Cargo 1.75 and 1.76 stop the build, so this package's
+      dependency needs 1.77. The committed `Cargo.lock` needs 1.85 and did
+      before this feature (`clap` 4.6.1, `indexmap` 2.14.0, `hashbrown`
+      0.17.1 and others declare 1.85 and edition 2024), and the minimum is
+      the lock file's because that is what the gates build. One line of
+      `src/experiments/metrics.rs` changes for a lint the new minimum turns
+      on (`map_or(true, f)` to `is_none_or(f)`); the pin passes.
 - [x] T019 [US2] Write ADR 0049 (Two protocol profiles and the CIP encodings)
       in `docs/decisions/0049-two-profiles-and-cip-encodings.md`, in the
       existing ADR format, with the decision summarised in DESIGN 19, and add
@@ -245,11 +256,15 @@ C2).
 
 **Story**: US2 · **Depends on**: WP04 · **Size**: M · **ADR**: 0050
 
-**Note**: Rust 1.75 check as in WP04, recorded in ADR 0050 (`analysis.md`,
-U1). WP04 found that `ed25519-dalek` 2.2.0, the release `"2"` resolves to
-today, declares `rust-version = "1.81"`, above the crate's 1.75; release
-2.1.1 declares 1.60 (ADR 0049, "Minimum Rust version"). This package decides
-between holding the dependency below 2.2 and raising the crate's minimum.
+**Note**: minimum Rust version check as in WP04, recorded in ADR 0050
+(`analysis.md`, U1 and F9). The crate's minimum is 1.85 since WP04 (ADR
+0049, "Minimum Rust version"), not the 1.75 the design names.
+`ed25519-dalek` 2.2.0, the release `"2"` resolves to today, declares
+`rust-version = "1.81"`, which is within it; nothing has to be held back.
+The check for this package is that no crate it adds to `Cargo.lock` needs
+more than 1.85: by its declared `rust-version` where it has one, and by
+reading its build script where it has one, since WP04's failure was the
+build script of a crate that declares no minimum.
 
 **Note**: the EXP text in T024 is wrong on one point (`analysis.md`, F4). The
 experiments' keys do not take the alias branch of `PeerId`'s `Display`: they
@@ -788,8 +803,11 @@ none (0062)
 
 **Story**: US5 · **Depends on**: WP05 · **Size**: M · **ADR**: 0057
 
-**Note**: Rust 1.75 check as in WP04, recorded in ADR 0057 (`analysis.md`,
-U1).
+**Note**: minimum Rust version check as in WP04, recorded in ADR 0057
+(`analysis.md`, U1 and F9). The crate's minimum is 1.85 since WP04 (ADR
+0049), not the 1.75 of the task text below; the check is that no crate this
+package adds to `Cargo.lock` needs more than 1.85, by its declared
+`rust-version` and by its build script.
 
 - [ ] T074 [US5] Tests first, failing for the right reason before T075: the
       vectors (hello bytes, transcript, signature preimages, keys, a sealed
