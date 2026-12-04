@@ -25,7 +25,10 @@
 //!   functions of a topic's population.
 //! - [`topic_id`]: the derivation of a topic identifier from the creating
 //!   transaction's smallest spending input.
+//! - [`bech32`]: the text form of a key, Bech32 over its 32 bytes: `pubsub`
+//!   for a node identity or publisher key, for display and interchange only.
 
+pub mod bech32;
 pub mod gate;
 pub mod lp;
 pub mod message;
