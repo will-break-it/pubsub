@@ -117,3 +117,133 @@ read the nonce; the only reader under `src/experiments/` is
   `NodeState::new` ignoring the genesis 3; the view carrying a constant
   epoch 5; one `u64` predicate reading big-endian 4; the acceptance reading
   a constant randomness 3.
+
+## WP03 — `TopicId` representation and the opaque payload
+
+Starting commit `87d0486`. The bytes of the prototype profile are unchanged:
+the signed-bytes vectors below were recorded on the starting commit and pass
+unedited after the change, and the pin digests are untouched. The entries
+are about files, the places where the design documents differ, and two
+things later packages have to know.
+
+### W03-1 — the signed-bytes vectors, and what they were checked against
+
+- **Plan**: "a prototype `signed_bytes` vector for a `Ping` message captured
+  before the change still matches".
+- **Built**: `tests/prototype_signed_bytes.rs`, through the public interface
+  only, committed on the unchanged code (`2bf49ed`) before any type changed.
+  It holds, as literal hex: the signed bytes of two `Ping` messages (one
+  with every field distinct in every byte, 96 bytes; one with every field at
+  its smallest and no parent, 79 bytes), the message hash and the mock
+  signature of each, and the signed bytes and mock signature of a handshake
+  for each of the three handshake kinds and each of the four actions
+  (twelve of 33 bytes). The topic of the first message and of the
+  handshakes holds a two-byte character, so the vectors also fix that a
+  name is signed as its UTF-8. The handshake vectors are wider than the
+  plan's one vector: the handshake preimage is edited by the same change
+  and `signed_bytes_layout_is_stable` in `src/message.rs` covers one kind
+  and one action only.
+- **Checked against**: every value was computed a second time outside the
+  crate (the layouts written out by hand, SHA-256 from another
+  implementation) and the two agreed before the file was committed.
+- **Shown to fail** on the unchanged code: sixteen single changes to the two
+  encoders, each restored afterwards (the topic bytes, the publisher bytes,
+  the sequence, the timestamp, the `Ping` tag, the `Ping` number, the length
+  prefix; in the handshake the topic bytes, the emitter bytes, each of the
+  three kind tags and each of the four action tags). Every one fails the
+  vector tests it concerns; none could have failed the pin, which is what
+  finding G1 of `analysis.md` says.
+- **A later vector in the same file**: the opaque payload did not exist on
+  the starting commit. Its vector (91 bytes, with the hash) was computed
+  outside the crate before the encoder was written and fixes the encoding
+  the design gives it. The file's header says which vectors are a record of
+  the starting commit and which is not.
+
+### W03-2 — files changed beyond the plan's list
+
+The plan lists `src/topic.rs`, `src/message.rs`, `src/strategies/edge.rs`,
+`src/strategies/connection/selection.rs`, `src/topic_registry/in_memory.rs`,
+`src/experiments/sweep.rs`, `src/state/tests/mod.rs`,
+`src/state/tests/apply_basics.rs` and `tests/common/mod.rs`. Also changed:
+
+- `tests/prototype_signed_bytes.rs`, new (W03-1).
+- `src/lib.rs`: two lines of the crate's summary, which said that a topic is
+  an opaque newtype and that `Ping` is the only payload. No code.
+
+The line numbers of DESIGN 3.2's table are those of the tree before WP02;
+the call sites are the same fifteen, and none is left: `as_str` no longer
+exists on `TopicId`.
+
+### W03-3 — where the design documents differ, and which was followed
+
+- `src/topic_registry/in_memory.rs` (a test): DESIGN 3.2 replaces `as_str()`
+  by `as_bytes()`, appendix A 4 by `name()` or plain `Ord`. `as_bytes()` was
+  used, matching on byte-string literals; the failure message prints the
+  topic with `Display`.
+- `tests/common/mod.rs`: DESIGN 3.2 says "sort by `Ord` on `TopicId`; print
+  with `Display`". The four sites sort; none printed through `as_str`. The
+  assertion messages beside them print topics with `Debug`, as before.
+- `Debug` is derived on `TopicId` and on its representation (appendix A
+  3.2), so a named topic's `Debug` form is now `TopicId(Name("t1"))` where
+  it was `TopicId("t1")`. No production code formats a topic with `Debug`
+  (log lines use `Display`), and no test asserts on the form.
+- `TopicIdError` gains `WrongIdLength { got }` and `InvalidHex` (appendix A
+  3.2; DESIGN 3.2 does not name the error type). Text of the wrong length is
+  `InvalidHex`, not `WrongIdLength`: the length of the text is not the
+  length of an identifier, and the message of `InvalidHex` states the whole
+  rule.
+- `MessagePayload::opaque_bytes` (appendix A 3.2) is built here although
+  DESIGN 6.1 does not show it: WP06's `Profile::message_preimage` needs it
+  and WP06 does not list `src/message.rs`.
+- Hexadecimal text is decoded by a few lines in `src/topic.rs`. The `hex`
+  crate arrives with WP04, on which this package does not depend.
+
+### W03-4 — two consequences for later packages
+
+- **The text of an identifier is not parsed back by `FromStr`.** DESIGN 3.2
+  and appendix A 3.2 keep `FromStr`, `TryFrom<String>` and `Deserialize`
+  producing a name whatever the text, and print an identifier as 64
+  lowercase hexadecimal characters. So 64 hexadecimal characters parsed as
+  text are a name: a different topic from the identifier they spell, with
+  the same printed form
+  (`topic::tests::a_name_spelled_as_64_hex_digits_is_still_a_name`). Code
+  that reads a CIP topic from text (configuration, the local interface, the
+  devnet files) must call `TopicId::from_id_hex`; a serde field of type
+  `TopicId` gives a name. Nothing in this package reads such text.
+- **An opaque payload has no length limit of its own.**
+  `PlainMessage::signed_bytes` writes the payload behind the prototype's
+  four-byte length prefix, whose `expect` on the length is the code that was
+  there. With `Ping` the field was nine bytes; with `Opaque` it is as long
+  as the payload. Whatever builds an `Opaque` payload from bytes it was
+  given (the wire decoder, the local publish path) bounds the length before
+  building it; DESIGN 4.3 has that bound (`MAX_PAYLOAD_LEN`) in
+  `cip::message::decode_cbor`. The documentation of `signed_bytes` says so.
+
+### W03-5 — tests beyond the plan's list, and what was shown to fail
+
+- Beyond the list: two identifiers order as their bytes; `from_id_slice`
+  refuses every length but 32 and reports the length; arbitrary text is an
+  identifier only as 64 hexadecimal digits and never panics, including 64
+  bytes that are not 64 characters; parsing, `TryFrom` and deserializing
+  give a name with the old checks; a topic given by its identifier is
+  signed as its 32 bytes in a message and in a handshake; an opaque payload
+  never signs as a `Ping` (eight bytes spelling the number, nine bytes
+  spelling the whole encoding); `opaque_bytes` of both kinds; and through
+  `apply`, on a prototype state, that opaque payloads are recorded,
+  forwarded as they arrived, told apart by their bytes, and refused with
+  severance when changed after signing.
+- Shown to fail, one change at a time, each restored afterwards: ten
+  changes to `src/topic.rs` (the bytes of a name, the printed form of a
+  name and of an identifier, the order of the two representations, the
+  length check and the digit table of the hex parser, its nibble order, the
+  reported length, text parsed into an identifier, `TryFrom` without its
+  checks); the five call sites that read `as_bytes()` or the printed form
+  (message, handshake, gate, pick draw, manifest); nine changes to the
+  opaque payload (its tag, the tag equal to `Ping`'s, no tag, a byte
+  dropped, no bytes signed at all, `opaque_bytes` copying, `opaque_bytes`
+  of a `Ping` without its tag or little-endian, the `Ping` tag). Every
+  change fails at least one test. The topic bytes of the gate and of the
+  pick draw and the manifest's topic string fail the pin, as the plan's EXP
+  note expects; the topic bytes of a message and of a handshake fail only
+  the vectors and the unit tests of `src/message.rs`.
+

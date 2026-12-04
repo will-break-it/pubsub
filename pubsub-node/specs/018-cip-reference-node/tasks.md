@@ -180,28 +180,38 @@ edits are `state::tests::setup::epoch_folds_nonce_for_the_next_heartbeat`
 (`analysis.md`, G1). The signed-bytes vector captured before the change is
 their guard; capture it from the unchanged code first.
 
-- [ ] T014 [US2] Tests first, failing for the right reason before T015:
+- [x] T014 [US2] Tests first, failing for the right reason before T015:
       property: for any valid name `as_bytes()` equals the name's UTF-8,
       `Display` is the name, and `Ord` between two names is string order;
       `Name < Id`; `from_id_hex` round trip, wrong length and non-hex
       rejected; a prototype `signed_bytes` vector for a `Ping` message
       captured before the change still matches; `Opaque(b)` signs as `0x01 ‖
-      b`.
-- [ ] T015 [US2] Implement. Scope: DESIGN 3.2 (`TopicId`, the `as_str` removal
+      b`. Done: the vectors (`tests/prototype_signed_bytes.rs`: two `Ping`
+      messages with hash and mock signature, and a handshake of each kind
+      and action) were committed on the unchanged code, where they pass,
+      agree with a computation outside the crate, and fail under sixteen
+      single changes to the encoders; the tests of the new type and of the
+      new payload failed to compile until T015 (`deviations.md`, W03-1,
+      W03-5).
+- [x] T015 [US2] Implement. Scope: DESIGN 3.2 (`TopicId`, the `as_str` removal
       table), 6.1 (`MessagePayload::Opaque`); App A 3.2. Files:
       `src/topic.rs`, `src/message.rs`, `src/strategies/edge.rs`,
       `src/strategies/connection/selection.rs`,
       `src/topic_registry/in_memory.rs`, `src/experiments/sweep.rs`,
       `src/state/tests/mod.rs`, `src/state/tests/apply_basics.rs`,
-      `tests/common/mod.rs`.
-- [ ] T016 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `tests/common/mod.rs`. Also changed: two summary lines of `src/lib.rs`;
+      `MessagePayload::opaque_bytes` of App A 3.2 is built here
+      (`deviations.md`, W03-2, W03-3).
+- [x] T016 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: touches prototype signed bytes,
       gate and pick preimages and the manifest's topic string. If the pin
       fails, diff `manifest.json` first, then the signed-bytes vector. Record
       any correction to the design in this package's ADR, or in
-      `deviations.md` if it has none; `git status` clean.
+      `deviations.md` if it has none; `git status` clean. Done: 441 tests
+      pass, 29 of them new; the pin digests and the vectors recorded on the
+      starting commit are untouched; `deviations.md` gains W03-1 to W03-5.
 
 ---
 
