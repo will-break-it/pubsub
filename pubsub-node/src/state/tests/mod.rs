@@ -147,13 +147,18 @@ fn signer() -> TestSigner {
 
 /// Build a validly-signed message on `topic` carrying `Ping(n)`.
 fn signed_ping(signer: &TestSigner, topic: TopicId, n: u64) -> Message {
+    signed_payload(signer, topic, MessagePayload::Ping(n))
+}
+
+/// Build a validly-signed message on `topic` carrying `payload`.
+fn signed_payload(signer: &TestSigner, topic: TopicId, payload: MessagePayload) -> Message {
     let plain = PlainMessage {
         topic,
         publisher_id: signer.public_key().into(),
         parent_hash: None,
         sequence: 0,
         timestamp: Timestamp::from_millis(0),
-        payload: MessagePayload::Ping(n),
+        payload,
     };
     let signature = signer.sign(&plain.signed_bytes());
     Message::Dissemination(SignedMessage { plain, signature })

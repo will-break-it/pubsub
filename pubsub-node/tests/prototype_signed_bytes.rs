@@ -12,6 +12,12 @@
 //! bytes and are never edited to follow the code: a change that moves one of
 //! them has changed what a prototype node signs, and is itself the defect.
 //!
+//! One vector is of a later date. The opaque payload did not exist when the
+//! others were taken; its vector fixes the encoding it was given (the tag
+//! byte `0x01`, then the bytes, inside the payload field) and was computed
+//! outside the crate before the encoder was written. Every byte before the
+//! payload field is that of the first vector.
+//!
 //! Covered: the signed bytes of two dissemination messages (every field
 //! distinct in every byte; every field at its smallest), their message
 //! hashes and mock signatures, and the signed bytes and mock signatures of a
@@ -21,6 +27,7 @@
 //! UTF-8.
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use pubsub_node::{
     ConnectionAction, HandshakeKind, MessageHash, MessagePayload, MockCryptoScheme, PeerId,
@@ -61,6 +68,14 @@ fn full_message() -> PlainMessage {
         sequence: 0x0102_0304_0506_0708,
         timestamp: Timestamp::from_millis(0x1112_1314_1516_1718),
         payload: MessagePayload::Ping(0x2122_2324_2526_2728),
+    }
+}
+
+/// The fields of [`full_message`] around the opaque payload `00 ff 10`.
+fn opaque_message() -> PlainMessage {
+    PlainMessage {
+        payload: MessagePayload::Opaque(Arc::from([0x00u8, 0xff, 0x10])),
+        ..full_message()
     }
 }
 
@@ -132,6 +147,32 @@ fn a_first_ping_message_signs_the_recorded_bytes() {
     assert_eq!(
         hex(signer("a").sign(&plain.signed_bytes()).as_bytes()),
         "c9f8ac3457b70fef94858e39e1d799fa2967b587700cf6f7175b48758278ac18",
+    );
+}
+
+// LP(topic) ‖ LP(publisher key) ‖ parent hash ‖ sequence ‖ timestamp ‖
+// LP(0x01 ‖ bytes), 91 bytes.
+#[test]
+fn an_opaque_message_signs_the_recorded_bytes() {
+    let plain = opaque_message();
+    assert_eq!(
+        hex(&plain.signed_bytes()),
+        concat!(
+            "0000000f",
+            "776561746865722f7ac3bc72696368",
+            "0000000c",
+            "616c6963655f7075626c6963",
+            "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+            "0102030405060708",
+            "1112131415161718",
+            "00000004",
+            "01",
+            "00ff10",
+        ),
+    );
+    assert_eq!(
+        hex(MessageHash::of(&plain).as_bytes()),
+        "8ab5f84607e4deee69d6acc2eb6b4dba5da7bc84feba2b772f2881e84126d8cd",
     );
 }
 

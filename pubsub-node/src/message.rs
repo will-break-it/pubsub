@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
 use crate::peer::PeerId;
@@ -59,14 +61,45 @@ impl fmt::Display for PublisherId {
 
 /// The body of a [`Message`].
 ///
-/// Currently only [`MessagePayload::Ping`] is defined; the enum is marked
-/// `#[non_exhaustive]` so future iterations can add variants without
-/// breaking external consumers that match non-exhaustively.
+/// The enum is marked `#[non_exhaustive]` so future iterations can add
+/// variants without breaking external consumers that match
+/// non-exhaustively.
 #[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MessagePayload {
     /// A connectivity-probe payload carrying an opaque numeric value.
     Ping(u64),
+    /// Application bytes, opaque to the protocol. Shared, because a message
+    /// is cloned once per link it is forwarded on.
+    Opaque(Arc<[u8]>),
+}
+
+/// The 1-byte tag that opens the `Ping` payload in the prototype encoding
+/// (see [`PlainMessage::signed_bytes`]).
+const PING_PAYLOAD_TAG: u8 = 0x00;
+
+/// The 1-byte tag that opens the `Opaque` payload in the prototype encoding
+/// (see [`PlainMessage::signed_bytes`]).
+const OPAQUE_PAYLOAD_TAG: u8 = 0x01;
+
+impl MessagePayload {
+    /// The payload as one byte string, for an encoding in which a payload
+    /// is opaque bytes and nothing else (the CIP's): the bytes of an
+    /// `Opaque` payload as they are, and a `Ping(n)` as the nine bytes
+    /// `0x00 ‖ n` (`n` big-endian), which is what the prototype encoding
+    /// puts in its payload field for it.
+    #[must_use]
+    pub fn opaque_bytes(&self) -> Cow<'_, [u8]> {
+        match self {
+            Self::Ping(n) => {
+                let mut bytes = Vec::with_capacity(1 + n.to_be_bytes().len());
+                bytes.push(PING_PAYLOAD_TAG);
+                bytes.extend_from_slice(&n.to_be_bytes());
+                Cow::Owned(bytes)
+            }
+            Self::Opaque(bytes) => Cow::Borrowed(bytes),
+        }
+    }
 }
 
 /// A protocol message exchanged between nodes.
@@ -217,6 +250,13 @@ impl PlainMessage {
     /// existing ones:
     ///
     /// - `0x00` — `Ping(n)`: the tag byte then `n` as 8 big-endian bytes.
+    /// - `0x01` — `Opaque(bytes)`: the tag byte then the bytes as they are.
+    ///
+    /// # Panics
+    ///
+    /// If a length-prefixed field is longer than `u32::MAX` bytes. An
+    /// `Opaque` payload is as long as whoever built it allowed, so code that
+    /// builds one from bytes it was given bounds the length first.
     #[must_use]
     pub fn signed_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -232,8 +272,12 @@ impl PlainMessage {
         let mut payload_encoded = Vec::new();
         match &self.payload {
             MessagePayload::Ping(n) => {
-                payload_encoded.push(0x00);
+                payload_encoded.push(PING_PAYLOAD_TAG);
                 payload_encoded.extend_from_slice(&n.to_be_bytes());
+            }
+            MessagePayload::Opaque(bytes) => {
+                payload_encoded.push(OPAQUE_PAYLOAD_TAG);
+                payload_encoded.extend_from_slice(bytes);
             }
         }
         push_len_prefixed(&mut out, &payload_encoded);
@@ -355,7 +399,9 @@ impl PlainConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     use proptest::prelude::*;
 
@@ -559,6 +605,77 @@ mod tests {
         }
     }
 
+    fn opaque(bytes: &[u8]) -> MessagePayload {
+        MessagePayload::Opaque(Arc::from(bytes))
+    }
+
+    // An opaque payload is signed as the tag byte 0x01 followed by its
+    // bytes, inside the length-prefixed payload field; nothing before that
+    // field moves.
+    #[test]
+    fn an_opaque_payload_signs_as_tag_0x01_then_its_bytes() {
+        let plain = message(topic("t1"), opaque(&[0x00, 0xff, 0x10]));
+        assert_eq!(
+            plain.signed_bytes(),
+            expected_signed_bytes(
+                b"t1",
+                b"alice_public",
+                &[0xa5; 32],
+                0x0102_0304_0506_0708,
+                0x1112_1314_1516_1718,
+                &[0x01, 0x00, 0xff, 0x10],
+            ),
+        );
+        assert_eq!(
+            plain.signed_bytes()[70..],
+            [0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0xff, 0x10],
+            "the payload field, length prefix included",
+        );
+    }
+
+    #[test]
+    fn an_empty_opaque_payload_signs_as_the_tag_alone() {
+        let plain = message(topic("t1"), opaque(&[]));
+        assert_eq!(plain.signed_bytes()[70..], [0x00, 0x00, 0x00, 0x01, 0x01]);
+    }
+
+    // The tag keeps the two payload kinds apart: eight opaque bytes that
+    // spell a number are not that number's ping, and nine opaque bytes that
+    // spell a ping's whole encoding are not that ping.
+    #[test]
+    fn an_opaque_payload_never_signs_as_a_ping() {
+        let n = 0x2122_2324_2526_2728u64;
+        let ping = message(topic("t1"), MessagePayload::Ping(n));
+        let same_digits = message(topic("t1"), opaque(&n.to_be_bytes()));
+        let mut spelled = vec![0x00];
+        spelled.extend_from_slice(&n.to_be_bytes());
+        let same_encoding = message(topic("t1"), opaque(&spelled));
+        assert_ne!(ping.signed_bytes(), same_digits.signed_bytes());
+        assert_ne!(ping.signed_bytes(), same_encoding.signed_bytes());
+        assert_ne!(MessageHash::of(&ping), MessageHash::of(&same_digits));
+        assert_ne!(MessageHash::of(&ping), MessageHash::of(&same_encoding));
+    }
+
+    // What a CIP-profile encoder length-prefixes as the payload: the bytes
+    // of an opaque payload as they are, and a ping as the nine bytes the
+    // prototype encoding gives it.
+    #[test]
+    fn opaque_bytes_of_each_payload_kind() {
+        let bytes = [0xde, 0xad, 0xbe, 0xef];
+        let payload = opaque(&bytes);
+        let read = payload.opaque_bytes();
+        assert_eq!(&*read, &bytes[..]);
+        assert!(
+            matches!(read, Cow::Borrowed(_)),
+            "an opaque payload is read, not copied"
+        );
+        assert_eq!(&*opaque(&[]).opaque_bytes(), &[0u8; 0][..]);
+        assert_eq!(
+            &*MessagePayload::Ping(0x2122_2324_2526_2728).opaque_bytes(),
+            &[0x00, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28][..],
+        );
+    }
+
     // A topic given by its 32-byte identifier is signed as those 32 bytes,
     // length-prefixed like a name, in a message and in a handshake.
     #[test]
@@ -599,6 +716,61 @@ mod tests {
     }
 
     proptest! {
+        // For any fields and any bytes, the opaque payload is the last
+        // field, `LP(0x01 ‖ bytes)`, and the fields before it are the ones a
+        // ping message with the same fields signs.
+        #[test]
+        fn any_opaque_payload_signs_as_tag_0x01_then_its_bytes(
+            name in valid_name(),
+            key in proptest::collection::vec(any::<u8>(), 0..48),
+            parent in proptest::option::of(any::<[u8; 32]>()),
+            sequence in any::<u64>(),
+            millis in any::<u64>(),
+            bytes in proptest::collection::vec(any::<u8>(), 0..300),
+            n in any::<u64>(),
+        ) {
+            let with = |payload| PlainMessage {
+                topic: topic(&name),
+                publisher_id: PublisherId::new(PublicKey::new(key.clone())),
+                parent_hash: parent.map(MessageHash::new),
+                sequence,
+                timestamp: Timestamp::from_millis(millis),
+                payload,
+            };
+            let opaque_message = with(opaque(&bytes));
+            let ping_message = with(MessagePayload::Ping(n));
+
+            let mut field = vec![0x01];
+            field.extend_from_slice(&bytes);
+            let expected = expected_signed_bytes(
+                name.as_bytes(),
+                &key,
+                &parent.unwrap_or([0u8; 32]),
+                sequence,
+                millis,
+                &field,
+            );
+            let signed = opaque_message.signed_bytes();
+            prop_assert_eq!(&signed, &expected);
+
+            // The ping's own payload field is 13 bytes; all before it is shared.
+            let ping_signed = ping_message.signed_bytes();
+            let shared = ping_signed.len() - 13;
+            prop_assert_eq!(&signed[..shared], &ping_signed[..shared]);
+            prop_assert_eq!(&signed[shared..], &lp(&field)[..]);
+            prop_assert_ne!(&signed, &ping_signed);
+
+            // Each payload's prototype field is its tag and then, for an
+            // opaque payload, exactly the bytes `opaque_bytes` reads; for a
+            // ping, `opaque_bytes` is the whole tagged field.
+            prop_assert_eq!(&*opaque_message.payload.opaque_bytes(), &bytes[..]);
+            let ping_field = ping_message.payload.opaque_bytes();
+            let mut tagged = vec![0x00];
+            tagged.extend_from_slice(&n.to_be_bytes());
+            prop_assert_eq!(&*ping_field, &tagged[..]);
+            prop_assert_eq!(&ping_signed[shared..], &lp(&ping_field)[..]);
+        }
+
         // A name is signed as its UTF-8 wherever a topic is signed.
         #[test]
         fn a_named_topic_signs_as_its_utf8(name in valid_name(), n in any::<u64>()) {

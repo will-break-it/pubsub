@@ -245,3 +245,91 @@ fn subscription_change_affects_subsequent_transitions() {
     );
     assert_eq!(state.received_snapshot().len(), 1, "subscribed now");
 }
+
+/// An opaque payload of the given bytes.
+fn opaque(bytes: &[u8]) -> MessagePayload {
+    MessagePayload::Opaque(Arc::from(bytes))
+}
+
+// An opaque payload travels the receive path as a ping does: it is recorded
+// as it arrived and forwarded as it arrived, and messages are told apart by
+// the payload's bytes. Eight opaque bytes that spell a number are another
+// message than that number's ping.
+#[test]
+fn opaque_payloads_are_recorded_forwarded_and_told_apart_by_their_bytes() {
+    let t1 = topic("t1");
+    let mut state = state_subscribed(vec![t1.clone()]);
+    with_active_upstream(&mut state, "a", "t1");
+    with_downstream(&mut state, "d", "t1");
+    let s = signer();
+    let receive = |state: &mut NodeState, message: &Message| {
+        apply(
+            state,
+            Event::MessageReceived {
+                from: peer("a"),
+                message: message.clone(),
+            },
+        )
+    };
+
+    let first = signed_payload(&s, t1.clone(), opaque(&[0, 0, 0, 0, 0, 0, 0, 7]));
+    let effects = receive(&mut state, &first);
+    assert_eq!(
+        signed_sends(&effects),
+        vec![(peer("d"), signed(first.clone()))],
+        "forwarded downstream as it arrived",
+    );
+    assert_eq!(state.received_snapshot().len(), 1);
+    assert_eq!(state.received_snapshot()[0].message, first);
+
+    // The same message again is a duplicate: nothing recorded, nothing sent.
+    assert!(receive(&mut state, &first).is_empty());
+    assert_eq!(state.received_snapshot().len(), 1);
+
+    // One byte changed, an empty payload, and the ping of the number the
+    // first payload spells are three further messages.
+    let others = [
+        signed_payload(&s, t1.clone(), opaque(&[0, 0, 0, 0, 0, 0, 0, 8])),
+        signed_payload(&s, t1.clone(), opaque(&[])),
+        signed_ping(&s, t1, 7),
+    ];
+    for (already, other) in others.iter().enumerate() {
+        let effects = receive(&mut state, other);
+        assert_eq!(
+            signed_sends(&effects),
+            vec![(peer("d"), signed(other.clone()))]
+        );
+        assert_eq!(state.received_snapshot().len(), already + 2);
+    }
+}
+
+// The signature covers the opaque bytes: a payload changed after signing is
+// refused at the signature check and severs the link it arrived on.
+#[test]
+fn an_opaque_payload_changed_after_signing_is_refused() {
+    let t1 = topic("t1");
+    let s = signer();
+    for changed in [&[1u8, 2, 4][..], &[1, 2], &[1, 2, 3, 0], &[]] {
+        let mut state = state_subscribed(vec![t1.clone()]);
+        with_active_upstream(&mut state, "a", "t1");
+        with_downstream(&mut state, "d", "t1");
+        let mut message = signed(signed_payload(&s, t1.clone(), opaque(&[1, 2, 3])));
+        message.plain.payload = opaque(changed);
+
+        let effects = apply(
+            &mut state,
+            Event::MessageReceived {
+                from: peer("a"),
+                message: Message::Dissemination(message),
+            },
+        );
+        assert_eq!(
+            misbehaved(&effects),
+            vec![(peer("a"), t1.clone(), "invalid_signature")],
+            "payload changed to {changed:?}",
+        );
+        assert!(!has_send(&effects), "nothing is forwarded");
+        assert!(state.received_snapshot().is_empty());
+        assert_eq!(upstream_state(&state, "a", "t1"), None, "the link is gone");
+    }
+}
