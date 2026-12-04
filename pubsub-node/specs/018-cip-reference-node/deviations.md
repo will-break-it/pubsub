@@ -383,15 +383,34 @@ DESIGN 11.2 has one sentence. What was built, and tested, beyond it:
   the design says; the ledger's own decoder is understood to refuse a
   longer one, which could not be checked here against the ledger's code.
   Accepting them admits only bytes the ledger would not have carried.
-- **Memory.** `decode` holds at most 100,000 values of 32 bytes each (a
-  vector grows as elements arrive, never from a stated count, so at most
-  twice that is reserved) and the content of the byte strings, which is
-  not more than the input. A stated length is checked against the bytes
-  that remain before they are copied. There is **no limit on the length of
-  the input itself**: the caller already holds it. **For WP16 and WP37**:
-  whatever reads a record from the devnet file or a response from the
-  indexer bounds the size of an inline datum before it reaches
-  `TxOutput::inline_datum`.
+- **Memory.** A decoded value takes 32 bytes, and a vector's first
+  allocation holds four elements, so a list, a constructor or a map with
+  one element reserves 128 bytes for it. `decode` therefore holds at most
+  about 128 bytes for each value, 12.8 MB at the limit of 100,000 values,
+  and for a moment, while a vector grows, up to half as much again. A
+  value can take one byte of input, so a small input holds up to about
+  128 times its own length. Measured with a counting allocator around
+  `decode`: 6,666 chains of fourteen one-element lists around an integer
+  (99,992 bytes of input) hold 12,207,616 bytes, 122 for each byte of
+  input; 33,333 one-pair maps (100,001 bytes) hold 10,630,400; 49,999
+  one-element lists (100,000 bytes) hold 8,497,024; a flat list of 99,999
+  integers holds 4,194,304 and reaches 6,291,456 while it grows; 8,191
+  one-element lists (16 KiB) hold 1,310,592, 80 times the input. On top
+  of that comes the content of the byte strings: the length of a definite
+  string, and for a chunked one at most twice its length reserved, so not
+  more than twice the input. A vector grows as elements arrive, never from
+  a stated count, and a stated length is checked against the bytes that
+  remain before they are copied, so the bound does not depend on what the
+  input states. **As first written** this entry gave 32 bytes for each
+  value and at most twice that reserved, which is 6.4 MB; the review
+  measured twice that (`analysis.md`, F30). There is **no limit on the
+  length of the input itself**: the caller already holds it. **For WP16
+  and WP37**: whatever reads a record from the devnet file or a response
+  from the indexer bounds the size of an inline datum before it reaches
+  `TxOutput::inline_datum`, and sizes that bound, and the number of datums
+  it decodes at once, from these figures: about 128 bytes held for each
+  byte of a small datum, 12.8 MB and the byte strings for one datum of any
+  length.
 - **Recursion** is bounded by the depth limit: a million nested arrays are
   refused at the seventeenth without recursing further.
 
@@ -411,6 +430,22 @@ DESIGN 11.2 has one sentence. What was built, and tested, beyond it:
   characters (ASCII letters, digits, `-`, `.`) and nothing else: not for
   empty labels, a leading hyphen or two dots in a row. **For WP17 and
   WP22**: the dialler treats it as untrusted text.
+- **An endpoint is held to no class of address.** The layout is the
+  design's and has no such rule. An address may be loopback, link-local,
+  private, unspecified, multicast or broadcast (the design's own node
+  fixture has `127.0.0.1`; `0.0.0.0` and `255.255.255.255` are among the
+  tested well-formed endpoints). A name may be the text of an address in
+  any spelling its characters allow and some resolver reads as one
+  (`127.0.0.1`, `0x7f.1`, `2130706433`, `169.254.169.254`), or
+  `localhost`. Whoever pays
+  one deposit chooses up to eight such targets, and every node whose
+  selection picks that identity dials them. **For WP17 and WP22**: the
+  control is the address policy of appendix C 2.6 (step 3; its gap G10
+  states the attack), and it has to be applied where that step puts it:
+  to every socket address after resolution, of a literal and of a name
+  alike, never to the kind of host the datum gave. An address the policy
+  refuses is a failed attempt for that identity (step 5: backoff), not a
+  reason to resolve again.
 - **No upper bound on the number of topics or of publisher keys** beyond
   the node limit. Appendix E (C-N5) asks the validator for at most 64
   topics; the reader does not rely on it. A topic or a key listed twice is
@@ -430,6 +465,34 @@ DESIGN 11.2 has one sentence. What was built, and tested, beyond it:
   cannot show the order of those two fields.
   `the_ledger_beacon_names_an_epoch_and_then_its_slot` holds a second
   vector, `(4, 345600, 86400, 34560)`.
+
+### W10-6 — the datum reader is the crate's own, not `minicbor`
+
+- **Design**: DESIGN 18 lists `minicbor` as used by "message, wire,
+  datums, devnet log, persistence", and appendix B 2.1 names it among this
+  area's dependencies.
+- **Built**: `src/chain/plutus_data.rs` reads and writes CBOR itself: the
+  head of an item (major type, argument, the indefinite marker), lengths,
+  tags and breaks. `minicbor` is in the build since WP04 and is used by
+  `cip::message` only; nothing under `src/chain/` uses it.
+- **Why**: what this reader has to do is its own walk over every head
+  whichever library reads the head. It counts depth and values and stops
+  at either limit before it reads further; it takes non-shortest heads,
+  indefinite arrays, maps and byte strings, tags 2 and 3 over a chunked
+  byte string, tag 102 and the two ranges of constructor tags; it sizes
+  nothing from a stated length or count; and it answers each refusal with
+  one of six faults that the tests assert (W10-1), where the library's
+  error tells the end of the input and a type mismatch apart and little
+  else. Reading a head is some twenty lines; the walk, the limits and the
+  faults would be the same code around the library's token reader.
+- **Cost**: a second CBOR reader in the crate, with its own tests (W10-5)
+  and no shared code with the message codec. The two read different
+  things: the message codec takes one canonical form and refuses the
+  rest, this one takes every form a ledger carries.
+- **For WP13**: ADR 0054 records the choice, so that the table of
+  DESIGN 18 and the code agree on record. **For WP16 and WP35**: the
+  devnet log and persistence use `minicbor` as the design says; this
+  entry is about datums only.
 
 ### W10-5 — tests first, tests beyond the plan's list, and what was shown to fail
 
@@ -479,3 +542,11 @@ DESIGN 11.2 has one sentence. What was built, and tested, beyond it:
   kind of host with a well-formed address or name, were not among the
   malformed endpoints, and two changes passed without them; added. The
   second ledger-beacon vector above was added for the same reason.
+- **After the review** (`analysis.md`, Addendum 6): the test that a big
+  integer beyond 128 bits is refused became the test that it is held as
+  the end of its range (W10-1), and two tests were added to `datum.rs`
+  that write such an integer as bytes, since no `PlutusData` holds one:
+  in each of the 18 integer fields, and in five places of an element of
+  the endpoint list. All three were written first and failed against the
+  reader as it was. No change was tried against them in a copy of the
+  source; what they were seen to fail for is the old behaviour.

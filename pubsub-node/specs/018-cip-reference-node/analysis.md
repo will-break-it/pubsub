@@ -515,3 +515,97 @@ the decisions is ADR 0050.
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 580 tests pass, the six of the pin among them, and the four
 documentation tests.
+
+## Addendum 6 — 2026-12-04 (WP10 review findings F29–F34)
+
+The review of WP10 made eleven findings, all minor; several say the same
+thing, and they are six. Each was checked against the code, the design
+and, where it bears on it, the CIP. Five are confirmed and resolved. One
+(F34) is confirmed in part: what it says of the decoder is right, what it
+says of the design is not. The record of the decisions is `deviations.md`,
+W10-1, W10-3, W10-4 and W10-6.
+
+- **F29 (LOW, inconsistency; reported three times)** — a big integer
+  beyond 128 bits anywhere in a datum was refused as
+  `Range { what: "integer" }`, also inside an element of the endpoint
+  list: a node datum with an endpoint whose port is 2^127 was refused
+  whole, the same datum with a port of 2^127 − 1 kept with the endpoint
+  left out. DESIGN 11.2 has a malformed endpoint skipped, and appendix B
+  2.4 adds that it does not invalidate the entry; W10-1 said no datum the
+  design accepts was refused by the bound. No test held the case, because
+  the datum tests build their input from `PlutusData`, which cannot hold
+  such an integer. Only the entry's own operator can write one, so the
+  harm was to that entry; the cost was a boundary between kept and
+  refused entries that is in no layout. **Resolution**: the design's rule
+  is kept. `plutus_data::decode` gives such an integer as the end of the
+  range it lies beyond, `i128::MAX` or `i128::MIN`; every integer field
+  refuses either as `Range` under its own name (it was "integer" for all
+  of them), and an endpoint that holds one is left out. `PlutusData` is
+  unchanged (`Int(i128)`, the design's type), so no owner decision was
+  needed; what a decoded `Int` at either end stands for is in the type's
+  documentation. Tests written first and seen to fail: vectors in
+  `plutus_data.rs`, each of the 18 integer fields and five places of an
+  endpoint in `datum.rs`, the last two as bytes. The alternative the
+  review offered, keeping the refusal and correcting the record, would
+  have left the reference implementation at odds with DESIGN 11.2.
+- **F30 (LOW, docs; reported twice)** — W10-3 gave the memory `decode`
+  holds as 100,000 values of 32 bytes with at most twice that reserved,
+  6.4 MB. A vector's first allocation holds four elements, so a list, a
+  constructor or a map with one element reserves 128 bytes for it.
+  Measured again here with a counting allocator, in a build outside the
+  checkout: 12,207,616 bytes held for 99,992 bytes of input (chains of
+  one-element lists), 10,630,400 for one-pair maps, 8,497,024 for
+  one-element lists, 4,194,304 for a flat list (6,291,456 while it
+  grows); a value is 32 bytes as stated. **Resolution**: W10-3 states the
+  bound as about 128 bytes for each value, 12.8 MB at the limit, half as
+  much again for a moment while a vector grows, and the byte strings at
+  no more than twice the input; and the factor for each byte of a small
+  input, up to about 128 (the review gave 80, the figure of one shape).
+  The notes on the WP16 and WP37 task groups carry the figures. No code
+  change: the bound is finite and does not depend on what the input
+  states.
+- **F31 (LOW, inconsistency; reported twice)** — the reader of datum bytes
+  is written in the crate, where DESIGN 18 lists `minicbor` for datums
+  and appendix B 2.1 names it for this area; `deviations.md` did not say
+  so. **Resolution**: W10-6, with the reasons and the cost, and a note on
+  the WP13 task group, whose ADR 0054 takes it up. Rebuilding the reader
+  on the library's token reader, the review's alternative, was not done:
+  the walk, the limits and the faults would be the same code.
+- **F32 (LOW, docs; reported twice)** — documentation comments against the
+  constitution's rule for them: the module documentation of `plutus_data`
+  said what the ledger's decoder is understood to do and that it could
+  not be checked, and two `///` comments on test items in `datum.rs`
+  cited the design's appendix B. **Resolution**: the module documentation
+  says what the encoder writes and what the decoder takes (the unchecked
+  statement stays in W10-3); the two citations are in `//` comments.
+- **F33 (LOW, robustness)** — two index expressions on the path of
+  untrusted bytes in `plutus_data.rs` (`take(1)?[0]` and a slice of a big
+  integer's content), both in bounds by construction. **Resolution**: a
+  head reads its first byte through `peek`; the big integer is folded
+  over its bytes with checked arithmetic and slices nothing. The lint
+  `indexing_slicing` is not turned on for the crate: the prototype's code
+  and the tests index throughout, and that is not this package's to
+  change.
+- **F34 (LOW, underspecification) — confirmed in part** — the decoder
+  holds an endpoint to no class of address, a name may be the text of an
+  address (`127.0.0.1`, `0x7f.1`, `2130706433`), and the hand-off notes
+  for WP17 and WP22 said only that a name's labels are unchecked. That is
+  right, and the tests already hold `0.0.0.0`, `255.255.255.255` and the
+  fixture's `127.0.0.1` as well-formed endpoints. The finding also says
+  that the design has no rule on the class of address a node dials and
+  that these notes are the only place later packages learn of it. That is
+  not so: DESIGN 13.4 takes its address policy from appendix C 2.6, whose
+  step 3 holds every address, after resolution, to "not unspecified,
+  multicast or broadcast; and, unless `allow_private_addresses` is set,
+  not loopback, link-local, RFC 1918, RFC 6598, or unique-local IPv6";
+  appendix C states the attack as its gap G10, and WP22's tests list the
+  policy's table. What the design leaves open is connections reflected
+  at a public third party, which G10 answers with backoff and a fixed
+  first message. **Resolution**: documentation, as the finding asks.
+  W10-4 and the two notes say what the decoder does not check and point
+  at the policy, to be applied to each resolved socket address and not
+  to the kind of host in the datum. No decoder change.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 731 tests pass, the six of the pin among them with
+their recorded digests, and the five documentation tests.

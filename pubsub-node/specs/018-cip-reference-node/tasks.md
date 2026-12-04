@@ -584,7 +584,8 @@ written in WP13)
       for its ten fields. Then 94 single changes to the code, in a copy
       outside the checkout: every one fails a test. Four tests or cases were
       added or corrected because a change left the tests green without them
-      (W10-5).
+      (W10-5). After the review: 83 unit tests, 55 of them in `datum.rs`
+      (`analysis.md`, Addendum 6).
 - [x] T041 [US4] Implement. Scope: DESIGN 11.1 (types), 11.2; App B 2.4.
       Files: `src/chain/{mod,types,plutus_data,datum}.rs`, `src/lib.rs`,
       `tests/fixtures/datums/{parameters,node,topic,topic-indefinite}.hex`.
@@ -604,7 +605,8 @@ written in WP13)
       correction to the design in this package's ADR, or in `deviations.md` if
       it has none; `git status` clean. Done: all three pass at each of the
       package's commits; 629 tests in the library with all features (548
-      before), the six pin tests with their recorded digests.
+      before), the six pin tests with their recorded digests. After the
+      review: 631.
 
 ---
 
@@ -676,6 +678,10 @@ ledger `epoch_length ≥ 1`; one built by hand need not, so
 ## WP13 — Chain source, memory chain, registry index and reader rules
 
 **Story**: US4 · **Depends on**: WP05, WP12 · **Size**: M · **ADR**: 0054
+
+**Note**: ADR 0054 records that datums are read by the crate's own reader in
+`src/chain/plutus_data.rs` and not by `minicbor`, which DESIGN 18 lists for
+them (`deviations.md`, W10-6).
 
 - [ ] T050 [US4] Tests first, failing for the right reason before T051: rule
       P: absent, ambiguous, token required, each immutable field changed
@@ -782,6 +788,9 @@ ledger `epoch_length ≥ 1`; one built by hand need not, so
 **Note**: `plutus_data::decode` bounds nesting and the number of values, not
 the length of its input. The record reader bounds the size of an inline
 datum before it becomes a `TxOutput::inline_datum` (`deviations.md`, W10-3).
+One decoded datum holds about 128 bytes for each byte of a small input, and
+up to 12.8 MB and its byte strings whatever its length; the bound, and how
+many datums are decoded at once, are sized from that.
 
 - [ ] T061 [US4] Tests first, failing for the right reason before T062: the
       block-hash vector; a `devnet_tx_hash` vector computed and pinned here; a
@@ -815,7 +824,13 @@ package moves it to `src/network/mod.rs` unchanged before adding
 
 **Note**: an `Endpoint` decoded from a datum has a port from 1 to 65535 and,
 for a host name, 1 to 255 ASCII letters, digits, `-` and `.`; nothing else
-about the name is checked (`deviations.md`, W10-4).
+about the name is checked (`deviations.md`, W10-4). The decoder holds an
+endpoint to no class of address: an address may be loopback, link-local,
+private, unspecified, multicast or broadcast, and a name may be the text of
+an address in a spelling that some resolvers read as one (`127.0.0.1`,
+`0x7f.1`, `2130706433`). The address book passes on
+what the datum says; the address policy is the dialler's, on each resolved
+socket address (App C 2.6, step 3).
 
 - [ ] T064 [US4] Tests first (MemoryChain and ManualClock; no timers), failing
       for the right reason before T065: inputs are emitted only when the
@@ -981,7 +996,15 @@ WP24; name them in this package's commit message (`analysis.md`, C2).
 
 **Note**: a host name from the registry is untrusted text: the datum
 decoder checks its length and characters only, not its labels
-(`deviations.md`, W10-4).
+(`deviations.md`, W10-4). It holds an endpoint to no class of address
+either: an address may be loopback, link-local, private, unspecified,
+multicast or broadcast, and a name may be the text of an address in a
+spelling that some resolvers read as one (`127.0.0.1`, `0x7f.1`,
+`2130706433`), or `localhost`. The address policy of App C 2.6 (step 3) is
+therefore applied to every socket address after resolution, of a literal and
+of a name alike, never to the kind of host the datum gave; an address it
+refuses is a failed attempt for that identity (backoff), not a reason to
+resolve again.
 
 - [ ] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
@@ -1443,6 +1466,9 @@ none
 **Note**: `plutus_data::decode` bounds nesting and the number of values, not
 the length of its input. The response reader bounds the size of an inline
 datum before it becomes a `TxOutput::inline_datum` (`deviations.md`, W10-3).
+One decoded datum holds about 128 bytes for each byte of a small input, and
+up to 12.8 MB and its byte strings whatever its length; the bound, and how
+many datums are decoded at once, are sized from that.
 
 - [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
       loopback port serving fixtures), failing for the right reason before
