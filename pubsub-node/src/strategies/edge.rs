@@ -240,8 +240,92 @@ fn is_valid_edge_in(
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
     use super::is_valid_edge;
+    use crate::peer::PeerId;
     use crate::strategies::test_support::{peer, topic};
+    use crate::topic::TopicId;
+
+    /// The prototype length prefix, written here: four big-endian bytes.
+    fn lp(bytes: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(bytes.len()).expect("fits in u32");
+        let mut out = len.to_be_bytes().to_vec();
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    /// The gate verdict for `a → b` at four buckets, from a preimage written
+    /// out here over the topic's raw bytes: `SHA-256(LP(domain) ‖ nonce_le8 ‖
+    /// LP(topic) ‖ LP(key of a) ‖ LP(key of b))`, its first eight bytes
+    /// little-endian, modulo the bucket count.
+    fn written_out_verdict(domain: &[u8], nonce: u64, topic_bytes: &[u8]) -> bool {
+        let mut preimage = lp(domain);
+        preimage.extend_from_slice(&nonce.to_le_bytes());
+        preimage.extend(lp(topic_bytes));
+        preimage.extend(lp(peer("a").as_public_key().as_bytes()));
+        preimage.extend(lp(peer("b").as_public_key().as_bytes()));
+        let digest: [u8; 32] = Sha256::digest(&preimage).into();
+        u64::from_le_bytes(digest[..8].try_into().expect("8 bytes")) % 4 == 0
+    }
+
+    // A topic given by its identifier enters the gate preimage as its 32
+    // bytes, length-prefixed like a name, under all four domains: not as the
+    // 64 characters it prints as. The verdicts over a sweep of nonces equal
+    // those of the preimage written out over the 32 bytes, and that sweep is
+    // one on which the 64 characters would give other verdicts.
+    #[test]
+    fn an_identifier_topic_is_gated_on_its_32_bytes() {
+        use super::{is_valid_edge_publisher, is_valid_edge_sym, is_valid_edge_sym_ordered};
+
+        type Predicate = fn(u64, &TopicId, &PeerId, &PeerId, usize) -> bool;
+        // "a" sorts before "b" in key bytes, so the unordered pair is fed in
+        // the order (a, b) too.
+        let gates: [(&[u8], Predicate); 4] = [
+            (b"pubsub/bucketed-pull/relay-edge/v1", is_valid_edge),
+            (
+                b"pubsub/bucketed-pull/publisher-edge/v1",
+                is_valid_edge_publisher,
+            ),
+            (b"pubsub/bucketed-pull/edge-sym/v1", is_valid_edge_sym),
+            (
+                b"pubsub/bucketed-pull/edge-sym-ordered/v1",
+                is_valid_edge_sym_ordered,
+            ),
+        ];
+
+        let mut id = [0u8; TopicId::ID_LEN];
+        for (byte, value) in id.iter_mut().zip(0x40u8..) {
+            *byte = value;
+        }
+        let by_id = TopicId::from_id(id);
+        let printed = by_id.to_string();
+        assert_eq!(printed.len(), 64);
+
+        for (domain, predicate) in gates {
+            let name = String::from_utf8_lossy(domain).into_owned();
+            let verdicts: Vec<bool> = (0..256u64)
+                .map(|nonce| predicate(nonce, &by_id, &peer("a"), &peer("b"), 4))
+                .collect();
+            let over_the_bytes: Vec<bool> = (0..256u64)
+                .map(|nonce| written_out_verdict(domain, nonce, &id))
+                .collect();
+            let over_the_text: Vec<bool> = (0..256u64)
+                .map(|nonce| written_out_verdict(domain, nonce, printed.as_bytes()))
+                .collect();
+            assert_eq!(verdicts, over_the_bytes, "{name}");
+            assert_ne!(
+                over_the_bytes, over_the_text,
+                "{name}: the sweep must tell the bytes from the text",
+            );
+            // The name spelled as those 64 characters is another topic and
+            // is gated on its own bytes.
+            let by_name: Vec<bool> = (0..256u64)
+                .map(|nonce| predicate(nonce, &topic(&printed), &peer("a"), &peer("b"), 4))
+                .collect();
+            assert_eq!(by_name, over_the_text, "{name}");
+        }
+    }
 
     #[test]
     fn buckets_one_admits_every_edge() {

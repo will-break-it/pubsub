@@ -710,6 +710,7 @@ mod seed_properties {
 #[cfg(test)]
 mod reference_seed {
     use proptest::prelude::*;
+    use sha2::{Digest, Sha256};
 
     use super::Selection;
     use crate::connection_state::LinkKind;
@@ -784,7 +785,87 @@ mod reference_seed {
         );
     }
 
+    /// The prototype length prefix, written here: four big-endian bytes.
+    fn lp(bytes: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(bytes.len()).expect("fits in u32");
+        let mut out = len.to_be_bytes().to_vec();
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    // A topic given by its identifier enters the seed preimage as its 32
+    // bytes, length-prefixed like a name, on both seams: not as the 64
+    // characters it prints as. The preimage is written out here, `LP(domain)
+    // ‖ LP(seed) ‖ LP(own key) ‖ nonce_le8 ‖ LP(identifier)`, and the
+    // reference copy agrees with it.
+    #[test]
+    fn topic_seed_of_an_identifier_topic_hashes_its_32_bytes() {
+        let domains: [(LinkKind, &[u8]); 2] = [
+            (LinkKind::Relay, b"pubsub/uniform-selection/relay/v1"),
+            (
+                LinkKind::Publisher,
+                b"pubsub/uniform-selection/publisher/v1",
+            ),
+        ];
+        let mut id = [0u8; TopicId::ID_LEN];
+        for (byte, value) in id.iter_mut().zip(0x40u8..) {
+            *byte = value;
+        }
+        let by_id = TopicId::from_id(id);
+        let self_id = peer("pin");
+        let own_key = self_id.as_public_key().as_bytes();
+        let seed = [7u8; 32];
+
+        for (kind, domain) in domains {
+            for nonce in NONCES {
+                let mut preimage = lp(domain);
+                preimage.extend(lp(&seed));
+                preimage.extend(lp(own_key));
+                preimage.extend_from_slice(&nonce.to_le_bytes());
+                preimage.extend(lp(&id));
+                let written_out: [u8; 32] = Sha256::digest(&preimage).into();
+
+                let production = Selection::new(self_id.clone(), seed)
+                    .for_kind(kind)
+                    .topic_seed(&EpochContext::prototype(nonce), &by_id);
+                assert_eq!(production, written_out, "{kind:?} at nonce {nonce:#018x}");
+                assert_eq!(
+                    pick_seed(kind, &seed, own_key, nonce, &id),
+                    written_out,
+                    "{kind:?} at nonce {nonce:#018x}: the reference copy",
+                );
+                // The name spelled as the identifier's 64 characters is
+                // another topic, with another seed.
+                assert_ne!(
+                    production,
+                    production_seed(kind, seed, &self_id, nonce, &by_id.to_string()),
+                    "{kind:?} at nonce {nonce:#018x}",
+                );
+            }
+        }
+    }
+
     proptest! {
+        // For any seam, seed, identity, nonce and identifier the seed equals
+        // the reference copy's over the identifier's 32 bytes.
+        #[test]
+        fn topic_seed_of_an_identifier_equals_the_reference(
+            kind in proptest::sample::select(KINDS.to_vec()),
+            seed in any::<[u8; 32]>(),
+            key in proptest::collection::vec(any::<u8>(), 1..48),
+            nonce in prop_oneof![
+                3 => any::<u64>(),
+                1 => proptest::sample::select(NONCES.to_vec()),
+            ],
+            id in any::<[u8; 32]>(),
+        ) {
+            let self_id = PeerId::new(PublicKey::new(key.clone()));
+            let production = Selection::new(self_id, seed)
+                .for_kind(kind)
+                .topic_seed(&EpochContext::prototype(nonce), &TopicId::from_id(id));
+            prop_assert_eq!(production, pick_seed(kind, &seed, &key, nonce, &id));
+        }
+
         // For any seam, seed, identity, nonce and topic the seed equals the
         // reference copy's.
         #[test]
