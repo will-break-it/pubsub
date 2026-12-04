@@ -11,11 +11,13 @@
 //! - [`datum`]: the three datums (the parameters, a node registration, a
 //!   topic registration) as typed values, each decoded from Plutus Data
 //!   against its layout and encoded to it.
+//! - [`source`]: the error of whatever the chain is read from.
 //!
 //! Nothing here performs I/O or knows the node's state.
 
 pub mod datum;
 pub mod plutus_data;
+pub mod source;
 pub mod types;
 
 pub use datum::{
@@ -24,6 +26,7 @@ pub use datum::{
     NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
 };
 pub use plutus_data::{CborFault, PlutusData};
+pub use source::ChainError;
 pub use types::{
     BlockRef, ChainTx, ClockAnchor, Hash28, Hash32, NetworkKind, OutputRef, Slot, Token, TxOutput,
     TxPosition,
