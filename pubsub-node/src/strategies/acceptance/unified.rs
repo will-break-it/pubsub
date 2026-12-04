@@ -4,9 +4,7 @@
 use super::{admit_prelude, Admission, ConnectionAcceptanceStrategy};
 use crate::connection_state::LinkKind;
 use crate::peer::PeerId;
-use crate::strategies::edge::{
-    is_valid_edge, is_valid_edge_publisher, is_valid_edge_sym, is_valid_edge_sym_ordered,
-};
+use crate::strategies::edge::{publisher_edge_at, relay_edge_at, sym_edge_at, sym_ordered_edge_at};
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
 
@@ -142,32 +140,23 @@ impl ConnectionAcceptanceStrategy for UnifiedAcceptance {
         // node the candidate. `None` means no verification: the seam is
         // ungated, or the operator opted out at the edge.
         if let Some(buckets) = self.gate {
+            let randomness = view.epoch.randomness.as_bytes();
             let valid = if self.symmetric {
                 if self.symmetric_ordered {
                     // ADR 0043: verify the DIALER's directional draw —
                     // emitter → self — under the ordered domain.
-                    is_valid_edge_sym_ordered(
-                        view.epoch_nonce,
-                        topic,
-                        emitter,
-                        &self.self_id,
-                        buckets,
-                    )
+                    sym_ordered_edge_at(randomness, topic, emitter, &self.self_id, buckets)
                 } else {
-                    is_valid_edge_sym(view.epoch_nonce, topic, emitter, &self.self_id, buckets)
+                    sym_edge_at(randomness, topic, emitter, &self.self_id, buckets)
                 }
             } else {
                 match self.kind {
                     LinkKind::Relay => {
-                        is_valid_edge(view.epoch_nonce, topic, emitter, &self.self_id, buckets)
+                        relay_edge_at(randomness, topic, emitter, &self.self_id, buckets)
                     }
-                    LinkKind::Publisher => is_valid_edge_publisher(
-                        view.epoch_nonce,
-                        topic,
-                        emitter,
-                        &self.self_id,
-                        buckets,
-                    ),
+                    LinkKind::Publisher => {
+                        publisher_edge_at(randomness, topic, emitter, &self.self_id, buckets)
+                    }
                 }
             };
             if !valid {

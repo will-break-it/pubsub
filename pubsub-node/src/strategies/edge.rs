@@ -58,9 +58,24 @@ pub fn is_valid_edge(
     candidate: &PeerId,
     buckets: usize,
 ) -> bool {
+    relay_edge_at(&nonce.to_le_bytes(), topic, requester, candidate, buckets)
+}
+
+/// [`is_valid_edge`] over the bytes of an epoch's randomness, which is how
+/// the strategy seams call it: they hold the epoch as a context, not as a
+/// nonce. A prototype-profile epoch's randomness is its nonce's eight
+/// little-endian bytes, so the two functions agree there.
+#[must_use]
+pub(crate) fn relay_edge_at(
+    randomness: &[u8],
+    topic: &TopicId,
+    requester: &PeerId,
+    candidate: &PeerId,
+    buckets: usize,
+) -> bool {
     is_valid_edge_in(
         RELAY_EDGE_DOMAIN,
-        nonce,
+        randomness,
         topic,
         requester,
         candidate,
@@ -80,9 +95,22 @@ pub fn is_valid_edge_publisher(
     candidate: &PeerId,
     buckets: usize,
 ) -> bool {
+    publisher_edge_at(&nonce.to_le_bytes(), topic, requester, candidate, buckets)
+}
+
+/// [`is_valid_edge_publisher`] over the bytes of an epoch's randomness (see
+/// [`relay_edge_at`]).
+#[must_use]
+pub(crate) fn publisher_edge_at(
+    randomness: &[u8],
+    topic: &TopicId,
+    requester: &PeerId,
+    candidate: &PeerId,
+    buckets: usize,
+) -> bool {
     is_valid_edge_in(
         PUBLISHER_EDGE_DOMAIN,
-        nonce,
+        randomness,
         topic,
         requester,
         candidate,
@@ -99,6 +127,11 @@ pub fn is_valid_edge_publisher(
 /// construction for the protocol. Exists so the E18 §4 pricing of the
 /// rejected alternative is measured rather than derived; selected by the
 /// experiments configuration only, never an operator option.
+///
+/// The crate does not export this predicate, and the seams evaluate it
+/// through [`sym_ordered_edge_at`], so the nonce form is compiled for the
+/// tests alone, which state the predicate at a nonce.
+#[cfg(test)]
 #[must_use]
 pub fn is_valid_edge_sym_ordered(
     nonce: u64,
@@ -107,9 +140,22 @@ pub fn is_valid_edge_sym_ordered(
     candidate: &PeerId,
     buckets: usize,
 ) -> bool {
+    sym_ordered_edge_at(&nonce.to_le_bytes(), topic, requester, candidate, buckets)
+}
+
+/// [`is_valid_edge_sym_ordered`] over the bytes of an epoch's randomness (see
+/// [`relay_edge_at`]).
+#[must_use]
+pub(crate) fn sym_ordered_edge_at(
+    randomness: &[u8],
+    topic: &TopicId,
+    requester: &PeerId,
+    candidate: &PeerId,
+    buckets: usize,
+) -> bool {
     is_valid_edge_in(
         SYM_ORDERED_EDGE_DOMAIN,
-        nonce,
+        randomness,
         topic,
         requester,
         candidate,
@@ -130,6 +176,19 @@ pub fn is_valid_edge_sym(
     other: &PeerId,
     buckets: usize,
 ) -> bool {
+    sym_edge_at(&nonce.to_le_bytes(), topic, one, other, buckets)
+}
+
+/// [`is_valid_edge_sym`] over the bytes of an epoch's randomness (see
+/// [`relay_edge_at`]).
+#[must_use]
+pub(crate) fn sym_edge_at(
+    randomness: &[u8],
+    topic: &TopicId,
+    one: &PeerId,
+    other: &PeerId,
+    buckets: usize,
+) -> bool {
     // Canonical order: lexicographic on the raw public-key bytes (the same
     // bytes the preimage encodes), so the two ends cannot disagree.
     let (first, second) = if one.as_public_key().as_bytes() <= other.as_public_key().as_bytes() {
@@ -137,13 +196,15 @@ pub fn is_valid_edge_sym(
     } else {
         (other, one)
     };
-    is_valid_edge_in(SYM_EDGE_DOMAIN, nonce, topic, first, second, buckets)
+    is_valid_edge_in(SYM_EDGE_DOMAIN, randomness, topic, first, second, buckets)
 }
 
-/// The one predicate body, parameterised by hash domain.
+/// The one predicate body, parameterised by hash domain. `randomness` is the
+/// epoch's randomness; the public predicates pass a nonce's eight
+/// little-endian bytes.
 fn is_valid_edge_in(
     domain: &[u8],
-    nonce: u64,
+    randomness: &[u8],
     topic: &TopicId,
     requester: &PeerId,
     candidate: &PeerId,
@@ -156,13 +217,16 @@ fn is_valid_edge_in(
     // Build the canonical pre-image with the crate's one length-prefix primitive
     // (`message::push_len_prefixed`) so a future canonical-encoding change touches
     // a single place, then hash it. Variable-width components are length-prefixed
-    // so distinct tuples cannot collide via concatenation; `nonce` is fixed-width.
+    // so distinct tuples cannot collide via concatenation. The randomness is
+    // written as it is, without a prefix: in the prototype profile, the only
+    // one that reaches this body, it is always a nonce's eight bytes, and
+    // these are the bytes the prototype's recorded results were produced with.
     // Peers are fed by **raw key bytes** (`PeerId`'s `Display` is non-injective —
     // an alias, its hex, and the mock suffix can all collide); the topic by its
     // exact string.
     let mut preimage = Vec::new();
     push_len_prefixed(&mut preimage, domain);
-    preimage.extend_from_slice(&nonce.to_le_bytes());
+    preimage.extend_from_slice(randomness);
     push_len_prefixed(&mut preimage, topic.as_str().as_bytes());
     push_len_prefixed(&mut preimage, requester.as_public_key().as_bytes());
     push_len_prefixed(&mut preimage, candidate.as_public_key().as_bytes());

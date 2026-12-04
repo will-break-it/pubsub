@@ -43,7 +43,7 @@ pub trait ConnectionStrategy: Send + Sync {
     /// registration-gated effective filter, mirroring the acceptance rule),
     /// the per-topic candidate accessors ([`NodeView::candidates_for`] /
     /// [`NodeView::candidates_len`] — the node's own id excluded at read
-    /// time), and `view.epoch_nonce` (the randomness context for the edge
-    /// predicate).
+    /// time), and `view.epoch` (the randomness context for the edge
+    /// predicate and the pick draw).
     fn expected_links(&self, view: &NodeView<'_>) -> BTreeSet<(PeerId, TopicId)>;
 }

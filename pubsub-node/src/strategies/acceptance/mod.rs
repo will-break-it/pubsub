@@ -71,7 +71,7 @@ pub trait ConnectionAcceptanceStrategy: Send + Sync {
     ///
     /// `emitter`/`topic` are the request; the view supplies the node state a
     /// policy reads — `subscriptions`/`candidates` (membership), `downstream`
-    /// (the current inbound set, to count the cap), and `epoch_nonce` (to
+    /// (the current inbound set, to count the cap), and `epoch` (to
     /// recompute the verifiable edge predicate).
     fn admit(&self, emitter: &PeerId, topic: &TopicId, view: &NodeView<'_>) -> Admission;
 }

@@ -26,6 +26,7 @@ use crate::strategies::acceptance::UnifiedAcceptance;
 use crate::strategies::connection::Selection;
 use crate::strategies::edge::{
     is_valid_edge, is_valid_edge_publisher, is_valid_edge_sym, is_valid_edge_sym_ordered,
+    publisher_edge_at, relay_edge_at, sym_edge_at, sym_ordered_edge_at,
 };
 use crate::topic::TopicId;
 
@@ -223,6 +224,26 @@ impl Gate {
         }
     }
 
+    /// The crate's predicate for this gate over the bytes of an epoch's
+    /// randomness, which is what the strategy seams call.
+    pub(crate) fn at(
+        self,
+        randomness: &[u8],
+        topic: &TopicId,
+        requester: &PeerId,
+        candidate: &PeerId,
+        buckets: usize,
+    ) -> bool {
+        match self {
+            Self::Relay => relay_edge_at(randomness, topic, requester, candidate, buckets),
+            Self::Publisher => publisher_edge_at(randomness, topic, requester, candidate, buckets),
+            Self::SymmetricPair => sym_edge_at(randomness, topic, requester, candidate, buckets),
+            Self::SymmetricOrdered => {
+                sym_ordered_edge_at(randomness, topic, requester, candidate, buckets)
+            }
+        }
+    }
+
     /// The kind of link the gate's seam forms, which also selects the
     /// pick-draw domain.
     pub(crate) fn link_kind(self) -> LinkKind {
@@ -366,6 +387,7 @@ mod tests {
 
     use super::{alias_peers, reference_selection, Gate, BUCKETS, NONCES};
     use crate::crypto::PublicKey;
+    use crate::epoch::EpochContext;
     use crate::peer::PeerId;
     use crate::strategies::acceptance::{Admission, ConnectionAcceptanceStrategy};
     use crate::strategies::connection::ConnectionStrategy;
@@ -438,6 +460,27 @@ mod tests {
         table
     }
 
+    /// The same table computed by the crate's predicates over the bytes of
+    /// the prototype epoch context for `nonce`.
+    fn context_table(gate: Gate, nonce: u64) -> Vec<bool> {
+        let requester = peer("self");
+        let t = topic("t0");
+        let epoch = EpochContext::prototype(nonce);
+        let mut table = Vec::new();
+        for candidate in alias_peers(24) {
+            for buckets in BUCKETS {
+                table.push(gate.at(
+                    epoch.randomness.as_bytes(),
+                    &t,
+                    &requester,
+                    &candidate,
+                    buckets,
+                ));
+            }
+        }
+        table
+    }
+
     /// The membership of one topic as the view stores it.
     fn membership(
         topic_name: &str,
@@ -454,6 +497,21 @@ mod tests {
             for nonce in NONCES {
                 assert_eq!(
                     public_table(gate, nonce),
+                    reference_table(gate, nonce),
+                    "{gate:?} at nonce {nonce:#018x}",
+                );
+            }
+        }
+    }
+
+    // The same predicates as the seams call them, over the randomness of the
+    // prototype epoch context.
+    #[test]
+    fn gates_over_the_prototype_context_equal_the_reference_at_the_fixed_nonces() {
+        for gate in Gate::ALL {
+            for nonce in NONCES {
+                assert_eq!(
+                    context_table(gate, nonce),
                     reference_table(gate, nonce),
                     "{gate:?} at nonce {nonce:#018x}",
                 );
@@ -564,7 +622,8 @@ mod tests {
 
     proptest! {
         // For any nonce, topic, pair of keys and bucket count, each public
-        // predicate equals its reference copy.
+        // predicate, and the same predicate over the randomness of the
+        // prototype epoch context, equals its reference copy.
         #[test]
         fn public_gates_equal_the_reference(
             nonce in nonce(),
@@ -574,11 +633,18 @@ mod tests {
             buckets in buckets(),
         ) {
             let t = topic(&name);
+            let epoch = EpochContext::prototype(nonce);
             for gate in Gate::ALL {
+                let reference = gate.reference_for(nonce, &name, &requester, &candidate, buckets);
                 prop_assert_eq!(
                     gate.public(nonce, &t, &requester, &candidate, buckets),
-                    gate.reference_for(nonce, &name, &requester, &candidate, buckets),
-                    "{:?}", gate,
+                    reference,
+                    "{:?}: the public predicate", gate,
+                );
+                prop_assert_eq!(
+                    gate.at(epoch.randomness.as_bytes(), &t, &requester, &candidate, buckets),
+                    reference,
+                    "{:?}: over the prototype epoch context", gate,
                 );
             }
         }

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
 use crate::crypto::{MessageHash, Signer, Verifier};
+use crate::epoch::EpochContext;
 use crate::event::Event;
 use crate::message::{
     ConnectionAction, ConnectionMessage, HandshakeKind, Message, PlainConnection, PlainMessage,
@@ -80,13 +81,15 @@ pub(crate) struct NodeState {
     /// `Publisher` entries are the node's own initiation dials (full
     /// [`LinkState`] lifecycle). Written by the connection transitions.
     downstream: BTreeMap<LinkKey, LinkState>,
-    /// The current **epoch nonce** — the randomness context the verifiable edge
-    /// predicate hashes (ADR 0031). Folded from the last `Epoch` event (default
-    /// 0); the acceptor verifies inbound requests against it, so it is
+    /// The current **epoch** — its index and its randomness, the context the
+    /// verifiable edge predicate and the pick draw hash (ADR 0031). In the
+    /// prototype profile it is [`EpochContext::prototype`] of the epoch nonce:
+    /// the genesis nonce at construction, then the nonce of the last `Epoch`
+    /// event. The acceptor verifies inbound requests against it, so it is
     /// event-derived state, not a strategy field. Deliberately decoupled from
     /// the `Heartbeat` dial tick: heartbeats within one epoch re-dial the same
     /// expected set.
-    epoch_nonce: u64,
+    epoch: EpochContext,
     /// The node's signing identity: signs the control messages it emits
     /// (`Request`/`Accepted`/`Terminated`). Rides along as an immutable service
     /// handle beside the verifier; the transition signs inside the pure core so
@@ -170,7 +173,7 @@ impl NodeState {
             registered_topics: HashMap::new(),
             upstream: BTreeMap::new(),
             downstream: BTreeMap::new(),
-            epoch_nonce: genesis,
+            epoch: EpochContext::prototype(genesis),
             signer,
             connection_strategy: strategies.relay_connection,
             fanout_strategy,
@@ -193,7 +196,7 @@ impl NodeState {
             candidates: &self.candidates,
             upstream: &self.upstream,
             downstream: &self.downstream,
-            epoch_nonce: self.epoch_nonce,
+            epoch: self.epoch,
             admitted_counts: &self.admitted_counts,
         }
     }
@@ -395,9 +398,11 @@ impl NodeState {
         self.seen.contains(hash)
     }
 
-    /// The current epoch nonce (the single-epoch assertion surface).
-    pub(crate) fn epoch_nonce(&self) -> u64 {
-        self.epoch_nonce
+    /// The current epoch nonce (the single-epoch assertion surface): `Some`
+    /// whenever the epoch's randomness is a nonce, which it always is in the
+    /// prototype profile.
+    pub(crate) fn epoch_nonce(&self) -> Option<u64> {
+        self.epoch.randomness.as_nonce()
     }
 
     /// Number of recorded deliveries, without cloning the record list.
@@ -582,7 +587,7 @@ fn handle_synced(state: &mut NodeState) -> Vec<Effect> {
 /// is what lets a driver run a two-phase barrier (advance every node's epoch,
 /// then dial), narrowing the cross-node verification skew an epoch change opens.
 fn handle_epoch(state: &mut NodeState, nonce: u64) -> Vec<Effect> {
-    state.epoch_nonce = nonce;
+    state.epoch = EpochContext::prototype(nonce);
     // The admissions budget is per-epoch (ADR 0042): rotation refunds it.
     state.admitted_counts.clear();
     Vec::new()

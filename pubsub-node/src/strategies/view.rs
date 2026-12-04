@@ -2,7 +2,7 @@
 //! decision (ADR 0030).
 //!
 //! Grouping the recurring node-state parameters (`subscriptions`, the candidate
-//! sets, the two link maps, `epoch_nonce`) into one borrowed view keeps the seam
+//! sets, the two link maps, the epoch) into one borrowed view keeps the seam
 //! signatures lean and makes the "read-only context in → decision out" contract
 //! explicit: a strategy reads a `NodeView` and returns a decision; it never
 //! mutates node state (the transition applies the decision). This is the shape
@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
+use crate::epoch::EpochContext;
 use crate::peer::PeerId;
 use crate::topic::TopicId;
 
@@ -47,10 +48,12 @@ pub struct NodeView<'a> {
     /// the relay acceptance seam (re-accept short-circuit + cap count); the
     /// selection seam ignores it.
     pub downstream: &'a BTreeMap<LinkKey, LinkState>,
-    /// The current epoch nonce — the randomness context feeding the edge
-    /// predicate (ADR 0024/0030/0031). Folded from the last `Epoch` event;
-    /// stable across `Heartbeat` dial ticks within an epoch.
-    pub epoch_nonce: u64,
+    /// The current epoch: its index and its randomness, the context feeding
+    /// the edge predicate and the pick draw (ADR 0024/0030/0031). Folded from
+    /// the last `Epoch` event; stable across `Heartbeat` dial ticks within an
+    /// epoch. In the prototype profile it is
+    /// [`EpochContext::prototype`] of the epoch nonce.
+    pub epoch: EpochContext,
     /// Peer-initiated admissions granted this epoch, per (topic, kind) —
     /// the admissions budget's spent count (ADR 0042). Read through
     /// [`admitted_count`](Self::admitted_count) by a symmetric acceptance

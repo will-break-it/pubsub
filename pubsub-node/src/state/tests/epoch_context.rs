@@ -8,6 +8,7 @@ use proptest::prelude::*;
 
 use super::super::*;
 use super::*;
+use crate::epoch::{EpochContext, EpochIndex};
 use crate::strategies::prototype_reference::{alias_peers, reference_selection, Gate, NONCES};
 
 const TOPIC: &str = "t";
@@ -88,6 +89,43 @@ fn is_accepted(effects: &[Effect], emitter: &PeerId) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+// A new state is in the prototype epoch of its genesis nonce, and the view
+// the strategies read carries that context.
+#[test]
+fn a_new_state_is_in_the_prototype_epoch_of_its_genesis() {
+    let genesis = 0x0102_0304_0506_0708;
+    let state = state_at(
+        genesis,
+        NodeStrategies::relay_only(dial_all("self"), accept_all("self")),
+        &[],
+    );
+    assert_eq!(state.epoch, EpochContext::prototype(genesis));
+    assert_eq!(state.view().epoch, EpochContext::prototype(genesis));
+    assert_eq!(state.epoch.index, EpochIndex::ZERO);
+    assert_eq!(
+        state.epoch.randomness.as_bytes(),
+        &[0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01],
+    );
+}
+
+// An `Epoch` event puts the state in the prototype epoch of the carried
+// nonce, whatever it held before, and emits nothing.
+#[test]
+fn an_epoch_event_installs_the_prototype_epoch_of_its_nonce() {
+    let mut state = state_at(
+        7,
+        NodeStrategies::relay_only(dial_all("self"), accept_all("self")),
+        &[],
+    );
+    for nonce in NONCES {
+        let effects = apply(&mut state, Event::Epoch { nonce });
+        assert!(effects.is_empty());
+        assert_eq!(state.epoch, EpochContext::prototype(nonce));
+        assert_eq!(state.view().epoch, state.epoch);
+        assert_eq!(state.epoch.randomness.as_nonce(), Some(nonce));
     }
 }
 

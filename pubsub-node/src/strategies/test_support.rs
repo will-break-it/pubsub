@@ -10,6 +10,7 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
+use crate::epoch::EpochContext;
 use crate::peer::PeerId;
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
@@ -78,7 +79,8 @@ pub(crate) fn view<'a>(
     view_with_nonce(subs, cands, down, 0)
 }
 
-/// A [`NodeView`] over the borrowed fixtures at an explicit epoch nonce.
+/// A [`NodeView`] over the borrowed fixtures in the prototype epoch of an
+/// explicit nonce.
 pub(crate) fn view_with_nonce<'a>(
     subs: &'a BTreeSet<TopicId>,
     cands: &'a BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
@@ -91,7 +93,7 @@ pub(crate) fn view_with_nonce<'a>(
         candidates: cands,
         upstream: no_links(),
         downstream: down,
-        epoch_nonce,
+        epoch: EpochContext::prototype(epoch_nonce),
         admitted_counts: no_admissions(),
     }
 }
@@ -117,7 +119,7 @@ pub(crate) fn view_with_admitted<'a>(
         candidates: cands,
         upstream: no_links(),
         downstream: down,
-        epoch_nonce: 0,
+        epoch: EpochContext::prototype(0),
         admitted_counts: admitted,
     }
 }
@@ -136,7 +138,7 @@ pub(crate) fn view_with_upstream<'a>(
         candidates: cands,
         upstream: up,
         downstream: down,
-        epoch_nonce: 0,
+        epoch: EpochContext::prototype(0),
         admitted_counts: no_admissions(),
     }
 }

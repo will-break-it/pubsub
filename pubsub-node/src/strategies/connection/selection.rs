@@ -10,11 +10,10 @@ use sha2::{Digest, Sha256};
 
 use super::ConnectionStrategy;
 use crate::connection_state::LinkKind;
+use crate::epoch::EpochContext;
 use crate::message::push_len_prefixed;
 use crate::peer::PeerId;
-use crate::strategies::edge::{
-    is_valid_edge, is_valid_edge_publisher, is_valid_edge_sym, is_valid_edge_sym_ordered,
-};
+use crate::strategies::edge::{publisher_edge_at, relay_edge_at, sym_edge_at, sym_ordered_edge_at};
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
 
@@ -51,7 +50,7 @@ const PUBLISHER_DRAW_DOMAIN: &[u8] = b"pubsub/uniform-selection/publisher/v1";
 /// count only), and gated picks (both).
 ///
 /// Selection is pure and reproducible: the result is a function of the
-/// instance's fields and the [`NodeView`] (candidate sets, epoch nonce),
+/// instance's fields and the [`NodeView`] (candidate sets, epoch),
 /// order-independent in the candidate set — repeated dial ticks over the
 /// same view re-dial the same set (the heartbeat retry primitive). The seed
 /// is read only when a pick count `≥ 1` is configured.
@@ -150,11 +149,13 @@ impl Selection {
     /// fleet-shared seed still yields per-node-independent draws; the epoch
     /// nonce → picks re-randomise on an epoch change and stay stable across
     /// heartbeats within one; the length prefixes → no concatenation
-    /// collisions across distinct tuples.
+    /// collisions across distinct tuples. The nonce bytes are the epoch's
+    /// randomness, written as it is: a prototype-profile epoch's randomness
+    /// is its nonce's eight little-endian bytes.
     // 017-FR-015/FR-026 commit B (017-T024): supersedes the commit-A
     // reproduction of the experiments sampler derivation — the one
     // deliberate, re-baselined result change (research R2; analysis.md I2).
-    fn topic_seed(&self, nonce: u64, topic: &TopicId) -> [u8; 32] {
+    fn topic_seed(&self, epoch: &EpochContext, topic: &TopicId) -> [u8; 32] {
         let domain = match self.kind {
             LinkKind::Relay => RELAY_DRAW_DOMAIN,
             LinkKind::Publisher => PUBLISHER_DRAW_DOMAIN,
@@ -163,27 +164,36 @@ impl Selection {
         push_len_prefixed(&mut preimage, domain);
         push_len_prefixed(&mut preimage, &self.seed);
         push_len_prefixed(&mut preimage, self.self_id.as_public_key().as_bytes());
-        preimage.extend_from_slice(&nonce.to_le_bytes());
+        preimage.extend_from_slice(epoch.randomness.as_bytes());
         push_len_prefixed(&mut preimage, topic.as_str().as_bytes());
         Sha256::digest(&preimage).into()
     }
 
     /// Whether the gate admits `candidate` on `topic` at `buckets` — the
     /// seam's edge predicate under the instance's hash domain.
-    fn gate_admits(&self, nonce: u64, topic: &TopicId, candidate: &PeerId, buckets: usize) -> bool {
+    fn gate_admits(
+        &self,
+        epoch: &EpochContext,
+        topic: &TopicId,
+        candidate: &PeerId,
+        buckets: usize,
+    ) -> bool {
+        let randomness = epoch.randomness.as_bytes();
         if self.symmetric {
             if self.symmetric_ordered {
                 // ADR 0043: the dial side draws its own direction only —
                 // the far end's draw reaches this node as its inbound dial.
-                is_valid_edge_sym_ordered(nonce, topic, &self.self_id, candidate, buckets)
+                sym_ordered_edge_at(randomness, topic, &self.self_id, candidate, buckets)
             } else {
-                is_valid_edge_sym(nonce, topic, &self.self_id, candidate, buckets)
+                sym_edge_at(randomness, topic, &self.self_id, candidate, buckets)
             }
         } else {
             match self.kind {
-                LinkKind::Relay => is_valid_edge(nonce, topic, &self.self_id, candidate, buckets),
+                LinkKind::Relay => {
+                    relay_edge_at(randomness, topic, &self.self_id, candidate, buckets)
+                }
                 LinkKind::Publisher => {
-                    is_valid_edge_publisher(nonce, topic, &self.self_id, candidate, buckets)
+                    publisher_edge_at(randomness, topic, &self.self_id, candidate, buckets)
                 }
             }
         }
@@ -202,9 +212,7 @@ impl ConnectionStrategy for Selection {
                 None => view.candidates_for(topic).collect(),
                 Some(buckets) => view
                     .candidates_for(topic)
-                    .filter(|candidate| {
-                        self.gate_admits(view.epoch_nonce, topic, candidate, buckets)
-                    })
+                    .filter(|candidate| self.gate_admits(&view.epoch, topic, candidate, buckets))
                     .collect(),
             };
             match self.pick_count {
@@ -224,7 +232,7 @@ impl ConnectionStrategy for Selection {
                         continue;
                     }
                     let amount = pick_count.min(survivors.len());
-                    let mut rng = ChaCha20Rng::from_seed(self.topic_seed(view.epoch_nonce, topic));
+                    let mut rng = ChaCha20Rng::from_seed(self.topic_seed(&view.epoch, topic));
                     for index in rand::seq::index::sample(&mut rng, survivors.len(), amount) {
                         expected.insert((survivors[index].clone(), topic.clone()));
                     }
@@ -706,6 +714,7 @@ mod reference_seed {
     use super::Selection;
     use crate::connection_state::LinkKind;
     use crate::crypto::PublicKey;
+    use crate::epoch::EpochContext;
     use crate::peer::PeerId;
     use crate::strategies::prototype_reference::{hex, pick_seed, NONCES};
     use crate::strategies::test_support::peer;
@@ -725,7 +734,7 @@ mod reference_seed {
         let topic: TopicId = name.parse().expect("valid topic id");
         Selection::new(self_id.clone(), seed)
             .for_kind(kind)
-            .topic_seed(nonce, &topic)
+            .topic_seed(&EpochContext::prototype(nonce), &topic)
     }
 
     #[test]
