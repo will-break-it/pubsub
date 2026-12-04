@@ -25,13 +25,19 @@
 //!   functions of a topic's population.
 //! - [`topic_id`]: the derivation of a topic identifier from the creating
 //!   transaction's smallest spending input.
+//! - [`link`]: the signature input of a link handshake message, version 3,
+//!   which binds the recipient and the deployment.
+//! - [`registration`]: the registration proof, a node key's signature over
+//!   its own identity and the operator credential.
 //! - [`bech32`]: the text form of a key, Bech32 over its 32 bytes: `pubsub`
 //!   for a node identity or publisher key, for display and interchange only.
 
 pub mod bech32;
 pub mod gate;
+pub mod link;
 pub mod lp;
 pub mod message;
+pub mod registration;
 pub mod table2;
 pub mod tags;
 pub mod topic_id;
