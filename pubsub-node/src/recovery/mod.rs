@@ -11,11 +11,22 @@
 //!   ([`AppNotification`], through a [`NotificationSink`]).
 //! - [`config`]: [`RecoveryConfig`], every setting with its default and the
 //!   bounds [`RecoveryConfig::validate`] enforces.
+//! - `store`: the message store. Bodies by hash; per stream and sequence
+//!   number at most two contents; expiry by epoch; byte bounds per stream and
+//!   per topic.
 //!
 //! The constants below are part of the recovery exchange: both ends respect
 //! them, so they are not configuration.
 
 pub mod config;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the store has no caller until the acceptance point exists"
+    )
+)]
+mod store;
 pub mod types;
 
 use crate::cip::message::MAX_ENCODED_LEN;
