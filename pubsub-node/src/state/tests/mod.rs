@@ -99,7 +99,7 @@ fn node_state(self_id: &str, subscriptions: HashSet<TopicId>) -> NodeState {
 }
 
 fn sorted(mut v: Vec<TopicId>) -> Vec<TopicId> {
-    v.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    v.sort_by(|a, b| a.name().unwrap().cmp(b.name().unwrap()));
     v
 }
 
@@ -240,7 +240,9 @@ fn accepted_sends(effects: &[Effect], expected_emitter: &str) -> Vec<(PeerId, To
 }
 
 fn sorted_pairs(mut v: Vec<(PeerId, TopicId)>) -> Vec<(PeerId, TopicId)> {
-    v.sort_by(|a, b| (a.0.to_string(), a.1.as_str()).cmp(&(b.0.to_string(), b.1.as_str())));
+    v.sort_by(|a, b| {
+        (a.0.to_string(), a.1.name().unwrap()).cmp(&(b.0.to_string(), b.1.name().unwrap()))
+    });
     v
 }
 

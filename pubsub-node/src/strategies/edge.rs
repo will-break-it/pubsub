@@ -224,11 +224,11 @@ fn is_valid_edge_in(
     // these are the bytes the prototype's recorded results were produced with.
     // Peers are fed by **raw key bytes** (`PeerId`'s `Display` is non-injective —
     // an alias, its hex, and the mock suffix can all collide); the topic by its
-    // exact string.
+    // bytes: the exact string of a name, as UTF-8.
     let mut preimage = Vec::new();
     push_len_prefixed(&mut preimage, domain);
     preimage.extend_from_slice(randomness);
-    push_len_prefixed(&mut preimage, topic.as_str().as_bytes());
+    push_len_prefixed(&mut preimage, topic.as_bytes());
     push_len_prefixed(&mut preimage, requester.as_public_key().as_bytes());
     push_len_prefixed(&mut preimage, candidate.as_public_key().as_bytes());
     let digest: [u8; 32] = Sha256::digest(&preimage).into();

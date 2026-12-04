@@ -165,7 +165,7 @@ impl Selection {
         push_len_prefixed(&mut preimage, &self.seed);
         push_len_prefixed(&mut preimage, self.self_id.as_public_key().as_bytes());
         preimage.extend_from_slice(epoch.randomness.as_bytes());
-        push_len_prefixed(&mut preimage, topic.as_str().as_bytes());
+        push_len_prefixed(&mut preimage, topic.as_bytes());
         Sha256::digest(&preimage).into()
     }
 

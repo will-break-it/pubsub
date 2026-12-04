@@ -401,10 +401,10 @@ mod tests {
         assert_eq!(snapshot_topics(&snapshot), expected);
         // weather has two publishers; sports + chat are open (empty).
         for (t, publishers) in &snapshot {
-            match t.as_str() {
-                "weather" => assert_eq!(publishers.len(), 2),
-                "sports" | "chat" => assert!(publishers.is_empty()),
-                other => panic!("unexpected topic {other}"),
+            match t.as_bytes() {
+                b"weather" => assert_eq!(publishers.len(), 2),
+                b"sports" | b"chat" => assert!(publishers.is_empty()),
+                _ => panic!("unexpected topic {t}"),
             }
         }
     }

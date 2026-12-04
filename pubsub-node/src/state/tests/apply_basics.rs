@@ -197,7 +197,7 @@ fn transition_is_deterministic() {
         "the severed (b, t1) upstream is gone in both runs",
     );
     let sorted = |mut v: Vec<TopicId>| {
-        v.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        v.sort_by(|a, b| a.name().unwrap().cmp(b.name().unwrap()));
         v
     };
     assert_eq!(

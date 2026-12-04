@@ -201,7 +201,9 @@ impl PlainMessage {
     /// leading version tag. Multi-byte integers are big-endian. Fields, in
     /// order:
     ///
-    /// 1. topic — `u32` byte length, then the topic's UTF-8 bytes.
+    /// 1. topic — `u32` byte length, then the topic's bytes
+    ///    ([`TopicId::as_bytes`]: the UTF-8 of a name, the 32 bytes of an
+    ///    identifier).
     /// 2. publisher key — `u32` byte length, then the public-key bytes.
     /// 3. parent hash — exactly 32 bytes; the all-zero [`MessageHash::ZERO`]
     ///    sentinel encodes an absent parent.
@@ -218,7 +220,7 @@ impl PlainMessage {
     #[must_use]
     pub fn signed_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        push_len_prefixed(&mut out, self.topic.as_str().as_bytes());
+        push_len_prefixed(&mut out, self.topic.as_bytes());
         push_len_prefixed(&mut out, self.publisher_id.as_public_key().as_bytes());
 
         let parent = self.parent_hash.as_ref().unwrap_or(&MessageHash::ZERO);
@@ -319,10 +321,11 @@ impl PlainConnection {
     /// Multi-byte integers are big-endian. Fields, in order:
     ///
     /// 1. emitter key — `u32` byte length, then the emitter's public-key bytes.
-    /// 2. action — a 1-byte tag, then the topic as `u32` byte length + UTF-8
-    ///    bytes. Tags are assigned explicitly so future variants append new
-    ///    values without disturbing the existing ones: `0x00` Request,
-    ///    `0x01` Accepted, `0x02` Terminated, `0x03` Rejected.
+    /// 2. action — a 1-byte tag, then the topic as `u32` byte length + its
+    ///    bytes ([`TopicId::as_bytes`]: the UTF-8 of a name, the 32 bytes of
+    ///    an identifier). Tags are assigned explicitly so future variants
+    ///    append new values without disturbing the existing ones: `0x00`
+    ///    Request, `0x01` Accepted, `0x02` Terminated, `0x03` Rejected.
     /// 3. handshake kind — a 1-byte tag: `0x00` Relay, `0x01` Publisher,
     ///    `0x02` Symmetric. Relay and publisher preimages are byte-identical
     ///    to the pre-vocabulary-split kind-field encoding.
@@ -344,7 +347,7 @@ impl PlainConnection {
         let mut out = Vec::new();
         push_len_prefixed(&mut out, self.emitter.as_public_key().as_bytes());
         out.push(tag);
-        push_len_prefixed(&mut out, topic.as_str().as_bytes());
+        push_len_prefixed(&mut out, topic.as_bytes());
         out.push(kind.tag());
         out
     }
@@ -354,10 +357,14 @@ impl PlainConnection {
 mod tests {
     use std::str::FromStr;
 
-    use super::{ConnectionAction, HandshakeKind, PlainConnection};
+    use proptest::prelude::*;
+
+    use super::{
+        ConnectionAction, HandshakeKind, MessagePayload, PlainConnection, PlainMessage, PublisherId,
+    };
     use crate::crypto::mock::MockCryptoScheme;
     use crate::crypto::mock::TestVerifier;
-    use crate::crypto::{Signer, Verifier};
+    use crate::crypto::{MessageHash, PublicKey, Signer, Timestamp, Verifier};
     use crate::peer::PeerId;
     use crate::topic::TopicId;
 
@@ -508,6 +515,105 @@ mod tests {
             assert!(TestVerifier
                 .verify(&key, &original.signed_bytes(kind), &sig)
                 .is_err());
+        }
+    }
+
+    /// The length prefix of the prototype encodings, written out here so
+    /// that the expectations below do not go through the encoder they check.
+    fn lp(bytes: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(bytes.len())
+            .expect("fits")
+            .to_be_bytes()
+            .to_vec();
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    /// The signed bytes of a message, field by field, with the payload field
+    /// given as the bytes that go inside its length prefix.
+    fn expected_signed_bytes(
+        topic: &[u8],
+        publisher: &[u8],
+        parent: &[u8; 32],
+        sequence: u64,
+        millis: u64,
+        payload_field: &[u8],
+    ) -> Vec<u8> {
+        let mut out = lp(topic);
+        out.extend(lp(publisher));
+        out.extend_from_slice(parent);
+        out.extend_from_slice(&sequence.to_be_bytes());
+        out.extend_from_slice(&millis.to_be_bytes());
+        out.extend(lp(payload_field));
+        out
+    }
+
+    fn message(topic: TopicId, payload: MessagePayload) -> PlainMessage {
+        PlainMessage {
+            topic,
+            publisher_id: PublisherId::new(PublicKey::new(b"alice_public".to_vec())),
+            parent_hash: Some(MessageHash::new([0xa5; 32])),
+            sequence: 0x0102_0304_0506_0708,
+            timestamp: Timestamp::from_millis(0x1112_1314_1516_1718),
+            payload,
+        }
+    }
+
+    // A topic given by its 32-byte identifier is signed as those 32 bytes,
+    // length-prefixed like a name, in a message and in a handshake.
+    #[test]
+    fn an_identifier_topic_signs_as_its_32_bytes() {
+        let mut id = [0u8; 32];
+        for (byte, value) in id.iter_mut().zip(0x40u8..) {
+            *byte = value;
+        }
+        let by_id = TopicId::from_id(id);
+
+        let plain = message(by_id.clone(), MessagePayload::Ping(7));
+        assert_eq!(
+            plain.signed_bytes(),
+            expected_signed_bytes(
+                &id,
+                b"alice_public",
+                &[0xa5; 32],
+                0x0102_0304_0506_0708,
+                0x1112_1314_1516_1718,
+                &[0x00, 0, 0, 0, 0, 0, 0, 0, 7],
+            ),
+        );
+
+        let control = PlainConnection {
+            emitter: peer("a"),
+            action: ConnectionAction::Request { topic: by_id },
+        };
+        let mut expected = lp(b"a_public");
+        expected.push(0x00);
+        expected.extend(lp(&id));
+        expected.push(0x02);
+        assert_eq!(control.signed_bytes(HandshakeKind::Symmetric), expected);
+    }
+
+    fn valid_name() -> impl Strategy<Value = String> {
+        proptest::collection::vec(any::<char>().prop_filter("no NUL", |c| *c != '\0'), 1..16)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    proptest! {
+        // A name is signed as its UTF-8 wherever a topic is signed.
+        #[test]
+        fn a_named_topic_signs_as_its_utf8(name in valid_name(), n in any::<u64>()) {
+            let plain = message(topic(&name), MessagePayload::Ping(n));
+            prop_assert_eq!(&plain.signed_bytes()[..4 + name.len()], &lp(name.as_bytes())[..]);
+
+            let control = PlainConnection {
+                emitter: peer("a"),
+                action: ConnectionAction::Accepted { topic: topic(&name) },
+            };
+            let mut expected = lp(b"a_public");
+            expected.push(0x01);
+            expected.extend(lp(name.as_bytes()));
+            expected.push(0x01);
+            prop_assert_eq!(control.signed_bytes(HandshakeKind::Publisher), expected);
         }
     }
 }

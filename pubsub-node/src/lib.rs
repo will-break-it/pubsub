@@ -7,8 +7,8 @@
 //! - [`Network`], [`InMemoryNetwork`], [`NetworkHandle`] — the routing layer
 //!   that connects nodes within a single process.
 //! - [`PeerId`] — the identity type for addressing peers.
-//! - [`TopicId`] — the topic carried on every [`Message`]; opaque newtype
-//!   parallel to [`PeerId`].
+//! - [`TopicId`] — the topic carried on every [`Message`]: a name, or a
+//!   32-byte identifier.
 //! - [`Message`], [`SignedMessage`], [`PlainMessage`], [`MessagePayload`] —
 //!   the protocol-message hierarchy. [`Message`] is a `#[non_exhaustive]` enum;
 //!   [`Message::Dissemination`] carries a [`SignedMessage`] (signed-over
