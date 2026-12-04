@@ -56,6 +56,10 @@
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
 //!   made of the nonce's eight little-endian bytes, at index zero.
+//! - [`epoch`] — beside those three: the schedule that says which slots each
+//!   epoch covers and where its registration cutoff lies, the two sources of
+//!   epoch randomness (a deterministic one for a devnet, the ledger epoch
+//!   nonce for a Cardano network) and the derivation of the randomness.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
@@ -67,7 +71,7 @@ pub mod chain;
 pub mod cip;
 mod connection_state;
 pub mod crypto;
-mod epoch;
+pub mod epoch;
 mod error;
 mod event;
 #[cfg(feature = "experiments")]
