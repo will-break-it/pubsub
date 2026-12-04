@@ -6,7 +6,10 @@
 //!
 //! - [`types`]: positions on the chain and the parts of a transaction the
 //!   reader looks at.
+//! - [`plutus_data`]: Plutus Data, the value an inline datum holds, with a
+//!   bounded decoder for untrusted bytes and an encoder.
 //!
 //! Nothing here performs I/O or knows the node's state.
 
+pub mod plutus_data;
 pub mod types;
