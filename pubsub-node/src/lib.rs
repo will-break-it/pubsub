@@ -33,6 +33,9 @@
 //! - [`crypto`] — the [`Signer`]/[`Verifier`] trait pair and the byte-newtype
 //!   types they operate over ([`PublicKey`], [`PrivateKey`], [`Signature`],
 //!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the test crypto.
+//! - [`cip`] — the CIP's byte constructions as pure functions over raw bytes:
+//!   the domain tags and the length prefix. Nothing in the prototype profile
+//!   calls them.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
@@ -40,6 +43,7 @@
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`] — typed failure modes.
 
+pub mod cip;
 mod connection_state;
 pub mod crypto;
 mod error;
