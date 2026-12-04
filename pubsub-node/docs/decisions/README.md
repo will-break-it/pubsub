@@ -57,4 +57,5 @@ its package.
 | [0047](0047-identity-cost-participation-fee.md) | Identity cost — reclaimable deposit plus a per-epoch, per-topic participation fee | Proposed |
 | [0048](0048-onchain-time-epoch-schedule.md) | On-chain time — the dissemination epoch as a slot schedule | Proposed |
 | [0049](0049-two-profiles-and-cip-encodings.md) | Two protocol profiles and the CIP encodings (amends ADR 0001: minimum Rust version 1.85) | Accepted |
+| [0050](0050-node-keys-key-files-text-forms.md) | Node keys, key files and text forms | Accepted |
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |
