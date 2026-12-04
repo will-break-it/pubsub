@@ -281,6 +281,15 @@ goes between the two. The guard for the alias branch is
 name nodes by alias; the guard for the fall-through is the pin, with
 `peer::tests::non_alias_key_displays_as_hex`.
 
+**Note**: after the review of this package (`analysis.md`, F16 to F28; ADR
+0050) three things differ from the texts of T021 and T022 below.
+`cip::bech32::encode` and `decode` under a given prefix are private to the
+crate. `PeerId`'s `FromStr` reads the Bech32 text of a valid Ed25519 key as
+that key before the alias rule, so that what such an identity prints as
+reads back as it. The key-file readers read only a regular file. One
+finding is open for the owner: the owner of a secret file is not checked,
+only its mode (F24).
+
 - [x] T021 [US2] Tests first, failing for the right reason before T022: RFC
       8032 tests 1 and 2; the signature over the CIP message vector; link v3
       vector (167 bytes and signature); registration proof vector; Bech32
@@ -1432,6 +1441,16 @@ none
 ## WP39 — Documentation and correspondence update
 
 **Story**: US9 · **Depends on**: WP36, WP38 · **Size**: M · **ADR**: none
+
+**Note**: one item of CIP feedback beside the 35 of DESIGN 20, from the
+review of WP05 (`analysis.md`, F28; ADR 0050, Consequences). The
+registration proof signs the node key and the operator credential and
+nothing else, so it is a bearer token for that pair: it is public once
+registered, and that operator can present it again in another deployment,
+or in the same one after the node's holder withdrew, without the holder
+taking part. The feedback is that a later version of the proof bind the
+deployment's script hash and say whether a proof outlives a withdrawal.
+`docs/cip-feedback.md` carries it with the others.
 
 - [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
       behaviour. Doc tests pass; every test named in `correspondence.md`

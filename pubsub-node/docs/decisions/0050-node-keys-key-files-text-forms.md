@@ -4,6 +4,7 @@
 **Date**: 2026-12-04
 **Feature**: 018-cip-reference-node (work package WP05)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 4.6, 4.8, 5, 17 and 19; `design/encodings-keys-profile.md` decisions D5, D6, D9 and D14, sections 3.3 to 3.5
+**Amends**: ADR 0017 (the string form of a peer identity, its section 2: a 32-byte key that does not stem from an alias prints as Bech32 under `pubsub`, not as hex, and a string that is the Bech32 text of a valid Ed25519 key is parsed as that key, not as an alias; see "Text forms" below)
 
 ## Context
 
@@ -100,6 +101,17 @@ share the type.
   the operating system's error. Tests format every error of the key-file
   and text-form code, with its whole source chain, in both formats, and
   search the result for the secret.
+  - The prefix of a Bech32 string is everything before its last `1`, so
+    "the prefix they found" can be most of the input: a seed's text
+    followed by `1` and the six characters of the checksum that fits is a
+    well-formed string whose prefix is the whole seed text. Only the
+    holder of the seed can compute that checksum (a damaged file has it
+    with probability about 2⁻³⁰), so this is a rule to keep and not a
+    practical leak. The key-file readers therefore pass on a found prefix
+    only when it is `pubsub` or `pubsub_sk`, which says that the file
+    holds a key of the other kind, and report any other prefix as text
+    that is not valid. The text decoder itself still names what it found:
+    its other input is a display form typed or pasted by a person.
 - What this does not cover, stated so that nobody assumes more: copies the
   compiler leaves on the stack when a 32-byte array is returned by value;
   the working buffers inside the two libraries; the selection secret once
@@ -148,11 +160,31 @@ lowercase form, as BIP-173 requires of a decoder.
 
 `decode_public_key` also runs the key parser, so a text form never yields a
 key the node would refuse elsewhere. `PeerId`'s `Display` gains one rule
-between the two it had:
+between the two it had (ADR 0017, section 2, which this amends):
 
 1. (unchanged) a key that stems from an alias prints the alias;
 2. (new) a key of exactly 32 bytes prints as Bech32 under `pubsub`;
 3. (unchanged) any other key prints as lowercase hex.
+
+`PeerId`'s `FromStr`, and with it `Deserialize`, gains one rule before the
+one it had (the second amendment of ADR 0017, section 2):
+
+1. (new) a string that `from_bech32` reads, that is, the Bech32 text of a
+   valid Ed25519 key under `pubsub`, is that key;
+2. (unchanged) any other non-empty string without a NUL is an alias.
+
+Without the new rule the text of rule 2 of `Display` was read back as an
+alias: a mock key of 72 bytes, another identity, which printed as the same
+text. A peer written by serde came back as a different peer with no error,
+and two identities had one printed form. The design leaves `FromStr` as it
+was; the rule was added after the review of this package. What it changes
+for the prototype profile is the meaning of a string that is the
+checksum-valid text of a valid key, which is no alias in the tree and
+which nobody writes by accident; the experiments pin passes on its
+recorded digests. A string that only looks like a key (a mistyped
+character, mixed case, a key the parser refuses) is still an alias, so
+`FromStr` is not the way to read a key that must be one: that is
+`from_bech32`, which refuses.
 
 `PublicKey`'s `Display` stays hex; `PublicKey::to_bech32` gives the display
 form of a 32-byte key.
@@ -171,17 +203,29 @@ for a secret, `pubsub1…` for a public key.
   file creation mask can only narrow either.
 - **Mode read back before the seed is written.** Some file systems ignore
   modes. The open file's mode is read back; if it grants anything to group
-  or other, the file is removed and nothing secret has been written.
+  or other, the file is removed and nothing secret has been written. The
+  content is written by a closure that the private writer runs only after
+  that check, so a test can see whether it ran.
 - **A failed write leaves no file.** If writing or syncing fails, the file
   this call created is removed.
+- **Only a regular file is read.** A directory, a socket, a device or a
+  named pipe at the path is refused by both readers, as an I/O error that
+  says "not a regular file". What the path names is looked at before it is
+  opened, because opening a named pipe waits until something opens it for
+  writing and the node would stop there at start-up; the open file is
+  looked at again, because the path can name something else by then. A
+  symbolic link to a key file is followed. What is left: a pipe put at the
+  path between the two looks still makes the open wait, which takes write
+  access to the directory.
 - **A secret open to others is not read.** `read_secret` refuses a file
   whose mode has any group or other bit set, read from the open file (not
   from the path, which could be swapped between a check and the open), and
   reports that before it looks at the content.
-- **Bounded reading.** A reader takes at most 92 bytes (the longest Bech32
-  string and a two-byte line end) into a fixed buffer, whatever the file's
-  size. One trailing LF or CRLF is accepted and nothing else around the
-  text.
+- **Bounded reading.** A file longer than 92 bytes (the longest Bech32
+  string and a two-byte line end) is refused. To tell such a file from one
+  of exactly 92 bytes, at most 93 bytes are read, into a fixed buffer,
+  whatever the file's size. One trailing LF or CRLF is accepted and nothing
+  else around the text.
 - **`write_public` validates and does not replace.** It refuses, before
   creating anything, a key that the parser refuses. The design does not say
   whether it may replace a file; it may not, because a public key file can
@@ -301,10 +345,18 @@ from what the two list:
   and a `Vec` (appendix A 3.4). Every text form in the design is 32 bytes.
   With a fixed size `encode` has no failure case for long input (the
   design's signature returns a `String` and cannot report one), and a
-  decoded seed never reaches the heap. `encode` can still panic for a
-  prefix that is not valid Bech32; the prefix is a `&'static str` and both
-  callers pass a constant, the same kind of unreachable case as the length
-  prefix's (ADR 0049).
+  decoded seed never reaches the heap.
+- **`cip::bech32::encode` and `decode` are private to the crate**, not
+  public as appendix A 3.4 lists them. `encode` panics for a prefix that
+  is not valid Bech32, and as a public function of a public module it took
+  any `&'static str` from a user of the library: `encode("", ..)` and
+  `encode("Pubsub", ..)` panicked. Inside the crate both callers pass one
+  of the two constants, the same kind of unreachable case as the length
+  prefix's (ADR 0049). The public functions are `encode_public_key` and
+  `decode_public_key`, and for a seed the key-file functions. A closed
+  type for the two prefixes, or a `Result`, would have kept the functions
+  public at the cost of a signature the design does not have; nothing
+  outside the crate needs text under another prefix.
 - **Two rules are added to `decode`**: the 90-character limit and the
   canonical-text rule (above). Both only refuse.
 - **`Ed25519Signer::seed` returns `Zeroizing<[u8; 32]>`**, not a plain
@@ -313,8 +365,12 @@ from what the two list:
   crates of ADR 0049 only.
 - **`write_public` does not replace a file and validates the key**; the
   secret writer reads the mode back and removes a file it failed to write;
-  the readers are bounded. The design gives only the signatures and
+  the readers are bounded, read only a regular file, and pass on no prefix
+  but the two this crate writes. The design gives only the signatures and
   "`create_new`, mode 0600", "refuses group/other bits".
+- **`PeerId`'s `FromStr` reads the display form of a key as that key**
+  (above, "Text forms"). The design adds `from_bech32` and leaves `FromStr`
+  alone.
 - **The draft link preimage is not built.** Appendix A (3.4) has a
   test-only `preimage_v2_draft` under a test-only tag `LINK_V2_DRAFT`;
   `DESIGN.md` (4.1) lists no such tag, the plan lists no test that uses it,
@@ -323,7 +379,8 @@ from what the two list:
   0051.
 - **The tests are unit tests in the files they test**, not in
   `tests/cip_vectors.rs` (appendix A 5.3), as in WP04 and for the same
-  reason. Every function under test but the seed accessor is public.
+  reason. Every function under test is public but the seed accessor, the
+  text functions under a given prefix and the private file writer.
 - **Files the plan's list for this package does not name are changed**:
   `src/cip/mod.rs` (three module declarations and their lines of
   documentation), `src/cip/tags.rs` (the `dead_code` allowance on
@@ -381,7 +438,7 @@ from what the two list:
     a large-order key cannot be made for a test: the key's bytes enter the
     signature's hash, so it would have to be forged. The parser's rule is
     tested on the parser; that the verifier applies it is read from the
-    code.
+    code. No test is named as if it showed this (see the review, below).
   - *A public key file is created with mode 0666.* The creation mask of the
     test process (022) gives 0644 for both, and the mask cannot be changed
     from safe code. Modes 0600 and 0755 in its place fail a test.
@@ -394,8 +451,38 @@ from what the two list:
   tests green without them: the signature with a point of small order
   (permissive verification), and the two that ask the private file writer
   for a mode wider than a secret may have, which stands in for a file
-  system that ignores the mode (the mode read back before writing, and the
-  removal of the file after a refusal).
+  system that ignores the mode. Those two showed that the refusal is made
+  and that the file is removed after it. They did not show that the mode
+  is read back *before* the seed is written, although this record said so:
+  see the review, next.
+- The review of the package made thirteen findings (`analysis.md`, F16 to
+  F28), all confirmed; one is left to the owner (the owner of a secret
+  file, below). What they change in the record above:
+  - *A fourth change that no test noticed*, not among the 65: the mode
+    check of the secret writer moved to after the write. The refusal and
+    the removal still happened, so both tests passed with the seed already
+    in a file open to others. The content is now written by a closure, and
+    a test asks the writer to fill a file widened with `chmod` (which does
+    not depend on the creation mask of the test process) and asserts that
+    the closure did not run and the file is empty. The change now fails
+    two tests. A writer that fails shows the removal, also whatever the
+    mask.
+  - *Four tests could not fail for the rule in their names.* Two
+    properties asserted only inside a branch that no generated case
+    reached (a text of random characters that decodes; a secret file with
+    one byte changed that is still read); one property compared the
+    parser's output with its input, which the library returns unchanged,
+    over uniform bytes, which are never a non-canonical encoding; one test
+    was named for the verifier refusing every key the parser refuses,
+    which is the first survivor above. The first three now assert on
+    inputs that reach the rule, and fail when it is removed; the fourth is
+    two tests named for what they show.
+  - Changes made one at a time after the fixes, with the unit tests run on
+    each: 14, of which 12 fail a test. The two that change no result: the
+    verifier taking any 32 bytes that decode (the first survivor above,
+    unchanged), and the second look at whether the open file is a regular
+    file, which is for a path that names something else by the time it is
+    opened and changes nothing while the first look is there.
 - An Ed25519 identity whose last seven bytes are `_public` after 25 bytes
   of valid UTF-8 prints as that text, because the alias rule comes first
   (the design's order, which keeps the prototype's output). A random key
@@ -405,10 +492,16 @@ from what the two list:
   profile, that surface should print through `PublicKey::to_bech32`, which
   has no alias rule.
 - `PeerId`'s `Serialize` writes the display form and its `Deserialize`
-  applies the alias rule, as before. An Ed25519 identity therefore does not
-  round-trip through serde; the CIP profile's configuration reads keys
-  through `from_bech32` (the configuration layer has its own raw
-  structures, `DESIGN.md` 15.2).
+  goes through `FromStr`, as before. With the rule added to `FromStr` an
+  Ed25519 identity round-trips through serde. A mistyped key in a file
+  read that way becomes an alias, not an error, so the CIP profile's
+  configuration reads keys through `from_bech32` (the configuration layer
+  has its own raw structures, `DESIGN.md` 15.2).
+- An alias that is the Bech32 text of a valid Ed25519 key can no longer be
+  written: `FromStr` reads it as the key. The mock key such an alias would
+  have derived can still be built from its bytes, and prints as the same
+  text as the Ed25519 key; `FromStr` of that text gives the Ed25519 key.
+  Nothing builds one.
 - A key file made on a file system without modes cannot be created at all
   as a secret. That is intended: such a file would be refused on reading
   anyway.
@@ -417,7 +510,44 @@ from what the two list:
   read, and has to be removed by hand before the key is generated again.
 - Verification costs two point decompressions more than the library's own
   check (the key is parsed on every call). Nothing caches a parsed key yet;
-  the verifier is stateless as ADR 0009 requires.
+  the verifier is stateless as ADR 0009 requires. A signature that is not
+  64 bytes is refused before the key is parsed, so input that its length
+  alone refuses costs no curve arithmetic.
+- **The owner of a secret file is not checked**, only its mode. A process
+  that may open other users' files (a node run as root) reads a secret
+  file of mode 0600 that belongs to another user, who can read the seed as
+  well, and nothing is refused. The review asked for a refusal unless the
+  file's owner is the effective user of the process. Not built here, for
+  the owner to decide, for three reasons. The design's rule is the mode
+  alone ("refuses group/other bits"), and the new rule would refuse
+  set-ups that work today, such as a node started as root in a container
+  that reads a key file mounted from the host and owned by the host's
+  user. The standard library has no call for the effective user and the
+  crate forbids unsafe code, so the check needs either a dependency with a
+  safe wrapper in the node's build (`rustix` has one and is in the lock
+  file for the tests only) or the owner of `/proc/self`, which exists on
+  Linux alone and only where `/proc` is mounted. And the error the design
+  gives for a mode problem says "restrict it to 0600", which is the wrong
+  advice for a file of that mode with another owner, so the rule needs an
+  error variant the design does not list. The module documentation states
+  the limit.
+- **The registration proof is a bearer token for its pair of node key and
+  operator credential.** The signed bytes are the CIP's and hold neither
+  the deployment nor anything that dates them. The proof is published in
+  the registry datum, so whoever controls that operator credential can
+  present it again without the holder of the node key taking part: in
+  another deployment, or in the same one after the holder withdrew.
+  Because an identity may hold one entry, that is the squatting the proof
+  exists to prevent, open to an operator the holder authorised once. The
+  design binds the deployment into the link preimage, the session
+  transcript, the epoch randomness, the snapshot digest and persisted
+  state (`DESIGN.md` 17), not into the proof, and its list of CIP feedback
+  (section 20, 35 items) has no entry for this. The bytes are not changed
+  here: they are the CIP's, and the on-chain validator must compute the
+  same. It is feedback for the CIP, to be written with the others by WP39
+  (a note on that task group): a later version of the proof should bind
+  the deployment's script hash, and say whether a proof outlives a
+  withdrawal.
 - `generate` panics if the operating system cannot supply randomness. No
   input from a peer, a file or the chain reaches it.
 - The registration proof and the topic identifier must also come out the

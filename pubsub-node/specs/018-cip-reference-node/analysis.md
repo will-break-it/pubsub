@@ -420,3 +420,98 @@ record. No code changes.
 
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 454 tests pass, the six of the pin among them.
+
+## Addendum 5 — 2026-12-04 (WP05 review findings F16–F28)
+
+The review of WP05 made thirteen findings (two of them reported twice).
+Each was checked against the code, the design and, for F28, the CIP. All
+are confirmed. Twelve are resolved; F24 is left to the owner. The record of
+the decisions is ADR 0050.
+
+- **F16 (LOW, underspecification)** — the key-file readers opened whatever
+  the path named. A named pipe stopped the caller in `open` until a writer
+  came (the node would hang at start-up, where DESIGN 16 has exit code 2
+  for a key-file problem), and a directory given as the secret file was
+  answered with "restrict it to 0600"; the test for a directory accepted
+  that answer. **Resolution**: only a regular file is read, looked at
+  before the open and again on the open file; anything else is an I/O
+  error, "not a regular file". Tests for a directory (of any mode), a
+  socket and a named pipe, the last with a time limit so that it fails and
+  does not hang. The review's other suggestion, opening without blocking,
+  needs a platform constant the standard library does not give. What is
+  left is in the ADR: a pipe put at the path between the two looks.
+- **F17 (NIT, docs)** — the documentation and ADR 0050 said a reader takes
+  at most 92 bytes; it reads up to 93, to tell a longer file from one of
+  exactly 92. Behaviour was right. **Resolution**: both reworded.
+- **F18 (LOW, test coverage)** — ADR 0050 said the read-back of the mode
+  before the seed is written was tested. With the check moved to after the
+  write every test passed. **Resolution**: the content is written by a
+  closure; a test fills a file widened with `chmod`, whatever the creation
+  mask, and asserts that the closure did not run. The ADR's record of the
+  survivors is corrected.
+- **F19 (LOW, test coverage)** — the property
+  `whatever_is_read_is_the_text_of_what_was_read` of `cip::bech32` drew
+  random characters, none of which decodes, and asserted nothing.
+  **Resolution**: it draws well-formed strings with a valid checksum, half
+  of them canonical, and asserts which are read and what they encode to.
+- **F20 (LOW, test coverage)** — the property
+  `a_changed_byte_of_a_secret_file_is_refused` asserted only when the
+  changed file was read, which never happens. **Resolution**: it asserts
+  the refusal.
+- **F21 (LOW, test coverage)** — two tests of `crypto::ed25519` could not
+  fail for the rule in their names:
+  `the_verifier_refuses_every_key_the_parser_refuses` (the survivor ADR
+  0050 had declared, under a name that claimed the property) and
+  `a_parsed_key_is_its_own_canonical_encoding`. **Resolution**: the first
+  is two tests named for what they show, with a comment on what cannot be
+  shown; the second draws from the non-canonical encodings and compares
+  with a definition written out in the test.
+- **F22 (LOW, inconsistency; reported twice)** — `cip::bech32::encode` was
+  public, took any `&'static str` as the prefix and panics on one that is
+  not valid Bech32; its documentation said no caller could reach that.
+  **Resolution**: `encode` and `decode` under a given prefix are private
+  to the crate, a difference from appendix A 3.4 recorded in the ADR.
+- **F23 (LOW, inconsistency)** — ADR 0050 changed the display rule that
+  ADR 0017 decided without an `**Amends**` line. **Resolution**: the line,
+  and the amendment in the index row.
+- **F24 (LOW, underspecification) — open, for the owner** — `read_secret`
+  checks the mode of the file and not its owner, so a node that may open
+  other users' files reads a secret that its owner can read too. Not
+  built: the design's rule is the mode, and the new rule refuses set-ups
+  that work today (a node run as root in a container, reading a key file
+  mounted from the host); the check needs either a dependency in the
+  node's build or the owner of `/proc/self`, which is Linux alone; and it
+  needs an error variant the design does not list, the existing one
+  saying "restrict it to 0600". ADR 0050 and the module documentation
+  state the limit.
+- **F25 (LOW, inconsistency)** — the module said no error carries any part
+  of a file's content, and the error for a wrong prefix carried the prefix
+  found, which for a crafted file is the whole seed text. Only the seed's
+  holder can make such a file. **Resolution**: the readers pass on a found
+  prefix only if it is `pubsub` or `pubsub_sk`; the crafted file is in the
+  test that searches every error for the seed.
+- **F26 (NIT, efficiency)** — the verifier parsed the key before it
+  checked the signature's length. **Resolution**: the length first.
+- **F27 (LOW, inconsistency)** — a 32-byte key prints as `pubsub1…` and
+  `FromStr` and `Deserialize` read that text as an alias, so the text form
+  of an Ed25519 identity came back as another identity that prints the
+  same. ADR 0050 had recorded the serde half as a known limit.
+  **Resolution**: `FromStr` reads the Bech32 text of a valid key as that
+  key before the alias rule; the second amendment of ADR 0017. This
+  changes one thing in the prototype profile, the meaning of a string
+  that is the checksum-valid text of a valid Ed25519 key; no alias in the
+  tree is one, and the pin passes on its recorded digests. **For the
+  owner**: if the prototype's string form must not change even there, the
+  rule is three lines of `src/peer.rs` to take out, and the limit goes
+  back into the ADR.
+- **F28 (LOW, underspecification; CIP feedback)** — the registration proof
+  binds the node key and the operator credential and nothing else: no
+  deployment, no freshness. It is public once registered, so that operator
+  can present it again in another deployment or after a withdrawal. The
+  bytes are the CIP's and are not changed. DESIGN 17 and 20 do not mention
+  it. **Resolution**: recorded in ADR 0050's consequences and as a note on
+  the WP39 task group, which writes the CIP feedback.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 580 tests pass, the six of the pin among them, and the four
+documentation tests.
