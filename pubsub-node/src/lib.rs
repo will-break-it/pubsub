@@ -115,6 +115,6 @@ pub use subscription_registry::{
 };
 pub use topic::{TopicId, TopicIdError};
 pub use topic_registry::{
-    InMemoryTopicRegistry, TopicRegistry, TopicRegistryControl, TopicRegistryError,
-    TopicRegistryEvent, TopicRegistryWatch, TopicSnapshot,
+    InMemoryTopicRegistry, OpenRule, PublicationPolicy, TopicRegistry, TopicRegistryControl,
+    TopicRegistryError, TopicRegistryEvent, TopicRegistryWatch, TopicSnapshot,
 };
