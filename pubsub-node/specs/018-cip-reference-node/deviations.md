@@ -198,7 +198,7 @@ exists on `TopicId`.
 - Hexadecimal text is decoded by a few lines in `src/topic.rs`. The `hex`
   crate arrives with WP04, on which this package does not depend.
 
-### W03-4 — two consequences for later packages
+### W03-4 — three consequences for later packages
 
 - **The text of an identifier is not parsed back by `FromStr`.** DESIGN 3.2
   and appendix A 3.2 keep `FromStr`, `TryFrom<String>` and `Deserialize`
@@ -218,6 +218,26 @@ exists on `TopicId`.
   given (the wire decoder, the local publish path) bounds the length before
   building it; DESIGN 4.3 has that bound (`MAX_PAYLOAD_LEN`) in
   `cip::message::decode_cbor`. The documentation of `signed_bytes` says so.
+- **`as_bytes()` does not say which representation it read.** A name whose
+  UTF-8 is exactly 32 bytes and the identifier with those 32 bytes are
+  unequal `TopicId` values (separate map keys, subscriptions and registry
+  entries) with the same `as_bytes()`. DESIGN 3.2 puts `topic.as_bytes()`
+  in the four prototype encoders (`PlainMessage::signed_bytes`,
+  `PlainConnection::signed_bytes`, the gate body in
+  `src/strategies/edge.rs`, the pick seed in
+  `src/strategies/connection/selection.rs`), so in the prototype profile
+  the two topics have the same signed bytes, the same message hash (the
+  key of duplicate suppression), the same gate verdicts and the same pick
+  seed: those encodings tell topics apart only among names
+  (`topic::tests::a_32_byte_name_and_the_identifier_of_its_bytes_differ_but_read_alike`,
+  `message::tests::a_32_byte_name_signs_as_the_identifier_of_its_bytes`).
+  Nothing built so far reaches this: text and deserialization give names
+  only, and no prototype path builds an identifier. The CIP encoders of
+  WP04 to WP06 (`cip::message::preimage` behind `Profile::message_preimage`,
+  the gate behind the CIP arm of `edge_holds`, the link preimage) must
+  select on `topic.id()` and refuse a name. They must never test
+  `as_bytes().len() == 32`, which a name of 32 bytes passes. The
+  documentation of `TopicId::as_bytes` says so.
 
 ### W03-5 — tests beyond the plan's list, and what was shown to fail
 
@@ -246,4 +266,24 @@ exists on `TopicId`.
   pick draw and the manifest's topic string fail the pin, as the plan's EXP
   note expects; the topic bytes of a message and of a handshake fail only
   the vectors and the unit tests of `src/message.rs`.
+- Added after review, with what each was shown to fail on:
+  - The pin and the reference copies only ever gate and draw on names, so
+    nothing held the bytes of an identifier at those two sites: the 64
+    printed characters in place of the 32 bytes passed the whole suite at
+    either site. `strategies::edge::tests::an_identifier_topic_is_gated_on_its_32_bytes`
+    (all four gates, against a preimage written out in the test) and
+    `selection::reference_seed::topic_seed_of_an_identifier_topic_hashes_its_32_bytes`
+    with its property now fail on that change, one site each.
+  - `two_names_order_as_their_strings` drew its two names apart, so equal
+    names and a name with its own beginning were almost never compared. It
+    now draws pairs that are unrelated, the same, one the start of the
+    other, or alike at the start. An order that is reversed only between a
+    name and its own beginning passed before and fails in every one of five
+    fresh runs now.
+  - `text_is_an_identifier_only_as_64_hex_digits` drew arbitrary strings,
+    which are never 64 hexadecimal digits, so its accepted branch never
+    ran. The text is now also drawn as 64 digits in either case, as digits
+    a few short of or beyond 64, and as 64 characters of which some are not
+    digits. A `panic!` placed in the accepted branch fails in every one of
+    five fresh runs.
 

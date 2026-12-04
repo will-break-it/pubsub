@@ -53,7 +53,8 @@ pub enum TopicIdError {
 /// as text are a name of 64 characters, a different topic from the
 /// identifier they spell, although the two print alike.
 ///
-/// Every byte encoding reads a topic through [`TopicId::as_bytes`].
+/// Every byte encoding of the prototype profile reads a topic through
+/// [`TopicId::as_bytes`], which does not say which of the two the topic is.
 ///
 /// The order places every name before every identifier, names among
 /// themselves as their strings and identifiers as their bytes.
@@ -120,8 +121,15 @@ impl TopicId {
         }
     }
 
-    /// The bytes every encoder reads: the UTF-8 of a name, the 32 bytes of
-    /// an identifier.
+    /// The bytes every encoder of the prototype profile reads: the UTF-8 of
+    /// a name, the 32 bytes of an identifier.
+    ///
+    /// The bytes do not say which of the two the topic is. A name whose
+    /// UTF-8 is exactly 32 bytes and the identifier with those 32 bytes are
+    /// different topics with the same bytes here, so an encoding built on
+    /// these bytes tells topics apart only among names. An encoder that
+    /// needs an identifier asks [`TopicId::id`] and never the length of
+    /// these bytes, which a name of 32 bytes would pass.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
@@ -375,6 +383,26 @@ mod tests {
         assert_eq!(TopicId::try_from(hex.clone()), Ok(name.clone()));
         let de: StrDeserializer<'_, ValueError> = hex.as_str().into_deserializer();
         assert_eq!(TopicId::deserialize(de), Ok(name));
+    }
+
+    // The bytes an encoder reads do not say which representation they come
+    // from: a name of exactly 32 bytes and the identifier with those bytes
+    // are different topics with the same bytes, told apart only by `id()`
+    // and `name()`.
+    #[test]
+    fn a_32_byte_name_and_the_identifier_of_its_bytes_differ_but_read_alike() {
+        const TEXT: &str = "0123456789abcdef0123456789abcdef";
+        assert_eq!(TEXT.len(), TopicId::ID_LEN);
+        let name = named(TEXT);
+        let id = TopicId::from_id_slice(TEXT.as_bytes()).expect("32 bytes");
+        assert_ne!(name, id);
+        assert!(name < id);
+        assert_eq!(name.as_bytes(), id.as_bytes());
+        assert_eq!(name.as_bytes().len(), TopicId::ID_LEN);
+        assert_eq!(name.id(), None);
+        assert_eq!(id.name(), None);
+        assert_eq!(id.id().map(|bytes| &bytes[..]), Some(TEXT.as_bytes()));
+        assert_ne!(name.to_string(), id.to_string());
     }
 
     #[test]

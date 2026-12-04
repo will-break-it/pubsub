@@ -710,6 +710,42 @@ mod tests {
         assert_eq!(control.signed_bytes(HandshakeKind::Symmetric), expected);
     }
 
+    // The prototype encodings read a topic's bytes and nothing that says
+    // which kind of topic it is. A name of exactly 32 bytes and the
+    // identifier with those bytes are different topics that sign and hash
+    // alike, so these encodings tell topics apart only among names. The
+    // prototype profile only ever builds names; an encoding that takes
+    // identifiers selects on `TopicId::id`.
+    #[test]
+    fn a_32_byte_name_signs_as_the_identifier_of_its_bytes() {
+        const TEXT: &str = "0123456789abcdef0123456789abcdef";
+        let by_name = topic(TEXT);
+        let by_id = TopicId::from_id_slice(TEXT.as_bytes()).expect("32 bytes");
+        assert_ne!(by_name, by_id);
+
+        let named = message(by_name.clone(), MessagePayload::Ping(7));
+        let identified = message(by_id.clone(), MessagePayload::Ping(7));
+        assert_ne!(named, identified);
+        assert_eq!(named.signed_bytes(), identified.signed_bytes());
+        assert_eq!(MessageHash::of(&named), MessageHash::of(&identified));
+
+        let request = |topic| PlainConnection {
+            emitter: peer("a"),
+            action: ConnectionAction::Request { topic },
+        };
+        assert_ne!(request(by_name.clone()), request(by_id.clone()));
+        for kind in [
+            HandshakeKind::Relay,
+            HandshakeKind::Publisher,
+            HandshakeKind::Symmetric,
+        ] {
+            assert_eq!(
+                request(by_name.clone()).signed_bytes(kind),
+                request(by_id.clone()).signed_bytes(kind),
+            );
+        }
+    }
+
     fn valid_name() -> impl Strategy<Value = String> {
         proptest::collection::vec(any::<char>().prop_filter("no NUL", |c| *c != '\0'), 1..16)
             .prop_map(|chars| chars.into_iter().collect())
