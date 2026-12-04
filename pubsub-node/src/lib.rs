@@ -33,6 +33,10 @@
 //! - [`crypto`] — the [`Signer`]/[`Verifier`] trait pair and the byte-newtype
 //!   types they operate over ([`PublicKey`], [`PrivateKey`], [`Signature`],
 //!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the test crypto.
+//! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
+//!   epoch a node is in: its index and the randomness the gate and the pick
+//!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
+//!   made of the nonce's eight little-endian bytes, at index zero.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
@@ -42,6 +46,7 @@
 
 mod connection_state;
 pub mod crypto;
+mod epoch;
 mod error;
 mod event;
 #[cfg(feature = "experiments")]
@@ -62,6 +67,7 @@ pub use crypto::mock::{derive_public, KeyPair, MockCryptoScheme, TestSigner, Tes
 pub use crypto::{
     MessageHash, PrivateKey, PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError,
 };
+pub use epoch::{EpochContext, EpochIndex, EpochRandomness};
 pub use error::{ConfigError, NetworkError, NodeError};
 pub use event::{Event, EventQueue};
 pub use message::{
