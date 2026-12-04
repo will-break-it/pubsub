@@ -1,7 +1,7 @@
 //! The CIP's exact bytes: preimages, hashes and encodings as pure functions.
 //!
 //! Everything in this module maps fixed-size arrays and byte slices to bytes
-//! (and, for [`table2`], populations to parameters). It knows nothing of the
+//! (and, for the bucket table, populations to parameters). It knows nothing of the
 //! node's state, its message types, peers or topics, so each function is a
 //! conformance target on its own: it can be checked against a vector with no
 //! node running, and a second implementation can be compared with it function
@@ -14,6 +14,12 @@
 //! and of fixed width; every preimage begins with `LP(tag)`, the tag naming
 //! what is hashed or signed ([`tags`]). Keys and identifiers enter a preimage
 //! as their raw bytes, never in a display form.
+//!
+//! What is here, each with its byte layout in its own module documentation:
+//!
+//! - [`message`]: the signature input of a published message, the message
+//!   hash, and the message's deterministic CBOR form with a strict decoder.
 
 pub mod lp;
+pub mod message;
 pub mod tags;

@@ -34,7 +34,8 @@
 //!   types they operate over ([`PublicKey`], [`PrivateKey`], [`Signature`],
 //!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the test crypto.
 //! - [`cip`] — the CIP's byte constructions as pure functions over raw bytes:
-//!   the domain tags and the length prefix. Nothing in the prototype profile
+//!   the domain tags, the length prefix, and the published message
+//!   (signature input, hash, CBOR form). Nothing in the prototype profile
 //!   calls them.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
