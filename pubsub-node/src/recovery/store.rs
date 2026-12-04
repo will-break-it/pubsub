@@ -15,7 +15,8 @@
 //!   is still held. A slot lives exactly as long as it holds a body; while
 //!   it lives it keeps both hashes, so that a third content is refused, and
 //!   a content whose body already left is known, after one of the two bodies
-//!   is gone.
+//!   is gone. The second content is recorded whether or not its body can be
+//!   kept: it was accepted, and it is one of the two.
 //!
 //! # How a body leaves
 //!
@@ -47,7 +48,10 @@
 //! The body just inserted is treated like any other. If it is the lowest
 //! sequence number of a stream that is over its bound it is the one that
 //! leaves: the store keeps the top of a stream. A body that alone exceeds a
-//! bound is not stored at all.
+//! bound is not stored at all, and nothing is evicted for it. If it is the
+//! second content of a slot the slot records its hash without a body; as a
+//! first content it leaves no trace, since a slot does not live without a
+//! body.
 //!
 //! # Determinism
 //!
@@ -104,6 +108,15 @@ impl Recorded {
         Self {
             hash,
             held: true,
+            conflict_reported: false,
+        }
+    }
+
+    /// A content that was accepted and whose body was never kept.
+    fn unheld(hash: MessageHash) -> Self {
+        Self {
+            hash,
+            held: false,
             conflict_reported: false,
         }
     }
@@ -350,7 +363,8 @@ impl MessageStore {
     ///
     /// Returns the hashes of the bodies that left the store to keep it
     /// within its byte bounds, the one just given among them if it could not
-    /// be kept.
+    /// be kept. A second content that could not be kept is recorded in its
+    /// slot all the same, so that the slot's pair is complete.
     ///
     /// Nothing is stored, and nothing is returned, if the slot's
     /// [`verdict`](Self::verdict) on the hash is not
@@ -381,6 +395,12 @@ impl MessageStore {
         let joins = !self.topics.contains_key(&stream.topic);
         let share = self.share_among(self.topics.len().saturating_add(usize::from(joins)));
         if size > self.stream_max_bytes || size > share {
+            // The body cannot be held. As the second content of a slot it
+            // was accepted all the same and is one of the two the slot may
+            // record: a later content must find the pair complete.
+            if position == Position::Second {
+                self.record_unheld_second(&stream, sequence, &hash);
+            }
             return vec![hash];
         }
 
@@ -523,6 +543,21 @@ impl MessageStore {
 
     fn slot(&self, stream: &StreamKey, sequence: u64) -> Option<&SlotEntry> {
         self.stream(stream)?.slots.get(&sequence)
+    }
+
+    /// Record `hash` as the second content of a slot that has none, without
+    /// a body.
+    fn record_unheld_second(&mut self, stream: &StreamKey, sequence: u64, hash: &MessageHash) {
+        let entry = self
+            .topics
+            .get_mut(&stream.topic)
+            .and_then(|topic| topic.streams.get_mut(&stream.publisher))
+            .and_then(|bodies| bodies.slots.get_mut(&sequence));
+        if let Some(entry) = entry {
+            if entry.second.is_none() {
+                entry.second = Some(Recorded::unheld(hash.clone()));
+            }
+        }
     }
 
     /// The share of each of `topics` topics; the whole store for none.
@@ -1126,6 +1161,95 @@ mod tests {
         assert_eq!(store.verdict(&key, 7, &a), SlotVerdict::Duplicate);
         assert!(store.insert(c.clone(), message_c, epoch(0), 2).is_empty());
         assert!(!store.contains(&c));
+        assert_invariants(&store);
+    }
+
+    // The second content of a slot counts towards the ceiling whether or not
+    // its body can be kept: it was accepted.
+    #[test]
+    fn a_second_content_too_large_for_the_topics_share_still_closes_the_slot() {
+        let mut store = MessageStore::new(3_000, 3_000);
+        store.set_subscribed_topics([&topic(1), &topic(2)]);
+        assert_eq!(store.topic_share(), 1_500);
+        let key = stream(1, 1);
+        let (a, message_a) = message(1, 1, 7, 0, 500);
+        let (b, message_b) = message(1, 1, 7, 1, 1_501);
+        let (c, message_c) = message(1, 1, 7, 2, 500);
+        let (d, message_d) = message(1, 1, 7, 3, 1_501);
+        assert!(store
+            .insert(a.clone(), message_a.clone(), epoch(0), 2)
+            .is_empty());
+
+        assert_eq!(
+            store.verdict(&key, 7, &b),
+            SlotVerdict::Conflict { other: a.clone() }
+        );
+        let evicted = store.insert(b.clone(), message_b.clone(), epoch(0), 2);
+        assert_eq!(evicted, vec![b.clone()]);
+        assert!(!store.contains(&b));
+        assert!(store.contains(&a));
+
+        // The slot records both, and holds the first alone.
+        assert_eq!(store.slot_hashes(&key, 7), vec![a.clone(), b.clone()]);
+        assert_eq!(store.slot_bodies(&key, 7), vec![(&a, &message_a)]);
+        assert_eq!(store.verdict(&key, 7, &b), SlotVerdict::Duplicate);
+        // A third content is beyond the pair, whether it would fit or not.
+        assert_eq!(store.verdict(&key, 7, &c), SlotVerdict::Excess);
+        assert_eq!(store.verdict(&key, 7, &d), SlotVerdict::Excess);
+        assert!(store.insert(c.clone(), message_c, epoch(0), 2).is_empty());
+        assert!(store.insert(d.clone(), message_d, epoch(0), 2).is_empty());
+        // The content that was not kept is not taken when offered again.
+        assert!(store.insert(b.clone(), message_b, epoch(1), 2).is_empty());
+        assert_eq!(store.slot_hashes(&key, 7), vec![a.clone(), b.clone()]);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.bytes(), 500);
+        // Its conflict can be marked as reported like that of a held one.
+        assert!(store.mark_conflict_reported(&key, 7, &b));
+        assert!(!store.mark_conflict_reported(&key, 7, &b));
+        assert_invariants(&store);
+
+        // The slot goes with its only body, and nothing of the pair is left.
+        assert_eq!(store.evict_expired(epoch(3)), 1);
+        assert_eq!(store.slot_hashes(&key, 7), Vec::new());
+        assert_eq!(store.verdict(&key, 7, &b), SlotVerdict::First);
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.bytes(), 0);
+        assert_invariants(&store);
+    }
+
+    #[test]
+    fn a_second_content_larger_than_the_stream_bound_still_closes_the_slot() {
+        let mut store = MessageStore::new(100_000, 1_000);
+        let key = stream(1, 1);
+        let (a, _) = put(&mut store, 1, 1, 7, 0, 500, 0, 2);
+        let (b, evicted) = put(&mut store, 1, 1, 7, 1, 1_001, 0, 2);
+        assert_eq!(evicted, vec![b.clone()]);
+        assert!(!store.contains(&b));
+        assert!(store.contains(&a));
+
+        let (c, message_c) = message(1, 1, 7, 2, 400);
+        assert_eq!(store.slot_hashes(&key, 7), vec![a, b.clone()]);
+        assert_eq!(store.verdict(&key, 7, &b), SlotVerdict::Duplicate);
+        assert_eq!(store.verdict(&key, 7, &c), SlotVerdict::Excess);
+        assert!(store.insert(c.clone(), message_c, epoch(0), 2).is_empty());
+        assert!(!store.contains(&c));
+        assert_eq!(store.stream_bytes(&key), 500);
+        assert_invariants(&store);
+    }
+
+    // A first content that cannot be held leaves no slot behind: a slot
+    // lives only while it holds a body.
+    #[test]
+    fn a_first_content_that_cannot_be_held_is_not_recorded() {
+        let mut store = MessageStore::new(100_000, 1_000);
+        let key = stream(1, 1);
+        let (too_large, evicted) = put(&mut store, 1, 1, 7, 0, 1_001, 0, 2);
+        assert_eq!(evicted, vec![too_large.clone()]);
+        assert_eq!(store.slot_hashes(&key, 7), Vec::new());
+        assert_eq!(store.verdict(&key, 7, &too_large), SlotVerdict::First);
+        let (other, _) = message(1, 1, 7, 1, 400);
+        assert_eq!(store.verdict(&key, 7, &other), SlotVerdict::First);
+        assert_eq!(store.streams_of_topic(&topic(1), None).count(), 0);
         assert_invariants(&store);
     }
 
@@ -1755,9 +1879,14 @@ mod tests {
                             let shares = u64::try_from(model.shares.len() + usize::from(joins))
                                 .expect("a few topics");
                             if size > stream_max || size > store_max / shares.max(1) {
-                                // Not stored, not recorded, nothing else touched.
+                                // Not stored, and nothing else touched. As a
+                                // second content it is recorded all the same.
                                 prop_assert_eq!(evicted, vec![hash.clone()]);
                                 prop_assert_eq!(store.len(), before);
+                                if matches!(expected, SlotVerdict::Conflict { .. }) {
+                                    model.topic_of.insert(hash.clone(), topic_n);
+                                    model.slots.entry(slot).or_default().push(hash.clone());
+                                }
                             } else {
                                 model.shares.insert(topic_n);
                                 model.held.insert(hash.clone());

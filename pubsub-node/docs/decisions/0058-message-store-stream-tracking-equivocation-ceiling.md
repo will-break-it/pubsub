@@ -102,8 +102,11 @@ node's state:
   conflicting bodies has left, a third content is still `Excess` and the
   content whose body left is still `Duplicate`. Once neither body is held
   the slot is forgotten and the tracker alone knows that the sequence number
-  was accepted. The ceiling is therefore enforced for as long as either body
-  is retained; the CIP states no period, which is feedback to it.
+  was accepted. The second content is recorded in the slot even when its
+  body cannot be kept (it is larger than the stream bound or than its
+  topic's share): it was accepted, and a later content must find the pair
+  complete. The ceiling is therefore enforced for as long as a body of the
+  slot is retained; the CIP states no period, which is feedback to it.
 - **Reading.** The bodies and hashes of a slot in acceptance order, the
   highest held sequence number of a stream at or below a given one, and the
   publishers of a topic that have a held body, in key order after a given
@@ -155,8 +158,10 @@ The body just inserted is treated like any other. Below a full stream it is
 the one that leaves, so a stream keeps its highest sequence numbers, which
 are what catch-up asks for. A body that alone exceeds a bound is not stored
 and nothing is evicted for it. In both cases `insert` returns its hash among
-those that left; the message was accepted all the same, and remembering
-that is the tracker's part.
+those that left; the message was accepted all the same. If it is the second
+content of a slot, the slot remembers that; if it is the first, there is no
+slot to remember it (a slot lives only while it holds a body) and
+remembering it is the tracker's part.
 
 Early eviction departs from the CIP's retention rule, which is stated
 without a bound. It is recorded as feedback to the CIP (DESIGN 20, item
@@ -337,11 +342,12 @@ this one (ADR 0060).
   index and counter from the bodies.
 - **Until the tracker exists, a body that left early is unknown to the
   node.** The store forgets a slot with its last body, so the same message
-  arriving again is `First` again. WP09's first form of the acceptance
-  function, which has the store and no tracker, will therefore deliver and
-  forward such a message a second time. This needs a full stream or a full
-  topic share, and ends with WP31; WP09 should say so where it tests the
-  duplicate path.
+  arriving again is `First` again; so is a first content whose body could
+  never be held. WP09's first form of the acceptance function, which has
+  the store and no tracker, will therefore deliver and forward such a
+  message a second time. This needs a full stream, a full topic share or a
+  body larger than a bound, and ends with WP31; WP09 should say so where it
+  tests the duplicate path.
 - **The store's caller names the subscribed topics** at every epoch
   install, after `evict_expired`. A caller that never does gets shares that
   only ever shrink as topics appear, which is safe and wasteful.
@@ -349,8 +355,9 @@ this one (ADR 0060).
   different byte bounds hold different parts of a stream that exceeds the
   smaller bound.
 - A stream entry and a slot entry exist only while they hold a body, so the
-  store's metadata is bounded by its bodies: per body one map entry, one
-  slot record, three index entries.
+  store's metadata is bounded by its bodies: per body one map entry, three
+  index entries and at most two slot records (its own, and that of the
+  slot's other content if that body left or was never kept).
 
 ## Alternatives considered
 
