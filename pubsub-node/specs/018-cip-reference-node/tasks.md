@@ -470,7 +470,7 @@ guards are `state::tests::connection::rejected_dial_removes_pending_upstream`,
 `state::tests::symmetric_links::symmetric_rejected_drops_the_pending_dial`
 and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
 
-- [ ] T028 [US3] Tests first (through `apply`), failing for the right reason
+- [x] T028 [US3] Tests first (through `apply`), failing for the right reason
       before T029: each of checks 1a, 1b, 1c, 2 drops without changing state;
       a signature made for another recipient or another deployment fails 1c; a
       valid Request yields Accepted and an active link; over capacity yields
@@ -482,7 +482,26 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
       dropped by a CIP state and `Link` by a prototype state; `into_cip`
       refuses non-symmetric strategies, publisher strategies and a self id
       that is not 32 bytes.
-- [ ] T029 [US3] Implement. Scope: DESIGN 6.1 (`Message::Link`), 6.4
+      Found: every listed test exists in `src/state/tests/cip_link.rs`
+      (42 tests, real Ed25519 keys; a reply counts only if its signature
+      verifies for the peer it is sent to), with five tests of
+      `PlainLink::signed_bytes` in `src/message.rs`. Against a link handler
+      that did nothing, 28 of the tests failed; each of 29 single changes to
+      the finished code fails at least one (ADR 0051, "Tests"; ADR 0062,
+      "Consequences"). The property is two: one peer cycling beside others,
+      and any interleaving of up to 120 steps of twelve kinds (requests,
+      terminations, acceptances, refusals, dial passes, epoch changes,
+      membership changes, another epoch's messages, relayed messages,
+      messages made for another node, outsiders) compared step by step with
+      a model of the admission set. The listed "a self id that is not 32
+      bytes" includes 32 bytes that are not a valid key. Beyond the list:
+      the order of the signature and epoch checks; a message with no CIP
+      form; a budget of zero; a Request for a link the node selected and
+      holds; a Request before readiness; an unsolicited Rejected; the epoch
+      change clearing both sets; shutdown and the dial pass in the link
+      vocabulary; the prototype's counter unchanged; the CIP strategy set
+      on topics of 40 and of 41.
+- [x] T029 [US3] Implement. Scope: DESIGN 6.1 (`Message::Link`), 6.4
       (`into_cip` with `CipParts { profile }`), 6.5 (`epoch_context`, here
       always `Some`), 6.6 (`refused_dials`, `admitted`), 7.1, 7.2, 7.3, 7.5;
       App A 3.6, 3.7. Until WP14 a CIP test state takes its epoch from the
@@ -491,21 +510,45 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
       `src/state/tests/cip_link.rs`,
       `docs/decisions/0051-link-preimage-v3-and-admission-set.md`,
       `docs/decisions/0062-cip-profile-construction-and-core-accessors.md`.
-- [ ] T030 [US3] Write ADR 0051 (Link handshake preimage v3 and the admission
+      Found: five files outside that list change: `src/lib.rs` (the two
+      message types and `ProfileError` exported), `src/profile.rs`
+      (`ProfileError`), `src/state/handlers/symmetric.rs` (the visibility of
+      `handle_accepted` only), and for the tests `src/state/tests/mod.rs`
+      (the fixture `cip_state`) and `src/state/tests/epoch_context.rs` (two
+      tests of WP06 now speak the link vocabulary to a CIP-profile state).
+      The handshake is in `src/state/link.rs` as DESIGN 7 has it, not under
+      `handlers/` as appendix A 3.7 does. `CipParts` has the one field
+      `profile`; `into_cip` and `CipParts` carry a lint allowance until
+      `Node::from_parts` calls them (WP18), `epoch_context` one until it can
+      be `None` (WP14). The drop causes are log tags until the enum of WP09.
+      The corrections to the design are in ADR 0051 and ADR 0062, each under
+      "Where the design documents differ, and what was built": a Request for
+      a link already held spends nothing; a Request before readiness is
+      dropped; a message with no CIP form fails the signature check; the
+      identity must be a valid key; the epoch change that clears the two
+      sets is `Event::Epoch` until WP14.
+- [x] T030 [US3] Write ADR 0051 (Link handshake preimage v3 and the admission
       set) in `docs/decisions/0051-link-preimage-v3-and-admission-set.md`, in
       the existing ADR format, with the decision summarised in DESIGN 19, and
       add it to `docs/decisions/README.md`.
-- [ ] T031 [US3] Write ADR 0062 (CIP-profile construction and core accessors)
+- [x] T031 [US3] Write ADR 0062 (CIP-profile construction and core accessors)
       in `docs/decisions/0062-cip-profile-construction-and-core-accessors.md`,
       in the existing ADR format, with the decision summarised in DESIGN 19,
       and add it to `docs/decisions/README.md`.
-- [ ] T032 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T032 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: adds a dispatch arm and fields
       to `state.rs`; prototype handlers are not edited. Record any correction
       to the design in this package's ADR, or in `deviations.md` if it has
       none; `git status` clean.
+      Done: the three gates pass at every commit of the package, 675 unit
+      tests at the last (628 before); the pin and
+      `tests/prototype_signed_bytes.rs` pass unedited, with the pin's
+      recorded digests. No transition of a prototype handler is edited: the
+      shared reply builders, the heartbeat and the shutdown build their
+      messages through `control_message`, which in the prototype profile is
+      the function they called before.
 
 ---
 
