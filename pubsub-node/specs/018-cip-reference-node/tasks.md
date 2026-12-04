@@ -565,7 +565,7 @@ guard `state.recovery.is_some()` and at the order and number of the effects
 **Story**: US4 · **Depends on**: WP04 · **Size**: M · **ADR**: none (0054,
 written in WP13)
 
-- [ ] T040 [US4] Tests first, failing for the right reason before T041: the
+- [x] T040 [US4] Tests first, failing for the right reason before T041: the
       four fixtures decode to the stated values (`parameters.hex` recomputed
       with `withdrawal_delay` and pinned); `topic-indefinite` equals `topic`;
       `encode(decode(x)) == x` for the definite fixtures; property:
@@ -574,22 +574,52 @@ written in WP13)
       over-`u64` integers, wrong constructor or arity, `t_epoch = 0`,
       `retention = 0`, `withdrawal_delay = 0`, an empty topic list; a
       malformed endpoint is skipped and a ninth dropped; arbitrary bytes never
-      panic.
-- [ ] T041 [US4] Implement. Scope: DESIGN 11.1 (types), 11.2; App B 2.4.
+      panic. Done: 81 unit tests in the files they test (2 in `types.rs`, 26
+      in `plutus_data.rs`, 53 in `datum.rs`), each group run first against
+      bodies that refuse or write nothing: 24 of 27 and 45 of 51 failed, and
+      the ones that passed are accounted for in `deviations.md` (W10-5). The
+      four fixtures were computed by a script outside the crate and are the
+      design's bytes; `parameters.hex` is appendix B's vector with the
+      header `8b` and the delay `02`, and appendix B's own vector is refused
+      for its ten fields. Then 94 single changes to the code, in a copy
+      outside the checkout: every one fails a test. Four tests or cases were
+      added or corrected because a change left the tests green without them
+      (W10-5).
+- [x] T041 [US4] Implement. Scope: DESIGN 11.1 (types), 11.2; App B 2.4.
       Files: `src/chain/{mod,types,plutus_data,datum}.rs`, `src/lib.rs`,
       `tests/fixtures/datums/{parameters,node,topic,topic-indefinite}.hex`.
-- [ ] T042 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Found: the error for bytes that are not Plutus Data carries a typed
+      fault, not text (W10-1); `NetworkKind`, `ClockAnchor` and
+      `BeaconSource` are here because WP11 needs them before WP13 (W10-2);
+      what the decoder accepts and bounds where the design has one sentence
+      (W10-3), with a note for WP16 and WP37 that the length of an inline
+      datum is theirs to bound; the datum rules where the design is silent
+      (W10-4), with a note for WP17 and WP22 that a host name is checked for
+      length and characters only. No file beyond the plan's list, no
+      dependency, `Cargo.lock` unchanged.
+- [x] T042 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: all three pass at each of the
+      package's commits; 629 tests in the library with all features (548
+      before), the six pin tests with their recorded digests.
 
 ---
 
 ## WP11 — Epoch schedule, beacons, clocks
 
 **Story**: US4 · **Depends on**: WP02, WP10 · **Size**: M · **ADR**: 0053
+
+**Note**: `BeaconSource` exists: WP10 defined it in `src/chain/datum.rs`,
+where the parameters datum decodes into it, with `NetworkKind`, `ClockAnchor`
+and `Slot` in `src/chain/types.rs`. The methods this package gives the type
+are an inherent `impl` in `src/epoch/beacon.rs`; the type does not move
+(`deviations.md`, W10-2). A decoded `ParametersDatum` already has
+`t_epoch ≥ 1`, `cutoff_margin ≥ 1`, a pending change after the anchor and a
+ledger `epoch_length ≥ 1`; one built by hand need not, so
+`EpochSchedule::from_parameters` keeps its checks.
 
 - [ ] T043 [US4] Tests first, failing for the right reason before T044:
       properties: `start_slot` strictly increasing; `epoch_at(start(e)) == e`;
@@ -749,6 +779,10 @@ written in WP13)
 **Story**: US4 · **Depends on**: WP13 · **Size**: M · **ADR**: none (0054,
 0061)
 
+**Note**: `plutus_data::decode` bounds nesting and the number of values, not
+the length of its input. The record reader bounds the size of an inline
+datum before it becomes a `TxOutput::inline_datum` (`deviations.md`, W10-3).
+
 - [ ] T061 [US4] Tests first, failing for the right reason before T062: the
       block-hash vector; a `devnet_tx_hash` vector computed and pinned here; a
       partial last line is ignored until completed; effective slots never
@@ -778,6 +812,10 @@ written in WP13)
 **Note**: the tree has the file `src/network.rs`, not a directory. This
 package moves it to `src/network/mod.rs` unchanged before adding
 `directory.rs` beside it (`analysis.md`, I3).
+
+**Note**: an `Endpoint` decoded from a datum has a port from 1 to 65535 and,
+for a host name, 1 to 255 ASCII letters, digits, `-` and `.`; nothing else
+about the name is checked (`deviations.md`, W10-4).
 
 - [ ] T064 [US4] Tests first (MemoryChain and ManualClock; no timers), failing
       for the right reason before T065: inputs are emitted only when the
@@ -940,6 +978,10 @@ is split out of `src/network/mod.rs` here (`analysis.md`, I3).
 
 **Note**: the tokio features added here are recorded by ADR 0056, written in
 WP24; name them in this package's commit message (`analysis.md`, C2).
+
+**Note**: a host name from the registry is untrusted text: the datum
+decoder checks its length and characters only, not its labels
+(`deviations.md`, W10-4).
 
 - [ ] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
@@ -1397,6 +1439,10 @@ none
 
 **Story**: US8 · **Depends on**: WP13 · **Size**: M · **ADR**: none (amends
 0054 with the verified endpoint list)
+
+**Note**: `plutus_data::decode` bounds nesting and the number of values, not
+the length of its input. The response reader bounds the size of an inline
+datum before it becomes a `TxOutput::inline_datum` (`deviations.md`, W10-3).
 
 - [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
       loopback port serving fixtures), failing for the right reason before

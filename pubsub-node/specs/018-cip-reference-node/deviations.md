@@ -287,3 +287,180 @@ exists on `TopicId`.
     digits. A `panic!` placed in the accepted branch fails in every one of
     five fresh runs.
 
+## WP10 — Chain value types, Plutus Data, datums
+
+Starting commit `b48bf56`. New module only (`src/chain/`); nothing the
+prototype profile or the experiments run was touched, the pin digests are
+unedited, and no dependency was added.
+
+### W10-1 — the error for bytes that are not Plutus Data is typed
+
+- **Design**: `DatumError::Cbor(String)` (appendix B 2.4).
+- **Built**: `DatumError::Cbor(CborFault)`, with `CborFault` one of
+  `Truncated`, `TrailingBytes`, `TooDeep`, `TooManyNodes`, `Unsupported`
+  (text, a float, a simple value, a tag that is neither a constructor nor a
+  big integer) and `Malformed` (an item in a place that cannot hold it, an
+  unassigned head, a break with nothing to end). The message is the
+  design's, "not well-formed Plutus Data: …", with the fault's own text.
+- **Why**: the plan lists each refusal as a test (trailing bytes, depth 17,
+  more than 100,000 nodes, floats and text), and a test has to say which
+  rule refused an input: a list one over the node limit that was refused
+  for its depth would pass a test that only asks for an error. With a
+  string the tests would compare message text. A fixed set of faults also
+  means no text is ever built from chain bytes.
+- A big integer outside 128 bits is `DatumError::Range { what: "integer" }`,
+  not a `Cbor` fault: it is well-formed Plutus Data that `Int(i128)` cannot
+  hold. No field of a datum is wider than 64 bits, so no datum that the
+  design accepts is refused by it.
+
+### W10-2 — where the design documents differ, and which was followed
+
+- `NetworkKind` and `ClockAnchor` are in `src/chain/types.rs` (DESIGN 3.1
+  and 11.1). Appendix B 2.1 and 2.5 put them beside the chain source. The
+  schedule, the beacons and the slot clock of WP11 need them, and the
+  source arrives with WP13. `ChainError` and `ChainSource` are not built
+  here (WP13).
+- `Hash28` and `Hash32` are defined in `types.rs` (DESIGN 11.1), not in
+  `datum.rs` (appendix B 2.4). The output reference is `OutputRef`,
+  re-exported from `cip::topic_id` (DESIGN 3.2); there is no `OutRef`.
+  `ChainTx` has `required_signers` (DESIGN 11.1).
+- `BeaconSource` is defined in `src/chain/datum.rs` (appendix B 2.4: "the
+  datum enum"). DESIGN 10.3 shows it in the listing of
+  `src/epoch/beacon.rs` with the comment "decoded from the parameter
+  datum". It has to exist for `ParametersDatum`, which is this package's.
+  **For WP11**: `fixing_slot` and `ledger_epoch_of` are an inherent `impl`
+  in `src/epoch/beacon.rs` on this type; the type does not move.
+- `DatumError` is defined in `src/chain/plutus_data.rs` (appendix B 2.1),
+  because `plutus_data::decode` returns it, and re-exported from
+  `chain::datum` (appendix B 2.4 lists it there).
+- The pending change is held to `t_epoch ≥ 1` and
+  `effective_from > anchor_epoch`, and the ledger beacon to
+  `epoch_length ≥ 1` (the layout of appendix B 2.4). DESIGN 11.2's layout
+  is the shorter one and omits the three comments, and says the functions
+  are those of appendix B. `EpochSchedule::from_parameters` (WP11) keeps
+  its own checks: a `ParametersDatum` can also be built by hand, for a
+  devnet genesis.
+- `src/chain/mod.rs` re-exports the value types, the datum types and
+  functions, `PlutusData` and `CborFault` (appendix B 2.1: "re-exports").
+  `plutus_data::decode` and `encode` are not re-exported: under
+  `chain::` the two names would not say what they decode.
+
+### W10-3 — what the decoder accepts, stated where the design is silent
+
+DESIGN 11.2 has one sentence. What was built, and tested, beyond it:
+
+- **Depth.** The datum itself is at depth 1; a field, an element, a key or
+  a value is one deeper than what holds it. Sixteen levels decode. A
+  seventeenth is refused whatever it is, also an integer or an empty list.
+- **Nodes.** Every constructor, integer, byte string, list and map counts
+  one, at any depth. The chunks of a byte string, the byte string of a big
+  integer and the pair under tag 102 are encoding, not values, and do not
+  count.
+- **Heads of any width.** A length, a count, a tag or an integer need not
+  be in its shortest form. The ledger keeps a datum's bytes as written and
+  a validator sees the value, so a reader that refused them would disagree
+  with the validator about which entries exist.
+- **Tag 102** is accepted for every index, also one that has a compact
+  tag, and its pair may be definite or indefinite. A map decodes, definite
+  or indefinite (the type has `Map`); no datum layout has one, so a map in
+  a datum is a `Kind` error.
+- **Big integers** may have leading zero bytes and may be chunked.
+- **Byte strings**: a definite string or a chunk of any length the input
+  holds is accepted. The encoder never writes a chunk over 64 bytes, as
+  the design says; the ledger's own decoder is understood to refuse a
+  longer one, which could not be checked here against the ledger's code.
+  Accepting them admits only bytes the ledger would not have carried.
+- **Memory.** `decode` holds at most 100,000 values of 32 bytes each (a
+  vector grows as elements arrive, never from a stated count, so at most
+  twice that is reserved) and the content of the byte strings, which is
+  not more than the input. A stated length is checked against the bytes
+  that remain before they are copied. There is **no limit on the length of
+  the input itself**: the caller already holds it. **For WP16 and WP37**:
+  whatever reads a record from the devnet file or a response from the
+  indexer bounds the size of an inline datum before it reaches
+  `TxOutput::inline_datum`.
+- **Recursion** is bounded by the depth limit: a million nested arrays are
+  refused at the seventeenth without recursing further.
+
+### W10-4 — the datum rules, stated where the design is silent
+
+- **A malformed endpoint** is any element of the endpoint list that is not
+  `C0 [ C0 [name] | C1 [B4] | C2 [B16], port ]` with a name and a port
+  within their rules: also an integer, a list, another constructor. It is
+  left out. If the endpoints field is not a list, or any item anywhere in
+  the datum is not Plutus Data (a host name as CBOR text, as the CIP's
+  schema writes it), the datum is refused whole.
+- **Eight** are kept of the well-formed endpoints; a malformed one does
+  not take a place.
+- **A host name** is checked for its length (1 to 255 bytes) and its
+  characters (ASCII letters, digits, `-`, `.`) and nothing else: not for
+  empty labels, a leading hyphen or two dots in a row. **For WP17 and
+  WP22**: the dialler treats it as untrusted text.
+- **No upper bound on the number of topics or of publisher keys** beyond
+  the node limit. Appendix E (C-N5) asks the validator for at most 64
+  topics; the reader does not rely on it. A topic or a key listed twice is
+  held once.
+- **The datum types have public fields**, as the design gives them, so a
+  value can be built that `decode_*` would never return (no topic, nine
+  endpoints, an epoch length of zero). Chain bytes reach these types only
+  through `decode_*`, which holds every rule; the `encode_*` functions
+  write the value they are given, and the module documentation says so.
+- **The fixtures** are the design's bytes. They were computed by a script
+  outside the crate from the values the design states, and compared with
+  the design's text: equal for `node`, `topic` and `topic-indefinite`, and
+  for `parameters` equal to appendix B's vector with the header `8b` and
+  the byte `02` after the deposit, as DESIGN 11.2 says. As appendix B
+  notes, none of them was produced by a compiled validator.
+- The fixture's ledger beacon has `zero_epoch = zero_slot = 0`, so it
+  cannot show the order of those two fields.
+  `the_ledger_beacon_names_an_epoch_and_then_its_slot` holds a second
+  vector, `(4, 345600, 86400, 34560)`.
+
+### W10-5 — tests first, tests beyond the plan's list, and what was shown to fail
+
+- **First.** The tests of `plutus_data.rs` were run against `decode` and
+  `encode` that returned an error and nothing: 24 of 27 failed (the three
+  that passed are the two tests of `types.rs` and the no-panic property,
+  which a decoder that refuses everything satisfies). The tests of
+  `datum.rs` were run against `decode_*` that parsed the Plutus Data and
+  then refused, and `encode_*` that wrote an empty list: 45 of 51 failed.
+  The six that passed need nothing from the datum layer: the fixture files
+  against the bytes held in the test, trailing bytes, every truncation of
+  a fixture, the two limits inside a datum (all four are refused by the
+  Plutus Data layer, which was already there), a strict prefix of an
+  encoding, and the no-panic property.
+- **Beyond the list**: hand-written vectors for every scalar form in both
+  directions; every refusal asserted with its fault; both limits at their
+  boundaries in every way a value can hold another (property over nine
+  kinds of nesting); a million levels in eight forms; the node limit
+  across two levels and against chunks, big integers and tag 102; a stated
+  length or count beyond the input; properties against a second encoder,
+  written apart from `encode`, that writes every accepted form; at the
+  datum level, every integer field (18) negative, over 64 bits, at
+  `u64::MAX` and of another kind; every hash and key (10) at four other
+  lengths; every constructor place (14) with an index it does not have,
+  one field more, one fewer, none, and another kind of value; each minimum
+  at zero and at one, and zero where there is no minimum; the alternatives
+  the fixtures do not use; a datum of one kind given to the decoder of
+  another; plain CBOR as the CIP's schemas write it; appendix B's
+  ten-field parameters refused; 35 malformed endpoints; the endpoint rule
+  as a property over lists of well-formed and malformed elements.
+- **Shown to fail**, one change at a time in a copy of the source outside
+  the checkout, each run against the tests of `chain::`: 43 changes to
+  `plutus_data.rs` and 51 to `datum.rs`. Every one fails at least one
+  test. Three of the 43 (an element, an indefinite element or a map key
+  read at its container's depth) are caught by the million-level test,
+  which ends the test process with a stack overflow rather than an
+  assertion; the nesting property catches the same changes when it is run
+  alone.
+- **What the round changed.** In `plutus_data.rs`: a vector meant for "a
+  negative constructor index under tag 102" was refused for its second
+  element and so passed with the index check removed; corrected. A check
+  of a stated count against the bytes that remain was removed from the
+  decoder: with no vector sized from the count, no input behaves
+  differently without it (a count the input cannot hold ends at the first
+  missing element), so no test could hold it. In `datum.rs`: a host name
+  whose bytes are all Latin-1 letters and valid UTF-8 (`ê`), and a fourth
+  kind of host with a well-formed address or name, were not among the
+  malformed endpoints, and two changes passed without them; added. The
+  second ledger-beacon vector above was added for the same reason.
