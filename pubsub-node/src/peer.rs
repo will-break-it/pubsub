@@ -34,8 +34,23 @@ pub enum PeerIdError {
 /// display form of a node identity, and as lowercase hex otherwise. In the
 /// CIP profile an identity is a raw Ed25519 public key, made from untrusted
 /// bytes by [`from_ed25519`](Self::from_ed25519) or from its display form by
-/// [`from_bech32`](Self::from_bech32); parsing a string with `FromStr`
-/// always applies the alias rule.
+/// [`from_bech32`](Self::from_bech32).
+///
+/// The alias rule has one exception, so that what an Ed25519 identity
+/// prints as is read back as that identity: a string that is the display
+/// form of a valid Ed25519 key (`pubsub1…`, with its checksum) is parsed as
+/// that key and not as an alias. A string that is not, a mistyped key among
+/// them, is an alias; code that expects a key and must refuse anything else
+/// calls [`from_bech32`](Self::from_bech32).
+///
+/// ```
+/// use std::str::FromStr;
+/// use pubsub_node::PeerId;
+/// let text = "pubsub16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq473kx7";
+/// let id = PeerId::from_str(text).unwrap();
+/// assert_eq!(id, PeerId::from_bech32(text).unwrap());
+/// assert_eq!(id.to_string(), text);
+/// ```
 ///
 /// Two ids are equal exactly when their key bytes are equal.
 ///
@@ -113,6 +128,12 @@ impl FromStr for PeerId {
         }
         if s.contains('\0') {
             return Err(PeerIdError::ContainsNul);
+        }
+        // The display form of an Ed25519 identity is that identity. Without
+        // this, the text a 32-byte key prints as would read back as an alias
+        // and so as another key, which prints the same.
+        if let Ok(id) = Self::from_bech32(s) {
+            return Ok(id);
         }
         Ok(Self(derive_public(&PrivateKey::new(s.as_bytes().to_vec()))))
     }
@@ -220,6 +241,93 @@ mod tests {
         let id = PeerId::from_bech32(KEY_1_TEXT).expect("a valid display form");
         assert_eq!(id, PeerId::from_ed25519(&key_1()).expect("a valid key"));
         assert_eq!(PeerId::from_bech32(&id.to_string()), Ok(id));
+    }
+
+    // The text an Ed25519 identity prints as is read back as that identity,
+    // by every way a string becomes a peer id.
+    #[test]
+    fn the_display_form_parses_back_to_the_ed25519_identity() {
+        let id = PeerId::from_ed25519(&key_1()).expect("a valid key");
+        let parsed = PeerId::from_str(KEY_1_TEXT).expect("valid id");
+        assert_eq!(parsed, id);
+        assert_eq!(parsed.as_public_key().as_bytes(), key_1());
+        assert_eq!(
+            PeerId::from_str(&id.to_string()).expect("valid id"),
+            id,
+            "FromStr ∘ Display round-trips for Ed25519 identities",
+        );
+        // As a decoder of Bech32 must, the text entirely in uppercase is
+        // read as the same key.
+        assert_eq!(
+            PeerId::from_str(&KEY_1_TEXT.to_uppercase()).expect("valid id"),
+            id,
+        );
+    }
+
+    #[test]
+    fn an_ed25519_identity_round_trips_through_serde() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Holder {
+            peer: PeerId,
+        }
+        let holder = Holder {
+            peer: PeerId::from_ed25519(&key_1()).expect("a valid key"),
+        };
+        let text = toml::to_string(&holder).expect("serialises");
+        assert_eq!(text, format!("peer = \"{KEY_1_TEXT}\"\n"));
+        assert_eq!(
+            toml::from_str::<Holder>(&text).expect("deserialises"),
+            holder
+        );
+
+        // An alias identity does as before.
+        let alias = Holder {
+            peer: PeerId::from_str("node-a").expect("valid id"),
+        };
+        let text = toml::to_string(&alias).expect("serialises");
+        assert_eq!(text, "peer = \"node-a\"\n");
+        assert_eq!(
+            toml::from_str::<Holder>(&text).expect("deserialises"),
+            alias
+        );
+    }
+
+    /// The key the alias rule derives from `alias`.
+    fn alias_key(alias: &str) -> Vec<u8> {
+        [alias.as_bytes(), b"_public"].concat()
+    }
+
+    // Only the display form of a valid key is read as a key. Everything
+    // else is an alias, as before, however much it looks like one.
+    #[test]
+    fn text_that_is_not_the_display_form_of_a_key_is_an_alias() {
+        let mut identity = [0_u8; 32];
+        identity[0] = 1;
+        let small_order = encode_public_key(&identity);
+        let mut damaged = KEY_1_TEXT.to_owned();
+        damaged.pop();
+        damaged.push('q');
+        let mixed_case = KEY_1_TEXT.replacen("pubsub", "Pubsub", 1);
+        for alias in [
+            "node-a",
+            "pubsub",
+            "pubsub1",
+            "pubsub1qqqqqq",
+            KEY_1,
+            // A secret seed is not a peer; it stays the alias it always was.
+            "pubsub_sk1n4smr800l4dxpw5yft6f9mpvc3zyn3tf0vexjxts8wkqx89w0asqd4pt74",
+            // The Bech32m text of key 1, and its text under another prefix.
+            "pubsub16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydqqzp6ru",
+            "pubsuc16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq24pnmq",
+            small_order.as_str(),
+            damaged.as_str(),
+            mixed_case.as_str(),
+        ] {
+            let id = PeerId::from_str(alias).expect("valid id");
+            assert_eq!(id.as_public_key().as_bytes(), alias_key(alias), "{alias}");
+            assert_eq!(id.to_string(), alias);
+            assert_eq!(id.ed25519_bytes(), None, "{alias}");
+        }
     }
 
     #[test]
@@ -346,7 +454,26 @@ mod tests {
             prop_assert_eq!(id.ed25519_bytes(), Some(&key));
             let shown = id.to_string();
             prop_assert_eq!(&shown, &encode_public_key(&key));
-            prop_assert_eq!(PeerId::from_bech32(&shown), Ok(id));
+            prop_assert_eq!(PeerId::from_bech32(&shown), Ok(id.clone()));
+            prop_assert_eq!(PeerId::from_str(&shown).expect("valid id"), id);
+        }
+
+        #[test]
+        fn a_string_is_a_key_or_an_alias_and_prints_as_itself(
+            text in prop_oneof![
+                "[a-z0-9_-]{1,40}",
+                "pubsub1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{0,60}",
+                "\\PC{1,40}",
+            ],
+        ) {
+            prop_assume!(!text.contains('\0'));
+            let id = PeerId::from_str(&text).expect("valid id");
+            if let Ok(key) = PeerId::from_bech32(&text) {
+                prop_assert_eq!(&id, &key);
+            } else {
+                prop_assert_eq!(id.as_public_key().as_bytes(), alias_key(&text));
+                prop_assert_eq!(id.to_string(), text);
+            }
         }
 
         #[test]
