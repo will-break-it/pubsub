@@ -1216,6 +1216,42 @@ mod tests {
         }
     }
 
+    /// What an operator reads says what was wrong and names the limit; it
+    /// holds nothing of the datum.
+    #[test]
+    fn the_messages_name_the_fault_and_the_limits() {
+        let message = |fault: CborFault| DatumError::Cbor(fault).to_string();
+        assert_eq!(
+            message(CborFault::TooDeep),
+            "not well-formed Plutus Data: nested deeper than 16 levels",
+        );
+        assert_eq!(
+            message(CborFault::TooManyNodes),
+            "not well-formed Plutus Data: more than 100000 values",
+        );
+        assert_eq!(
+            message(CborFault::TrailingBytes),
+            "not well-formed Plutus Data: bytes follow the value",
+        );
+        let arity = DatumError::Arity {
+            what: "parameters",
+            expected: 11,
+            found: 10,
+        };
+        assert_eq!(
+            arity.to_string(),
+            "parameters: expected 11 fields, found 10"
+        );
+        let constructor = DatumError::Constructor {
+            what: "beacon",
+            found: 2,
+        };
+        assert_eq!(
+            constructor.to_string(),
+            "unexpected constructor 2 for beacon"
+        );
+    }
+
     // ---- depth -------------------------------------------------------------
 
     /// `count` lists, each the only element of the one around it.

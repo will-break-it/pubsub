@@ -48,9 +48,10 @@
 //!   key. None of the prototype profile's protocol bytes pass through them.
 //! - [`chain`] — what the node reads from a Cardano chain, as values and pure
 //!   functions with no I/O: positions on the chain and the parts of a
-//!   transaction the registry reader looks at, and Plutus Data, the value an
+//!   transaction the registry reader looks at; Plutus Data, the value an
 //!   inline datum holds, with a decoder that bounds what untrusted bytes can
-//!   make it do.
+//!   make it do; and the three datums (the parameters, a node registration,
+//!   a topic registration) decoded against their layouts.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
