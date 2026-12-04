@@ -129,6 +129,24 @@ fn an_epoch_event_installs_the_prototype_epoch_of_its_nonce() {
     }
 }
 
+// The accessor the experiments read reports the nonce of the epoch the
+// state is in: the genesis nonce, then the nonce of each `Epoch` event.
+#[cfg(feature = "experiments")]
+#[test]
+fn the_epoch_nonce_accessor_follows_the_state() {
+    let genesis = 0x0102_0304_0506_0708;
+    let mut state = state_at(
+        genesis,
+        NodeStrategies::relay_only(dial_all("self"), accept_all("self")),
+        &[],
+    );
+    assert_eq!(state.epoch_nonce(), Some(genesis));
+    for nonce in NONCES {
+        apply(&mut state, Event::Epoch { nonce });
+        assert_eq!(state.epoch_nonce(), Some(nonce));
+    }
+}
+
 fn nonce() -> impl Strategy<Value = u64> {
     prop_oneof![
         3 => any::<u64>(),

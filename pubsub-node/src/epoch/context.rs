@@ -157,6 +157,22 @@ mod tests {
         hasher.finish()
     }
 
+    /// Two byte strings in range: unrelated, the same, or one the other with
+    /// a zero byte appended.
+    fn byte_string_pair() -> impl Strategy<Value = (Vec<u8>, Vec<u8>)> {
+        let unrelated = (
+            proptest::collection::vec(any::<u8>(), 1..=64),
+            proptest::collection::vec(any::<u8>(), 1..=64),
+        );
+        let same = proptest::collection::vec(any::<u8>(), 1..=64).prop_map(|a| (a.clone(), a));
+        let zero_appended = proptest::collection::vec(any::<u8>(), 1..=63).prop_map(|a| {
+            let mut longer = a.clone();
+            longer.push(0);
+            (a, longer)
+        });
+        prop_oneof![unrelated, same, zero_appended]
+    }
+
     // ---- EpochRandomness --------------------------------------------------
 
     #[test]
@@ -209,7 +225,9 @@ mod tests {
             let randomness = EpochRandomness::from_nonce(nonce);
             prop_assert_eq!(randomness.as_nonce(), Some(nonce));
             prop_assert_eq!(randomness.as_bytes(), &nonce.to_le_bytes()[..]);
-            prop_assert_eq!(Some(randomness), EpochRandomness::from_bytes(&nonce.to_le_bytes()));
+            let from_bytes = EpochRandomness::from_bytes(&nonce.to_le_bytes()).expect("in range");
+            prop_assert_eq!(randomness, from_bytes);
+            prop_assert_eq!(hash_of(&randomness), hash_of(&from_bytes));
         }
 
         #[test]
@@ -236,18 +254,25 @@ mod tests {
             prop_assert_eq!(randomness.as_nonce(), expected);
         }
 
-        // Equality and hashing are those of the byte string.
+        // Equality is that of the byte string, between strings that are
+        // unrelated, the same, or the same up to a trailing zero byte.
         #[test]
-        fn equality_and_hash_follow_the_bytes(
-            a in proptest::collection::vec(any::<u8>(), 1..=64),
-            b in proptest::collection::vec(any::<u8>(), 1..=64),
-        ) {
+        fn equality_follows_the_bytes((a, b) in byte_string_pair()) {
             let ra = EpochRandomness::from_bytes(&a).expect("in range");
             let rb = EpochRandomness::from_bytes(&b).expect("in range");
             prop_assert_eq!(ra == rb, a == b);
-            if a == b {
-                prop_assert_eq!(hash_of(&ra), hash_of(&rb));
-            }
+        }
+
+        // Two values built separately from the same bytes are equal and hash
+        // alike.
+        #[test]
+        fn the_same_bytes_are_equal_and_hash_alike(
+            bytes in proptest::collection::vec(any::<u8>(), 1..=64),
+        ) {
+            let one = EpochRandomness::from_bytes(&bytes).expect("in range");
+            let other = EpochRandomness::from_bytes(&bytes).expect("in range");
+            prop_assert_eq!(one, other);
+            prop_assert_eq!(hash_of(&one), hash_of(&other));
         }
     }
 
