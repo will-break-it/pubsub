@@ -476,6 +476,178 @@ mod tests {
             })
     }
 
+    /// Where in a range a number lies: near its start, anywhere, or near
+    /// its end.
+    #[derive(Clone, Copy, Debug)]
+    enum Place {
+        Low(u64),
+        Anywhere(u64),
+        High(u64),
+    }
+
+    impl Place {
+        /// The number of `0..=most` at this place.
+        fn within(self, most: u64) -> u64 {
+            match self {
+                Self::Low(above) => above.min(most),
+                Self::Anywhere(n) => most.checked_add(1).map_or(n, |count| n % count),
+                Self::High(below) => most - below.min(most),
+            }
+        }
+    }
+
+    fn any_place() -> impl Strategy<Value = Place> {
+        prop_oneof![
+            (0_u64..1_000).prop_map(Place::Low),
+            any::<u64>().prop_map(Place::Anywhere),
+            (0_u64..1_000).prop_map(Place::High),
+        ]
+    }
+
+    /// Which of a schedule's epochs: one among all that have a start, or
+    /// one from the change on (among all, where there is no change).
+    #[derive(Clone, Copy, Debug)]
+    enum Which {
+        Among(Place),
+        FromTheChange(Place),
+    }
+
+    fn any_epoch_of_a_schedule() -> impl Strategy<Value = Which> {
+        prop_oneof![
+            any_place().prop_map(Which::Among),
+            any_place().prop_map(Which::FromTheChange),
+        ]
+    }
+
+    /// An anchor's epoch or slot: where a deployment has it, anywhere in 64
+    /// bits, or close to the end of the range.
+    fn any_anchor() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            0_u64..1_000,
+            0_u64..1_000_000_000_000,
+            any::<u64>(),
+            (0_u64..1_000).prop_map(|below| u64::MAX - below),
+        ]
+    }
+
+    /// An epoch length of at least one slot: of a devnet, of a network, or
+    /// anywhere in 64 bits.
+    fn any_length() -> impl Strategy<Value = u64> {
+        prop_oneof![
+            2 => 1_u64..1_000,
+            2 => 1_u64..10_000_000_000,
+            1 => any_u64().prop_map(|length| length.max(1)),
+        ]
+    }
+
+    /// Where a schedule's epoch lies with respect to its change.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    enum Reach {
+        /// The schedule has no change.
+        Unchanged,
+        Before,
+        AtIt,
+        After,
+    }
+
+    fn reach(numbers: Numbers, e: u64) -> Reach {
+        match numbers.3 {
+            None => Reach::Unchanged,
+            Some((_, from)) if e < from => Reach::Before,
+            Some((_, from)) if e == from => Reach::AtIt,
+            Some(_) => Reach::After,
+        }
+    }
+
+    /// Any schedule the type can hold with one of the epochs it has a
+    /// start for, which every epoch from the anchor to the last whose start
+    /// fits in 64 bits is: `(numbers, e)`. The anchor and the lengths are
+    /// drawn first, and the change and the epoch from what they leave room
+    /// for, so that every case is one a property can assert on. A change,
+    /// if there is one, takes effect at an epoch that has a start.
+    fn any_schedule_and_one_of_its_epochs() -> impl Strategy<Value = (Numbers, u64)> {
+        (
+            any_anchor(),
+            any_anchor(),
+            any_length(),
+            proptest::option::weighted(0.75, (any_length(), any_place())),
+            any_epoch_of_a_schedule(),
+        )
+            .prop_map(|(anchor_epoch, anchor_slot, t_epoch, change, which)| {
+                // How many epochs after the anchor have an index, and how
+                // many slots after the anchor there are.
+                let indexes = u64::MAX - anchor_epoch;
+                let slots = u64::MAX - anchor_slot;
+                let at_current_length = indexes.min(slots / t_epoch);
+                let change =
+                    change
+                        .filter(|_| at_current_length >= 1)
+                        .map(|(new_length, after)| {
+                            (new_length, 1 + after.within(at_current_length - 1))
+                        });
+                let (pending, to_the_change, most) = match change {
+                    Some((new_length, after)) => {
+                        let at_new_length =
+                            (indexes - after).min((slots - after * t_epoch) / new_length);
+                        (
+                            Some((new_length, anchor_epoch + after)),
+                            after,
+                            after + at_new_length,
+                        )
+                    }
+                    None => (None, 0, at_current_length),
+                };
+                let since_anchor = match which {
+                    Which::Among(place) => place.within(most),
+                    Which::FromTheChange(place) => {
+                        to_the_change + place.within(most - to_the_change)
+                    }
+                };
+                (
+                    (anchor_epoch, anchor_slot, t_epoch, pending),
+                    anchor_epoch + since_anchor,
+                )
+            })
+    }
+
+    /// Any schedule and one of its epochs, as above, with a beacon
+    /// descriptor that gives the epoch a fixing slot and the place of a
+    /// margin: `(numbers, e, beacon, margin)`. The descriptor's numbers are
+    /// drawn from what the epoch's start leaves room for.
+    fn any_cutoff_case() -> impl Strategy<Value = (Numbers, u64, BeaconSource, Place)> {
+        (
+            any_schedule_and_one_of_its_epochs(),
+            any::<bool>(),
+            any_u64(),
+            any_place(),
+            any_length(),
+            any_place(),
+            any_place(),
+        )
+            .prop_map(
+                |((numbers, e), of_the_ledger, zero_epoch, zero_slot, length, back, margin)| {
+                    let (anchor_epoch, anchor_slot, t_epoch, pending) = numbers;
+                    let first =
+                        start_by_the_formula(anchor_epoch, anchor_slot, t_epoch, pending, e)
+                            .and_then(|slot| u64::try_from(slot).ok())
+                            .expect("the epoch was drawn from those that have a start");
+                    let beacon = if of_the_ledger {
+                        let zero_slot = zero_slot.within(first);
+                        let ledger_epoch_start = first - (first - zero_slot) % length;
+                        ledger(
+                            zero_epoch,
+                            zero_slot,
+                            length,
+                            back.within(ledger_epoch_start),
+                        )
+                    } else {
+                        deterministic(back.within(first))
+                    };
+                    (numbers, e, beacon, margin)
+                },
+            )
+    }
+
     /// Both kinds of beacon descriptor, small enough that no cutoff of a
     /// small schedule overflows, with the first ledger epoch at slot zero
     /// so that no epoch starts before it.
@@ -614,6 +786,15 @@ mod tests {
         assert_eq!(epoch_at(&anchored, 499), None);
         assert_eq!(epoch_at(&anchored, 0), None);
         assert_eq!(epoch_at(&anchored, 500), Some(10));
+    }
+
+    // What an operator reads names the epoch by its number.
+    #[test]
+    fn the_refusal_of_an_epoch_before_the_anchor_names_the_epoch() {
+        assert_eq!(
+            ScheduleError::BeforeAnchor(EpochIndex::new(4)).to_string(),
+            "epoch 4 precedes the schedule anchor",
+        );
     }
 
     // ---- the end of the range -----------------------------------------------
@@ -823,36 +1004,114 @@ mod tests {
             }
         }
 
+        // Over every schedule and every epoch of it that has a start: the
+        // start is in the epoch, and the slot before it is in the epoch
+        // before, or in none where the epoch is the anchor.
         #[test]
-        fn the_start_of_any_epoch_is_in_it(numbers in any_numbers(), e in any_u64()) {
+        fn the_start_of_any_epoch_is_in_it(
+            (numbers, e) in any_schedule_and_one_of_its_epochs(),
+        ) {
             let (anchor_epoch, anchor_slot, t_epoch, pending) = numbers;
             let schedule = schedule(anchor_epoch, anchor_slot, t_epoch, pending);
-            if let Ok(first) = start(&schedule, e) {
-                prop_assert_eq!(epoch_at(&schedule, first), Some(e));
+            let first = start(&schedule, e);
+            prop_assert!(first.is_ok(), "start({e}) = {first:?}");
+            let first = first.expect("checked");
+            prop_assert_eq!(epoch_at(&schedule, first), Some(e));
+            if let Some(before) = first.checked_sub(1) {
+                let expected = if e == anchor_epoch { None } else { Some(e - 1) };
+                prop_assert_eq!(epoch_at(&schedule, before), expected);
             }
         }
 
+        // Over every schedule: it promotes exactly when it has a change
+        // whose epoch has a start.
         #[test]
-        fn promoting_any_schedule_moves_no_epoch(numbers in any_numbers(), e in any_u64()) {
+        fn any_schedule_promotes_exactly_when_its_change_has_a_start(
+            numbers in any_numbers(),
+        ) {
             let (anchor_epoch, anchor_slot, t_epoch, pending) = numbers;
             let schedule = schedule(anchor_epoch, anchor_slot, t_epoch, pending);
-            match (pending, schedule.promoted()) {
-                (None, promoted) => prop_assert_eq!(promoted, None),
-                (Some((_, from)), None) => {
-                    prop_assert_eq!(start(&schedule, from), Err(ScheduleError::Overflow));
-                }
-                (Some((_, from)), Some(promoted)) => {
-                    if e >= from {
-                        prop_assert_eq!(start(&promoted, e), start(&schedule, e));
-                    } else {
-                        prop_assert_eq!(
-                            start(&promoted, e),
-                            Err(ScheduleError::BeforeAnchor(EpochIndex::new(e))),
-                        );
-                    }
-                }
+            let expected = pending.and_then(|(new_length, from)| {
+                let first = start(&schedule, from).ok()?;
+                Some(self::schedule(from, first, new_length, None))
+            });
+            prop_assert_eq!(schedule.promoted(), expected);
+        }
+
+        // Over every schedule whose change has a start and every epoch of
+        // it that has one: the promoted schedule gives the epochs from the
+        // change on the slots they had, and says nothing of the others.
+        #[test]
+        fn promoting_any_schedule_moves_no_epoch(
+            (numbers, e) in any_schedule_and_one_of_its_epochs(),
+        ) {
+            let (anchor_epoch, anchor_slot, t_epoch, pending) = numbers;
+            let schedule = schedule(anchor_epoch, anchor_slot, t_epoch, pending);
+            let Some((_, from)) = pending else {
+                prop_assert_eq!(schedule.promoted(), None);
+                return Ok(());
+            };
+            let promoted = schedule.promoted();
+            prop_assert!(promoted.is_some(), "start({from}) = {:?}", start(&schedule, from));
+            let promoted = promoted.expect("checked");
+            let first = start(&schedule, e);
+            prop_assert!(first.is_ok(), "start({e}) = {first:?}");
+            if e >= from {
+                prop_assert_eq!(start(&promoted, e), first);
+                prop_assert_eq!(end(&promoted, e), end(&schedule, e));
+                prop_assert_eq!(epoch_at(&promoted, first.expect("checked")), Some(e));
+            } else {
+                prop_assert_eq!(
+                    start(&promoted, e),
+                    Err(ScheduleError::BeforeAnchor(EpochIndex::new(e))),
+                );
+                prop_assert_eq!(epoch_at(&promoted, first.expect("checked")), None);
             }
         }
+    }
+
+    // The properties over every schedule assert on each case, so the cases
+    // must be spread: schedules with and without a change, epochs on either
+    // side of it, at the anchor and far from it, and the last epoch that
+    // has a start. The runner's seed is fixed, so the counts are the same
+    // on every run.
+    #[test]
+    fn the_schedules_of_the_whole_range_are_spread() {
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::TestRunner;
+
+        let mut runner = TestRunner::deterministic();
+        let strategy = any_schedule_and_one_of_its_epochs();
+        let cases = 2_000;
+        let mut reached = std::collections::BTreeMap::new();
+        let (mut at_the_anchor, mut far, mut last) = (0, 0, 0);
+        for _ in 0..cases {
+            let (numbers, e) = strategy.new_tree(&mut runner).expect("a case").current();
+            let (anchor_epoch, anchor_slot, t_epoch, pending) = numbers;
+            *reached.entry(reach(numbers, e)).or_insert(0) += 1;
+            at_the_anchor += u32::from(e == anchor_epoch);
+            far += u32::from(e - anchor_epoch > 1_000_000);
+            // The last epoch that has a start: the next has none.
+            let next = e
+                .checked_add(1)
+                .and_then(|next| {
+                    start_by_the_formula(anchor_epoch, anchor_slot, t_epoch, pending, next)
+                })
+                .and_then(|slot| u64::try_from(slot).ok());
+            last += u32::from(next.is_none());
+        }
+        for (class, least) in [
+            (Reach::Unchanged, 300),
+            (Reach::Before, 150),
+            (Reach::AtIt, 100),
+            (Reach::After, 300),
+        ] {
+            let count = reached.get(&class).copied().unwrap_or(0);
+            assert!(count >= least, "{class:?}: {count} of {cases}");
+        }
+        assert!(at_the_anchor >= 100, "at the anchor: {at_the_anchor}");
+        assert!(far >= 400, "far from the anchor: {far}");
+        assert!(last >= 200, "the last epoch: {last}");
     }
 
     // ---- the registration cutoff --------------------------------------------
@@ -885,6 +1144,41 @@ mod tests {
                 "an epoch starting at slot {start_slot}",
             );
         }
+    }
+
+    // The same descriptor and margin with the example schedule, anchored
+    // at slot 1,000: the fixing slot of the first ledger epoch would be
+    // 34,560 slots before slot 0, so no epoch that starts in that ledger
+    // epoch has a cutoff. Without the change of length those are epochs 0
+    // to 23, and epoch 24, which starts at slot 87,400, is the first that
+    // has one.
+    #[test]
+    fn an_epoch_in_the_descriptor_s_first_ledger_epoch_has_no_cutoff() {
+        let beacon = ledger(0, 0, 86_400, 34_560);
+        let anchored = schedule(0, 1_000, 3_600, Some((7_200, 5)));
+        for e in [0, 1, 5, 6, 14] {
+            assert_eq!(
+                cutoff(&anchored, &beacon, 600, e),
+                Err(ScheduleError::CutoffUnderflow),
+                "epoch {e}",
+            );
+        }
+        let unchanged = schedule(0, 1_000, 3_600, None);
+        assert_eq!(start(&unchanged, 23), Ok(83_800));
+        assert_eq!(
+            cutoff(&unchanged, &beacon, 600, 23),
+            Err(ScheduleError::CutoffUnderflow),
+        );
+        assert_eq!(start(&unchanged, 24), Ok(87_400));
+        assert_eq!(cutoff(&unchanged, &beacon, 600, 24), Ok(51_240));
+        // A first ledger epoch that starts late enough has one.
+        let later = ledger(0, 35_160, 86_400, 34_560);
+        let in_it = schedule(0, 36_000, 3_600, None);
+        assert_eq!(cutoff(&in_it, &later, 600, 0), Ok(0));
+        assert_eq!(
+            cutoff(&in_it, &later, 601, 0),
+            Err(ScheduleError::CutoffUnderflow),
+        );
     }
 
     #[test]
@@ -1072,8 +1366,47 @@ mod tests {
             prop_assert_eq!(cutoff_with, cutoff(&without, &beacon, margin, e));
         }
 
-        // Any numbers a chain could hold: an answer or an error, never a
-        // panic, and an answer keeps the order.
+        // Over every schedule, every epoch of it that has a start and
+        // every descriptor that gives the epoch a fixing slot: with a
+        // margin up to the fixing slot the cutoff is the margin before it,
+        // in the order the CIP requires and within the greatest lead; with
+        // a greater margin, or a fixing slot of 0, there is none.
+        #[test]
+        fn the_cutoff_of_any_epoch_keeps_the_order(
+            (numbers, e, beacon, margin) in any_cutoff_case(),
+        ) {
+            let (anchor_epoch, anchor_slot, t_epoch, pending) = numbers;
+            let schedule = schedule(anchor_epoch, anchor_slot, t_epoch, pending);
+            let first = start(&schedule, e).expect("an epoch that has a start");
+            let fixing = beacon.fixing_slot(Slot(first));
+            prop_assert!(fixing.is_ok(), "fixing_slot({first}) = {fixing:?}");
+            let fixing = fixing.expect("checked").0;
+            prop_assert!(fixing <= first);
+
+            if let Some(greatest_margin) = fixing.checked_sub(1) {
+                let margin = 1 + margin.within(greatest_margin);
+                let cutoff = cutoff(&schedule, &beacon, margin, e);
+                prop_assert_eq!(cutoff, Ok(fixing - margin));
+                let cutoff = cutoff.expect("checked");
+                prop_assert!(cutoff < fixing);
+                prop_assert!(first - cutoff >= margin);
+                prop_assert!(first - cutoff <= max_cutoff_lead(&beacon, margin));
+            }
+            if let Some(too_great) = fixing.checked_add(1) {
+                prop_assert_eq!(
+                    cutoff(&schedule, &beacon, too_great, e),
+                    Err(ScheduleError::CutoffUnderflow),
+                );
+            }
+            prop_assert_eq!(
+                cutoff(&schedule, &beacon, 0, e),
+                Err(ScheduleError::ZeroMargin),
+            );
+        }
+
+        // Any numbers a chain could hold, drawn apart from one another: an
+        // answer or an error, never a panic. Few of these cases have a
+        // cutoff; the property before this one holds the order.
         #[test]
         fn a_cutoff_from_any_numbers_is_an_answer_or_an_error(
             numbers in any_numbers(),
@@ -1094,5 +1427,36 @@ mod tests {
                 prop_assert!(first - cutoff <= max_cutoff_lead(&beacon, margin));
             }
         }
+    }
+
+    // The same for the cutoffs of the whole range: nearly every case has a
+    // cutoff, under either kind of descriptor, and in many the fixing slot
+    // is far before the epoch.
+    #[test]
+    fn the_cutoff_cases_of_the_whole_range_are_spread() {
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::TestRunner;
+
+        let mut runner = TestRunner::deterministic();
+        let strategy = any_cutoff_case();
+        let cases = 2_000;
+        let (mut deterministic_with, mut ledger_with, mut far) = (0, 0, 0);
+        for _ in 0..cases {
+            let ((anchor_epoch, anchor_slot, t_epoch, pending), e, beacon, _) =
+                strategy.new_tree(&mut runner).expect("a case").current();
+            let schedule = schedule(anchor_epoch, anchor_slot, t_epoch, pending);
+            let first = start(&schedule, e).expect("an epoch that has a start");
+            let fixing = beacon
+                .fixing_slot(Slot(first))
+                .expect("a descriptor that gives the epoch a fixing slot")
+                .0;
+            let of_the_ledger = matches!(beacon, BeaconSource::LedgerEpochNonce { .. });
+            deterministic_with += u32::from(fixing >= 1 && !of_the_ledger);
+            ledger_with += u32::from(fixing >= 1 && of_the_ledger);
+            far += u32::from(first - fixing > 1_000_000);
+        }
+        assert!(deterministic_with >= 400, "{deterministic_with} of {cases}");
+        assert!(ledger_with >= 400, "{ledger_with} of {cases}");
+        assert!(far >= 400, "{far} of {cases}");
     }
 }
