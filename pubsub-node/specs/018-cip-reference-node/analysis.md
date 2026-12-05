@@ -609,3 +609,114 @@ W10-1, W10-3, W10-4 and W10-6.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 731 tests pass, the six of the pin among them with
 their recorded digests, and the five documentation tests.
+
+## Addendum 7 — 2026-12-05 (WP11 review findings F35–F41)
+
+The review of WP11 made eight findings, all minor; two say the same thing,
+and they are seven. Each was checked against the code, the design and,
+where it bears on it, the CIP. All seven are confirmed and resolved. No
+function of the package answers differently than before: the changes are
+to tests, to how one conversion is written, and to the record. The record
+of the decisions is ADR 0053.
+
+- **F35 (LOW, test coverage; reported twice)** —
+  `SystemClock::now_unix_ms` reads a system time before the Unix epoch as
+  0 and one beyond 64 bits of milliseconds as the last representable time,
+  and neither was tested: reading the first as 7 or as `u64::MAX`, or the
+  second as 0, passed every test. Its one test asserted that the machine's
+  clock reads a time between 2020 and 2100, which the constitution forbids
+  (Engineering Standards, reproducible tests: no assertion may depend on
+  wall-clock time) and which fails on a machine whose clock is not set.
+  **Resolution**: the conversion is two pure functions, `unix_ms_of` (a
+  system time) and `whole_ms` (a duration), tested with fixed times on
+  both sides of the Unix epoch, the unit, the dropped part of a
+  millisecond and both ends of the range. The test of the live clock is
+  removed and not replaced by a call that asserts nothing: such a test
+  cannot fail. The one line left untested is `unix_ms_of(SystemTime::now())`
+  (ADR 0053 says so).
+- **F36 (LOW, test coverage)** — the text of a failing nonce source's
+  error is all the ledger beacon passes on, and the test matched
+  `Unavailable(_)` only: an empty text passed. **Resolution**: the test
+  compares the whole value for each of the three failures.
+- **F37 (LOW, inconsistency in the design)** — the design's ledger example
+  (appendix B, D3; the pinned parameters datum of appendix B 2.4, which is
+  the fixture of WP10) has a window of 34,560 slots and a margin of 600.
+  DESIGN 10.3 has the node refuse a margin below 25,920 for that window.
+  Checked, and two more refusals found with it: the fixture's schedule is
+  anchored at slot 1,000 with the descriptor's first ledger epoch at slot
+  0, so every epoch that starts in that ledger epoch has no cutoff (its
+  fixing slot would be before slot 0); and with a margin at the floor the
+  greatest lead of a cutoff is 146,879 slots, above the fixture's
+  `min_notice` of 130,000 (appendix B, R-B3). The example is sound as
+  arithmetic, which is what the package's vectors use it for, and the
+  fixture is sound as bytes to decode. **Resolution**: ADR 0053
+  ("Vectors") and the note on the WP38 task group say that the example is
+  not a deployment a node runs and what one with that geometry needs. Two
+  tests hold the refusals: the margin of 600 against the floor, and the
+  example schedule's epochs in the first ledger epoch, with the first
+  epoch that has a cutoff. The files under `design/` are not edited (F13).
+  **For the owner**: the next revision of the design should give the
+  example a margin at or above the floor, or say that it is arithmetic
+  only.
+- **F38 (NIT, inconsistency)** — `ScheduleError::BeforeAnchor` prints
+  `epoch 4 precedes the schedule anchor`; appendix B 2.2 writes the
+  message with the debug form, which prints `epoch EpochIndex(4)`. ADR
+  0053 listed the other differences of the type and not this one.
+  **Resolution**: the number stays, as the text an operator reads; the ADR
+  lists it, and a test holds the text.
+- **F39 (LOW, coverage gap)** — appendix B, requirement R-B3, has the node
+  refuse at start a deployment whose `min_notice` is below
+  `max_cutoff_lead(beacon, cutoff_margin)`. It is not WP11's to build:
+  DESIGN 10.2 and 10.3 and appendix B 2.2 ask this package for
+  `max_cutoff_lead`, which exists and is tested. But no task owned the
+  check: DESIGN 15.3 step 10 has "the beacon rules of 10.3", which do not
+  include it, no test list of the plan names it, and after WP11 it stood
+  in two notes. **Resolution**: WP38, which has step 10 and the margin
+  floor. T134 and T135 carry the check after the plan's text, marked as an
+  addition, so that the plan's words stay as they are (pass 1, D1) and the
+  check is in a task; the notes on WP28 and WP38 point there. It holds for
+  either source: a devnet's genesis meets it with equality (DESIGN 16.1),
+  so T134 also runs a deployment where the two are equal.
+- **F40 (LOW, test coverage)** — three properties over the whole 64-bit
+  range drew the schedule, the epoch, the descriptor and the margin apart
+  from one another and asserted only where there was an answer. The
+  review counted the cases that reached an assertion: one or two of 256
+  for the cutoff, two to eleven for the start of an epoch, none or one for
+  promotion. The claim in T043 and ADR 0053 that the properties run over
+  the whole range held for the others (the start against the formula in
+  128 bits, the epoch of a slot, the slot clock). **Resolution**: a
+  generator draws the anchor and the lengths anywhere in 64 bits, then the
+  change and the epoch from what they leave room for, and for a cutoff the
+  descriptor and the margin from what the epoch's start leaves room for.
+  `the_start_of_any_epoch_is_in_it`, `promoting_any_schedule_moves_no_epoch`
+  and the new `the_cutoff_of_any_epoch_keeps_the_order` assert on every
+  case, the first also on the slot before the start;
+  `any_schedule_promotes_exactly_when_its_change_has_a_start` holds the
+  cases without an answer. Two tests with a fixed seed hold the spread of
+  2,000 cases (schedules with and without a change, epochs before, at and
+  after it, at the anchor, far from it, the last with a start; cutoffs
+  under either descriptor). The first failed while the generator was
+  being written, with 88 epochs at the change where it asks for 100, and
+  the generator was changed for it. The property over numbers drawn apart
+  stays as the one that only shows no panic, and says so.
+- **F41 (LOW, test coverage)** — the test of the nonce cache read its
+  bound from the implementation, so a cache of nine passed. The bound of
+  eight is a stated deviation from the design's unbounded map.
+  **Resolution**: the test writes 8.
+
+Shown to fail, one change at a time in a copy of the source outside the
+checkout: 24 changes, each of which fails at least one test. Nine are the
+review's or of its kind and were run against all tests of `epoch::`
+(before the Unix epoch as 7 and as `u64::MAX`; beyond 64 bits as 0; the
+unit as seconds and as microseconds; the failure's text dropped; a cache
+of nine and of seven; the message in the debug form). Fifteen were run
+against the one new or changed test they were made for: ten against the
+four properties of F40, four against the first-ledger-epoch test and one
+against the margin test of F37. One of the fifteen, a ledger fixing slot
+that stops at slot 0, passed the test it was first run against, which
+holds the cutoff and not the fixing slot; two tests of `beacon.rs` that
+were there before fail under it.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 735 tests pass in the library (727 before), and the six
+of the pin with their recorded digests.

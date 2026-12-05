@@ -230,6 +230,36 @@ slot 0, a window of 34,560, a margin of 600: an epoch starting at slot
 86,400, 89,999 or 172,799 has the cutoff 51,240, and one starting at 172,800
 or 172,810 the cutoff 137,640).
 
+That ledger example shows the arithmetic of the cutoff and is not a
+deployment a node runs. The design gives it in appendix B (decision D3), and
+the pinned parameters datum of appendix B 2.4, which is the decoding
+fixture of `src/chain/datum.rs`, has the same numbers with the example
+schedule. Three rules refuse it:
+
+- the margin floor for a window of 34,560 slots is 25,920, so
+  `check_cutoff_margin` answers `MarginBelowFloor { margin: 600, floor:
+  25_920 }` (DESIGN 10.3);
+- the fixture's schedule is anchored at slot 1,000 and its descriptor's
+  first ledger epoch starts at slot 0, so every epoch that starts in that
+  ledger epoch has `CutoffUnderflow`: its fixing slot would be 34,560 slots
+  before slot 0. The first epoch with a cutoff starts at slot 86,400 or
+  later;
+- with a margin at the floor the greatest lead of a cutoff is 86,399 +
+  34,560 + 25,920 = 146,879 slots, above the fixture's `min_notice` of
+  130,000 (appendix B, requirement R-B3, which the node checks at start
+  from WP38 on).
+
+A deployment with that ledger geometry that a node does run has a margin of
+at least 25,920, a `min_notice` of at least `max_cutoff_lead(beacon,
+cutoff_margin)`, and a schedule whose anchor epoch starts in a ledger epoch
+whose first slot is at least `stabilisation_window + cutoff_margin`: with
+`zero_slot` 0 and a margin at the floor, the ledger epoch after the
+descriptor's first. The design is not changed; tests hold the two refusals
+(`a_margin_below_the_floor_is_refused`,
+`an_epoch_in_the_descriptor_s_first_ledger_epoch_has_no_cutoff`), and the
+note on the WP38 task group says the same for the tests that start a node
+with the ledger epoch nonce.
+
 ### Where the design documents differ, and what was built
 
 Where `DESIGN.md` and appendix B differ, `DESIGN.md` wins. No formula and no
@@ -255,7 +285,11 @@ byte of the design was changed. The differences from what the two list:
   that starts before the first ledger epoch the descriptor describes has no
   fixing slot. The design's six variants have none that says so, and the
   descriptor's geometry cannot be assumed to hold before its own zero. The
-  type also derives `Clone`, `Copy`, `PartialEq` and `Eq`.
+  type also derives `Clone`, `Copy`, `PartialEq` and `Eq`. The message of
+  `BeforeAnchor` names the epoch by its number (`epoch 4 precedes the
+  schedule anchor`); appendix B 2.2 writes it with the debug form, which
+  would print `epoch EpochIndex(4)`. The other five messages are the
+  design's.
 - **`BeaconError` has three variants more** and derives `Clone`,
   `PartialEq` and `Eq`: `NonceSourceMissing` (the ledger source named and no
   nonce source given: a wiring error, not a source that may answer later),
@@ -289,7 +323,11 @@ byte of the design was changed. The differences from what the two list:
   takes effect beyond the last slot, and saturation for the lead. The
   design gives the signatures only.
 - **`ManualClock::advance` stops at the last representable time**, and
-  `SystemClock` reads a system time before the Unix epoch as 0.
+  `SystemClock` reads a system time before the Unix epoch as 0 and one
+  beyond 64 bits of milliseconds as the last representable time. The
+  conversion is two pure functions, tested with fixed times; no test reads
+  the machine's clock, so the one line that does (`SystemTime::now()`
+  passed to the conversion) is run by no test.
 - **`DeterministicBeacon` and `LedgerNonceBeacon` have no public
   constructor.** `beacon_for` is the one way to a beacon, so the rule that
   the deterministic source is a devnet's cannot be walked around.
@@ -317,9 +355,14 @@ For later packages:
   cache is not cleared by a deep rollback, for the reason given above.
 - **WP18**: `SlotClock::new` can refuse the anchor; `slot_ticker` is to be
   added to `src/epoch/clock.rs`.
-- **WP28, WP38**: the start-up checks are `check_cutoff_margin` and
+- **WP38**: the start-up checks are `check_cutoff_margin` and
   `min_notice ≥ max_cutoff_lead(beacon, cutoff_margin)` (appendix B,
-  requirement R-B3), both over the parameter output as first read.
+  requirement R-B3), both over the parameter output as first read and for
+  either source. DESIGN 15.3 (step 10, through the rules of 10.3) and the
+  plan's test list for WP38 have the first and not the second; T134 and
+  T135 carry it as an addition. A test that starts a node with the ledger
+  epoch nonce cannot take its parameters from the design's example (see
+  "Vectors").
 
 ## Consequences
 
@@ -376,6 +419,21 @@ For later packages:
   the properties covered small distances and distances at which the
   answer saturates. The two properties far from the anchor, and the
   examples three thousand million slots from it, were added for it.
+- The review of the package (`analysis.md`, Addendum 7) found four single
+  changes outside those 122 that passed every test, each of which changes
+  a value: a system time before the Unix epoch read as 7, one beyond 64
+  bits of milliseconds read as 0, the text of a failing nonce source
+  dropped from `Unavailable`, and a cache of nine nonces. The 122 did not
+  include them, and the sentence above holds for the 122 only. It also
+  found that three of the properties over the whole 64-bit range drew the
+  epoch, the schedule and the descriptor apart from one another, so that
+  few cases had a start or a cutoff to assert on (the review counted a
+  cutoff in one or two cases of 256). Each of the four changes now fails a
+  test. The three properties draw the epoch from those the schedule has a
+  start for, and the descriptor and the margin from what the start leaves
+  room for, and assert on every case; two tests with a fixed seed hold
+  that the cases are spread over the classes the properties are about.
+  There are 104 tests in the three files (43, 41 and 20).
 
 ## Alternatives considered
 

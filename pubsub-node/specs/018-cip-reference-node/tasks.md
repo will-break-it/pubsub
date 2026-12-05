@@ -649,7 +649,15 @@ ledger `epoch_length ≥ 1`; one built by hand need not, so
       the one that passes changes no value. One change to the time of a slot
       far from the anchor passed at first; two properties and the examples
       three thousand million slots from an anchor were added for it (ADR
-      0053, Consequences).
+      0053, Consequences). After the review (`analysis.md`, F35 to F41):
+      104 unit tests (43, 41 and 20). The review found four single changes
+      outside the 122 that passed and change a value; each now fails a
+      test. Three of the properties over the whole 64-bit range had few
+      cases with an answer to assert on, so the sentence above on the whole
+      range held for the others only; the three now draw the epoch, the
+      descriptor and the margin from what the schedule leaves room for and
+      assert on every case, and two tests with a fixed seed hold the
+      spread of the cases. No test reads the machine's clock.
 - [x] T044 [US4] Implement. Scope: DESIGN 10.2, 10.3, 11.6 (`WallClock`,
       `ManualClock`, `SlotClock`; the ticker comes in WP18); App B 2.2, 2.10.
       Files: `src/epoch/{schedule,beacon,clock}.rs`, `src/epoch/mod.rs`,
@@ -682,7 +690,8 @@ ledger `epoch_length ≥ 1`; one built by hand need not, so
       correction to the design in this package's ADR, or in `deviations.md` if
       it has none; `git status` clean. Done: all three pass at each of the
       package's commits; 727 tests in the library with all features (631
-      before), the six pin tests with their recorded digests.
+      before), the six pin tests with their recorded digests. After the
+      review: 735 tests in the library.
 
 ---
 
@@ -1260,10 +1269,12 @@ resolve again.
 **Note**: appendix B has the node check
 `min_notice ≥ max_cutoff_lead(beacon, cutoff_margin)` at start (R-B3), over
 the parameter output as first read; `epoch::max_cutoff_lead` exists.
-DESIGN 15.3 does not list the check and no task names it; it is recorded
-here for the package that assembles the start-up sequence. Refusing a
-margin below the floor is WP38's (T134), with `epoch::check_cutoff_margin`
-(ADR 0053).
+DESIGN 15.3 does not list the check and the plan's test lists do not name
+it. It is WP38's, with the refusal of a margin below the floor
+(`epoch::check_cutoff_margin`, ADR 0053): T134 and T135 carry it as an
+addition to the plan's text (`analysis.md`, F39). This package assembles
+the start-up sequence without it; a devnet's genesis satisfies it with
+equality (`min_notice = lead + cutoff_margin`, DESIGN 16.1).
 
 - [ ] T101 [US6] Tests first, failing for the right reason before T102:
       started on a temporary devnet directory the node reaches phase
@@ -1569,8 +1580,26 @@ many datums are decoded at once, are sized from that.
 it yet: comparing the beacon descriptor with the network's genesis is this
 package's. The margin floor is `epoch::check_cutoff_margin`, a pure function
 that answers `MarginBelowFloor { margin, floor }`; `beacon_for` already
-refuses the deterministic source off a devnet (ADR 0053). See the note on
-WP28 for the check of `min_notice`.
+refuses the deterministic source off a devnet (ADR 0053). The check of
+`min_notice` (appendix B, R-B3) is this package's too: no step of
+DESIGN 15.3 and no test list of the plan names it, so T134 and T135 carry
+it after the plan's text (`analysis.md`, F39). It holds for either beacon
+source and is made where the margin floor is, over the parameter output as
+first read.
+
+The design's ledger example (appendix B, D3, and the pinned parameters
+datum of appendix B 2.4: a window of 34,560 slots, a margin of 600,
+`min_notice` 130,000, a schedule anchored at slot 1,000 with the
+descriptor's first ledger epoch at slot 0) shows the arithmetic of the
+cutoff and is not a deployment a node runs: the margin is below the floor
+of 25,920, every epoch that starts in the descriptor's first ledger epoch
+has `CutoffUnderflow`, and with a margin at the floor `min_notice` is below
+`max_cutoff_lead` (146,879). A test that starts a node with the
+ledger-nonce beacon on that geometry takes a margin of at least 25,920, a
+`min_notice` of at least `max_cutoff_lead(beacon, cutoff_margin)`, and a
+schedule whose anchor epoch starts in a ledger epoch whose first slot is
+at least `stabilisation_window + cutoff_margin` (ADR 0053, "Vectors";
+`analysis.md`, F37).
 
 - [ ] T134 [US8] Tests first, failing for the right reason before T135:
       `CrossChecked` passes agreement and turns a differing block hash or
@@ -1581,12 +1610,19 @@ WP28 for the check of `min_notice`.
       ledger epoch boundary (`NotYet`, brief overrun, install); a rollback
       deeper than the confirmation depth with unchanged content continues,
       with a changed running snapshot stops the node, which resumes at the
-      next epoch.
+      next epoch. Added to the plan's list after the review of WP11
+      (`analysis.md`, F39): the runtime refuses a deployment whose
+      `min_notice` is below `max_cutoff_lead(beacon, cutoff_margin)`, under
+      either beacon source, and runs one where the two are equal.
 - [ ] T135 [US8] Implement. Scope: DESIGN 10.3 (rules), 11.7 (deep rollback),
       11.9, 15.3 (steps 5 and 10). Files:
       `src/chain/{cross_check,follower,mod}.rs`, `src/runtime/mod.rs`,
       `src/config/validate.rs`, `tests/cip_in_process.rs`,
-      `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`.
+      `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`. Added
+      to the plan's scope after the review of WP11 (`analysis.md`, F39):
+      the start-up check `min_notice ≥ max_cutoff_lead(beacon,
+      cutoff_margin)` of appendix B, requirement R-B3, made with the margin
+      floor.
 - [ ] T136 [US8] Write ADR 0063 (Indexer trust, cross-checking and rollback
       handling) in
       `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`, in the
