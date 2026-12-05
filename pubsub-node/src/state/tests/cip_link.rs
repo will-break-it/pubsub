@@ -1234,6 +1234,90 @@ fn a_link_held_across_an_epoch_change_is_reaffirmed_without_spending() {
     assert_eq!(admitted_count(&state), 0);
 }
 
+// A dial pass selects every peer it picks, also one it does not ask because
+// it holds the link already. A link carried over an epoch change is with a
+// selection of the new epoch from the first pass that picks its peer: when
+// the peer closes it and asks again, the Request is completed whatever the
+// budget and spends nothing, and the budget is whole for a peer the node
+// did not select.
+#[test]
+fn a_held_link_the_dial_pass_picks_again_is_a_selection_of_the_new_epoch() {
+    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
+    apply(&mut state, accepted(1));
+    apply(&mut state, Event::Epoch { nonce: 9 });
+    assert!(state.selected.is_empty());
+
+    // The pass asks peer 2, whose dial is still pending, and not peer 1.
+    let effects = apply(&mut state, Event::Heartbeat);
+    assert_eq!(dialled(&state, &effects), ids([2]));
+    assert_eq!(selected(&state), ids(1..=2));
+
+    apply(&mut state, terminated(1));
+    assert!(holds_nothing_for(&state, 1));
+    let effects = apply(&mut state, request(1));
+    assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    assert!(is_linked(&state, 1));
+    assert!(admitted(&state).is_empty(), "the node's own selection");
+    assert_eq!(admitted_count(&state), 0);
+
+    apply(&mut state, joins(3));
+    let effects = apply(&mut state, request(3));
+    assert!(is_reply(&state, &effects, 3, Act::Accepted));
+    assert_eq!(admitted(&state), ids([3]));
+
+    // With no budget at all the selection is still completed, and stays one
+    // through the passes that find the link held.
+    let (mut state, _) = on_topic(strategies(None, None, Some(0)), 2);
+    apply(&mut state, accepted(1));
+    apply(&mut state, Event::Epoch { nonce: 9 });
+    for _ in 0..3 {
+        apply(&mut state, Event::Heartbeat);
+        apply(&mut state, terminated(1));
+        let effects = apply(&mut state, request(1));
+        assert!(is_reply(&state, &effects, 1, Act::Accepted));
+        assert!(admitted(&state).is_empty());
+    }
+}
+
+// A link held through an admission is with a peer the next pass may pick.
+// The pass then selects it and asks nothing; the admission that was spent
+// is not given back.
+#[test]
+fn an_admitted_peer_the_dial_pass_picks_is_selected_and_stays_charged() {
+    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
+    apply(&mut state, joins(3));
+    apply(&mut state, request(3));
+    assert_eq!(admitted(&state), ids([3]));
+    assert_eq!(selected(&state), ids(1..=2));
+
+    let effects = apply(&mut state, Event::Heartbeat);
+    assert_eq!(dialled(&state, &effects), ids(1..=2));
+    assert_eq!(selected(&state), ids(1..=3));
+    assert_eq!(admitted(&state), ids([3]));
+    assert_eq!(admitted_count(&state), 1);
+}
+
+// A dial pending across an epoch change that the peer then refuses is not
+// asked again, and its peer is still a pick of the pass that skips it: a
+// selection of the new epoch, completed whatever the budget.
+#[test]
+fn a_refused_peer_the_dial_pass_picks_is_a_selection_of_the_new_epoch() {
+    let (mut state, _) = on_topic(strategies(None, None, Some(0)), 2);
+    apply(&mut state, Event::Epoch { nonce: 9 });
+    apply(&mut state, rejected(1));
+    assert!(holds_nothing_for(&state, 1));
+    assert!(state.selected.is_empty());
+
+    let effects = apply(&mut state, Event::Heartbeat);
+    assert_eq!(dialled(&state, &effects), ids([2]), "not asked again");
+    assert_eq!(selected(&state), ids(1..=2));
+
+    let effects = apply(&mut state, request(1));
+    assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    assert!(is_linked(&state, 1));
+    assert!(admitted(&state).is_empty());
+}
+
 // The link the node selected itself and the peer accepted is held. A
 // Request for it is answered Accepted again and is no admission: the node's
 // own selections are never charged against the budget.
@@ -1744,7 +1828,8 @@ struct Model {
     admitted: BTreeSet<u16>,
     /// Peers that answered the node's dial with Rejected in this epoch.
     refused: BTreeSet<u16>,
-    /// Peers the node dialled in this epoch: its own selections.
+    /// Peers a dial pass of this epoch picked: the node's own selections,
+    /// asked or not.
     selected: BTreeSet<u16>,
     /// Peers that sent a valid Request in this epoch.
     requested: BTreeSet<u16>,
@@ -1813,10 +1898,20 @@ impl Model {
         }
     }
 
-    /// A dial of the node's: the peer is pending and selected.
-    fn dialled(&mut self, n: u16) {
-        self.pending.insert(n);
-        self.selected.insert(n);
+    /// A dial pass of the node's over the peers its strategy `picked`.
+    /// Every pick is a selection of the epoch. The peers asked, which the
+    /// pass returns, are the picks whose link is not held and that have not
+    /// refused the node in this epoch; each is pending afterwards.
+    fn pass(&mut self, picked: &BTreeSet<u16>) -> BTreeSet<u16> {
+        let mut asked = BTreeSet::new();
+        for n in picked {
+            self.selected.insert(*n);
+            if !self.active.contains(n) && !self.refused.contains(n) {
+                self.pending.insert(*n);
+                asked.insert(*n);
+            }
+        }
+        asked
     }
 
     fn epoch(&mut self, nonce: u64) {
@@ -1943,9 +2038,9 @@ proptest! {
     // from `m` peers: the handler does what the model says at every step.
     // In particular the peers admitted on the topic are never more than
     // those that asked, than `m`, than the budget; a peer already admitted,
-    // or one the node selected itself in the epoch, is never rejected, and
-    // the latter is never charged; and a message that is not valid here
-    // changes nothing.
+    // or one a dial pass of the epoch picked, asked or found held, is never
+    // rejected, and the latter is never charged; and a message that is not
+    // valid here changes nothing.
     #[test]
     fn any_interleaving_keeps_the_admissions_within_the_budget(
         members in 1..=MAX_PEERS,
@@ -1969,10 +2064,23 @@ proptest! {
             requested: BTreeSet::new(),
         };
         let number = |peer: &PeerId| (1..=members).find(|n| id(*n) == *peer).expect("a peer");
+        let numbers =
+            |peers: BTreeSet<PeerId>| peers.iter().map(number).collect::<BTreeSet<u16>>();
+        // The picks of a dial pass, asked of the selection strategy as the
+        // pass asks it: the model does not take them from what the pass did.
+        let picks = |state: &NodeState| {
+            let links = state.connection_strategy.expected_links(&state.view());
+            links
+                .into_iter()
+                .map(|(peer, topic)| {
+                    assert_eq!(topic, topic_t());
+                    number(&peer)
+                })
+                .collect::<BTreeSet<u16>>()
+        };
         // The readiness dial is the first dial pass.
-        for peer in dialled(&state, &dial) {
-            model.dialled(number(&peer));
-        }
+        let picked = picks(&state);
+        prop_assert_eq!(numbers(dialled(&state, &dial)), model.pass(&picked));
         model.check(&state)?;
         // The node outside the topic: one beyond the members.
         let outsider = members + 1;
@@ -2024,15 +2132,14 @@ proptest! {
                     prop_assert!(apply(&mut state, rejected(n)).is_empty());
                 }
                 Op::Heartbeat => {
-                    let effects = apply(&mut state, Event::Heartbeat);
-                    for peer in dialled(&state, &effects) {
-                        let n = number(&peer);
-                        prop_assert!(model.present.contains(&n), "a dial of a peer that left");
-                        prop_assert!(model.gate(n), "a dial that fails the gate");
-                        prop_assert!(!model.active.contains(&n), "a dial of a held link");
-                        prop_assert!(!model.refused.contains(&n), "a dial of a peer that refused");
-                        model.dialled(n);
+                    let picked = picks(&state);
+                    for n in &picked {
+                        prop_assert!(model.present.contains(n), "a pick of a peer that left");
+                        prop_assert!(model.gate(*n), "a pick that fails the gate");
                     }
+                    let effects = apply(&mut state, Event::Heartbeat);
+                    // Exactly the picks not held and not refused are asked.
+                    prop_assert_eq!(numbers(dialled(&state, &effects)), model.pass(&picked));
                 }
                 Op::Epoch(nonce) => {
                     model.epoch(nonce);

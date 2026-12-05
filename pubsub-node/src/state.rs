@@ -172,13 +172,16 @@ pub(crate) struct NodeState {
     /// node's own dials (an entry is made only for a dial that was pending);
     /// cleared when the epoch changes. Empty in the prototype profile.
     refused_dials: BTreeSet<(TopicId, PeerId)>,
-    /// CIP profile: the `(topic, peer)` pairs the node has dialled in this
-    /// epoch, which are its own selections. A request from a selected peer
-    /// is never an admission, whatever became of the dial since: pending,
-    /// completed, refused by the peer or closed by it. The node's own
-    /// selections do not spend its admission budget, and admitting other
-    /// peers cannot make it refuse one. Bounded by the node's own dials;
-    /// cleared when the epoch changes. Empty in the prototype profile.
+    /// CIP profile: the `(topic, peer)` pairs a dial pass of this epoch
+    /// picked, which are the node's own selections: the pairs it asked, and
+    /// the pairs it did not ask because it held their link already or the
+    /// peer had refused it. A request from a selected peer is never an
+    /// admission, whatever became of the dial since: pending, completed,
+    /// refused by the peer or closed by it. The node's own selections do
+    /// not spend its admission budget, and admitting other peers cannot
+    /// make it refuse one. Bounded by the picks of the node's own selection
+    /// strategy; cleared when the epoch changes. Empty in the prototype
+    /// profile.
     selected: BTreeSet<(TopicId, PeerId)>,
 }
 
@@ -650,8 +653,10 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
 /// vocabulary of the node's profile. In the CIP profile the pass dials
 /// inside an epoch only, and skips a peer that answered `Rejected` on the
 /// topic in this epoch: a rejected dialler does not retry that peer within
-/// the epoch. Every peer it asks is remembered as one of the node's own
-/// selections of the epoch.
+/// the epoch. Every peer the pass picks is remembered as one of the node's
+/// own selections of the epoch: the peers it asks, and the peers it does
+/// not ask because it holds their link or they refused it. A pick that has
+/// no message in the node's profile is not remembered.
 fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
     if !state.synced {
         tracing::info!(
@@ -689,15 +694,18 @@ fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
     for (peer, topic) in expected_relay {
         let key = LinkKey::new(topic.clone(), peer.clone(), LinkKind::Relay);
         let held = state.upstream.get(&key).copied();
-        if held == Some(LinkState::Active) {
-            continue;
-        }
         // The pair as the CIP profile's two sets hold it.
         let pair = cip.then(|| (topic.clone(), peer.clone()));
-        if pair
+        let refused = pair
             .as_ref()
-            .is_some_and(|pair| state.refused_dials.contains(pair))
-        {
+            .is_some_and(|pair| state.refused_dials.contains(pair));
+        if held == Some(LinkState::Active) || refused {
+            // Not asked, and picked all the same: the peer is a selection
+            // of the epoch, also when the link or the refused dial is older
+            // than the epoch and the selection was forgotten with it.
+            if let Some(pair) = pair {
+                state.selected.insert(pair);
+            }
             continue;
         }
         // The request first, the pending entry after: a dial that has no
@@ -710,7 +718,7 @@ fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
         if held.is_none() {
             state.upstream.insert(key, LinkState::AwaitingAccept);
         }
-        // A peer the node has asked is one it selected, for the epoch.
+        // A peer the node asks is one it selected, for the epoch.
         if let Some(pair) = pair {
             state.selected.insert(pair);
         }
