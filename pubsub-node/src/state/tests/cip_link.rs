@@ -558,7 +558,9 @@ fn into_cip_refuses_an_identity_that_is_not_an_ed25519_key() {
 
     let identities = [
         peer("node-a"),
-        // An alias whose mock key happens to be 32 bytes long.
+        // An alias whose mock key is 32 bytes long, and whose 32 bytes
+        // decode to no point of the curve. The length is not what refuses
+        // it: a mock key of 32 bytes that do decode to a point is taken.
         peer("0123456789abcdef012345678"),
         PeerId::new(PublicKey::new(vec![7; 31])),
         PeerId::new(PublicKey::new(vec![7; 33])),
@@ -596,6 +598,76 @@ fn the_dial_pass_sends_link_requests_signed_for_each_peer() {
             Some(&LinkState::AwaitingAccept)
         );
         assert!(!state.downstream.contains_key(&link_key(n)));
+    }
+}
+
+// A member whose identity is not a 32-byte key has no link message in the
+// CIP profile: there are no bytes to sign for it. The dial pass asks the
+// peers that have one and leaves nothing behind for the one that has not:
+// no request, no pending dial, no selection, at the readiness dial and at
+// every pass after it.
+#[test]
+fn a_dial_with_no_cip_form_sends_nothing_and_leaves_no_pending_entry() {
+    let alias = peer("node-a");
+    let mut state = cip_state(NODE, strategies(None, None, None));
+    let mut events = registry_events(2);
+    let synced = events.pop().expect("the readiness signal is last");
+    events.push(Event::MembershipUpdate(MembershipEvent::Joined {
+        node: alias.clone(),
+        topics: BTreeSet::from([topic_t()]),
+    }));
+    for event in events {
+        assert!(apply(&mut state, event).is_empty());
+    }
+    assert!(
+        state.candidates_snapshot(&topic_t()).contains(&alias),
+        "the strategy is shown the member"
+    );
+
+    let alias_key = LinkKey::new(topic_t(), alias, LinkKind::Relay);
+    for event in [synced, Event::Heartbeat, Event::Heartbeat] {
+        let effects = apply(&mut state, event);
+        assert_eq!(dialled(&state, &effects), ids(1..=2));
+        assert!(!state.upstream.contains_key(&alias_key));
+        assert!(!state.downstream.contains_key(&alias_key));
+        assert_eq!(state.upstream.len(), 2);
+        assert_eq!(selected(&state), ids(1..=2));
+    }
+}
+
+// A topic given by a name has no link message in the CIP profile either.
+// A node subscribed to one dials nobody on it and holds nothing for it.
+#[test]
+fn a_dial_on_a_named_topic_sends_nothing_and_leaves_no_pending_entry() {
+    let named = topic("t1");
+    let mut state = cip_state(NODE, strategies(None, None, None));
+    let mut events = vec![Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
+        topic: named.clone(),
+        publishers: BTreeSet::new(),
+    })];
+    for n in 0..=2 {
+        events.push(Event::MembershipUpdate(MembershipEvent::Joined {
+            node: id(n),
+            topics: BTreeSet::from([named.clone()]),
+        }));
+    }
+    for event in events {
+        assert!(apply(&mut state, event).is_empty());
+    }
+    assert_eq!(state.subscriptions, BTreeSet::from([named.clone()]));
+    assert_eq!(
+        state
+            .candidates_snapshot(&named)
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        ids(1..=2),
+        "the strategy is shown the members"
+    );
+
+    for event in [Event::Synced, Event::Heartbeat, Event::Heartbeat] {
+        assert!(apply(&mut state, event).is_empty());
+        assert!(state.upstream.is_empty() && state.downstream.is_empty());
+        assert!(state.selected.is_empty());
     }
 }
 
@@ -716,6 +788,19 @@ fn a_message_delivered_by_another_peer_than_its_emitter_is_dropped() {
     }
 }
 
+// Check 1a comes before check 1b. A message that carries the node's own
+// identity as emitter and is delivered by node 2 was not sent by its
+// emitter: it changes nothing and node 2 is reported. Were the self check
+// first, node 2 could deliver such messages without ever being reported.
+#[test]
+fn a_message_in_the_nodes_own_name_delivered_by_a_peer_is_reported() {
+    for act in ACTS {
+        let in_own_name = delivered(2, link_message(NODE, act.action(), &Binding::valid()));
+        let effects = changes_nothing(act, in_own_name);
+        assert!(is_violation_by(&effects, 2), "{act:?}");
+    }
+}
+
 // Check 1b: the emitter must not be the node itself. A state no transition
 // produces holds entries for the node's own identity, so that the check is
 // what stands between the message and a change: without it the Accepted
@@ -739,6 +824,15 @@ fn a_message_emitted_by_the_node_itself_is_dropped() {
         }
         let before = snapshot(&state);
         let effects = apply(&mut state, valid(NODE, act));
+        assert_eq!(snapshot(&state), before, "{act:?}");
+        assert!(effects.is_empty(), "{act:?}");
+
+        // Check 1b comes before check 1c: the node's own message with a
+        // signature that does not verify is a self message, dropped without
+        // a report, and not a signature failure of the node's own.
+        let mut forged = link_message(NODE, act.action(), &Binding::valid());
+        forged.signature = Signature::new(vec![0; 64]);
+        let effects = apply(&mut state, delivered(NODE, forged));
         assert_eq!(snapshot(&state), before, "{act:?}");
         assert!(effects.is_empty(), "{act:?}");
     }
@@ -908,7 +1002,6 @@ fn a_message_of_another_epoch_is_dropped() {
 
 // The order of the checks decides what a refusal reveals. A message that
 // fails both the signature and the epoch is a signature failure: reported.
-// A message of another epoch from the node itself is a self message.
 #[test]
 fn the_signature_is_checked_before_the_epoch() {
     let mut message = link_message(1, Act::Request.action(), &Binding::at_epoch(1));
