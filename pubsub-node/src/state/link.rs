@@ -23,15 +23,16 @@
 //!   emitter claims.
 //!
 //! A failure of 1a or 1c is attributable to the peer that delivered the
-//! message and is reported ([`Effect::Misbehaved`]). A failure of 1b or 2 is
-//! not: a message of another epoch is what an honest peer sends while the
-//! two nodes are in different epochs.
+//! message and is reported ([`Effect::Misbehaved`]); no link is severed by
+//! it. A failure of 1b or 2 is not reported: a message of another epoch is
+//! what an honest peer sends while the two nodes are in different epochs.
 //!
 //! A `Request` is then dropped unless the node is ready, its registry
 //! snapshots folded. A ready node puts it to the acceptance strategy, which
 //! checks membership (3), answers a link already held (4), verifies the gate
 //! (5) and compares the admissions spent with the budget (6), and to the
-//! admission set, which decides what an admission is ([`request`]).
+//! admission set and the node's own selections of the epoch, which decide
+//! what an admission is ([`request`]).
 
 use std::sync::Arc;
 
@@ -159,9 +160,14 @@ pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) ->
 ///
 /// - A request that answers the node's own pending dial (a *crossing*) is
 ///   completed whatever the budget and spends nothing.
+/// - A request from a peer the node selected itself in this epoch is
+///   completed whatever the budget and spends nothing, also when the dial
+///   is no longer pending: the peer accepted it and closed the link, closed
+///   it while it was pending, or refused it. The node's own selections are
+///   never charged, and admitting other peers cannot make the node refuse
+///   one of them.
 /// - A request for a link the node already holds is answered again and
-///   spends nothing: the node's own selections are never charged, and a
-///   re-dial repairs a lost reply.
+///   spends nothing: a re-dial repairs a lost reply.
 /// - A request from a peer already in the set is granted again and spends
 ///   nothing, whatever the budget. So a peer that requests, terminates and
 ///   requests again spends one admission, once, and is never refused for
@@ -177,12 +183,13 @@ fn request(state: &mut NodeState, emitter: PeerId, topic: TopicId) -> Vec<Effect
     }
     let key = LinkKey::new(topic.clone(), emitter.clone(), LinkKind::Relay);
     let crossing = state.upstream.get(&key) == Some(&LinkState::AwaitingAccept);
+    let selected = state.selected.contains(&(topic.clone(), emitter.clone()));
     let held = state.downstream.contains_key(&key);
     let already = state
         .admitted
         .get(&topic)
         .is_some_and(|peers| peers.contains(&emitter));
-    let free = crossing || held || already;
+    let free = crossing || selected || held || already;
 
     let strategy = Arc::clone(&state.acceptance_strategy);
     let admission = strategy.admit(&emitter, &topic, &state.view());

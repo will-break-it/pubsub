@@ -172,6 +172,14 @@ pub(crate) struct NodeState {
     /// node's own dials (an entry is made only for a dial that was pending);
     /// cleared when the epoch changes. Empty in the prototype profile.
     refused_dials: BTreeSet<(TopicId, PeerId)>,
+    /// CIP profile: the `(topic, peer)` pairs the node has dialled in this
+    /// epoch, which are its own selections. A request from a selected peer
+    /// is never an admission, whatever became of the dial since: pending,
+    /// completed, refused by the peer or closed by it. The node's own
+    /// selections do not spend its admission budget, and admitting other
+    /// peers cannot make it refuse one. Bounded by the node's own dials;
+    /// cleared when the epoch changes. Empty in the prototype profile.
+    selected: BTreeSet<(TopicId, PeerId)>,
 }
 
 /// What a state needs, beyond what [`NodeState::new`] takes, to be in the
@@ -224,6 +232,7 @@ impl NodeState {
             admitted_counts: BTreeMap::new(),
             admitted: BTreeMap::new(),
             refused_dials: BTreeSet::new(),
+            selected: BTreeSet::new(),
         }
     }
 
@@ -612,7 +621,8 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
 /// vocabulary of the node's profile. In the CIP profile the pass dials
 /// inside an epoch only, and skips a peer that answered `Rejected` on the
 /// topic in this epoch: a rejected dialler does not retry that peer within
-/// the epoch.
+/// the epoch. Every peer it asks is remembered as one of the node's own
+/// selections of the epoch.
 fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
     if !state.synced {
         tracing::info!(
@@ -653,7 +663,12 @@ fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
         if held == Some(LinkState::Active) {
             continue;
         }
-        if cip && state.refused_dials.contains(&(topic.clone(), peer.clone())) {
+        // The pair as the CIP profile's two sets hold it.
+        let pair = cip.then(|| (topic.clone(), peer.clone()));
+        if pair
+            .as_ref()
+            .is_some_and(|pair| state.refused_dials.contains(pair))
+        {
             continue;
         }
         // The request first, the pending entry after: a dial that has no
@@ -665,6 +680,10 @@ fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
         };
         if held.is_none() {
             state.upstream.insert(key, LinkState::AwaitingAccept);
+        }
+        // A peer the node has asked is one it selected, for the epoch.
+        if let Some(pair) = pair {
+            state.selected.insert(pair);
         }
         effects.push(Effect::Send { to: peer, message });
     }
@@ -719,10 +738,11 @@ fn handle_epoch(state: &mut NodeState, nonce: u64) -> Vec<Effect> {
     state.epoch = EpochContext::prototype(nonce);
     // The admissions budget is per-epoch (ADR 0042): rotation refunds it.
     state.admitted_counts.clear();
-    // So are the CIP profile's admitted peers and refused dials, both empty
-    // in the prototype profile.
+    // So are the CIP profile's admitted peers, refused dials and own
+    // selections, all three empty in the prototype profile.
     state.admitted.clear();
     state.refused_dials.clear();
+    state.selected.clear();
     Vec::new()
 }
 
