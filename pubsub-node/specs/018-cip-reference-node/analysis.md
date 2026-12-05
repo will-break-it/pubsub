@@ -722,3 +722,214 @@ kind was found while fixing it and is resolved with it.
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 689 unit tests pass (686 before), and the six of the pin on
 their recorded digests.
+
+## Addendum 9 — 2026-12-04 (WP08 review findings F43–F50)
+
+WP08 was built beside WP06 and WP07, in another lane, and its review
+numbered these findings F29 to F36 and this addendum 6: the commits of that
+lane use those numbers. They are F43 to F50 and addendum 9 since the merge
+of the lanes, each fourteen higher, so that a number names one finding.
+
+The review of WP08 made nine findings (one of them reported twice). Each
+was checked against the code, DESIGN 14.1 and 14.2, appendix D 2.4 and 3.2
+and, for F43, the CIP ("Duplicate suppression"). All are confirmed. Seven
+are resolved; F50 cannot be without rewriting history and stays as
+recorded. The record of the decisions is ADR 0058.
+
+- **F43 (HIGH, inconsistency with the CIP)** — the ceiling of two contents
+  per topic, publisher and sequence number was not enforced where the
+  second content could not be held. `MessageStore::insert` refused a body
+  larger than the stream bound or its topic's share before it touched the
+  slot, so the slot kept one hash: every further content read as the second
+  again, without limit while each was too large, and the content that had
+  been accepted read as beyond the pair once another took its place. The
+  tracker of WP31 would not have closed this, since it is asked only where
+  the slot records nothing. Reachable with settings `validate` accepts,
+  wherever a topic's share is below the largest stored message (65,792
+  bytes): a small store, or many topics. **Resolution**: the second content
+  is recorded in its slot without a body. The slot lives because the first
+  body is held, so a third content is beyond the pair and the unheld one is
+  a duplicate. A first content that cannot be held is still not recorded
+  (a slot does not live without a body; declared in ADR 0058, and the
+  tracker's part from WP31). Two tests, one per bound, failed before the
+  change; the property's model has the case.
+- **F44 (LOW, docs; reported twice)** — the module documentation and ADR
+  0058 said a topic has a share if it was named at the last
+  `set_subscribed_topics` or holds a body. The code keeps a share until
+  the first `set_subscribed_topics` that does not name the topic while it
+  holds no body, so a topic whose last body left in between still divides
+  the store. Never over the bound; the other topics get less than the
+  stated rule gives until the next epoch install. **Resolution**: both
+  texts state the rule as built, with what it costs. The rule as it was
+  stated needs the store to remember which topics were named and to change
+  the shares when a body leaves; the rule as built changes them at two
+  points only, and a test of the package already held it for expiry. A
+  second test holds it for a last body evicted early.
+- **F45 (LOW, docs)** — the documentation of
+  `AppNotification::GapUnrecoverable::given_up` promised without condition
+  that a message arriving after either kind of report is delivered, marked
+  late. DESIGN 14.2 has it delivered only while the bounded record of
+  given-up ranges still holds the position. **Resolution**: the sentence
+  says so.
+- **F46 (LOW, test coverage)** — two eviction orders were held by no test:
+  among bodies of the largest stream that expire together, the sequence
+  number before the order of acceptance; and, where one insertion exceeds
+  the stream bound and the topic's share, which is applied first, which
+  was not stated either. **Resolution**: one example each, both shown to
+  fail under the other order; the module documentation and the ADR state
+  that the stream bound comes first.
+- **F47 (LOW, test coverage)** — the main property's model removed
+  whatever the store reported as evicted, so it checked the invariants and
+  not the eviction rules, which is less than the ADR and the commit that
+  added the store said. Three wrong-victim changes passed it, and a
+  recorded content whose body left was almost never offered again.
+  **Resolution**: the model decides the victims by scans over the bodies it
+  holds and the store's list must equal it, in order; an operation offers
+  a message that was offered before. Fifteen single changes in a copy
+  outside the checkout: fourteen fail the property alone in each of three
+  runs, the four the review named among them; one changed no result (a
+  guard in the new helper of F43, removed).
+- **F48 (LOW, test coverage)** — `filling_one_topic_never_evicts_another_topics_bodies`
+  flooded from one publisher, whose stream is then the largest in the
+  store, so it could not fail under the rule DESIGN 14.1 superseded (the
+  largest stream of the whole store pays). **Resolution**: a second test
+  floods from twenty publishers with one body each, beside a quiet topic
+  whose stream is larger than any of theirs; it fails under that rule.
+- **F49 (NIT, test coverage)** — `a_sink_is_a_shared_trait_object_that_takes_notifications_in_order`
+  asserted on the test's own collecting type; no change to the crate could
+  fail the assertion. **Resolution**: kept for what it pins when the crate
+  is compiled (the trait can be held as `Arc<dyn NotificationSink>` and
+  called from another thread), named for that, and the assertion on the
+  order is gone.
+- **F50 (NIT, commit messages) — not changed** — the first commit of the
+  package has no blank line after its subject, and the commit that adds
+  the store counts four single changes that passed where there were three.
+  Both were declared in T036 and ADR 0058 has the right count. The lane's
+  history is not rewritten.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 624 unit tests pass (72 for recovery, 45 of them the store's),
+the six of the pin with their recorded digests, and the five documentation
+tests.
+
+## Addendum 10 — 2026-12-04 (WP20 review findings F51–F60)
+
+WP20 was built in the same lane as WP08, and its review numbered these
+findings F37 to F46 and this addendum 7: the commits of that lane use those
+numbers. They are F51 to F60 and addendum 10 since the merge of the lanes,
+each fourteen higher.
+
+The review of WP20 made ten findings. Each was checked against the code,
+DESIGN 13.1 to 13.3 and 17, appendix C (decision D3, sections 2.4.6 and
+2.5), `design/PLAN.md` (WP22 to WP24) and, for F59, the CIP ("Link
+handshake": "A transport-independent handshake must also authenticate the
+recipient and deployment bindings"). All are confirmed and all are
+resolved. None was a fault a peer could reach at the reviewed commit: the
+two modules have no caller, and the code F54 is about was right. The
+record of the decisions is ADR 0057.
+
+- **F51 (LOW, test coverage)** — the test of an initiator identity that is
+  not a key offered two Finish values that verify under no verifier, so it
+  would have passed with a verifier that accepts keys of small order.
+  **Resolution**: the test offers the Finish that satisfies the
+  verification equation under the identity element (R the identity, S
+  zero), under the canonical encoding of the identity element and the two
+  others the library reads as the same point, and asserts in the test that
+  a verifier that is not strict accepts it; a key on no point of the curve
+  is added. With the crate's verifier made permissive the test fails.
+- **F52 (LOW, underspecification)** — `Initiator::start` and
+  `Responder::reply` took the ephemeral secret as `[u8; 32]`, which is
+  `Copy`: the overwriting reached the innermost copy only, while the
+  documentation and ADR 0057 said the bytes passed in are overwritten.
+  **Resolution**: both take `Zeroizing<[u8; 32]>` by value. The caller
+  (WP22) draws the bytes into the `Zeroizing` it passes. No test can show
+  an overwritten buffer without unsafe code; the guarantee is the type of
+  the argument.
+- **F53 (LOW, inconsistency)** — ADR 0057 gave `limits.rs` to WP23 and the
+  pending-handshake table, the admission policy and the accept rate to
+  "WP22 and WP23". `design/PLAN.md` gives all four to WP24.
+  **Resolution**: ADR 0057 names WP24 for those, WP22 for the registered
+  check and the deadlines, and WP23 for the collision rule in the manager
+  (it said WP22 there).
+- **F54 (MEDIUM, reported as major; test coverage and a wrong record)** —
+  the comparison in `Opener::open` of the length of what follows the
+  header with the length
+  the header announces had no test, and T074 and ADR 0057 recorded its
+  removal as changing no result, "the tag would fail in any case". The tag
+  is computed over the header and whatever precedes the last sixteen
+  bytes, and the peer holds the key: it can tag a payload of another
+  length than its header states, and without the comparison `open` returns
+  it, above the cap where the peer wants it so. The code was right.
+  **Resolution**: an example (a header of four with five and with three
+  bytes of payload under a cap of four, tagged over what is passed) and a
+  property (a frame tagged by the holder of the key opens exactly when the
+  header states the payload's length); both fail without the comparison.
+  ADR 0057, T074 and the documentation of `open` say what the comparison
+  is for.
+- **F55 (LOW, test coverage)** — two properties of the frame layer drew the
+  length field from all of `u32`, so the side of each that accepts was
+  generated in about one case in ten thousand, or never.
+  **Resolution**: the property over `expect` draws half of its lengths
+  from zero to a little above the cap; the property over arbitrary bytes
+  takes its header as any four bytes, a length the cap admits, or the
+  length that agrees with what follows. With `expect` refusing every
+  length both fail; with the tag not looked at the second fails.
+- **F56 (LOW, test coverage)** — `SessionKeys` overwrote its keys in a
+  `Drop` written by hand that no test held. **Resolution**: it derives
+  `Zeroize` and `ZeroizeOnDrop`, the session identifier left out. One test
+  does not compile without the overwriting on drop, as for the signing key
+  (`crypto::ed25519`); one shows which fields the derive overwrites.
+  `zeroize` declares its `derive` feature, which `x25519-dalek` had on;
+  `Cargo.lock` is unchanged.
+- **F57 (LOW, test coverage)** — nothing showed that `Responder::reply`
+  computes no Diffie–Hellman value, one test alone that `on_finish`
+  computes it after the signature, and nothing that the dialling side
+  looks at its signer first. **Resolution**: the computations are counted
+  in the test build and asserted: none for a Hello, none for a Finish or a
+  Reply that does not verify or where the signer is not the dialling
+  side's identity, one for a peer whose signature verified; a wrong signer
+  with a Reply that does not verify is `SignerMismatch`. A count taken in
+  the crate's own function would miss a call of the library from another
+  place, so the secret became `EphemeralSecret`, private to a module of
+  `session.rs`, whose one operation computes the value and takes the
+  secret by value: a value computed in `reply` does not build.
+- **F58 (LOW, constitution: no panic or unchecked arithmetic on untrusted
+  bytes)** — `field` copied peer bytes with a slice index and an addition
+  that could panic, safe only because every caller passed an array and a
+  constant. **Resolution**: the length of the message, the offset and the
+  length of the field are parameters of the type; a constant assertion
+  refuses a field outside its message when the crate is built, and the
+  function indexes nothing and adds nothing when it runs. The magic and
+  the version of the Hello are read the same way.
+- **F59 (LOW at the reviewed commit, inconsistency with the CIP for a
+  caller that errs)** — `Responder::reply`, the one function in which a
+  node's key signs as a responder, compared its signer with the responder
+  named and nothing else. The deployment and the Hello's own initiator
+  were checked only if the caller ran `Hello::check_addressed_to`. A
+  caller that did not would have signed a transcript naming another
+  deployment, and a peer registered in both could have completed a
+  session across them; ADR 0057 rejected a typestate on the ground that
+  the signer check covers "the case that matters". **Resolution**:
+  `reply(hello, deployment, eph_secret, signer)` makes the three
+  comparisons itself before anything is made or signed. The test first:
+  another deployment and the node's own identity as the initiator are
+  refused with nothing signed; it fails without the comparisons. The test
+  of a signature reflected into the other role puts the responder's state
+  together itself, since such a Hello is no longer answered. The change
+  of the signature against appendix C 2.4.6 is recorded in ADR 0057.
+- **F60 (LOW, docs)** — ADR 0057 described the attack on appendix C's
+  collision rule with the order of the keys reversed: "Hellos in the name
+  of the larger key". Under D3 the session initiated by the smaller key
+  survives, so the forged Hello that makes the victim drop its own attempt
+  claims the smaller key of the pair. **Resolution**: corrected, with the
+  clause for an attempt that is still resolving or connecting; noted for
+  WP23, whose test of a forged Hello has to be written in that direction.
+
+One sentence of the commit that adds the frame tests is wider than what
+was run: with the tag not looked at, the property over arbitrary bytes
+fails and the one over `expect` does not (it does not open a frame). The
+lane's history is not rewritten; ADR 0057 and F55 above have it right.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 703 unit tests pass (79 in `network::tcp`: the frame layer
+34, the handshake 45), the six of the pin with their recorded digests.

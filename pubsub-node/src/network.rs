@@ -8,6 +8,15 @@ use crate::error::NetworkError;
 use crate::message::Message;
 use crate::peer::PeerId;
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the session and frame layers have no caller until the TCP network exists"
+    )
+)]
+mod tcp;
+
 /// Network-layer routing wrapper: carries a [`Message`] from a sender's
 /// [`PeerId`] to a receiver's mailbox.
 ///

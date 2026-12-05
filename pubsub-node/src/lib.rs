@@ -62,6 +62,10 @@
 //!   node speaks: the prototype's own, which the experiments run on, or the
 //!   CIP's, bound to one deployment. [`Profile::message_hash`] and
 //!   [`Profile::sign_message`] hash and sign a [`PlainMessage`] under either.
+//! - [`recovery`] — the values of message recovery: a stream
+//!   ([`StreamKey`]), a range of sequence numbers ([`SeqRange`]), what the
+//!   application is told ([`AppNotification`], through a
+//!   [`NotificationSink`]) and the settings ([`RecoveryConfig`]).
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
@@ -83,6 +87,7 @@ mod node;
 mod peer;
 mod profile;
 mod received;
+pub mod recovery;
 mod state;
 mod strategies;
 mod subscription_registry;
@@ -107,6 +112,11 @@ pub use node::Node;
 pub use peer::{PeerId, PeerIdError};
 pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};
 pub use received::{Origin, ReceivedDelivery};
+pub use recovery::{
+    AppNotification, ChainCheck, Delivery, DeliveryRecord, DeliverySource, EquivocationEvidence,
+    GapEntry, NotificationSink, PersistenceMode, RecoveryConfig, RecoveryConfigError,
+    RecoveryStatus, SeqRange, StreamKey, UnrecoverableReason,
+};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
     selection_seed_bytes, AcceptanceParams, CipStrategyParams, NodeStrategies, SelectionParams,

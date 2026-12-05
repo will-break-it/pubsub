@@ -576,31 +576,67 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
 
 **Story**: US3 · **Depends on**: WP02, WP03 · **Size**: M · **ADR**: 0058
 
-- [ ] T033 [US3] Tests first, failing for the right reason before T034:
+**Note**: after the review of this package (`analysis.md`, F43 to F50; ADR
+0058) four things differ from the texts of T033 to T036 below. The second
+content of a slot is recorded there even when its body cannot be held, so
+that the ceiling holds for a publisher whose second content is larger than
+a bound. The model of the store's main property decides the evictions
+itself. A topic keeps its share until the topics are next named, also
+after its last body left; the stream bound is applied before the topic's
+share. And the counts: 624 unit tests, 72 for recovery, 45 of them the
+store's. For WP09: `insert` can return the hash it was given for a second
+content and the slot then records both, so the acceptance point must not
+take "returned among the evicted" to mean "unknown to the slot".
+
+- [x] T033 [US3] Tests first, failing for the right reason before T034:
       property: the store invariants of App D 2.4 after any sequence of
       inserts and expiries; verdicts `First`, `Conflict`, `Excess`,
       `Duplicate`; expiry exactly at `first_epoch + R + 1`; filling one topic
       never evicts another's bodies; early eviction takes the
       earliest-expiring bodies of the largest stream; the two-content ceiling
       survives eviction of one body; `SeqRange`; every
-      `RecoveryConfig::validate` minimum.
-- [ ] T034 [US3] Implement. Scope: DESIGN 14.1 (store, per-topic partition, no
+      `RecoveryConfig::validate` minimum. Done: the tests were run against
+      bodies that return a constant. Values, settings and constants: 16 of 26
+      failed; the ten that passed read a derive, a constant, or an accepting
+      answer that a constant `Ok` also gives. The store: 37 of 37 failed.
+      After T034, single changes to the code, one at a time in a copy outside
+      the checkout: 47 to the values and settings (46 fail a test, one fails
+      the build) and 84 to the store (83 fail a test, one changes no result).
+      Three changes passed until a test told them apart and one guard had no
+      test; the four tests are in the count below (ADR 0058, Consequences).
+- [x] T034 [US3] Implement. Scope: DESIGN 14.1 (store, per-topic partition, no
       purge), 14.10, 3.2; App D 2.2, 2.3, 2.4. `recovery::types`,
       `recovery::config` (every field, `validate`, plus `fresh_start`),
       `recovery::store`. Pure; nothing is wired. Files:
       `src/recovery/{mod,types,config,store}.rs`, `src/lib.rs`,
       `docs/decisions/0058-message-store-stream-tracking-equivocation-ceiling.md`.
-- [ ] T035 [US3] Write ADR 0058 (Message store, stream tracking and the
+      Also changed: `src/message.rs` and `src/crypto/mod.rs`, where
+      `PublisherId` and `MessageHash` gain `Ord` and `PartialOrd` (App D,
+      section 4), each with its tests. The store is crate-internal and has no
+      caller; outside the test build its module carries one `expect(dead_code)`
+      that has to go when its last function has a caller. Where the code differs from DESIGN 14.1 and App D
+      2.2 to 2.4 is listed in ADR 0058.
+- [x] T035 [US3] Write ADR 0058 (Message store, stream tracking and the
       equivocation ceiling) in
       `docs/decisions/0058-message-store-stream-tracking-equivocation-ceiling.md`,
       in the existing ADR format, with the decision summarised in DESIGN 19,
-      and add it to `docs/decisions/README.md`.
-- [ ] T036 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      and add it to `docs/decisions/README.md`. Done: the record also says
+      which parts WP09, WP31 and WP35 build under it, and what WP09 has to
+      expect of a store without a tracker (a body evicted early is accepted
+      again if it arrives again).
+- [x] T036 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: 617 unit tests pass, 69 of them
+      new (recovery 65, the two orders 4); the pin passes with its recorded
+      digests; the corrections are in ADR 0058 under "Where the design
+      documents differ, and what was built". Found: the message of the first
+      commit of the package (the two orders) has no blank line after its
+      subject, and the message of the commit that adds the store counts four
+      single changes that passed where there were three; ADR 0058 has the
+      right count. Neither can be changed without rewriting history.
 
 ---
 
@@ -1016,7 +1052,24 @@ and F40).
 package adds to `Cargo.lock` needs more than 1.85, by its declared
 `rust-version` and by its build script.
 
-- [ ] T074 [US5] Tests first, failing for the right reason before T075: the
+**Note**: after the review of this package (`analysis.md`, F51 to F60; ADR
+0057) the code differs from the texts of T074 to T077 below in these ways.
+`Responder::reply` takes the node's deployment, `reply(hello, deployment,
+eph_secret, signer)`, and refuses a Hello for another deployment or with
+the responder's own key as its initiator before it signs; the caller still
+runs `Hello::check_addressed_to` first, ahead of its policy.
+`Initiator::start` and `Responder::reply` take the ephemeral secret as
+`Zeroizing<[u8; 32]>`: WP22 draws the 32 bytes into the `Zeroizing` it
+passes. The secret is an `EphemeralSecret` whose one Diffie–Hellman
+computation uses it up. `SessionKeys` derives its overwriting, and `zeroize`
+declares its `derive` feature (`Cargo.lock` unchanged). A field's place in
+a message is checked at build time. `Opener::open` without the comparison
+of the lengths is not harmless, as T074 said: the tests now hold it. And
+the counts: 703 unit tests, 79 of them this package's (the frame layer 34,
+the handshake 45). For WP23: the forged Hello that the first rule of
+appendix C let through claims the smaller key of the pair, not the larger.
+
+- [x] T074 [US5] Tests first, failing for the right reason before T075: the
       vectors (hello bytes, transcript, signature preimages, keys, a sealed
       frame); two in-memory parties derive matching keys; any flipped bit in
       Hello, Reply or Finish fails; wrong deployment, wrong responder, self as
@@ -1025,22 +1078,55 @@ package adds to `Cargo.lock` needs more than 1.85, by its declared
       new Hello fails; frames: wrong sequence, reorder, replay and truncation
       fail the tag; lengths 0 and above the maximum are refused before
       reading; property: seal then open round trips; `resolve_collision` makes
-      both sides keep the same session.
-- [ ] T075 [US5] Implement. Scope: DESIGN 13.1, 13.3 (the pure parts); App C
+      both sides keep the same session. Done: the tests were run against
+      bodies that return a constant. The frame layer: 30 of 32 failed; the
+      two that passed compare a helper that was not replaced (the tag from
+      its parts) and two outputs of the same sealer. The handshake: 36 of 39
+      failed; the three that passed read the constants and compare the
+      pinned inputs and values with the formulas held in the tests. After
+      T075, two properties over arbitrary bytes were added to the handshake
+      (41 tests), and single changes were made to the code, one at a time in
+      a copy outside the checkout: 38 to the frame layer and 50 to the
+      handshake; 87 fail a test and one passed every test (`Opener::open`
+      without the comparison of the length read with the length announced).
+      That one was recorded here as changing no result. It does change one:
+      the peer holds the key and can tag a payload of another length than
+      its header states, and the comparison is what refuses it; the review
+      found it and the tests now hold it (`analysis.md`, F54). The vectors
+      were also computed a second time outside the crate, with another
+      library, and agree.
+- [x] T075 [US5] Implement. Scope: DESIGN 13.1, 13.3 (the pure parts); App C
       2.4.6, 2.5 and its Appendix A vectors. Adds `x25519-dalek`; checks the
       build with Rust 1.75. Files: `Cargo.toml`, `Cargo.lock`,
       `src/network/tcp/{mod,session,frame}.rs`,
       `docs/decisions/0057-session-authentication-and-frame-integrity.md`.
-- [ ] T076 [US5] Write ADR 0057 (Session authentication and frame integrity)
+      Also changed: `src/network.rs`, which declares the `tcp` module; the
+      file is not moved to `src/network/mod.rs`, which is WP17's change
+      (`analysis.md`, I3). `Cargo.lock` gains `x25519-dalek` 2.0.1 and
+      `zeroize_derive` 1.5.0; their declared minimum Rust versions are 1.60
+      and 1.85, and neither has a build script. The two modules are
+      crate-internal and have no caller; outside the test build the `tcp`
+      module carries one `expect(dead_code)` that has to go when its last
+      function has a caller. Pure: no socket, clock or random number
+      generator is read; the ephemeral secret is passed in. Where the code
+      differs from DESIGN 13.1 and 13.3 and App C 2.4.6 and 2.5 is listed in
+      ADR 0057.
+- [x] T076 [US5] Write ADR 0057 (Session authentication and frame integrity)
       in `docs/decisions/0057-session-authentication-and-frame-integrity.md`,
       in the existing ADR format, with the decision summarised in DESIGN 19,
-      and add it to `docs/decisions/README.md`.
-- [ ] T077 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      and add it to `docs/decisions/README.md`. Done: the record also says
+      what an unauthenticated Hello can make a node spend, that sessions of
+      version 1 are not confidential, and that the handshake has not been
+      reviewed by a cryptographer.
+- [x] T077 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: 697 unit tests pass, 73 of them
+      new (the frame layer 32, the handshake 41); the pin passes with its
+      recorded digests; the corrections are in ADR 0057 under "Where the
+      design documents differ, and what was built".
 
 ---
 
