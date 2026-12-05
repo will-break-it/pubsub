@@ -243,16 +243,19 @@ impl NodeState {
     ///
     /// The CIP has one link role, and its identities are Ed25519 keys:
     /// [`ProfileError::RequiresSymmetricLinks`] unless the relay links are
-    /// symmetric, [`ProfileError::PublisherLinksUnsupported`] if either
-    /// publisher strategy is present, and
-    /// [`ProfileError::IdentityNotEd25519`] unless the node's identity is a
-    /// valid Ed25519 public key.
+    /// symmetric, which is both the handshake the node speaks and an
+    /// acceptance strategy that counts admissions as it grants them, never
+    /// from the links still open
+    /// ([`ConnectionAcceptanceStrategy::counts_admissions_as_granted`]);
+    /// [`ProfileError::PublisherLinksUnsupported`] if either publisher
+    /// strategy is present; and [`ProfileError::IdentityNotEd25519`] unless
+    /// the node's identity is a valid Ed25519 public key.
     // Called by the tests only until the node's CIP constructor exists.
     #[allow(dead_code)]
     // The parts are the state's to keep: those to come are not `Copy`.
     #[allow(clippy::needless_pass_by_value)]
     pub(crate) fn into_cip(mut self, parts: CipParts) -> Result<Self, ProfileError> {
-        if !self.symmetric_edges {
+        if !self.symmetric_edges || !self.acceptance_strategy.counts_admissions_as_granted() {
             return Err(ProfileError::RequiresSymmetricLinks);
         }
         if self.publisher_strategy.is_some() || self.publisher_acceptance.is_some() {

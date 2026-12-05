@@ -503,6 +503,28 @@ fn into_cip_refuses_relay_links_that_are_not_symmetric() {
     assert_eq!(refused.err(), Some(ProfileError::RequiresSymmetricLinks));
 }
 
+// The vocabulary switch alone does not make the links symmetric. An
+// acceptance that is not symmetric compares its budget with the links still
+// open: in the CIP profile, where a link is held in both directions, the
+// node's own selections would spend the budget and a peer closing its link
+// would restore it. Such a set is refused, with or without a budget or a
+// gate.
+#[test]
+fn into_cip_refuses_an_acceptance_that_counts_the_links_still_open() {
+    let directional = [
+        UnifiedAcceptance::new(id(NODE)),
+        UnifiedAcceptance::new(id(NODE)).with_accept_cap(Some(1)),
+        UnifiedAcceptance::new(id(NODE)).with_gate(Some(2)),
+    ];
+    for accept in directional {
+        let dial = Selection::new(id(NODE), [0x33; 32]).with_symmetric(true);
+        let set =
+            NodeStrategies::relay_only(Arc::new(dial), Arc::new(accept)).with_symmetric_edges(true);
+        let refused = prototype_state(id(NODE), node_signer(), set).into_cip(cip_parts());
+        assert_eq!(refused.err(), Some(ProfileError::RequiresSymmetricLinks));
+    }
+}
+
 #[test]
 fn into_cip_refuses_publisher_strategies() {
     let dial: Arc<dyn ConnectionStrategy> =

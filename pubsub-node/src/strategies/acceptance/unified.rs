@@ -203,6 +203,12 @@ impl ConnectionAcceptanceStrategy for UnifiedAcceptance {
         }
         Admission::Accept
     }
+
+    /// A symmetric instance reads the per-epoch admitted count (ADR 0042);
+    /// a directional one scans the links it holds.
+    fn counts_admissions_as_granted(&self) -> bool {
+        self.symmetric
+    }
 }
 
 #[cfg(test)]
@@ -503,8 +509,12 @@ mod tests {
             Admission::RejectOverCapacity,
         );
 
+        // What each instance counts is what it says it counts.
+        assert!(policy.counts_admissions_as_granted());
+
         // A directional instance at the same knobs keeps the scan.
         let directional = UnifiedAcceptance::new(peer("self")).with_accept_cap(Some(2));
+        assert!(!directional.counts_admissions_as_granted());
         assert_eq!(
             directional.admit(
                 &peer("a"),

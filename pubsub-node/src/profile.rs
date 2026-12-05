@@ -73,8 +73,10 @@ pub struct CipProfile {
 /// Why a node cannot be put in the CIP profile.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum ProfileError {
-    /// The node's relay links are not symmetric. The CIP has one link role:
-    /// a link carries a topic in both directions.
+    /// The node's relay links are not symmetric: it does not speak the
+    /// symmetric handshake, or its acceptance strategy counts the links
+    /// still open and not the admissions it granted. The CIP has one link
+    /// role: a link carries a topic in both directions.
     #[error("the CIP profile requires symmetric relay links")]
     RequiresSymmetricLinks,
     /// The node has a publisher-link strategy. The CIP has no publisher
