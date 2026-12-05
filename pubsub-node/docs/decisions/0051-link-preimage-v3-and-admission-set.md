@@ -156,10 +156,12 @@ through the view, mirrors that size in the CIP profile and stays the
 prototype's counter in the prototype profile, so that the strategy reads one
 field in both.
 
-`selected: BTreeSet<(TopicId, PeerId)>` holds the pairs the node has dialled
-in the current epoch: its own selections. The dial pass adds a pair when it
-builds the Request for it, and nothing removes one but a change of epoch,
-whatever becomes of the dial.
+`selected: BTreeSet<(TopicId, PeerId)>` holds the pairs a dial pass of the
+current epoch picked: the node's own selections. The dial pass adds a pair
+when it builds the Request for it, and also when it picks the pair and does
+not ask: because it holds the link already, or because the peer refused the
+node in this epoch. A pick that has no link message is not added. Nothing
+removes a pair but a change of epoch, whatever becomes of the dial.
 
 A Request that passed checks 1a to 2 is first dropped, without a reply, if
 the node has not folded its registry snapshots yet. It then goes to the
@@ -168,7 +170,7 @@ the gate (5) and the budget (6) in that order, and the outcome is combined
 with four facts read before the strategy is asked:
 
 - *crossing*: the node holds a pending dial of its own for the pair;
-- *selected*: the node dialled the pair in this epoch;
+- *selected*: a dial pass of this epoch picked the pair;
 - *held*: the node holds the link already;
 - *already admitted*: the peer is in the topic's set.
 
@@ -204,7 +206,10 @@ epochs are installed from snapshots (WP14) the change of epoch a CIP-profile
 state sees is the existing `Event::Epoch`, and its fold clears the three.
 That fold leaves the links as they are, as it does in the prototype profile,
 so *crossing* and *held* still answer for a dial or a link that is older
-than the epoch.
+than the epoch. The first dial pass of the new epoch that picks such a pair
+selects it again, although it asks nothing of a peer whose link it holds or
+whose carried dial was refused since: after that pass the peer is free also
+when it closes the link and asks again.
 
 **Until WP14 the epoch index does not separate epochs.** `Event::Epoch`
 puts a state in the prototype's epoch of the nonce it carries, and the index
@@ -255,6 +260,21 @@ from what the two list:
   `a_spent_budget_does_not_refuse_a_peer_the_node_selected`,
   `the_peers_the_node_dials_are_its_selections_of_the_epoch`,
   `a_new_epoch_forgets_the_nodes_selections`.
+- **The dial pass selects every pair it picks, not only those it asks.** A
+  pass asks nothing of a pick whose link it holds, nor of one that refused
+  the node in the epoch. While the selections were made only where a
+  Request was built, a link carried over an `Event::Epoch`, which clears
+  the selections and leaves the links, was with a peer that every pass of
+  the new epoch picked and none selected: once that peer sent Terminated
+  and then Request it was charged an admission, or answered Rejected with
+  the budget spent, until the next pass dialled it. The same held for a
+  dial carried over the change and refused after it, and that peer is not
+  dialled again in the epoch. Both are the node's own picks, which the
+  CIP's sentence quoted under "The admission set" frees. The pass now
+  remembers the pick in both cases. Tests:
+  `a_held_link_the_dial_pass_picks_again_is_a_selection_of_the_new_epoch`,
+  `a_refused_peer_the_dial_pass_picks_is_a_selection_of_the_new_epoch`,
+  `an_admitted_peer_the_dial_pass_picks_is_selected_and_stays_charged`.
 - **The report of a handshake violation is marked, and logged without its
   topic.** DESIGN 6.3 leaves `Effect::Misbehaved` as it is and DESIGN 7.2
   has the shell tell the reports of this handler by their causes. The
@@ -320,29 +340,33 @@ from what the two list:
   is what a re-dial is; each action is idempotent or bounded by the set.
 - One identity costs a node at most one admission per topic and epoch,
   whatever it sends, and an identity the node picked itself costs none. The
-  links of a node on a topic are with peers it dialled in the epoch or
-  admitted in it: at most its own dials plus the cap. With the topic's
-  members fixed for the epoch, as a snapshot fixes them, its dials are its
-  picks, and the bound is the CIP's *k* + *C*.
+  links of a node on a topic are with peers it picked in the epoch or
+  admitted in it: at most its own picks plus the cap. With the topic's
+  members fixed for the epoch, as a snapshot fixes them, every pass picks
+  the same *k* peers, and the bound is the CIP's *k* + *C*.
 - An admitted peer is never refused for capacity in the epoch that admitted
   it, also after the budget is spent. This is what makes a restart or a
   lost reply repairable by dialling again.
 - **Known limit.** A selection exists from the dial pass that makes it. A
-  peer the node would pick at its next pass and has not asked yet is an
+  peer the node would pick at its next pass and has not picked yet is an
   admission like any other if its Request comes first: it is charged, or
   answered Rejected if the budget is spent. While the membership of a topic
   comes from the registry streams this is a peer that joined the topic
   after the last pass, and any peer between an `Event::Epoch` and the pass
   that follows it, unless a pending dial or a held link of the epoch before
-  answers for it. Once an epoch's members are fixed by its snapshot and the
-  install dials at once (WP14), every selection of an epoch is made before
-  a Request of that epoch can pass check 2, and the case does not arise.
+  answers for it. From that pass on, a link or a refused dial carried over
+  the change is with a selection of the new epoch like any other pick, so
+  nothing of this limit outlasts the pass. Once an epoch's members are
+  fixed by its snapshot and the install dials at once (WP14), every
+  selection of an epoch is made before a Request of that epoch can pass
+  check 2, and the case does not arise.
   Asking the selection strategy at each Request would close it now, at the
   price of a draw over the topic's members for every Request received.
-- `refused_dials` and `selected` grow by at most one entry per dial the node
-  made and are cleared at the epoch; `admitted` by at most the cap per
-  topic. No peer can add to any of them without the node having dialled it
-  or admitted it.
+- `refused_dials` grows by at most one entry per dial the node made and
+  `selected` by at most one per pair its selection strategy picked; both
+  are cleared at the epoch. `admitted` grows by at most the cap per topic.
+  No peer can add to any of them without the node having picked it or
+  admitted it.
 - The report of a 1a or 1c failure is logged by the shell as a link
   violation by the peer, without the topic the message named. Mapping it to
   the closing of the peer's session is the transport's (DESIGN 7.2, 13).
@@ -368,8 +392,11 @@ leaving and joining the topic, messages of another epoch, messages relayed
 by a third party, messages made for another node, requests of outsiders),
 over random pick counts, bucket counts and budgets, is compared step by
 step with a model of the sets; the admission set never exceeds the budget,
-the number of peers that asked or the members of the topic, and a peer the
-node dialled in the epoch is never rejected and never charged.
+the number of peers that asked or the members of the topic, and a peer a
+dial pass of the epoch picked is never rejected and never charged. The
+model takes the picks of each pass from the selection strategy and not from
+what the pass did: every pick is a selection, and the pass must ask exactly
+the picks whose link is not held and that have not refused.
 
 Each of the following single changes to the code was shown to fail at least
 one test: any of the four checks removed; the signature verified for the
@@ -380,10 +407,11 @@ or the report of a severed link marked as one; each of the four free cases
 removed; the count not mirrored; the prototype's counter in place of the
 set; a Terminated restoring the budget; a refusal not remembered, or
 remembered unsolicited, or ignored by the dial pass; a dial not remembered
-as a selection, or remembered although it has no message; any of the three
-sets kept across the epoch; a dial with no CIP form answered with a panic,
-or its pending entry made before its message; a message built for the node
-itself or at another epoch's index; prototype messages taken by a
+as a selection, or remembered although it has no message; a pick the pass
+finds held, or one that refused, not remembered as a selection; any of the
+three sets kept across the epoch; a dial with no CIP form answered with a
+panic, or its pending entry made before its message; a message built for
+the node itself or at another epoch's index; prototype messages taken by a
 CIP-profile state. The readiness check was added after its test had failed
 without it, and the tests of a selected peer failed before `selected` was
 read.

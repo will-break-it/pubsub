@@ -679,3 +679,46 @@ of WP09, WP14 and WP18.
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 686 unit tests pass (675 before), and the six of the pin on
 their recorded digests.
+
+## Addendum 8 — 2026-12-05 (the check of the WP07 fixes: F42)
+
+The check of the fixes for F34–F41 made one finding, a residue of F34. It
+was checked against the code and is confirmed; a second path of the same
+kind was found while fixing it and is resolved with it.
+
+- **F42 (MINOR, CIP conformance; residue of F34)** — the dial pass made a
+  selection only where it built a Request. A pick whose link it found held
+  was skipped before that. `Event::Epoch` clears the selections and leaves
+  the links, so a peer whose link was carried over a change of epoch was a
+  pick of every pass of the new epoch and a selection of none: after it
+  sent Terminated and then Request it was charged an admission (budget 1,
+  two peers: the peer entered the admission set and a third peer was then
+  answered Rejected), or answered Rejected itself with the budget spent,
+  until the next pass dialled it. ADR 0051 "Known limit" named the time
+  before the first pass of an epoch only. The test of a link held across
+  the change stopped before any pass, and the property's model made its
+  selections from the requests the pass sent, as the code did. Reach: only
+  while links survive a change of epoch, which is until WP14, and a
+  CIP-profile state is built by tests only until then. **Also found**: a
+  dial carried over the change and refused after it is skipped by the pass
+  in the same way, and that peer is not dialled again in the epoch, so its
+  own Request was charged or refused for the whole epoch.
+  **Resolution**: of the two the check offered, the fix. In the CIP profile
+  the pass remembers as a selection every pick it does not ask, because the
+  link is held or the peer refused, beside those it asks; a pick with no
+  link message is still not remembered. Three tests, each failing before
+  the change: a held link the pass picks again (budgets 1 and 0), a refused
+  peer the pass picks, and an admitted peer the pass picks, which is
+  selected and stays charged. The property's model now takes the picks of
+  each pass from the selection strategy, not from what the pass sent, and
+  holds that the pass asks exactly the picks not held and not refused; it
+  failed before the change as well. Each half of the change removed alone
+  fails a test, and remembering a pick before its message exists fails the
+  two tests of a dial with no CIP form. ADR 0051 is updated under "The
+  admission set", "Where the design documents differ", "Known limit" and
+  "Tests"; the note on WP14's task group says what the install's dial pass
+  now gives.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 689 unit tests pass (686 before), and the six of the pin on
+their recorded digests.

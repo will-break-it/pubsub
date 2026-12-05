@@ -508,6 +508,11 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
       the order of checks 1a, 1b and 1c; a dial with no CIP form; a report
       is marked as a handshake violation and a severed link is not;
       `into_cip` refuses an acceptance that counts the links still open.
+      After the check of those fixes (`analysis.md`, F42) the file has 56
+      tests. Added: a pick the dial pass does not ask, because it holds the
+      link or the peer refused, is a selection of the epoch; an admitted
+      peer the pass picks is selected and stays charged. The property's
+      model takes the picks of a pass from the selection strategy.
 - [x] T029 [US3] Implement. Scope: DESIGN 6.1 (`Message::Link`), 6.4
       (`into_cip` with `CipParts { profile }`), 6.5 (`epoch_context`, here
       always `Some`), 6.6 (`refused_dials`, `admitted`), 7.1, 7.2, 7.3, 7.5;
@@ -540,6 +545,8 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
       report of a handshake violation is marked and logged without its
       topic (`src/node.rs`, `src/strategies/acceptance/`); until WP14 the
       epoch index does not separate epochs.
+      After the check of those fixes: the dial pass remembers as a selection
+      every pick it does not ask as well as those it asks (`src/state.rs`).
 - [x] T030 [US3] Write ADR 0051 (Link handshake preimage v3 and the admission
       set) in `docs/decisions/0051-link-preimage-v3-and-admission-set.md`, in
       the existing ADR format, with the decision summarised in DESIGN 19, and
@@ -798,8 +805,12 @@ signed in the epoch before an install changes nothing after it and is not
 reported. The install clears `selected`, the node's own selections of the
 epoch, beside the admissions and the refusals (`analysis.md`, F34): a peer
 selected in the epoch before, and not by the install's dial pass, is an
-admission again. The tests of `src/state/tests/cip_link.rs` that write
-`state.epoch.index` reach their index by installs from then on.
+admission again. A dial pass remembers every pick as a selection, also one
+it does not ask because it holds the link or the peer refused
+(`analysis.md`, F42); an install clears the links and the refusals before
+its pass, which therefore asks every pick it has a message for. The tests
+of `src/state/tests/cip_link.rs` that write `state.epoch.index` reach their
+index by installs from then on.
 
 - [ ] T054 [US4] Tests first (through `apply`), failing for the right reason
       before T055: install clears links, admissions and refusals and sets
