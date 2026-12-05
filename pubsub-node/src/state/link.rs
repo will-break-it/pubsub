@@ -74,8 +74,27 @@ fn dropped(state: &NodeState, cause: &'static str, from: &PeerId) -> Vec<Effect>
     Vec::new()
 }
 
+/// The cause a failure of check 1a is dropped and reported with.
+const EMITTER_NOT_SENDER: &str = "emitter_not_sender";
+
+/// The cause a failure of check 1c is dropped and reported with.
+const INVALID_LINK_SIGNATURE: &str = "invalid_link_signature";
+
+/// Whether `cause` is one a handshake violation is reported with
+/// ([`violation`]), and so not the cause of a severed link.
+pub(super) fn is_violation_cause(cause: &str) -> bool {
+    cause == EMITTER_NOT_SENDER || cause == INVALID_LINK_SIGNATURE
+}
+
 /// A link message dropped for a failure attributable to the peer that
 /// delivered it: the drop, and the report of that peer.
+///
+/// Nothing is severed: the message may concern a link the node does not
+/// hold. The topic of the report is the one the message names, and no check
+/// has passed that says anything about it: on a message that names its
+/// topic it is text of the sender's choosing. The drop is logged without
+/// it, and the report is marked so that its executor can leave it out too
+/// ([`Effect::is_handshake_violation`]).
 fn violation(
     state: &NodeState,
     cause: &'static str,
@@ -105,7 +124,7 @@ pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) ->
 
     // 1a
     if plain.emitter != *from {
-        return violation(state, "emitter_not_sender", from, &plain.action);
+        return violation(state, EMITTER_NOT_SENDER, from, &plain.action);
     }
     // 1b
     if plain.emitter == state.self_id {
@@ -122,7 +141,7 @@ pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) ->
                 .is_ok()
         });
     if !verified {
-        return violation(state, "invalid_link_signature", from, &plain.action);
+        return violation(state, INVALID_LINK_SIGNATURE, from, &plain.action);
     }
     // 2
     let in_epoch = state

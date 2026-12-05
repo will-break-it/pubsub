@@ -346,12 +346,13 @@ fn is_reply(state: &NodeState, effects: &[Effect], to: u16, act: Act) -> bool {
 }
 
 /// Whether `effects` is the one report of an attributable violation by node
-/// `peer` on the topic.
+/// `peer` on the topic, marked as a handshake violation and not as a
+/// severed link.
 fn is_violation_by(effects: &[Effect], peer: u16) -> bool {
     matches!(
         effects,
-        [Effect::Misbehaved { peer: reported, topic, kind: LinkKind::Relay, .. }]
-            if *reported == id(peer) && *topic == topic_t()
+        [report @ Effect::Misbehaved { peer: reported, topic, kind: LinkKind::Relay, .. }]
+            if *reported == id(peer) && *topic == topic_t() && report.is_handshake_violation()
     )
 }
 
@@ -846,8 +847,30 @@ fn a_message_with_no_cip_form_is_refused() {
     assert_eq!(snapshot(&state), before);
     assert!(matches!(
         effects.as_slice(),
-        [Effect::Misbehaved { peer, .. }] if *peer == id(1)
+        [report @ Effect::Misbehaved { peer, .. }]
+            if *peer == id(1) && report.is_handshake_violation()
     ));
+}
+
+// The report of a handshake violation is told apart from the report of a
+// severed link, which is what the same effect means on the message path:
+// there the link that admitted a payload with a bad signature is removed,
+// and its topic is one the node holds a link on.
+#[test]
+fn a_severed_link_is_not_reported_as_a_handshake_violation() {
+    let mut state = state_subscribed(vec![topic("t1")]);
+    with_active_upstream(&mut state, "b", "t1");
+    let effects = apply(&mut state, tampered_payload_from("b", "t1", 1));
+    assert!(matches!(
+        effects.as_slice(),
+        [report @ Effect::Misbehaved { .. }] if !report.is_handshake_violation()
+    ));
+    assert_eq!(upstream_state(&state, "b", "t1"), None, "severed");
+
+    // A send is no report at all.
+    let (state, dial) = on_topic(strategies(None, None, None), 1);
+    assert_eq!(dialled(&state, &dial), ids([1]));
+    assert!(dial.iter().all(|effect| !effect.is_handshake_violation()));
 }
 
 // Check 2: the epoch a message carries must be the node's. A message

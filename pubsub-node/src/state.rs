@@ -562,21 +562,47 @@ pub(crate) enum Effect {
         /// The message to send.
         message: Message,
     },
-    /// The semantic misbehavior signal: an `Active` upstream forwarded a
-    /// payload that failed signature verification after passing every earlier
-    /// check (FR-017). The executor logs it (`connection_severed`, warn) and
-    /// nothing else in this feature; a future blacklist consumes this variant
-    /// without reshaping the transition's output.
+    /// The semantic misbehavior signal, with one of two meanings that
+    /// [`Effect::is_handshake_violation`] tells apart.
+    ///
+    /// **A severed link**: an `Active` upstream forwarded a payload that
+    /// failed signature verification after passing every earlier check
+    /// (FR-017), and the transition removed the link that admitted it. The
+    /// executor logs it (`connection_severed`, warn).
+    ///
+    /// **A link-handshake violation** (CIP profile): the peer delivered a
+    /// link message that carries another emitter than itself, or whose
+    /// signature does not verify for this node. Nothing is severed, and
+    /// there may be no link with the peer at all. The executor logs it
+    /// (`link_violation`, warn); a transport maps it to closing the peer's
+    /// session.
+    ///
+    /// A future blacklist consumes this variant without reshaping the
+    /// transition's output.
     Misbehaved {
-        /// The offending peer.
+        /// The offending peer: the one that delivered the message.
         peer: PeerId,
-        /// The topic the severed link was for.
+        /// The topic the severed link was for. In a handshake violation,
+        /// the topic the message names: **unverified**, and for a topic
+        /// given by name text of the peer's choosing, which an executor
+        /// does not show to the operator.
         topic: TopicId,
-        /// Which link class was severed (the admitting link's kind).
+        /// Which link class was severed (the admitting link's kind). In a
+        /// handshake violation, `Relay`: the one link class of the CIP
+        /// profile.
         kind: LinkKind,
         /// A static cause tag for the operator log.
         cause: &'static str,
     },
+}
+
+impl Effect {
+    /// Whether this is the report of a link-handshake violation: a
+    /// [`Effect::Misbehaved`] that severs nothing and whose topic is
+    /// unverified. `false` for a severed link and for every other effect.
+    pub(crate) fn is_handshake_violation(&self) -> bool {
+        matches!(self, Self::Misbehaved { cause, .. } if link::is_violation_cause(cause))
+    }
 }
 
 /// The single state-transition function. Synchronous; no protocol I/O.
