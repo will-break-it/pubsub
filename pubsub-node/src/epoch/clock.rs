@@ -11,7 +11,7 @@
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::chain::{ClockAnchor, Slot};
 
@@ -28,12 +28,20 @@ pub struct SystemClock;
 impl WallClock for SystemClock {
     /// A system time before the Unix epoch reads as 0.
     fn now_unix_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            })
+        unix_ms_of(SystemTime::now())
     }
+}
+
+/// The whole milliseconds from the Unix epoch to `time`. A time before the
+/// Unix epoch reads as 0.
+fn unix_ms_of(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, whole_ms)
+}
+
+/// The whole milliseconds of `duration`, or the last representable time
+/// for one that has more than 64 bits of them.
+fn whole_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// A clock that stands still until it is advanced. For tests.
@@ -145,10 +153,11 @@ impl SlotClock {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use proptest::prelude::*;
 
-    use super::{ClockError, ManualClock, SlotClock, SystemClock, WallClock};
+    use super::{unix_ms_of, whole_ms, ClockError, ManualClock, SlotClock, WallClock};
     use crate::chain::{ClockAnchor, Slot};
 
     fn slot_clock(slot: u64, unix_ms: u64, slot_length_ms: u64) -> SlotClock {
@@ -234,14 +243,43 @@ mod tests {
         assert_eq!(wall.now_unix_ms(), 540);
     }
 
-    // The unit is milliseconds: the reading lies between the start of 2020
-    // and the start of 2100, which a reading in seconds or in microseconds
-    // would not.
+    // What the system clock reads is the system's time through this
+    // function. The times here are fixed: no test reads the machine's
+    // clock.
     #[test]
-    fn the_system_clock_reads_milliseconds_since_the_unix_epoch() {
-        let now = SystemClock.now_unix_ms();
-        assert!(now > 1_577_836_800_000, "{now}");
-        assert!(now < 4_102_444_800_000, "{now}");
+    fn a_system_time_reads_as_whole_milliseconds_since_the_unix_epoch() {
+        let after = |duration| UNIX_EPOCH + duration;
+        assert_eq!(unix_ms_of(UNIX_EPOCH), 0);
+        assert_eq!(unix_ms_of(after(Duration::from_millis(1))), 1);
+        assert_eq!(unix_ms_of(after(Duration::from_millis(1_234))), 1_234);
+        // The unit: a second and a half, and a time in 2023.
+        assert_eq!(unix_ms_of(after(Duration::from_secs_f64(1.5))), 1_500);
+        assert_eq!(
+            unix_ms_of(after(Duration::from_secs(1_700_000_000))),
+            1_700_000_000_000,
+        );
+        // A part of a millisecond is dropped.
+        assert_eq!(unix_ms_of(after(Duration::from_nanos(999_999))), 0);
+        assert_eq!(unix_ms_of(after(Duration::from_nanos(1_999_999))), 1);
+    }
+
+    #[test]
+    fn a_system_time_before_the_unix_epoch_reads_as_zero() {
+        let before = |duration| UNIX_EPOCH - duration;
+        assert_eq!(unix_ms_of(before(Duration::from_nanos(1))), 0);
+        assert_eq!(unix_ms_of(before(Duration::from_millis(1))), 0);
+        assert_eq!(unix_ms_of(before(Duration::from_secs(1))), 0);
+        assert_eq!(unix_ms_of(before(Duration::from_secs(1_700_000_000))), 0);
+    }
+
+    #[test]
+    fn a_time_beyond_sixty_four_bits_of_milliseconds_reads_as_the_last_time() {
+        let last = Duration::from_millis(u64::MAX);
+        assert_eq!(whole_ms(Duration::ZERO), 0);
+        assert_eq!(whole_ms(Duration::from_millis(u64::MAX - 1)), u64::MAX - 1);
+        assert_eq!(whole_ms(last), u64::MAX);
+        assert_eq!(whole_ms(last + Duration::from_millis(1)), u64::MAX);
+        assert_eq!(whole_ms(Duration::MAX), u64::MAX);
     }
 
     // ---- the slot clock -------------------------------------------------------
