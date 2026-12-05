@@ -501,6 +501,13 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
       change clearing both sets; shutdown and the dial pass in the link
       vocabulary; the prototype's counter unchanged; the CIP strategy set
       on topics of 40 and of 41.
+      After the review (`analysis.md`, F34 to F41) the file has 53 tests.
+      Added: a peer the node selected is never charged and never refused,
+      whatever it did with the node's dial, and the selections are of their
+      epoch; a pending dial and a held link answer across an epoch change;
+      the order of checks 1a, 1b and 1c; a dial with no CIP form; a report
+      is marked as a handshake violation and a severed link is not;
+      `into_cip` refuses an acceptance that counts the links still open.
 - [x] T029 [US3] Implement. Scope: DESIGN 6.1 (`Message::Link`), 6.4
       (`into_cip` with `CipParts { profile }`), 6.5 (`epoch_context`, here
       always `Some`), 6.6 (`refused_dials`, `admitted`), 7.1, 7.2, 7.3, 7.5;
@@ -527,6 +534,12 @@ and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
       dropped; a message with no CIP form fails the signature check; the
       identity must be a valid key; the epoch change that clears the two
       sets is `Event::Epoch` until WP14.
+      After the review: the state keeps the node's own selections of the
+      epoch (`selected`), and a Request from one of them spends nothing;
+      the acceptance strategy must count admissions as it grants them; the
+      report of a handshake violation is marked and logged without its
+      topic (`src/node.rs`, `src/strategies/acceptance/`); until WP14 the
+      epoch index does not separate epochs.
 - [x] T030 [US3] Write ADR 0051 (Link handshake preimage v3 and the admission
       set) in `docs/decisions/0051-link-preimage-v3-and-admission-set.md`, in
       the existing ADR format, with the decision summarised in DESIGN 19, and
@@ -597,6 +610,12 @@ the prototype's refusals are the tests in `src/state/tests/severance.rs`,
 `state::tests::gated_receive::gate_first_then_signature_check_unchanged`,
 `state::tests::membership::publisher_authorization_restricted_then_open` and
 `state::tests::fanout::publish_drops_failed_checks_without_record_effects_or_severance`.
+
+**Note (from WP07)**: the two causes a link-handshake violation is reported
+with (`emitter_not_sender`, `invalid_link_signature`) are constants of
+`src/state/link.rs`, read by `Effect::is_handshake_violation` and by nothing
+else (ADR 0051; `analysis.md`, F37). They move into the enum of drop causes
+with the other tags, and the marker then reads the enum.
 
 **Note**: the EXP text in T039 names the `DropCause::log_tag` strings as a
 place to look if the pin fails. They cannot make it fail: no log output
@@ -770,6 +789,18 @@ is an open topic. The test that the four stream events are ignored in
 for a topic the snapshot has as `Restricted(∅)`, after which nobody is
 authorised.
 
+**Note (from WP07)**: `Event::Epoch` leaves a CIP-profile state at index
+zero, so until this package no event moves the index and a link message
+signed before a change of epoch is in the node's epoch after it (ADR 0051,
+"The admission set"; `analysis.md`, F41). The tests of T054 therefore
+include, through `apply` and for each of the four actions: a link message
+signed in the epoch before an install changes nothing after it and is not
+reported. The install clears `selected`, the node's own selections of the
+epoch, beside the admissions and the refusals (`analysis.md`, F34): a peer
+selected in the epoch before, and not by the install's dial pass, is an
+admission again. The tests of `src/state/tests/cip_link.rs` that write
+`state.epoch.index` reach their index by installs from then on.
+
 - [ ] T054 [US4] Tests first (through `apply`), failing for the right reason
       before T055: install clears links, admissions and refusals and sets
       topics, registered nodes, subscriptions (own active entry ∩ live topics)
@@ -895,6 +926,19 @@ package moves it to `src/network/mod.rs` unchanged before adding
 
 **Story**: US4 · **Depends on**: WP15, WP16, WP17 · **Size**: M · **ADR**:
 none (0062)
+
+**Note (from WP07)**: the executor already logs a `Misbehaved` that
+`Effect::is_handshake_violation` marks as its own event, `link_violation`,
+with the peer and the cause and without the topic: nothing was severed, and
+the topic of such a report is whatever the offending message named (ADR
+0051; `analysis.md`, F37). The mapping of these reports to
+`report_violation(peer)` (DESIGN 7.2) branches on the same marker, and no
+log line of the shell prints a topic taken from a message that failed its
+checks. The strategy set of `NodeParts` is checked by `into_cip`, which
+refuses an acceptance that does not count admissions as it grants them, and
+`into_cip` does not check that the key and the verifier are Ed25519's: that
+is `from_parts`' to hand in (ADR 0062, "Not checked"; `analysis.md`, F39
+and F40).
 
 - [ ] T067 [US4] Tests first (tokio time paused, a manual clock, waits on
       getters), failing for the right reason before T068: five nodes reach the

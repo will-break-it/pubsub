@@ -571,3 +571,111 @@ W06-3, W06-5, W06-8 and W06-9.
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 628 unit tests pass, and the six of the pin on their recorded
 digests.
+
+## Addendum 7 — 2026-12-05 (WP07 review findings F34–F41)
+
+The review of WP07 made twelve findings, four of them reported twice or in
+two parts. Each was checked against the code, the design and, for F34, F36
+and F40, the CIP. All eight are confirmed and resolved; none is rejected.
+The record of the changes is ADR 0051 and ADR 0062, each under "Where the
+design documents differ, and what was built", and notes on the task groups
+of WP09, WP14 and WP18.
+
+- **F34 (MAJOR, CIP conformance; reported twice)** — a peer the node
+  selected itself was charged an admission, or answered Rejected once the
+  budget was spent, whenever its Request did not meet a pending dial: after
+  it had refused the node's dial (and the node does not ask a peer that
+  refused again in the epoch, so there was no later crossing), after it had
+  sent Terminated on the pending dial, or after it had accepted the dial and
+  closed the link. That is against the CIP ("A node's own selections do not
+  consume its admission budget. Admitting other peers cannot make it refuse
+  a request from a peer it selected itself"), and every adversarial identity
+  among a node's picks could take one unit of a budget sized on the
+  assumption that picks are free. ADR 0051 recorded the last of the three
+  paths as a known limit and bounded it by the node's next dial pass, which
+  does not hold after a refusal. The property's model encoded the same
+  rule. **Resolution**: the state keeps the pairs it dialled in the epoch
+  (`selected`, filled by the dial pass in the CIP profile, cleared by the
+  epoch change), and a Request from a selected peer is free, beside the
+  crossing, the held link and the admitted peer. The smaller change the
+  review offered, freeing a peer in `refused_dials`, was not taken: it
+  leaves the two Terminated paths. Six tests, two of which failed before
+  `selected` was read, as did the property, whose model now holds the set
+  and that a selected peer is never rejected and never charged. The test of
+  the epoch change no longer uses the charged own pick as its fixture. What
+  remains is in ADR 0051, "Known limit": a peer the node has not asked yet.
+- **F35 (LOW, inconsistency; reported twice)** — three tests of
+  `src/state/tests/epoch_context.rs` put a state in the CIP profile by
+  writing the field, on mock keys with the mock verifier, past `into_cip`,
+  which refuses that identity; this package had made two of them send link
+  messages signed by the mock signer. That contradicted DESIGN 6.4, ADR
+  0062 and the fixture's own comment ("built here and nowhere else"), and a
+  part added to `CipParts` would not have reached those states.
+  **Resolution**: the three tests are built on `cip_state`, with Ed25519
+  keys, the survivors computed with `cip::gate::holds` over those keys; the
+  prototype twin of each is the same construction without `into_cip`. Only
+  the epoch is written into the state. `into_cip` is the one place that
+  writes the profile. The change W06-8 lists (the view's profile fixed to
+  the prototype's) still fails the three, and four tests of the link
+  handshake with them. W06-9 notes the move.
+- **F36 (LOW, test coverage; reported twice)** — the order of checks 1a,
+  1b and 1c was held by no test: with 1b before 1a, or after 1c, every test
+  passed. With 1b first, a peer that delivers messages in the node's own
+  name is never reported. A comment claimed a case its test did not run.
+  **Resolution**: two cases, one per order, for each of the four actions;
+  the comment is corrected. Each swap now fails one test.
+- **F37 (LOW, security and docs; reported in two parts)** — the report of a
+  1a or 1c failure carries the topic the message names, which no check has
+  vouched for; a topic given by a name is text of any length and content.
+  The shell logged it with the topic, as `connection_severed`, although
+  nothing is severed, so one frame could write lines of the sender's
+  choosing into the operator's log. The documentation of
+  `Effect::Misbehaved` described the severed link only. No CIP-profile
+  `Node` exists yet, so the path was not reachable from a process.
+  **Resolution**: `Effect::is_handshake_violation` marks these reports (by
+  the two causes, constants of `src/state/link.rs`); the executor logs them
+  as `link_violation` with the peer and the cause and no topic; the variant
+  and its fields document both meanings and that the topic of a violation
+  is unverified. The effect keeps its shape (DESIGN 6.3). Tests: every
+  test of a report asks the marker, and a severed link is shown not to
+  carry it. The log itself is not asserted on.
+- **F38 (LOW, test coverage)** — the dial pass's branch for a dial with no
+  CIP form (a member whose key is not 32 bytes, a topic given by a name)
+  had no test, although the package reordered the shared heartbeat for it:
+  a panic in the branch, and the pending entry made before the message,
+  each passed every test. **Resolution**: two tests through `apply`, at the
+  readiness dial and at two passes after it: nothing is sent to such a
+  peer, no pending entry and no selection is left. Both changes now fail
+  both tests.
+- **F39 (NIT, docs)** — a comment and ADR 0062 claimed more than
+  `into_cip` gives: a mock key of 32 bytes that decode to a point is taken,
+  with the mock signer, and the verifier is not looked at. Checked: the
+  alias `node-00000000000000000000` enters the profile. **Resolution**: the
+  comment says what its case shows; ADR 0062 lists the gap under "Not
+  checked" and leaves it to what `Node::from_parts` hands in (note on
+  WP18). After F35 no test builds such a state.
+- **F40 (LOW, CIP conformance)** — `into_cip` read the handshake switch
+  only. A strategy set with the switch on and an acceptance that is not
+  symmetric entered the profile and compared its budget with the links
+  still open: the node's own picks spent it and a closed link restored it,
+  against the CIP ("MUST NOT calculate the admission count from only the
+  links still open"). `NodeStrategies::cip` builds no such set; one built
+  by hand could. **Resolution**: the acceptance seam says what it counts
+  (`counts_admissions_as_granted`, `false` by default, the symmetric switch
+  of `UnifiedAcceptance`), and `into_cip` refuses a set that does not say
+  it, with `RequiresSymmetricLinks`. One test of the refusal, written
+  first, and the unit test of the two counts asserts the method.
+- **F41 (LOW, underspecification)** — `Event::Epoch` leaves a CIP-profile
+  state at index zero, so until epochs are installed no event moves the
+  index, and a link message signed before a change of epoch passes check 2
+  after it. Nothing is gained by it (only the emitter can deliver it, and
+  the fold cleared the sets), but the tests of check 2 write the index into
+  the state. **Resolution**: of the two the review offered, the record. ADR
+  0051 states it under "The admission set", and the note on WP14's task
+  group adds the case through `apply` to that package's tests. The fold was
+  not changed to move the index: the engine that moves it is WP14's, which
+  replaces `Event::Epoch` for a CIP-profile state.
+
+Gates after the changes: formatting clean; clippy clean with all targets and
+all features; 686 unit tests pass (675 before), and the six of the pin on
+their recorded digests.

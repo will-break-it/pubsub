@@ -557,7 +557,9 @@ to F33). What changed:
     through `apply`, such a state dials the survivors of the CIP's gate and
     admits by it, and the prototype profile does otherwise on the same
     state. `NodeState::new` being the only constructor, the tests write the
-    profile and the epoch into the state.
+    profile and the epoch into the state. (Since the review of WP07 the
+    three are built on the fixture `cip_state`, through `into_cip` and on
+    Ed25519 keys, and write the epoch only: `analysis.md`, F35.)
   - `src/strategies/connection/selection.rs`, one: on a topic of 60 where
     the gate at 8 buckets leaves the node no more than ten peers, the
     small-topic pick rule at `k = 3` picks three.

@@ -59,7 +59,7 @@ CIP profile, or refuses:
 
 | Refusal | When |
 |---|---|
-| `ProfileError::RequiresSymmetricLinks` | the relay links of the strategy set are not symmetric |
+| `ProfileError::RequiresSymmetricLinks` | the relay links of the strategy set are not symmetric: the set does not speak the symmetric handshake, or its acceptance strategy does not count admissions as it grants them |
 | `ProfileError::PublisherLinksUnsupported` | the strategy set has a publisher dial strategy or a publisher acceptance strategy |
 | `ProfileError::IdentityNotEd25519` | the node's identity is not a valid Ed25519 public key |
 
@@ -135,6 +135,27 @@ the enum there. They are log fields: no test reads them.
   small order. Every peer would refuse such an identity at the first
   signature; refusing it at construction says so before anything is sent.
   Test: `into_cip_refuses_an_identity_that_is_not_an_ed25519_key`.
+- **The acceptance strategy must count admissions as it grants them.**
+  DESIGN 6.4 says "requires symmetric relay strategies", and the strategy
+  set states that in one place a state can read, the switch
+  `symmetric_edges`, which selects the handshake. What the admission budget
+  is compared with is decided inside the acceptance strategy: a symmetric
+  instance reads the admissions granted in the epoch, any other counts the
+  links it holds. A set with the switch on and an acceptance of the second
+  kind passed, and in that state the node's own picks spent the budget and
+  every link a peer closed restored it, which the CIP forbids ("MUST NOT
+  calculate the admission count from only the links still open") and which
+  lets a few identities take turns through a budget without end.
+  `NodeStrategies::cip` builds a consistent set; a set built by hand, which
+  `NodeParts` will take, need not be one. The seam gains
+  `ConnectionAcceptanceStrategy::counts_admissions_as_granted`, `false`
+  unless a policy says otherwise and the symmetric switch of
+  `UnifiedAcceptance`, and `into_cip` refuses a set whose acceptance does
+  not say it, with or without a budget. The dial strategy is not asked: one
+  that is not symmetric finds no pair legal under the CIP's gate and dials
+  nobody where the gate is on, which costs the node its own picks and
+  breaks no rule of the profile. Test:
+  `into_cip_refuses_an_acceptance_that_counts_the_links_still_open`.
 - **`into_cip` sets the profile and nothing else yet.** DESIGN 6.4
   describes the finished function ("mode = Snapshots, recovery = Some").
   Neither exists; the same section states that this package introduces
@@ -153,13 +174,27 @@ the enum there. They are log fields: no test reads them.
   not ask for it. A state whose signer and identity differ sends messages
   no peer accepts, which fails closed. `Node::from_parts` builds both from
   one key and is where the question belongs.
+- **Not checked: that the key and the verifier are Ed25519's.** `into_cip`
+  sees 32 bytes and asks whether they decode to a point of the curve. It
+  cannot tell an Ed25519 key from a mock key that is 32 bytes long and
+  happens to decode to one: the alias `node-00000000000000000000` gives
+  such a key, and a state with that identity, the mock signer and the mock
+  verifier enters the profile. Nor does it look at the verifier, which is
+  what decides whether a signature can be forged. So the mixture named in
+  the context, the link handshake over signatures anyone can forge, is
+  excluded by what the caller hands in and not by `into_cip`: today the
+  fixture `cip_state`, which takes Ed25519 keys and the Ed25519 verifier,
+  and from WP18 `Node::from_parts`. No test state is built that way: the
+  tests of WP06 that wrote the profile into a state on mock keys are built
+  on the fixture, and `into_cip` is the only code that writes the field.
 
 ## Consequences
 
 - The experiments and the prototype tests cannot be affected by a part of
   the CIP profile: nothing they call can set one.
-- A mixture of the two profiles is not a state that exists. A review or a
-  test of the CIP profile has one construction to look at.
+- A mixture of the two profiles is not a state that exists, within what
+  `into_cip` checks (see "Not checked"). A review or a test of the CIP
+  profile has one construction to look at.
 - A package that adds a part to the CIP profile is told by the compiler
   where it is incomplete.
 - The fixture `cip_state` is the only construction site until WP18, and
@@ -169,9 +204,11 @@ the enum there. They are log fields: no test reads them.
 - A reader of the core that needs the epoch cannot forget that there may be
   none: the type makes it handle the case.
 - Each of the following single changes to `into_cip` was shown to fail a
-  test in `src/state/tests/cip_link.rs`: the symmetric check removed; the
-  publisher check removed, or reduced to either of its two halves; the
-  identity check removed; the profile not set.
+  test in `src/state/tests/cip_link.rs`: the symmetric check removed, or
+  reduced to the handshake switch; the publisher check removed, or reduced
+  to either of its two halves; the identity check removed; the profile not
+  set. A policy that always or never says it counts admissions as granted
+  fails a test as well.
 
 ## Alternatives considered
 
