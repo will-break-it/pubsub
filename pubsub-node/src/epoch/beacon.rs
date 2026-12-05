@@ -427,7 +427,6 @@ mod tests {
     use super::{
         beacon_for, check_cutoff_margin, cutoff_margin_floor, derive_eta_deterministic,
         derive_eta_ledger, eta_preimage, Beacon, BeaconError, BeaconValue, LedgerNonceSource,
-        MAX_CACHED_NONCES,
     };
     use crate::chain::{BeaconSource, ChainError, Hash28, NetworkKind, Slot};
     use crate::cip::tags::{BEACON_DETERMINISTIC_V1, BEACON_LEDGER_V1};
@@ -1157,16 +1156,27 @@ mod tests {
         let nonces = Scripted::default();
         let mut beacon = ledger_beacon(&nonces);
         nonces.set(2, [0x11; 32]);
-        for failure in [
-            ChainFailure::Unavailable,
-            ChainFailure::Malformed,
-            ChainFailure::DeepRollback,
+        // What the source said is all the beacon passes on, so it is held
+        // whole.
+        for (failure, said) in [
+            (
+                ChainFailure::Unavailable,
+                "chain source unavailable: connection refused",
+            ),
+            (
+                ChainFailure::Malformed,
+                "chain source returned malformed data: no nonce field",
+            ),
+            (
+                ChainFailure::DeepRollback,
+                "confirmed history changed at height 9",
+            ),
         ] {
             nonces.fail(Some(failure));
-            assert!(matches!(
+            assert_eq!(
                 eta(beacon.as_mut(), 7, 172_810),
-                Err(BeaconError::Unavailable(_))
-            ));
+                Err(BeaconError::Unavailable(said.to_owned())),
+            );
         }
         // Nothing was kept from a failure: the next answer is the source's.
         nonces.fail(None);
@@ -1214,13 +1224,14 @@ mod tests {
         assert_eq!(nonces.asked(), [u64::MAX]);
     }
 
-    // The beacon remembers a bounded number of nonces: the latest ledger
-    // epochs are answered from memory, the earliest is asked for again.
+    // The beacon remembers eight nonces: the latest ledger epochs are
+    // answered from memory, the earliest is asked for again. The number is
+    // written here and not read from the beacon, so that the test holds it.
     #[test]
-    fn the_ledger_beacon_remembers_a_bounded_number_of_nonces() {
+    fn the_ledger_beacon_remembers_eight_nonces() {
         let nonces = Scripted::default();
         let mut beacon = ledger_beacon(&nonces);
-        let kept = u64::try_from(MAX_CACHED_NONCES).expect("a small bound");
+        let kept = 8_u64;
         let start_of = |ledger_epoch: u64| ledger_epoch * 86_400;
         for ledger_epoch in 0..=kept {
             nonces.set(ledger_epoch, [0x11; 32]);
@@ -1319,6 +1330,24 @@ mod tests {
                 floor: 129_600,
             }),
         );
+
+        // The margin of 600 slots in the design's example of the cutoff
+        // arithmetic, with the window of that example, is below the floor.
+        assert_eq!(
+            check_cutoff_margin(&preview(), 600),
+            Err(BeaconError::MarginBelowFloor {
+                margin: 600,
+                floor: 25_920,
+            }),
+        );
+        assert_eq!(
+            check_cutoff_margin(&preview(), 25_919),
+            Err(BeaconError::MarginBelowFloor {
+                margin: 25_919,
+                floor: 25_920,
+            }),
+        );
+        assert_eq!(check_cutoff_margin(&preview(), 25_920), Ok(()));
 
         let devnet = deterministic(b"seed", 2);
         assert_eq!(
