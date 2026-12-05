@@ -11,7 +11,7 @@ use super::*;
 use crate::cip;
 use crate::epoch::{EpochContext, EpochIndex};
 use crate::strategies::prototype_reference::{alias_peers, reference_selection, Gate, NONCES};
-use crate::strategies::test_support::{cip_epoch, cip_profile};
+use crate::strategies::test_support::cip_epoch;
 
 const TOPIC: &str = "t";
 
@@ -61,62 +61,99 @@ fn a_new_state_is_in_the_prototype_profile_and_its_view_says_so() {
 }
 
 // The profile the strategies are shown is the one the state holds, whichever
-// it is, and not the prototype's by default. `NodeState::new` is the only
-// constructor and gives the prototype profile, so the other profile is
-// written into the state here. An `Epoch` event does not change it.
+// it is, and not the prototype's by default. A state is put in the CIP
+// profile by `into_cip`, which the fixture `cip_state` goes through. An
+// `Epoch` event does not change the profile.
 #[test]
 fn the_view_carries_the_profile_the_state_holds() {
-    let mut state = state_at(
-        7,
-        NodeStrategies::relay_only(dial_all("self"), accept_all("self")),
-        &[],
+    let me = cip_node(0);
+    let held = Profile::Cip(CipProfile {
+        deployment: cip_deployment(),
+    });
+    let mut state = cip_state(
+        0,
+        on_keys(
+            Selection::new(me.clone(), [0; 32]),
+            UnifiedAcceptance::new(me),
+        ),
     );
-    state.profile = cip_profile();
     assert_ne!(state.profile, Profile::Prototype);
-    assert_eq!(state.view().profile, state.profile);
-    assert_eq!(state.view().profile, cip_profile());
+    assert_eq!(state.profile, held);
+    assert_eq!(state.view().profile, held);
 
     apply(&mut state, Event::Epoch { nonce: 9 });
-    assert_eq!(state.profile, cip_profile());
-    assert_eq!(state.view().profile, cip_profile());
+    assert_eq!(state.profile, held);
+    assert_eq!(state.view().profile, held);
 }
 
-/// The identifier of the one topic of a state on 32-byte keys.
+/// The identifier of the one topic of a state on Ed25519 keys.
 const ID_TOPIC: [u8; 32] = [0x70; 32];
 
 /// The randomness of the epoch such a state is in.
 const ETA: [u8; 32] = [0x5e; 32];
 
-/// The alias of the numbered node of a state on 32-byte keys: 25 characters,
-/// so that the mock key it stands for is 32 bytes long. The CIP's gate has a
-/// form for such a key, and the mock verifier still reads its signatures.
-fn key32_alias(n: usize) -> String {
-    format!("node-{n:020}")
+/// How many nodes are on that topic, the node under test among them.
+const MEMBERS: u16 = 64;
+
+/// The bucket count of the gate in the two tests on that topic.
+const BUCKETS: usize = 4;
+
+/// One numbered node of a state on Ed25519 keys.
+struct Member {
+    id: PeerId,
+    signer: Ed25519Signer,
 }
 
-/// The 32 bytes of the numbered node's key.
-fn key32(n: usize) -> [u8; 32] {
-    *peer(&key32_alias(n))
-        .as_public_key()
-        .ed25519_bytes()
-        .expect("a 25-character alias is a 32-byte mock key")
+/// The nodes `0..MEMBERS`, made once: node 0 is the node under test.
+fn cast() -> &'static [Member] {
+    static CAST: std::sync::OnceLock<Vec<Member>> = std::sync::OnceLock::new();
+    CAST.get_or_init(|| {
+        (0..MEMBERS)
+            .map(|n| {
+                let signer = cip_signer(n);
+                let id = PeerId::from_ed25519(&signer.public_key_bytes())
+                    .expect("a signer's key is valid");
+                Member { id, signer }
+            })
+            .collect()
+    })
 }
 
-/// Node 0 of the nodes `0..members` on the one identifier topic, under
-/// `profile` and in epoch 3 with the randomness [`ETA`], not yet synced. The
-/// profile and the epoch are written into a state of `NodeState::new`.
-fn state_under(profile: Profile, strategies: NodeStrategies, members: usize) -> NodeState {
+/// The symmetric relay strategies of a node that dials with `dial` and
+/// admits with `accept`: a set both profiles take.
+fn on_keys(dial: Selection, accept: UnifiedAcceptance) -> NodeStrategies {
+    NodeStrategies::relay_only(
+        Arc::new(dial.with_symmetric(true)),
+        Arc::new(accept.with_symmetric(true)),
+    )
+    .with_symmetric_edges(true)
+}
+
+/// Node 0 of the [`cast`] on the one identifier topic with every other
+/// member, in epoch 3 with the randomness [`ETA`], not yet synced.
+///
+/// In the CIP profile it is the fixture's state (`cip_state`, through
+/// `into_cip`); in the prototype profile it is the same construction
+/// without that step. Only the epoch is written into the state: until
+/// epochs are installed from snapshots, no event gives a state an index
+/// other than zero or 32 bytes of randomness.
+fn state_on_keys(cip: bool, strategies: NodeStrategies) -> NodeState {
     let id_topic = TopicId::from_id(ID_TOPIC);
-    let mut state = NodeState::new(
-        peer(&key32_alias(0)),
-        BTreeSet::from([id_topic.clone()]),
-        7,
-        Arc::new(TestVerifier),
-        alias_signer(&key32_alias(0)),
-        strategies,
-        Arc::new(ForwardToRelays),
-    );
-    state.profile = profile;
+    let mut state = if cip {
+        cip_state(0, strategies)
+    } else {
+        NodeState::new(
+            cast()[0].id.clone(),
+            BTreeSet::new(),
+            0,
+            Arc::new(Ed25519Verifier),
+            Arc::new(cip_signer(0)),
+            strategies,
+            Arc::new(ForwardToAll),
+        )
+    };
+    assert_eq!(state.self_id, cast()[0].id);
+    assert_eq!(cip, state.profile != Profile::Prototype);
     state.epoch = cip_epoch(3, &ETA);
     apply(
         &mut state,
@@ -125,11 +162,11 @@ fn state_under(profile: Profile, strategies: NodeStrategies, members: usize) -> 
             publishers: BTreeSet::new(),
         }),
     );
-    for n in 0..members {
+    for member in cast() {
         apply(
             &mut state,
             Event::MembershipUpdate(MembershipEvent::Joined {
-                node: peer(&key32_alias(n)),
+                node: member.id.clone(),
                 topics: BTreeSet::from([id_topic.clone()]),
             }),
         );
@@ -137,12 +174,15 @@ fn state_under(profile: Profile, strategies: NodeStrategies, members: usize) -> 
     state
 }
 
-/// The nodes among `1..members` whose pair with node 0 passes the CIP's
-/// gate at `buckets`, computed from the gate itself.
-fn cip_gate_survivors(members: usize, buckets: u64) -> BTreeSet<PeerId> {
-    (1..members)
-        .filter(|n| cip::gate::holds(&ETA, &ID_TOPIC, &key32(0), &key32(*n), buckets))
-        .map(|n| peer(&key32_alias(n)))
+/// The other members whose pair with node 0 passes the CIP's gate at
+/// [`BUCKETS`], computed from the gate itself over the keys.
+fn cip_gate_survivors() -> BTreeSet<PeerId> {
+    let key = |member: &Member| *member.id.ed25519_bytes().expect("a 32-byte key");
+    let me = key(&cast()[0]);
+    cast()[1..]
+        .iter()
+        .filter(|member| cip::gate::holds(&ETA, &ID_TOPIC, &me, &key(member), BUCKETS as u64))
+        .map(|member| member.id.clone())
         .collect()
 }
 
@@ -174,113 +214,109 @@ fn requested_in_either_vocabulary(effects: &[Effect]) -> (BTreeSet<PeerId>, bool
 }
 
 // Through `apply`: the readiness dial of a state in the CIP profile goes to
-// the survivors of the CIP's gate, in the link vocabulary. The same state
-// in the prototype profile, in the same epoch, dials by the prototype's
-// pair gate instead and in the prototype's vocabulary, so it is the state's
-// profile that the selection was shown.
+// the survivors of the CIP's gate, in the link vocabulary. The same node
+// left in the prototype profile, in the same epoch, dials by the
+// prototype's pair gate instead and in the prototype's vocabulary, so it is
+// the state's profile that the selection was shown.
 #[test]
 fn a_state_in_the_cip_profile_dials_the_survivors_of_the_cip_gate() {
-    const MEMBERS: usize = 80;
-    const BUCKETS: usize = 4;
-    let me = key32_alias(0);
+    let me = cast()[0].id.clone();
     let strategies = || {
-        let dial = Selection::new(peer(&me), [9; 32])
-            .with_symmetric(true)
-            .with_bucket_count(Some(BUCKETS));
-        NodeStrategies::relay_only(Arc::new(dial), accept_all(&me)).with_symmetric_edges(true)
+        on_keys(
+            Selection::new(me.clone(), [9; 32]).with_bucket_count(Some(BUCKETS)),
+            UnifiedAcceptance::new(me.clone()),
+        )
     };
-    let dialled = |profile: Profile| -> BTreeSet<PeerId> {
-        let mut state = state_under(profile, strategies(), MEMBERS);
+    let dialled = |cip: bool| -> BTreeSet<PeerId> {
+        let mut state = state_on_keys(cip, strategies());
         let effects = apply(&mut state, Event::Synced);
         let (requested, all_links) = requested_in_either_vocabulary(&effects);
-        assert_eq!(all_links, profile != Profile::Prototype);
+        assert_eq!(all_links, cip);
         requested
     };
 
-    let survivors = cip_gate_survivors(MEMBERS, BUCKETS as u64);
+    let survivors = cip_gate_survivors();
     assert!(
-        !survivors.is_empty() && survivors.len() < MEMBERS - 1,
+        !survivors.is_empty() && survivors.len() < usize::from(MEMBERS) - 1,
         "fixture"
     );
-    assert_eq!(dialled(cip_profile()), survivors);
-    assert_ne!(dialled(Profile::Prototype), survivors);
+    assert_eq!(dialled(true), survivors);
+    assert_ne!(dialled(false), survivors);
 }
 
 // Through `apply`: a state in the CIP profile admits a request exactly
 // when the pair passes the CIP's gate, and refuses the others in silence.
 // In the prototype profile the requests of the same peers meet another
-// gate. Each state is asked in the handshake vocabulary of its profile.
+// gate. Each state is asked in the handshake vocabulary of its profile,
+// by messages signed with the peers' Ed25519 keys.
 #[test]
 fn a_state_in_the_cip_profile_admits_by_the_cip_gate() {
-    const MEMBERS: usize = 80;
-    const BUCKETS: usize = 4;
-    let me = key32_alias(0);
+    let me = cast()[0].id.clone();
     let id_topic = TopicId::from_id(ID_TOPIC);
     // The node dials nobody, so no request crosses a dial of its own.
     let strategies = || {
-        let dial = Selection::new(peer(&me), [0; 32]).with_pick_count(Some(0));
-        let accept = UnifiedAcceptance::new(peer(&me))
-            .with_symmetric(true)
-            .with_gate(Some(BUCKETS));
-        NodeStrategies::relay_only(Arc::new(dial), Arc::new(accept)).with_symmetric_edges(true)
+        on_keys(
+            Selection::new(me.clone(), [0; 32]).with_pick_count(Some(0)),
+            UnifiedAcceptance::new(me.clone()).with_gate(Some(BUCKETS)),
+        )
     };
-    let request_from_node = |profile: Profile, n: usize| {
-        let emitter = key32_alias(n);
+    let request_from = |cip: bool, member: &Member| {
         let action = ConnectionAction::Request {
             topic: id_topic.clone(),
         };
-        let message = match profile {
-            Profile::Prototype => {
-                let plain = PlainConnection {
-                    emitter: peer(&emitter),
-                    action,
-                };
-                let signature =
-                    alias_signer(&emitter).sign(&plain.signed_bytes(HandshakeKind::Symmetric));
-                Message::connection(
-                    HandshakeKind::Symmetric,
-                    ConnectionMessage { plain, signature },
-                )
-            }
-            // The link message of the state's epoch, signed for the node in
-            // the profile's deployment.
-            Profile::Cip(cip) => {
-                let plain = PlainLink {
-                    emitter: peer(&emitter),
-                    action,
-                    epoch: EpochIndex::new(3),
-                };
-                let preimage = plain
-                    .signed_bytes(&cip.deployment, &peer(&me))
-                    .expect("32-byte keys and an identifier topic");
-                let signature = alias_signer(&emitter).sign(&preimage);
-                Message::Link(LinkMessage { plain, signature })
-            }
+        let message = if cip {
+            // The link message of the state's epoch, signed for the node
+            // in the fixture's deployment.
+            let plain = PlainLink {
+                emitter: member.id.clone(),
+                action,
+                epoch: EpochIndex::new(3),
+            };
+            let preimage = plain
+                .signed_bytes(&cip_deployment(), &me)
+                .expect("32-byte keys and an identifier topic");
+            let signature = member.signer.sign(&preimage);
+            Message::Link(LinkMessage { plain, signature })
+        } else {
+            let plain = PlainConnection {
+                emitter: member.id.clone(),
+                action,
+            };
+            let signature = member
+                .signer
+                .sign(&plain.signed_bytes(HandshakeKind::Symmetric));
+            Message::connection(
+                HandshakeKind::Symmetric,
+                ConnectionMessage { plain, signature },
+            )
         };
         Event::MessageReceived {
-            from: peer(&emitter),
+            from: member.id.clone(),
             message,
         }
     };
-    let admitted = |profile: Profile| -> BTreeSet<PeerId> {
-        let mut state = state_under(profile, strategies(), MEMBERS);
+    let admitted = |cip: bool| -> BTreeSet<PeerId> {
+        let mut state = state_on_keys(cip, strategies());
         assert!(apply(&mut state, Event::Synced).is_empty());
         let mut admitted = BTreeSet::new();
-        for n in 1..MEMBERS {
-            let emitter = peer(&key32_alias(n));
-            let effects = apply(&mut state, request_from_node(profile, n));
-            if is_accepted(&effects, &emitter) {
-                admitted.insert(emitter);
+        for member in &cast()[1..] {
+            let effects = apply(&mut state, request_from(cip, member));
+            if is_accepted(&effects, &member.id) {
+                admitted.insert(member.id.clone());
             } else {
-                assert!(effects.is_empty(), "node {n}");
+                assert!(effects.is_empty(), "{}", member.id);
             }
         }
         admitted
     };
 
-    let survivors = cip_gate_survivors(MEMBERS, BUCKETS as u64);
-    assert_eq!(admitted(cip_profile()), survivors);
-    assert_ne!(admitted(Profile::Prototype), survivors);
+    let survivors = cip_gate_survivors();
+    assert!(
+        !survivors.is_empty() && survivors.len() < usize::from(MEMBERS) - 1,
+        "fixture"
+    );
+    assert_eq!(admitted(true), survivors);
+    assert_ne!(admitted(false), survivors);
 }
 
 /// A node `self` at `genesis`, subscribed to the one topic with `members`
