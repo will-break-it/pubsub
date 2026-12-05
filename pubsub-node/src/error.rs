@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::peer::PeerId;
+use crate::profile::ProfileError;
 
 /// Failure modes returned by the TOML file loaders of the in-memory
 /// registries ([`InMemorySubscriptionRegistry::from_file`](crate::InMemorySubscriptionRegistry::from_file),
@@ -68,4 +69,9 @@ pub enum NodeError {
     /// any registration or background activity.
     #[error("node identity {0} does not match its signing key")]
     IdentityMismatch(PeerId),
+
+    /// The node cannot be put in the CIP profile: its strategies or its
+    /// identity are not what that profile requires.
+    #[error(transparent)]
+    Profile(#[from] ProfileError),
 }

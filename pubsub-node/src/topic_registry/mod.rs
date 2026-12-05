@@ -35,6 +35,7 @@ pub use in_memory::InMemoryTopicRegistry;
 #[cfg(test)]
 pub(crate) use test_support::TopicRegistryScript;
 pub(crate) use topic_entry::TopicEntry;
+pub use topic_entry::{OpenRule, PublicationPolicy};
 
 /// One topic-registry delta delivered on a [`TopicRegistryWatch`].
 ///

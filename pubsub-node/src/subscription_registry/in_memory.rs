@@ -112,9 +112,9 @@ fn lock_poisoned() -> ! {
     panic!("subscription registry mutex poisoned")
 }
 
-// The trait is async for I/O-backed registries; this in-memory
-// implementation completes synchronously under its mutex.
-#[allow(clippy::unused_async_trait_impl)]
+// The trait is async for I/O-backed registries; this implementation is
+// synchronous under its mutex. `unknown_lints`: the lint is new in clippy 1.98.
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl SubscriptionRegistry for InMemorySubscriptionRegistry {
     async fn watch(
         &self,
@@ -157,8 +157,8 @@ impl SubscriptionRegistry for InMemorySubscriptionRegistry {
     }
 }
 
-// Synchronous under the mutex, like the registry impl above.
-#[allow(clippy::unused_async_trait_impl)]
+// Synchronous under the mutex and `unknown_lints`, as on the impl above.
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl SubscriptionRegistryControl for InMemorySubscriptionRegistry {
     async fn set_topics(
         &self,

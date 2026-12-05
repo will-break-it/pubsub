@@ -2,7 +2,7 @@
 //! decision (ADR 0030).
 //!
 //! Grouping the recurring node-state parameters (`subscriptions`, the candidate
-//! sets, the two link maps, `epoch_nonce`) into one borrowed view keeps the seam
+//! sets, the two link maps, the epoch) into one borrowed view keeps the seam
 //! signatures lean and makes the "read-only context in → decision out" contract
 //! explicit: a strategy reads a `NodeView` and returns a decision; it never
 //! mutates node state (the transition applies the decision). This is the shape
@@ -24,7 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
+use crate::epoch::EpochContext;
 use crate::peer::PeerId;
+use crate::profile::Profile;
 use crate::topic::TopicId;
 
 /// A read-only view of the node's current state, passed to a strategy decision.
@@ -47,10 +49,16 @@ pub struct NodeView<'a> {
     /// the relay acceptance seam (re-accept short-circuit + cap count); the
     /// selection seam ignores it.
     pub downstream: &'a BTreeMap<LinkKey, LinkState>,
-    /// The current epoch nonce — the randomness context feeding the edge
-    /// predicate (ADR 0024/0030/0031). Folded from the last `Epoch` event;
-    /// stable across `Heartbeat` dial ticks within an epoch.
-    pub epoch_nonce: u64,
+    /// The current epoch: its index and its randomness, the context feeding
+    /// the edge predicate and the pick draw (ADR 0024/0030/0031). Folded from
+    /// the last `Epoch` event; stable across `Heartbeat` dial ticks within an
+    /// epoch. In the prototype profile it is
+    /// [`EpochContext::prototype`] of the epoch nonce.
+    pub epoch: EpochContext,
+    /// The node's protocol profile: which gate the seams evaluate
+    /// ([`edge_holds`](crate::strategies::edge::edge_holds)) and which pick
+    /// seed a selection derives.
+    pub(crate) profile: Profile,
     /// Peer-initiated admissions granted this epoch, per (topic, kind) —
     /// the admissions budget's spent count (ADR 0042). Read through
     /// [`admitted_count`](Self::admitted_count) by a symmetric acceptance
@@ -70,6 +78,16 @@ impl<'a> NodeView<'a> {
             .get(&(topic.clone(), kind))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// The population of `topic`, `N_T`: the size of its stored membership
+    /// set, **this node included** when it is a member (ADR 0038). It is what
+    /// the CIP's bucket table and small-topic rule are looked up by, and
+    /// every member of the topic reads the same number from the same set.
+    /// Zero if the topic has no members.
+    #[must_use]
+    pub fn population(&self, topic: &TopicId) -> usize {
+        self.candidates.get(topic).map_or(0, |peers| peers.len())
     }
 
     /// The candidate peers on `topic`, with the node's own id excluded.
@@ -147,6 +165,29 @@ mod tests {
         let v = view(&subs, &cands, &down);
         assert_eq!(v.candidates_len(&topic("t1")), 2);
         assert_eq!(v.candidates_for(&topic("t1")).count(), 2);
+    }
+
+    // The population counts the stored set as it is: the node itself when
+    // it is a member, and nothing for it when it is not.
+    #[test]
+    fn population_is_the_stored_set_with_the_node_itself() {
+        let subs = subscriptions(&["t1"]);
+        let cands = candidates(&[
+            ("t1", &["a", "self", "z"]),
+            ("t2", &["a", "b"]),
+            ("t3", &["self"]),
+        ]);
+        let down = BTreeMap::new();
+        let v = view(&subs, &cands, &down);
+        assert_eq!(v.population(&topic("t1")), 3, "self counted");
+        assert_eq!(v.candidates_len(&topic("t1")), 2);
+        assert_eq!(
+            v.population(&topic("t2")),
+            2,
+            "nothing added for an absent self"
+        );
+        assert_eq!(v.population(&topic("t3")), 1, "a topic of the node alone");
+        assert_eq!(v.population(&topic("unknown")), 0);
     }
 
     // An unknown topic reads as empty through every accessor.

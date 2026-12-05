@@ -6,20 +6,26 @@
 //! - [`Node`] — a network participant that originates and observes messages.
 //! - [`Network`], [`InMemoryNetwork`], [`NetworkHandle`] — the routing layer
 //!   that connects nodes within a single process.
-//! - [`PeerId`] — the identity type for addressing peers.
-//! - [`TopicId`] — the topic carried on every [`Message`]; opaque newtype
-//!   parallel to [`PeerId`].
+//! - [`PeerId`] — the identity type for addressing peers: an alias-derived
+//!   mock key in the prototype profile, a raw Ed25519 public key in the CIP
+//!   profile ([`PeerId::from_ed25519`], [`PeerId::from_bech32`]).
+//! - [`TopicId`] — the topic carried on every [`Message`]: a name, or a
+//!   32-byte identifier.
 //! - [`Message`], [`SignedMessage`], [`PlainMessage`], [`MessagePayload`] —
 //!   the protocol-message hierarchy. [`Message`] is a `#[non_exhaustive]` enum;
 //!   [`Message::Dissemination`] carries a [`SignedMessage`] (signed-over
 //!   [`PlainMessage`] content plus a signature, with a [`TopicId`], a
-//!   [`PublisherId`], and a [`MessagePayload`] body — currently only
-//!   [`MessagePayload::Ping`]), and one connection variant per
+//!   [`PublisherId`], and a [`MessagePayload`] body — a
+//!   [`MessagePayload::Ping`] or application bytes,
+//!   [`MessagePayload::Opaque`]), and one connection variant per
 //!   [`HandshakeKind`] ([`Message::RelayConnection`] /
 //!   [`Message::PublisherConnection`] / [`Message::SymmetricConnection`])
 //!   carries a [`ConnectionMessage`] (a signed [`PlainConnection`] — the
 //!   carried emitter plus a [`ConnectionAction`]; the handshake kind is bound
-//!   into the preimage).
+//!   into the preimage). Those three are the prototype profile's handshakes.
+//!   The CIP profile has one, [`Message::Link`], carrying a [`LinkMessage`]
+//!   (a signed [`PlainLink`]: the emitter, a [`ConnectionAction`] and the
+//!   epoch index, signed for one recipient in one deployment).
 //! - [`LinkKind`], [`LinkKey`], [`LinkState`],
 //!   [`ConnectionStrategy`], [`Selection`],
 //!   [`ConnectionAcceptanceStrategy`], [`UnifiedAcceptance`] —
@@ -30,18 +36,43 @@
 //!   Read the topology per class via [`Node::upstream_relays`] /
 //!   [`Node::downstream_relays`] / [`Node::upstream_publishers`] /
 //!   [`Node::downstream_publishers`].
+//! - [`NodeStrategies`], [`BucketRule`], [`PickRule`], [`CapRule`],
+//!   [`CipStrategyParams`] — the strategy set a node is built with. A seam's
+//!   bucket count, pick count and admission budget are each a fixed value or
+//!   looked up from the topic's population; [`NodeStrategies::cip`] builds
+//!   the CIP profile's set, with the CIP's bucket table and small-topic rule.
 //! - [`crypto`] — the [`Signer`]/[`Verifier`] trait pair and the byte-newtype
 //!   types they operate over ([`PublicKey`], [`PrivateKey`], [`Signature`],
-//!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the test crypto.
+//!   [`MessageHash`], [`Timestamp`]); [`crypto::mock`] holds the prototype
+//!   profile's mock pair, [`crypto::ed25519`] the CIP profile's
+//!   [`Ed25519Signer`] and [`Ed25519Verifier`] with [`parse_public_key`], the
+//!   one way untrusted bytes become a key, and [`crypto::keyfile`] the key
+//!   files.
+//! - [`cip`] — the CIP's byte constructions as pure functions over raw bytes:
+//!   the domain tags, the length prefix, the published message (signature
+//!   input, hash, CBOR form), the relay gate, the bucket table with the
+//!   small-topic rule, the topic identifier derivation, the link handshake's
+//!   signature input, the registration proof, and the Bech32 text form of a
+//!   key. None of the prototype profile's protocol bytes pass through them.
+//! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
+//!   epoch a node is in: its index and the randomness the gate and the pick
+//!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
+//!   made of the nonce's eight little-endian bytes, at index zero.
+//! - [`Profile`], [`CipProfile`], [`DeploymentId`] — the byte constructions a
+//!   node speaks: the prototype's own, which the experiments run on, or the
+//!   CIP's, bound to one deployment. [`Profile::message_hash`] and
+//!   [`Profile::sign_message`] hash and sign a [`PlainMessage`] under either.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
 //!   [`Node::received_messages`].
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
-//!   [`TopicIdError`] — typed failure modes.
+//!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
 
+pub mod cip;
 mod connection_state;
 pub mod crypto;
+mod epoch;
 mod error;
 mod event;
 #[cfg(feature = "experiments")]
@@ -50,6 +81,7 @@ mod message;
 mod network;
 mod node;
 mod peer;
+mod profile;
 mod received;
 mod state;
 mod strategies;
@@ -58,29 +90,34 @@ mod topic;
 mod topic_registry;
 
 pub use connection_state::{LinkKey, LinkKind, LinkState};
+pub use crypto::ed25519::{parse_public_key, Ed25519KeyError, Ed25519Signer, Ed25519Verifier};
 pub use crypto::mock::{derive_public, KeyPair, MockCryptoScheme, TestSigner, TestVerifier};
 pub use crypto::{
     MessageHash, PrivateKey, PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError,
 };
+pub use epoch::{EpochContext, EpochIndex, EpochRandomness};
 pub use error::{ConfigError, NetworkError, NodeError};
 pub use event::{Event, EventQueue};
 pub use message::{
-    ConnectionAction, ConnectionMessage, HandshakeKind, Message, MessagePayload, PlainConnection,
-    PlainMessage, PublisherId, SignedMessage,
+    ConnectionAction, ConnectionMessage, HandshakeKind, LinkMessage, Message, MessagePayload,
+    PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,
 };
 pub use network::{InMemoryNetwork, Network, NetworkHandle};
 pub use node::Node;
 pub use peer::{PeerId, PeerIdError};
+pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};
 pub use received::{Origin, ReceivedDelivery};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
-    selection_seed_bytes, AcceptanceParams, NodeStrategies, SelectionParams, StrategyConfigError,
+    selection_seed_bytes, AcceptanceParams, CipStrategyParams, NodeStrategies, SelectionParams,
+    StrategyConfigError,
 };
 pub use strategies::connection::{ConnectionStrategy, Selection};
 pub use strategies::edge::{is_valid_edge, is_valid_edge_publisher, is_valid_edge_sym};
 pub use strategies::fanout::{
     FanoutStrategy, FanoutStrategyKind, ForwardToAll, ForwardToRelays, UnknownFanoutStrategy,
 };
+pub use strategies::rules::{BucketRule, CapRule, PickRule};
 pub use strategies::view::NodeView;
 pub use subscription_registry::{
     InMemorySubscriptionRegistry, MembershipEvent, MembershipSnapshot, MembershipWatch,
@@ -88,6 +125,6 @@ pub use subscription_registry::{
 };
 pub use topic::{TopicId, TopicIdError};
 pub use topic_registry::{
-    InMemoryTopicRegistry, TopicRegistry, TopicRegistryControl, TopicRegistryError,
-    TopicRegistryEvent, TopicRegistryWatch, TopicSnapshot,
+    InMemoryTopicRegistry, OpenRule, PublicationPolicy, TopicRegistry, TopicRegistryControl,
+    TopicRegistryError, TopicRegistryEvent, TopicRegistryWatch, TopicSnapshot,
 };

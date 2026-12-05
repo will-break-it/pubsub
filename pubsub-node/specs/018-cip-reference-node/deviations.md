@@ -1,0 +1,581 @@
+# Deviations from the design — 018-cip-reference-node
+
+Corrections to `design/DESIGN.md`, `design/PLAN.md` and the area documents
+made by packages that have no ADR of their own (`tasks.md`, "Every
+package"). One section per package, in the plan's order. Each entry says what
+the design has, what was built instead, and why; a correction is the smallest
+sound one. Packages with an ADR record theirs there.
+
+## WP02 — Epoch context types and the state's epoch field
+
+Starting commit `6b0af46`. The bytes of the prototype profile are unchanged;
+the entries below are about files, visibility and signatures.
+
+### W02-1 — the seams reach the gate through four crate-internal functions
+
+- **Design**: the gate body takes the randomness as bytes; the public
+  `is_valid_edge*` functions keep their `u64` signatures and call it with the
+  nonce's little-endian bytes (DESIGN 4.9, appendix A 3.6 and 4). The seams
+  reach the body through `edge_holds`, which WP06 adds.
+- **Tree**: once the view carries an `EpochContext` and not a nonce, the two
+  seams (`Selection::gate_admits`, `UnifiedAcceptance::admit`) can no longer
+  call the `u64` functions, and `edge_holds` does not exist until WP06.
+- **Built**: each of the four predicates has a crate-internal form over the
+  randomness bytes in `src/strategies/edge.rs` (`relay_edge_at`,
+  `publisher_edge_at`, `sym_edge_at`, `sym_ordered_edge_at`). The `u64`
+  function is that form at `nonce.to_le_bytes()`; the seams call it with
+  `view.epoch.randomness.as_bytes()`. The alternative, reading
+  `as_nonce()` in the seams, would have put a case with no nonce into every
+  gate call, which decision D3 of appendix A rejects.
+- **For WP06**: the prototype arm of `edge_holds` is a dispatch over these
+  four functions; the seams' own four-way selection then goes away.
+
+### W02-2 — `is_valid_edge_sym_ordered` is compiled for tests only
+
+- **Design**: lists it with the public predicates that keep their `u64`
+  signatures (appendix A 3.6).
+- **Tree**: the crate never exported it. `src/lib.rs` re-exports
+  `is_valid_edge`, `is_valid_edge_publisher` and `is_valid_edge_sym`; the
+  ordered predicate is an experiments-only comparison arm (ADR 0043). With
+  the seams on the byte form (W02-1) it has no caller outside tests, and an
+  unused function fails the lint gate.
+- **Built**: the function keeps its name, signature and body and carries
+  `#[cfg(test)]`. The tests that state the predicate at a nonce use it as
+  before, and it is there for the prototype-equivalence property of WP06.
+  Exporting it would have added a function to the public interface that ADR
+  0043 keeps out of it.
+
+### W02-3 — files changed beyond the plan's list
+
+The plan lists `src/epoch/mod.rs`, `src/epoch/context.rs`, `src/lib.rs`,
+`src/state.rs`, `src/strategies/view.rs`, `src/strategies/edge.rs`,
+`src/strategies/connection/selection.rs` and the call sites under
+`src/experiments/` and `src/state/tests/` that read the nonce. Also changed,
+because they read or build the field that was replaced:
+
+- `src/strategies/acceptance/unified.rs` reads the view's epoch for the gate
+  (four call sites; no other line).
+- `src/strategies/test_support.rs` builds the view for the strategy tests
+  (`view_with_nonce` keeps its signature and builds
+  `EpochContext::prototype(nonce)`).
+- `src/strategies/connection/mod.rs`, `src/strategies/acceptance/mod.rs`:
+  one doc comment each named `view.epoch_nonce`.
+
+Added, test-only: `src/strategies/prototype_reference.rs` (the reference
+copies and the comparisons with them; declared in `src/strategies/mod.rs`)
+and `src/state/tests/epoch_context.rs` (the same comparisons through `apply`;
+declared in `src/state/tests/mod.rs`). No call site under `src/state/tests/`
+read the nonce; the only reader under `src/experiments/` is
+`Participant::epoch_nonce` in `population.rs`.
+
+### W02-4 — where the design documents differ, and which was followed
+
+- `EpochRandomness::from_bytes` returns `Option<Self>` (DESIGN 3.2).
+  Appendix A 3.2 and the reconciliation table of appendix B have
+  `Result<Self, EpochRandomnessError>`; that error type is not built. A
+  later caller that needs to say why a value was refused checks the length
+  itself; both beacons produce 32 bytes.
+- `Event::Epoch { nonce }` installs `EpochContext::prototype(nonce)`, index
+  and randomness together (PLAN, WP02; DESIGN 6.6). Appendix A 4 writes the
+  randomness only and leaves the index. The two agree for every state that
+  exists before WP14: the index of a state built by `NodeState::new` is zero
+  and nothing else writes it. WP07's test states, which take their epoch
+  from this event until WP14, are therefore at index zero.
+- `EpochIndex` has `ZERO`, `Default` and a decimal `Display`, and
+  `EpochRandomness` a hexadecimal `Debug`, from appendix A 3.2; DESIGN 3.2
+  names only the four methods and does not exclude them.
+
+### W02-5 — the reference copies take raw bytes
+
+- **Plan**: "test-only reference copies of the pre-change functions".
+- **Built**: the copies in `src/strategies/prototype_reference.rs` have the
+  bodies of the functions at the starting commit, over raw bytes (the topic
+  name's UTF-8, the raw key bytes) with their own length prefix and their own
+  copies of the domain tags, so that they share no code with what they check
+  and need no edit when WP03 removes `TopicId::as_str`. They were committed
+  and passed against the unchanged code (`22202ce`) before any production
+  line changed. Literal verdicts and pick seeds at nonce
+  `0x0102030405060708`, reproduced by a computation outside the crate, hold
+  the copies themselves.
+- **What the comparisons cover**, beyond the plan's "gate and pick draws":
+  the four `u64` predicates; the four forms over the context's randomness;
+  what `Selection` dials and what `UnifiedAcceptance` admits through the
+  view; the pick-draw seed; and, through `apply`, the dial at genesis, the
+  dial after `Event::Epoch`, and admission before and after it. Nonces are
+  random and, in every run, a fixed list of 28 that includes values with
+  eight pairwise distinct bytes and one value per byte position.
+  `the_fixed_tables_see_every_byte_of_the_nonce_and_its_order` shows that
+  the fixed gate tables change when the bytes are reversed or any one byte
+  is changed.
+- **Shown to fail**: nine single changes, each restored afterwards. The
+  nonce big-endian in `from_nonce` fails 19 tests (18 unit tests and
+  `gated_selection_matches_predicate_and_reproduces` in
+  `tests/bounded_selection.rs`) and leaves the six pin tests green, which
+  is finding G1 of `analysis.md` seen from this side.
+  The randomness length-prefixed in the gate body fails 10, in the pick seed
+  8; the epoch fold ignoring the nonce 4, reversing its bytes 4;
+  `NodeState::new` ignoring the genesis 3; the view carrying a constant
+  epoch 5; one `u64` predicate reading big-endian 4; the acceptance reading
+  a constant randomness 3.
+
+## WP03 — `TopicId` representation and the opaque payload
+
+Starting commit `87d0486`. The bytes of the prototype profile are unchanged:
+the signed-bytes vectors below were recorded on the starting commit and pass
+unedited after the change, and the pin digests are untouched. The entries
+are about files, the places where the design documents differ, and two
+things later packages have to know.
+
+### W03-1 — the signed-bytes vectors, and what they were checked against
+
+- **Plan**: "a prototype `signed_bytes` vector for a `Ping` message captured
+  before the change still matches".
+- **Built**: `tests/prototype_signed_bytes.rs`, through the public interface
+  only, committed on the unchanged code (`2bf49ed`) before any type changed.
+  It holds, as literal hex: the signed bytes of two `Ping` messages (one
+  with every field distinct in every byte, 96 bytes; one with every field at
+  its smallest and no parent, 79 bytes), the message hash and the mock
+  signature of each, and the signed bytes and mock signature of a handshake
+  for each of the three handshake kinds and each of the four actions
+  (twelve of 33 bytes). The topic of the first message and of the
+  handshakes holds a two-byte character, so the vectors also fix that a
+  name is signed as its UTF-8. The handshake vectors are wider than the
+  plan's one vector: the handshake preimage is edited by the same change
+  and `signed_bytes_layout_is_stable` in `src/message.rs` covers one kind
+  and one action only.
+- **Checked against**: every value was computed a second time outside the
+  crate (the layouts written out by hand, SHA-256 from another
+  implementation) and the two agreed before the file was committed.
+- **Shown to fail** on the unchanged code: sixteen single changes to the two
+  encoders, each restored afterwards (the topic bytes, the publisher bytes,
+  the sequence, the timestamp, the `Ping` tag, the `Ping` number, the length
+  prefix; in the handshake the topic bytes, the emitter bytes, each of the
+  three kind tags and each of the four action tags). Every one fails the
+  vector tests it concerns; none could have failed the pin, which is what
+  finding G1 of `analysis.md` says.
+- **A later vector in the same file**: the opaque payload did not exist on
+  the starting commit. Its vector (91 bytes, with the hash) was computed
+  outside the crate before the encoder was written and fixes the encoding
+  the design gives it. The file's header says which vectors are a record of
+  the starting commit and which is not.
+
+### W03-2 — files changed beyond the plan's list
+
+The plan lists `src/topic.rs`, `src/message.rs`, `src/strategies/edge.rs`,
+`src/strategies/connection/selection.rs`, `src/topic_registry/in_memory.rs`,
+`src/experiments/sweep.rs`, `src/state/tests/mod.rs`,
+`src/state/tests/apply_basics.rs` and `tests/common/mod.rs`. Also changed:
+
+- `tests/prototype_signed_bytes.rs`, new (W03-1).
+- `src/lib.rs`: two lines of the crate's summary, which said that a topic is
+  an opaque newtype and that `Ping` is the only payload. No code.
+
+The line numbers of DESIGN 3.2's table are those of the tree before WP02;
+the call sites are the same fifteen, and none is left: `as_str` no longer
+exists on `TopicId`.
+
+### W03-3 — where the design documents differ, and which was followed
+
+- `src/topic_registry/in_memory.rs` (a test): DESIGN 3.2 replaces `as_str()`
+  by `as_bytes()`, appendix A 4 by `name()` or plain `Ord`. `as_bytes()` was
+  used, matching on byte-string literals; the failure message prints the
+  topic with `Display`.
+- `tests/common/mod.rs`: DESIGN 3.2 says "sort by `Ord` on `TopicId`; print
+  with `Display`". The four sites sort; none printed through `as_str`. The
+  assertion messages beside them print topics with `Debug`, as before.
+- `Debug` is derived on `TopicId` and on its representation (appendix A
+  3.2), so a named topic's `Debug` form is now `TopicId(Name("t1"))` where
+  it was `TopicId("t1")`. No production code formats a topic with `Debug`
+  (log lines use `Display`), and no test asserts on the form.
+- `TopicIdError` gains `WrongIdLength { got }` and `InvalidHex` (appendix A
+  3.2; DESIGN 3.2 does not name the error type). Text of the wrong length is
+  `InvalidHex`, not `WrongIdLength`: the length of the text is not the
+  length of an identifier, and the message of `InvalidHex` states the whole
+  rule.
+- `MessagePayload::opaque_bytes` (appendix A 3.2) is built here although
+  DESIGN 6.1 does not show it: WP06's `Profile::message_preimage` needs it
+  and WP06 does not list `src/message.rs`.
+- Hexadecimal text is decoded by a few lines in `src/topic.rs`. The `hex`
+  crate arrives with WP04, on which this package does not depend.
+
+### W03-4 — three consequences for later packages
+
+- **The text of an identifier is not parsed back by `FromStr`.** DESIGN 3.2
+  and appendix A 3.2 keep `FromStr`, `TryFrom<String>` and `Deserialize`
+  producing a name whatever the text, and print an identifier as 64
+  lowercase hexadecimal characters. So 64 hexadecimal characters parsed as
+  text are a name: a different topic from the identifier they spell, with
+  the same printed form
+  (`topic::tests::a_name_spelled_as_64_hex_digits_is_still_a_name`). Code
+  that reads a CIP topic from text (configuration, the local interface, the
+  devnet files) must call `TopicId::from_id_hex`; a serde field of type
+  `TopicId` gives a name. Nothing in this package reads such text.
+- **An opaque payload has no length limit of its own.**
+  `PlainMessage::signed_bytes` writes the payload behind the prototype's
+  four-byte length prefix, whose `expect` on the length is the code that was
+  there. With `Ping` the field was nine bytes; with `Opaque` it is as long
+  as the payload. Whatever builds an `Opaque` payload from bytes it was
+  given (the wire decoder, the local publish path) bounds the length before
+  building it; DESIGN 4.3 has that bound (`MAX_PAYLOAD_LEN`) in
+  `cip::message::decode_cbor`. The documentation of `signed_bytes` says so.
+- **`as_bytes()` does not say which representation it read.** A name whose
+  UTF-8 is exactly 32 bytes and the identifier with those 32 bytes are
+  unequal `TopicId` values (separate map keys, subscriptions and registry
+  entries) with the same `as_bytes()`. DESIGN 3.2 puts `topic.as_bytes()`
+  in the four prototype encoders (`PlainMessage::signed_bytes`,
+  `PlainConnection::signed_bytes`, the gate body in
+  `src/strategies/edge.rs`, the pick seed in
+  `src/strategies/connection/selection.rs`), so in the prototype profile
+  the two topics have the same signed bytes, the same message hash (the
+  key of duplicate suppression), the same gate verdicts and the same pick
+  seed: those encodings tell topics apart only among names
+  (`topic::tests::a_32_byte_name_and_the_identifier_of_its_bytes_differ_but_read_alike`,
+  `message::tests::a_32_byte_name_signs_as_the_identifier_of_its_bytes`).
+  Nothing built so far reaches this: text and deserialization give names
+  only, and no prototype path builds an identifier. The CIP encoders of
+  WP04 to WP06 (`cip::message::preimage` behind `Profile::message_preimage`,
+  the gate behind the CIP arm of `edge_holds`, the link preimage) must
+  select on `topic.id()` and refuse a name. They must never test
+  `as_bytes().len() == 32`, which a name of 32 bytes passes. The
+  documentation of `TopicId::as_bytes` says so.
+
+### W03-5 — tests beyond the plan's list, and what was shown to fail
+
+- Beyond the list: two identifiers order as their bytes; `from_id_slice`
+  refuses every length but 32 and reports the length; arbitrary text is an
+  identifier only as 64 hexadecimal digits and never panics, including 64
+  bytes that are not 64 characters; parsing, `TryFrom` and deserializing
+  give a name with the old checks; a topic given by its identifier is
+  signed as its 32 bytes in a message and in a handshake; an opaque payload
+  never signs as a `Ping` (eight bytes spelling the number, nine bytes
+  spelling the whole encoding); `opaque_bytes` of both kinds; and through
+  `apply`, on a prototype state, that opaque payloads are recorded,
+  forwarded as they arrived, told apart by their bytes, and refused with
+  severance when changed after signing.
+- Shown to fail, one change at a time, each restored afterwards: ten
+  changes to `src/topic.rs` (the bytes of a name, the printed form of a
+  name and of an identifier, the order of the two representations, the
+  length check and the digit table of the hex parser, its nibble order, the
+  reported length, text parsed into an identifier, `TryFrom` without its
+  checks); the five call sites that read `as_bytes()` or the printed form
+  (message, handshake, gate, pick draw, manifest); nine changes to the
+  opaque payload (its tag, the tag equal to `Ping`'s, no tag, a byte
+  dropped, no bytes signed at all, `opaque_bytes` copying, `opaque_bytes`
+  of a `Ping` without its tag or little-endian, the `Ping` tag). Every
+  change fails at least one test. The topic bytes of the gate and of the
+  pick draw and the manifest's topic string fail the pin, as the plan's EXP
+  note expects; the topic bytes of a message and of a handshake fail only
+  the vectors and the unit tests of `src/message.rs`.
+- Added after review, with what each was shown to fail on:
+  - The pin and the reference copies only ever gate and draw on names, so
+    nothing held the bytes of an identifier at those two sites: the 64
+    printed characters in place of the 32 bytes passed the whole suite at
+    either site. `strategies::edge::tests::an_identifier_topic_is_gated_on_its_32_bytes`
+    (all four gates, against a preimage written out in the test) and
+    `selection::reference_seed::topic_seed_of_an_identifier_topic_hashes_its_32_bytes`
+    with its property now fail on that change, one site each.
+  - `two_names_order_as_their_strings` drew its two names apart, so equal
+    names and a name with its own beginning were almost never compared. It
+    now draws pairs that are unrelated, the same, one the start of the
+    other, or alike at the start. An order that is reversed only between a
+    name and its own beginning passed before and fails in every one of five
+    fresh runs now.
+  - `text_is_an_identifier_only_as_64_hex_digits` drew arbitrary strings,
+    which are never 64 hexadecimal digits, so its accepted branch never
+    ran. The text is now also drawn as 64 digits in either case, as digits
+    a few short of or beyond 64, and as 64 characters of which some are not
+    digits. A `panic!` placed in the accepted branch fails in every one of
+    five fresh runs.
+
+## WP06 — Profile seam and CIP strategies
+
+Starting commit `b48bf56`. The prototype profile keeps its bytes and its
+behaviour: the pin passes on its recorded digests, and
+`tests/prototype_signed_bytes.rs`, the reference comparisons of WP02
+(`strategies::prototype_reference`, `state::tests::epoch_context`) and the
+acceptance guards named on the task group pass unedited. Nothing in the core
+runs under the CIP profile yet: `NodeState::new` is still the only
+constructor and gives `Profile::Prototype`. What this package adds for the
+CIP profile is reached by its tests, through the two strategy seams and the
+adapter functions, and by the packages that follow.
+
+### W06-1 — a message above the payload limit has no CIP form
+
+- **Design** (DESIGN 4.2, appendix A 3.2): `Profile::message_preimage`
+  under `Cip` is `None` "if the topic is not a 32-byte identifier or the
+  publisher key is not 32 bytes".
+- **Built**: also `None` when the payload is longer than
+  `cip::message::MAX_PAYLOAD_LEN`, and so are `message_hash` and
+  `sign_message`.
+- **Reason**: it is the limit the CIP decoder applies, so with it no message
+  the decoder would refuse has a hash or a signature; and the length prefix
+  of the preimage is then never asked for a length it cannot write, whoever
+  built the payload (W03-4, second point).
+
+### W06-2 — what of the profile waits for the package that reaches it
+
+- `ProfileError`, `NodeState::with_profile` (DESIGN 6.4: `into_cip`),
+  `Node::new_with_profile` and the `NodeError` variant are not built. They
+  are how a state enters the CIP profile, which is WP07's scope; the plan
+  has `NodeState.profile` "always `Prototype` so far". `src/lib.rs`
+  therefore re-exports `DeploymentIdError` (appendix A 3.2) and not
+  `ProfileError`.
+- `Profile::deployment` is built and carries a lint allowance with its
+  reason: its first reader is the link handshake.
+- The message path of `src/state.rs` (`handle_publish`,
+  `handle_dissemination`, the hash of duplicate suppression) is not routed
+  through the profile. Step 6 of appendix A 6 has "message preimage and
+  hash through the profile" beside the seam; the plan gives the CIP
+  profile's message path to WP09 and does not have it in this package's
+  scope line. The state holds the profile and hands it to the view; the
+  two strategy seams are the only readers.
+
+### W06-3 — the existing `TopicEntry` interface, and its one call site
+
+- **Design**: appendix A 4 has `is_publisher_authorized(key)` become
+  `policy().authorises(key, rule)` at its one call site in `src/state.rs`;
+  appendix A 3.6 lists the kept interface without `is_publisher_authorized`.
+- **Plan**: "`TopicEntry::from_policy` with the existing `TopicEntry` API
+  unchanged".
+- **Built**: the plan was followed. `is_publisher_authorized` stays and is
+  `policy().authorises(key, OpenRule::AnyKey)`; the call site is not
+  edited. The rule a CIP state passes there (`RegisteredNodes`) needs the
+  registered node set, which the state does not hold before the snapshots
+  exist.
+- `is_open` has no caller left outside the tests, authorisation going
+  through the policy, and is compiled for the tests only (as W02-2).
+- `TopicEntry` no longer derives `Default`. Nothing used it, and which
+  policy a topic has when none was given is not for a derive to decide.
+- The stream's reading is kept where the stream is the source:
+  `from_publishers(∅)` is `Open`, and a diff that leaves the set empty
+  leaves the topic `Open`. `Restricted(∅)`, which authorises nobody, is
+  reachable through `from_policy` only.
+- The entry holds, beside the policy, which of the two sources filled it,
+  where appendix A 3.6 has the policy alone, and `apply_publishers_diff`
+  changes an entry of the stream only. An entry of `from_policy` is left
+  exactly as it is, whatever the diff carries (`analysis.md`, F29). As the
+  package first had it, a diff read every entry the stream's way: one that
+  added nothing turned `from_policy(Restricted(∅))` into `Open`, and
+  removing the last listed key opened a stated restricted policy, against
+  DESIGN 3.2 and the CIP ("Removing the last publisher from a restricted
+  policy MUST leave the topic restricted"). Nothing reached it, since
+  `from_policy` has no caller outside the tests yet.
+- Two entries with the same policy and different sources are not equal.
+- `from_policy` carries a lint allowance with its reason, having no caller
+  in a build without the tests until an epoch's topics are installed.
+- For the package that installs them (WP14): the entry guards the diff and
+  nothing else. A `Registered` event replaces an entry whole, by
+  `from_publishers`, and a `Removed` event drops it. That a state whose
+  topics come from snapshots ignores the registry stream (DESIGN 6.2) is
+  still that package's to build and to test.
+
+### W06-4 — the CIP arm of the gate with no CIP form, and its bucket count
+
+- **Design** (appendix A 3.6): under `Cip`, "`draw` must be `SymmetricPair`,
+  the topic a 32-byte identifier and both keys 32 bytes, else `false`; then
+  `cip::gate::holds`".
+- **Built**: as written, and the `false` holds at every bucket count, one
+  bucket included, where `cip::gate::holds` itself admits every pair. A
+  pair the CIP profile has no bytes for is not a legal link whatever the
+  table says. The topic is asked for its identifier and the keys for their
+  32-byte form; no length is tested (W03-4, third point), and a name of 32
+  bytes is among the tested cases.
+- The gate takes its bucket count as `u64` and the seams hold `usize`. The
+  conversion is checked; a count that did not fit would be read as the
+  largest `u64`. No target the crate builds for has a wider `usize`.
+
+### W06-5 — the pick draw: two derivations, selected by the view's profile
+
+- **Design** (DESIGN 4.9, D14): in the CIP profile the pick seed is
+  `SHA-256(LP("pubsub-node/selection/v1") ‖ LP(secret) ‖ LP(self key) ‖
+  e_be8 ‖ LP(T))`. Appendix A 4, in the row for
+  `src/strategies/connection/selection.rs`, has "`topic_seed` takes
+  `(Profile, &EpochContext, &TopicId)` and keeps today's bytes for
+  `Prototype`" and "`gate_admits` calls `edge_holds`". Appendix A 4.1,
+  point 3, says of the prototype's `topic_seed` that it is not edited.
+- **Built**: neither half of that row as written. `Selection::topic_seed`
+  keeps its signature, `(&EpochContext, &TopicId)`, is untouched and is the
+  prototype's draw. `Selection::cip_topic_seed` is the CIP's, and
+  `Selection::pick_seed`, which takes the profile, chooses by
+  `view.profile`: the dispatch the row puts inside `topic_seed` is a
+  function of its own, so that the prototype's derivation is not edited at
+  all. `gate_admits` is removed and does not call `edge_holds`: its choice
+  among the four predicates is `EdgeDraw::select`, which the acceptance
+  shares, and `expected_links` calls `edge_holds` with that draw where it
+  called `gate_admits`. The instance's one `seed` field is the operator's
+  sampling seed in the prototype profile and the node's selection secret
+  in the CIP's; `NodeStrategies::cip` puts the secret there.
+- The CIP seed is `None` for a topic that is a name or a node key that is
+  not a 32-byte key, and a selection that has a pick count then picks
+  nobody on that topic. With the `cip` strategy set the gate has refused
+  every candidate before that point; the rule matters for a selection built
+  by hand with no gate.
+- The seed reads the epoch by its index alone, as D14 has it. A test holds
+  that another epoch randomness leaves the picks as they were.
+
+### W06-6 — `CipStrategyParams` does not print its secret
+
+- **Design** (appendix A 3.6): `#[derive(Clone, Debug)]`.
+- **Built**: `Clone` derived, `Debug` written by hand with the selection
+  secret replaced by `[REDACTED]`, as `PrivateKey` and `Ed25519Signer` do.
+- **Reason**: the CIP has the pick randomness "private to the node,
+  unpredictable to others"; a derived form puts the 32 bytes into any log
+  line that prints the parameters.
+- `NodeStrategies::cip` checks `pick_count ≥ 1` and nothing else, as the
+  design has it. An admission budget of zero is accepted: where the gate is
+  off the small-topic rule raises it, and where the gate is on a node that
+  admits nobody still dials. That the node's identity is a 32-byte key is
+  checked where a state enters the CIP profile (W06-2); a set built over
+  another identity dials nobody and admits nobody, by W06-4.
+
+### W06-7 — files changed beyond the plan's list
+
+The plan lists `src/profile.rs`, `src/lib.rs`, `src/state.rs`,
+`src/strategies/{view,edge,rules,config}.rs`,
+`src/strategies/connection/selection.rs`,
+`src/strategies/acceptance/unified.rs` and
+`src/topic_registry/topic_entry.rs`. Also changed:
+
+- `src/strategies/mod.rs`: the new module declared.
+- `src/topic_registry/mod.rs`: `PublicationPolicy` and `OpenRule`
+  re-exported, for `src/lib.rs`.
+- `src/cip/tags.rs`: the lint allowance on `SELECTION_DRAW_V1` removed. The
+  tag has its reader.
+- `src/strategies/test_support.rs`: the `profile` field in the three view
+  builders, `view_under` and `view_under_with_admitted`, and the fixture of
+  the tests that leave the prototype profile (numbered 32-byte keys, a
+  topic's membership, an epoch with 32 bytes of randomness).
+- `src/state/tests/epoch_context.rs`: one test, that a new state is in the
+  prototype profile and its view says so; after the review, three more
+  (W06-9).
+
+### W06-8 — tests beyond the plan's list, and what was shown to fail
+
+72 unit tests are added, 548 to 620. Every test of the plan's list is among
+them. Beyond the list:
+
+- `src/profile.rs`: the CIP's message vector through the adapter (preimage,
+  hash, and the signature of RFC 8032 test 1's key over it); a name of 32
+  bytes, a key of another length and a payload above the limit have no CIP
+  form; a signer that does not hold the publisher key signs nothing; a
+  signature made through the profile stops verifying when any signed field
+  changes; the text form of a deployment identifier.
+- `src/topic_registry/topic_entry.rs`: a property that an entry built from
+  a set and changed by any sequence of diffs answers as the bare set did.
+  It was also run against the entry of the starting commit, where it
+  passes.
+- `src/strategies/edge.rs`: the prototype arm of `edge_holds` against the
+  public predicate its draw names and against the reference copy of WP02,
+  at the 28 fixed nonces and as a property, for names and for identifiers;
+  the four prototype draws are pairwise different gates; both gate vectors
+  of the CIP through the entry point; the CIP arm has the pair draw only
+  and admits nothing without a CIP form.
+- The two policy files: under a view in the CIP profile a symmetric
+  selection dials exactly the survivors of the CIP's gate and a symmetric
+  acceptance admits exactly those; the count builders set the `Fixed`
+  rules, also over a rule set before; a rule is resolved per topic; the
+  seed of the CIP pick draw against a preimage written out by hand and a
+  value computed outside the crate; each of its four inputs separates; the
+  two profiles draw differently from one seed.
+- `src/strategies/config.rs`: from twelve members the node picks its pick
+  count, above forty among the survivors of the table's gate at the
+  table's bucket count; the admission budget is raised where the gate is
+  off and holds where it is on; what one node dials under the `cip` set
+  the other end admits, and what it could not legally dial is refused.
+
+Shown to fail, one change at a time in a copy of the crate, each restored
+afterwards. Every change fails at least one test; none was left standing.
+
+- 13 changes to `src/profile.rs`: each field of the CIP preimage, the zero
+  parent, the two refusals, the payload limit, the hash, the signer check,
+  the arm each profile takes, the hex reader.
+- 11 changes to `src/topic_registry/topic_entry.rs`: the two arms of
+  `authorises`, each rule, `Restricted(∅)` read as open, `from_policy`
+  normalising, the empty set of the stream not read as open, the two
+  halves of a diff.
+- 20 changes to the gate entry point, the view and the two call sites: each
+  prototype draw sent to another predicate, the ordered arm's direction,
+  the CIP arm taking any draw, deciding the topic by its length, admitting
+  a pair with no CIP form at one bucket, a wrong or truncated bucket
+  count, `select` in both of its conditions, the view's profile fixed, the
+  population without the node itself, either seam ignoring the profile,
+  swapping the pair or skipping the gate. One line of this list was wrong
+  when the package was reviewed: with the view's profile fixed to the
+  prototype's where the state builds its view (`NodeState::view`), every
+  test passed (`analysis.md`, F30). The tests of W06-9 fail under it now.
+- 42 changes to the rules, the two policies and the construction: each
+  fixed rule ignored; the table rule off or looked up without the node
+  itself; the small-topic rules always the configured value or off by one
+  member; each count builder setting a CIP rule; each rule setter doing
+  nothing; the population read without the node itself on either seam;
+  the CIP draw being the prototype's and the reverse; the CIP seed with
+  its index little-endian or absent, without the secret, the key or the
+  topic, under another tag, without a length prefix, deciding the topic by
+  its length, taking any key; picking without a seed; and in
+  `NodeStrategies::cip` a pick count of zero accepted, the flag or either
+  side not symmetric, a fixed pick count or budget, either side without
+  the table, a publisher seam, the secret ignored, the budget taken from
+  the pick count, the secret printed.
+
+What the pin itself sees of the plan's EXP note ("if the pin fails, check
+that the builder methods still set the `Fixed` variants") was measured by
+running eight of those changes against `tests/experiments_pin.rs` alone:
+
+- It fails, on three to six of its six digests, when a fixed bucket, pick
+  or budget rule is ignored, when the selection's or the acceptance's
+  bucket builder sets the table rule, and when the prototype's pick draw
+  is replaced by the CIP's.
+- It passes when `with_pick_count` sets the small-topic pick rule and when
+  `with_accept_cap` sets the small-topic budget rule. The pinned sweeps
+  have 100 and 120 nodes on their one topic, and above 40 members both
+  rules give the configured value. Those two builders are held by the unit
+  tests instead: `the_count_builders_set_the_fixed_rules` in each policy
+  file, and the pick-set and admissions-budget tests that run on small
+  topics (six and seven tests fail under the two changes).
+
+### W06-9 — after the review of the package
+
+The review made seven findings, five of them distinct (`analysis.md`, F29
+to F33). What changed:
+
+- `TopicEntry` holds its source, and the stream's diff does not change a
+  stated policy (W06-3).
+- The module documentation of `src/topic_registry/topic_entry.rs` linked
+  `is_open`, which is compiled for the tests only, so the link did not
+  resolve in a build of the private documentation. It names `policy` and
+  `is_publisher_authorized`.
+- W06-5 names the row of appendix A 4 it departs from. W06-8 says which of
+  its changes failed no test.
+- Eight unit tests are added, 620 to 628:
+  - `src/topic_registry/topic_entry.rs`, four: no diff opens a topic stated
+    as restricted; a diff leaves each stated policy as stated; an entry of
+    the stream and one of a stated policy differ under the same diff; as a
+    property, no sequence of diffs changes a stated policy. All four failed
+    before the change.
+  - `src/state/tests/epoch_context.rs`, three: the view of a state put in
+    the CIP profile carries that profile, also after an `Epoch` event;
+    through `apply`, such a state dials the survivors of the CIP's gate and
+    admits by it, and the prototype profile does otherwise on the same
+    state. `NodeState::new` being the only constructor, the tests write the
+    profile and the epoch into the state. (Since the review of WP07 the
+    three are built on the fixture `cip_state`, through `into_cip` and on
+    Ed25519 keys, and write the epoch only: `analysis.md`, F35.)
+  - `src/strategies/connection/selection.rs`, one: on a topic of 60 where
+    the gate at 8 buckets leaves the node no more than ten peers, the
+    small-topic pick rule at `k = 3` picks three.
+
+Shown to fail, one change at a time in a copy of the crate, each restored
+afterwards:
+
+- the view's profile fixed to the prototype's in `NodeState::view`: the
+  three tests of the state fail;
+- the pick rule resolved against the number of survivors and the node: the
+  test of the selection fails;
+- in `apply_publishers_diff`, the check of the source removed, or replaced
+  by "the policy is `Restricted(∅)` and the diff adds nothing" (the
+  smallest change the review proposed): the four tests of a stated policy
+  fail under either;
+- `from_policy` building an entry of the stream: the same four fail;
+- `from_publishers` building an entry of a stated policy, and the check of
+  the source reversed: the tests of the stream's reading fail, the
+  property that an entry answers as the bare set did among them.

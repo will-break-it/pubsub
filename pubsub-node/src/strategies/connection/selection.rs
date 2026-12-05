@@ -1,6 +1,10 @@
 //! The unified dial-side selection policy: [`Selection`] — one implementation
 //! over the two plane knobs, the **bucket count** (hash-gate width) and the
 //! **pick count** (seeded uniform picks among gate survivors).
+//!
+//! Each knob is held as a rule ([`BucketRule`], [`PickRule`]) and resolved
+//! per topic against the topic's population. The count builders set the
+//! fixed rules, which resolve to their value on every topic.
 
 use std::collections::BTreeSet;
 
@@ -9,12 +13,15 @@ use rand_chacha::ChaCha20Rng;
 use sha2::{Digest, Sha256};
 
 use super::ConnectionStrategy;
+use crate::cip::lp::lp_into;
+use crate::cip::tags;
 use crate::connection_state::LinkKind;
+use crate::epoch::{EpochContext, EpochIndex};
 use crate::message::push_len_prefixed;
 use crate::peer::PeerId;
-use crate::strategies::edge::{
-    is_valid_edge, is_valid_edge_publisher, is_valid_edge_sym, is_valid_edge_sym_ordered,
-};
+use crate::profile::Profile;
+use crate::strategies::edge::{edge_holds, EdgeDraw};
+use crate::strategies::rules::{BucketRule, PickRule};
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
 
@@ -51,10 +58,17 @@ const PUBLISHER_DRAW_DOMAIN: &[u8] = b"pubsub/uniform-selection/publisher/v1";
 /// count only), and gated picks (both).
 ///
 /// Selection is pure and reproducible: the result is a function of the
-/// instance's fields and the [`NodeView`] (candidate sets, epoch nonce),
+/// instance's fields and the [`NodeView`] (candidate sets, epoch),
 /// order-independent in the candidate set — repeated dial ticks over the
 /// same view re-dial the same set (the heartbeat retry primitive). The seed
 /// is read only when a pick count `≥ 1` is configured.
+///
+/// The draw the picks are made from follows the view's profile. Under the
+/// prototype profile it is the per-seam derivation over the epoch's
+/// randomness. Under the CIP profile it is private to the node: derived
+/// from the instance's seed as the node's selection secret, its key, the
+/// epoch's index and the topic, and never from the epoch's randomness, so
+/// that no other node can predict the picks.
 // 017-FR-001, 017-FR-002, 017-FR-004 (per-seam instances + symmetric
 // composition); research R1/R2.
 pub struct Selection {
@@ -62,8 +76,8 @@ pub struct Selection {
     kind: LinkKind,
     symmetric: bool,
     symmetric_ordered: bool,
-    bucket_count: Option<usize>,
-    pick_count: Option<usize>,
+    bucket_rule: BucketRule,
+    pick_rule: PickRule,
     seed: [u8; 32],
 }
 
@@ -81,8 +95,8 @@ impl Selection {
             kind: LinkKind::Relay,
             symmetric: false,
             symmetric_ordered: false,
-            bucket_count: None,
-            pick_count: None,
+            bucket_rule: BucketRule::Fixed(None),
+            pick_rule: PickRule::Fixed(None),
             seed,
         }
     }
@@ -92,9 +106,19 @@ impl Selection {
     /// predicate admits everyone. A pinned `B` larger than a topic's
     /// candidate count can leave zero survivors, hence zero expected links
     /// on that topic (no retry) — the parameter-setter's responsibility.
+    ///
+    /// This is [`with_bucket_rule`](Self::with_bucket_rule) with the fixed
+    /// rule: the same count on every topic.
     #[must_use]
-    pub fn with_bucket_count(mut self, bucket_count: Option<usize>) -> Self {
-        self.bucket_count = bucket_count;
+    pub fn with_bucket_count(self, bucket_count: Option<usize>) -> Self {
+        self.with_bucket_rule(BucketRule::Fixed(bucket_count))
+    }
+
+    /// Configure how the bucket count is found for each topic: a fixed
+    /// count, or the CIP's table looked up by the topic's population.
+    #[must_use]
+    pub fn with_bucket_rule(mut self, rule: BucketRule) -> Self {
+        self.bucket_rule = rule;
         self
     }
 
@@ -102,9 +126,20 @@ impl Selection {
     /// every gate survivor; `Some(k)` draws exactly `min(k, survivors)`
     /// seeded uniform picks; `Some(0)` expects nothing (the dial-none
     /// boundary).
+    ///
+    /// This is [`with_pick_rule`](Self::with_pick_rule) with the fixed rule:
+    /// the same count on every topic.
     #[must_use]
-    pub fn with_pick_count(mut self, pick_count: Option<usize>) -> Self {
-        self.pick_count = pick_count;
+    pub fn with_pick_count(self, pick_count: Option<usize>) -> Self {
+        self.with_pick_rule(PickRule::Fixed(pick_count))
+    }
+
+    /// Configure how the pick count is found for each topic: a fixed count,
+    /// or the CIP's configured count with every peer picked on a small
+    /// topic.
+    #[must_use]
+    pub fn with_pick_rule(mut self, rule: PickRule) -> Self {
+        self.pick_rule = rule;
         self
     }
 
@@ -141,7 +176,8 @@ impl Selection {
         self
     }
 
-    /// The per-topic sampling seed feeding the pick draw's RNG:
+    /// The per-topic sampling seed feeding the pick draw's RNG under the
+    /// **prototype** profile:
     /// `SHA-256( lp(domain) ‖ lp(seed) ‖ lp(self-id key bytes) ‖ nonce_le8 ‖
     /// lp(topic) )` with `lp` the crate's one length-prefix primitive and the
     /// domain selected per seam by the instance's link kind. Each component
@@ -150,11 +186,13 @@ impl Selection {
     /// fleet-shared seed still yields per-node-independent draws; the epoch
     /// nonce → picks re-randomise on an epoch change and stay stable across
     /// heartbeats within one; the length prefixes → no concatenation
-    /// collisions across distinct tuples.
+    /// collisions across distinct tuples. The nonce bytes are the epoch's
+    /// randomness, written as it is: a prototype-profile epoch's randomness
+    /// is its nonce's eight little-endian bytes.
     // 017-FR-015/FR-026 commit B (017-T024): supersedes the commit-A
     // reproduction of the experiments sampler derivation — the one
     // deliberate, re-baselined result change (research R2; analysis.md I2).
-    fn topic_seed(&self, nonce: u64, topic: &TopicId) -> [u8; 32] {
+    fn topic_seed(&self, epoch: &EpochContext, topic: &TopicId) -> [u8; 32] {
         let domain = match self.kind {
             LinkKind::Relay => RELAY_DRAW_DOMAIN,
             LinkKind::Publisher => PUBLISHER_DRAW_DOMAIN,
@@ -163,30 +201,60 @@ impl Selection {
         push_len_prefixed(&mut preimage, domain);
         push_len_prefixed(&mut preimage, &self.seed);
         push_len_prefixed(&mut preimage, self.self_id.as_public_key().as_bytes());
-        preimage.extend_from_slice(&nonce.to_le_bytes());
-        push_len_prefixed(&mut preimage, topic.as_str().as_bytes());
+        preimage.extend_from_slice(epoch.randomness.as_bytes());
+        push_len_prefixed(&mut preimage, topic.as_bytes());
         Sha256::digest(&preimage).into()
     }
 
-    /// Whether the gate admits `candidate` on `topic` at `buckets` — the
-    /// seam's edge predicate under the instance's hash domain.
-    fn gate_admits(&self, nonce: u64, topic: &TopicId, candidate: &PeerId, buckets: usize) -> bool {
-        if self.symmetric {
-            if self.symmetric_ordered {
-                // ADR 0043: the dial side draws its own direction only —
-                // the far end's draw reaches this node as its inbound dial.
-                is_valid_edge_sym_ordered(nonce, topic, &self.self_id, candidate, buckets)
-            } else {
-                is_valid_edge_sym(nonce, topic, &self.self_id, candidate, buckets)
-            }
-        } else {
-            match self.kind {
-                LinkKind::Relay => is_valid_edge(nonce, topic, &self.self_id, candidate, buckets),
-                LinkKind::Publisher => {
-                    is_valid_edge_publisher(nonce, topic, &self.self_id, candidate, buckets)
-                }
-            }
+    /// The per-topic sampling seed feeding the pick draw's RNG under the
+    /// **CIP** profile:
+    /// `SHA-256( LP("pubsub-node/selection/v1") ‖ LP(secret) ‖ LP(self key)
+    /// ‖ e ‖ LP(T) )`, with `LP` the CIP's four-byte big-endian length
+    /// prefix, `secret` the instance's seed (the node's selection secret),
+    /// `e` the epoch's index as eight big-endian bytes and `T` the topic's
+    /// 32-byte identifier.
+    ///
+    /// The CIP requires the randomness of the pick to be private to the
+    /// node, unpredictable to others and not derived from the epoch's
+    /// randomness. The secret gives the first two, and the epoch enters by
+    /// its index alone. The seed is the same after a restart within an
+    /// epoch, so a restarted node dials the peers it dialled before. It is
+    /// this implementation's own derivation: no other node reads it, and
+    /// none could check it.
+    ///
+    /// `None` where the CIP profile has no form for the draw: the topic is
+    /// not an identifier, or the node's key is not a 32-byte key. Neither is
+    /// decided by a length: a name of 32 bytes is not an identifier.
+    fn cip_topic_seed(&self, index: EpochIndex, topic: &TopicId) -> Option<[u8; 32]> {
+        let topic = topic.id()?;
+        let key = self.self_id.as_public_key().ed25519_bytes()?;
+        let mut preimage = Vec::with_capacity(144);
+        lp_into(&mut preimage, tags::SELECTION_DRAW_V1);
+        lp_into(&mut preimage, &self.seed);
+        lp_into(&mut preimage, key);
+        preimage.extend_from_slice(&index.to_be_bytes());
+        lp_into(&mut preimage, topic);
+        Some(Sha256::digest(&preimage).into())
+    }
+
+    /// The seed of the pick draw on `topic` under `profile`, or `None` if
+    /// the profile has no draw for it (then the node picks nobody there).
+    fn pick_seed(
+        &self,
+        profile: Profile,
+        epoch: &EpochContext,
+        topic: &TopicId,
+    ) -> Option<[u8; 32]> {
+        match profile {
+            Profile::Prototype => Some(self.topic_seed(epoch, topic)),
+            Profile::Cip(_) => self.cip_topic_seed(epoch.index, topic),
         }
+    }
+
+    /// The gate draw this instance evaluates: its link kind's, or the pair
+    /// draw (and its ordered comparison arm) under the symmetric switch.
+    fn draw(&self) -> EdgeDraw {
+        EdgeDraw::select(self.kind, self.symmetric, self.symmetric_ordered)
     }
 }
 
@@ -194,20 +262,35 @@ impl ConnectionStrategy for Selection {
     fn expected_links(&self, view: &NodeView<'_>) -> BTreeSet<(PeerId, TopicId)> {
         let mut expected = BTreeSet::new();
         for topic in view.subscriptions {
+            // Both knobs are resolved for this topic. A fixed rule is its
+            // value; a CIP rule is looked up by the topic's population.
+            let population = view.population(topic);
             // Gate: survivors in the view's sorted, self-excluded order. An
             // absent bucket count skips the filter entirely (≡ B = 1 — the
             // predicate's short-circuit admits everyone), so the survivor
             // list IS the candidate list, in the same order.
-            let survivors: Vec<&PeerId> = match self.bucket_count {
+            let survivors: Vec<&PeerId> = match self.bucket_rule.resolve(population) {
                 None => view.candidates_for(topic).collect(),
                 Some(buckets) => view
                     .candidates_for(topic)
                     .filter(|candidate| {
-                        self.gate_admits(view.epoch_nonce, topic, candidate, buckets)
+                        // The node is the requester of its own dials. Under
+                        // the ordered comparison arm (ADR 0043) that is the
+                        // dial side drawing its own direction only: the far
+                        // end's draw reaches this node as its inbound dial.
+                        edge_holds(
+                            view.profile,
+                            self.draw(),
+                            &view.epoch,
+                            topic,
+                            &self.self_id,
+                            candidate,
+                            buckets,
+                        )
                     })
                     .collect(),
             };
-            match self.pick_count {
+            match self.pick_rule.resolve(population) {
                 // All survivors — the previous connect-to-all/hash-gated
                 // behaviours, depending on the gate.
                 None => {
@@ -223,8 +306,12 @@ impl ConnectionStrategy for Selection {
                     if survivors.is_empty() {
                         continue;
                     }
+                    // No draw under the view's profile: nobody is picked.
+                    let Some(seed) = self.pick_seed(view.profile, &view.epoch, topic) else {
+                        continue;
+                    };
                     let amount = pick_count.min(survivors.len());
-                    let mut rng = ChaCha20Rng::from_seed(self.topic_seed(view.epoch_nonce, topic));
+                    let mut rng = ChaCha20Rng::from_seed(seed);
                     for index in rand::seq::index::sample(&mut rng, survivors.len(), amount) {
                         expected.insert((survivors[index].clone(), topic.clone()));
                     }
@@ -518,6 +605,83 @@ mod tests {
     }
 }
 
+/// The gate of a view that is not in the prototype profile: the selection
+/// evaluates whatever gate the view's profile has, through the one entry
+/// point.
+#[cfg(test)]
+mod profile_gate {
+    use std::collections::BTreeSet;
+
+    use super::Selection;
+    use crate::cip;
+    use crate::connection_state::LinkKind;
+    use crate::profile::Profile;
+    use crate::strategies::connection::ConnectionStrategy;
+    use crate::strategies::test_support::{
+        cip_epoch, cip_key as key, cip_members, cip_peer as id, cip_profile as cip, view_under,
+    };
+    use crate::topic::TopicId;
+
+    const ETA: [u8; 32] = [0x5e; 32];
+    const TOPIC: [u8; 32] = [0x70; 32];
+
+    /// What `selection` dials as node 0 of a topic of nodes `0..members`,
+    /// under `profile`, as the numbers of the dialled nodes.
+    fn dialled(selection: &Selection, profile: Profile, members: u16) -> BTreeSet<u16> {
+        let topic = TopicId::from_id(TOPIC);
+        let subs = BTreeSet::from([topic.clone()]);
+        let cands = cip_members(&topic, members);
+        let self_id = id(0);
+        let view = view_under(profile, cip_epoch(3, &ETA), &self_id, &subs, &cands);
+        let links = selection.expected_links(&view);
+        assert!(links.iter().all(|(_, t)| *t == topic));
+        (1..members)
+            .filter(|n| links.contains(&(id(*n), topic.clone())))
+            .collect()
+    }
+
+    // Under the CIP profile a symmetric selection dials exactly the peers
+    // the CIP's gate admits for the pair, at the bucket count it was given.
+    #[test]
+    fn a_symmetric_selection_dials_the_survivors_of_the_cip_gate() {
+        for buckets in [2usize, 4, 8] {
+            let selection = Selection::new(id(0), [9; 32])
+                .with_symmetric(true)
+                .with_bucket_count(Some(buckets));
+            let survivors: BTreeSet<u16> = (1..200)
+                .filter(|n| cip::gate::holds(&ETA, &TOPIC, &key(0), &key(*n), buckets as u64))
+                .collect();
+            assert!(!survivors.is_empty() && survivors.len() < 199, "fixture");
+            assert_eq!(dialled(&selection, cip(), 200), survivors, "{buckets}");
+            // The prototype profile gates the same view otherwise.
+            assert_ne!(
+                dialled(&selection, Profile::Prototype, 200),
+                survivors,
+                "{buckets}"
+            );
+        }
+    }
+
+    // The CIP has no directional gate: a selection that is not symmetric,
+    // of either kind or of the ordered arm, finds no pair legal under the
+    // CIP profile once a bucket count asks the gate.
+    #[test]
+    fn a_selection_that_is_not_the_pair_draw_dials_nobody_under_the_cip_gate() {
+        let directional = [
+            Selection::new(id(0), [9; 32]),
+            Selection::new(id(0), [9; 32]).for_kind(LinkKind::Publisher),
+            Selection::new(id(0), [9; 32])
+                .with_symmetric(true)
+                .with_symmetric_ordered(true),
+        ];
+        for selection in directional {
+            let gated = selection.with_bucket_count(Some(2));
+            assert_eq!(dialled(&gated, cip(), 60), BTreeSet::new());
+            assert!(!dialled(&gated, Profile::Prototype, 60).is_empty());
+        }
+    }
+}
+
 /// The derivation value pin (017-T004 lineage). The commit-A fixtures —
 /// verified value-for-value against the experiments `UniformSampler` before
 /// its deletion, and byte-identity-proven against the recorded baselines at
@@ -692,5 +856,479 @@ mod seed_properties {
 
         let selection = Selection::new(self_id, seed).with_pick_count(Some(3));
         assert_eq!(picks_at(&selection, nonce), expected);
+    }
+}
+
+/// The pick-draw seed against its reference copy
+/// (`strategies::prototype_reference`). The experiments keep the epoch nonce
+/// at zero, so these comparisons over non-zero nonces, with the layout pin in
+/// `seed_properties`, are what holds the nonce's bytes in the seed preimage.
+#[cfg(test)]
+mod reference_seed {
+    use proptest::prelude::*;
+    use sha2::{Digest, Sha256};
+
+    use super::Selection;
+    use crate::connection_state::LinkKind;
+    use crate::crypto::PublicKey;
+    use crate::epoch::EpochContext;
+    use crate::peer::PeerId;
+    use crate::strategies::prototype_reference::{hex, pick_seed, NONCES};
+    use crate::strategies::test_support::peer;
+    use crate::topic::TopicId;
+
+    const KINDS: [LinkKind; 2] = [LinkKind::Relay, LinkKind::Publisher];
+
+    /// The seed the production code derives for `self_id` on the topic named
+    /// `name` at the prototype epoch of `nonce`.
+    fn production_seed(
+        kind: LinkKind,
+        seed: [u8; 32],
+        self_id: &PeerId,
+        nonce: u64,
+        name: &str,
+    ) -> [u8; 32] {
+        let topic: TopicId = name.parse().expect("valid topic id");
+        Selection::new(self_id.clone(), seed)
+            .for_kind(kind)
+            .topic_seed(&EpochContext::prototype(nonce), &topic)
+    }
+
+    #[test]
+    fn topic_seed_equals_the_reference_at_the_fixed_nonces() {
+        let self_id = peer("pin");
+        for kind in KINDS {
+            for nonce in NONCES {
+                assert_eq!(
+                    production_seed(kind, [7u8; 32], &self_id, nonce, "t0"),
+                    pick_seed(
+                        kind,
+                        &[7u8; 32],
+                        self_id.as_public_key().as_bytes(),
+                        nonce,
+                        b"t0"
+                    ),
+                    "{kind:?} at nonce {nonce:#018x}",
+                );
+            }
+        }
+    }
+
+    // Literal seeds at a nonce whose eight bytes are pairwise distinct,
+    // computed before the epoch context replaced the nonce.
+    #[test]
+    fn topic_seed_matches_the_recorded_values() {
+        let nonce = 0x0102_0304_0506_0708;
+        assert_eq!(
+            hex(&production_seed(
+                LinkKind::Relay,
+                [7u8; 32],
+                &peer("self"),
+                nonce,
+                "t0"
+            )),
+            "27b3e52ba457d818ab4c8565df188d9ce09b011a31bf2312e2b0b96c68ca8aaa",
+        );
+        assert_eq!(
+            hex(&production_seed(
+                LinkKind::Publisher,
+                [7u8; 32],
+                &peer("self"),
+                nonce,
+                "t0"
+            )),
+            "e0c118c558b7498c6903338924c8cb95b90a773e67e78c134b4c3e6dea5c557e",
+        );
+    }
+
+    /// The prototype length prefix, written here: four big-endian bytes.
+    fn lp(bytes: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(bytes.len()).expect("fits in u32");
+        let mut out = len.to_be_bytes().to_vec();
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    // A topic given by its identifier enters the seed preimage as its 32
+    // bytes, length-prefixed like a name, on both seams: not as the 64
+    // characters it prints as. The preimage is written out here, `LP(domain)
+    // ‖ LP(seed) ‖ LP(own key) ‖ nonce_le8 ‖ LP(identifier)`, and the
+    // reference copy agrees with it.
+    #[test]
+    fn topic_seed_of_an_identifier_topic_hashes_its_32_bytes() {
+        let domains: [(LinkKind, &[u8]); 2] = [
+            (LinkKind::Relay, b"pubsub/uniform-selection/relay/v1"),
+            (
+                LinkKind::Publisher,
+                b"pubsub/uniform-selection/publisher/v1",
+            ),
+        ];
+        let mut id = [0u8; TopicId::ID_LEN];
+        for (byte, value) in id.iter_mut().zip(0x40u8..) {
+            *byte = value;
+        }
+        let by_id = TopicId::from_id(id);
+        let self_id = peer("pin");
+        let own_key = self_id.as_public_key().as_bytes();
+        let seed = [7u8; 32];
+
+        for (kind, domain) in domains {
+            for nonce in NONCES {
+                let mut preimage = lp(domain);
+                preimage.extend(lp(&seed));
+                preimage.extend(lp(own_key));
+                preimage.extend_from_slice(&nonce.to_le_bytes());
+                preimage.extend(lp(&id));
+                let written_out: [u8; 32] = Sha256::digest(&preimage).into();
+
+                let production = Selection::new(self_id.clone(), seed)
+                    .for_kind(kind)
+                    .topic_seed(&EpochContext::prototype(nonce), &by_id);
+                assert_eq!(production, written_out, "{kind:?} at nonce {nonce:#018x}");
+                assert_eq!(
+                    pick_seed(kind, &seed, own_key, nonce, &id),
+                    written_out,
+                    "{kind:?} at nonce {nonce:#018x}: the reference copy",
+                );
+                // The name spelled as the identifier's 64 characters is
+                // another topic, with another seed.
+                assert_ne!(
+                    production,
+                    production_seed(kind, seed, &self_id, nonce, &by_id.to_string()),
+                    "{kind:?} at nonce {nonce:#018x}",
+                );
+            }
+        }
+    }
+
+    proptest! {
+        // For any seam, seed, identity, nonce and identifier the seed equals
+        // the reference copy's over the identifier's 32 bytes.
+        #[test]
+        fn topic_seed_of_an_identifier_equals_the_reference(
+            kind in proptest::sample::select(KINDS.to_vec()),
+            seed in any::<[u8; 32]>(),
+            key in proptest::collection::vec(any::<u8>(), 1..48),
+            nonce in prop_oneof![
+                3 => any::<u64>(),
+                1 => proptest::sample::select(NONCES.to_vec()),
+            ],
+            id in any::<[u8; 32]>(),
+        ) {
+            let self_id = PeerId::new(PublicKey::new(key.clone()));
+            let production = Selection::new(self_id, seed)
+                .for_kind(kind)
+                .topic_seed(&EpochContext::prototype(nonce), &TopicId::from_id(id));
+            prop_assert_eq!(production, pick_seed(kind, &seed, &key, nonce, &id));
+        }
+
+        // For any seam, seed, identity, nonce and topic the seed equals the
+        // reference copy's.
+        #[test]
+        fn topic_seed_equals_the_reference(
+            kind in proptest::sample::select(KINDS.to_vec()),
+            seed in any::<[u8; 32]>(),
+            key in proptest::collection::vec(any::<u8>(), 1..48),
+            nonce in prop_oneof![
+                3 => any::<u64>(),
+                1 => proptest::sample::select(NONCES.to_vec()),
+            ],
+            name in "[^\\x00]{1,24}",
+        ) {
+            let self_id = PeerId::new(PublicKey::new(key.clone()));
+            prop_assert_eq!(
+                production_seed(kind, seed, &self_id, nonce, &name),
+                pick_seed(kind, &seed, &key, nonce, name.as_bytes()),
+            );
+        }
+    }
+}
+
+/// The two knobs as rules, and the private draw of the CIP profile.
+#[cfg(test)]
+mod rules_and_cip_draw {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use proptest::prelude::*;
+    use sha2::{Digest, Sha256};
+
+    use super::Selection;
+    use crate::cip;
+    use crate::crypto::PublicKey;
+    use crate::epoch::EpochIndex;
+    use crate::peer::PeerId;
+    use crate::profile::Profile;
+    use crate::strategies::connection::ConnectionStrategy;
+    use crate::strategies::rules::{BucketRule, PickRule};
+    use crate::strategies::test_support::{
+        cip_epoch, cip_key, cip_members, cip_peer, cip_profile, peer, view_under,
+    };
+    use crate::topic::TopicId;
+
+    const ETA: [u8; 32] = [0x5e; 32];
+    const TOPIC: [u8; 32] = [0x70; 32];
+    const SECRET: [u8; 32] = [0xa5; 32];
+
+    /// What `selection` dials as node 0 of a topic of nodes `0..members`,
+    /// as the numbers of the dialled nodes.
+    fn dialled(
+        selection: &Selection,
+        profile: Profile,
+        index: u64,
+        randomness: &[u8; 32],
+        members: u16,
+    ) -> BTreeSet<u16> {
+        let topic = TopicId::from_id(TOPIC);
+        let subs = BTreeSet::from([topic.clone()]);
+        let cands = cip_members(&topic, members);
+        let self_id = cip_peer(0);
+        let epoch = cip_epoch(index, randomness);
+        let view = view_under(profile, epoch, &self_id, &subs, &cands);
+        let links = selection.expected_links(&view);
+        (1..members)
+            .filter(|n| links.contains(&(cip_peer(*n), topic.clone())))
+            .collect()
+    }
+
+    // The experiments build their selections through the count builders.
+    // Those set the fixed rules, also over a rule set before, and a new
+    // selection starts at the fixed rules with no count.
+    #[test]
+    fn the_count_builders_set_the_fixed_rules() {
+        let fresh = Selection::new(peer("self"), [1; 32]);
+        assert_eq!(fresh.bucket_rule, BucketRule::Fixed(None));
+        assert_eq!(fresh.pick_rule, PickRule::Fixed(None));
+
+        let built = fresh
+            .with_bucket_rule(BucketRule::CipTable2)
+            .with_pick_rule(PickRule::CipSmallTopic { k: 3 })
+            .with_bucket_count(Some(7))
+            .with_pick_count(Some(2));
+        assert_eq!(built.bucket_rule, BucketRule::Fixed(Some(7)));
+        assert_eq!(built.pick_rule, PickRule::Fixed(Some(2)));
+
+        let cleared = built.with_bucket_count(None).with_pick_count(None);
+        assert_eq!(cleared.bucket_rule, BucketRule::Fixed(None));
+        assert_eq!(cleared.pick_rule, PickRule::Fixed(None));
+    }
+
+    // A rule is resolved for each topic by that topic's population: one
+    // selection on two topics picks every peer of the small one and the
+    // configured count on the other.
+    #[test]
+    fn the_rules_are_resolved_for_each_topic_by_its_population() {
+        let small = TopicId::from_id([0x71; 32]);
+        let large = TopicId::from_id([0x72; 32]);
+        let subs = BTreeSet::from([small.clone(), large.clone()]);
+        let mut cands = cip_members(&small, 5);
+        cands.extend(cip_members(&large, 30));
+        let self_id = cip_peer(0);
+        let view = view_under(cip_profile(), cip_epoch(3, &ETA), &self_id, &subs, &cands);
+        let selection = Selection::new(cip_peer(0), SECRET)
+            .with_symmetric(true)
+            .with_bucket_rule(BucketRule::CipTable2)
+            .with_pick_rule(PickRule::CipSmallTopic { k: 3 });
+
+        let links = selection.expected_links(&view);
+        let on = |topic: &TopicId| links.iter().filter(|(_, t)| t == topic).count();
+        assert_eq!(on(&small), 4);
+        assert_eq!(on(&large), 3);
+    }
+
+    // The pick rule is looked up by the topic's population, as the bucket
+    // rule is, and not by the number of peers the gate leaves. Of the 59
+    // peers of a topic of 60 the gate at 8 buckets leaves node 0 no more
+    // than ten, which is how many a node picks in full on a small topic.
+    // The topic is not small, so the node picks its configured count among
+    // them.
+    #[test]
+    fn the_pick_rule_reads_the_population_and_not_the_gate_survivors() {
+        const MEMBERS: u16 = 60;
+        const BUCKETS: usize = 8;
+        const K: usize = 3;
+        let survivors: BTreeSet<u16> = (1..MEMBERS)
+            .filter(|n| cip::gate::holds(&ETA, &TOPIC, &cip_key(0), &cip_key(*n), BUCKETS as u64))
+            .collect();
+        assert!(
+            survivors.len() > K && survivors.len() <= 10,
+            "fixture: {} survivors",
+            survivors.len(),
+        );
+
+        let selection = Selection::new(cip_peer(0), SECRET)
+            .with_symmetric(true)
+            .with_bucket_count(Some(BUCKETS))
+            .with_pick_rule(PickRule::CipSmallTopic { k: K });
+        let picks = dialled(&selection, cip_profile(), 3, &ETA, MEMBERS);
+        assert_eq!(picks.len(), K);
+        assert!(picks.is_subset(&survivors));
+    }
+
+    // The seed of the CIP profile's draw, field by field:
+    // LP(tag) ‖ LP(secret) ‖ LP(own key) ‖ epoch index, big-endian ‖ LP(T).
+    #[test]
+    fn the_cip_draw_seed_is_the_hash_of_the_written_out_preimage() {
+        let mut preimage = Vec::new();
+        preimage.extend_from_slice(&[0, 0, 0, 24]);
+        preimage.extend_from_slice(b"pubsub-node/selection/v1");
+        preimage.extend_from_slice(&[0, 0, 0, 32]);
+        preimage.extend_from_slice(&SECRET);
+        preimage.extend_from_slice(&[0, 0, 0, 32]);
+        preimage.extend_from_slice(&cip_key(1));
+        preimage.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        preimage.extend_from_slice(&[0, 0, 0, 32]);
+        preimage.extend_from_slice(&TOPIC);
+        assert_eq!(preimage.len(), 144);
+        let expected: [u8; 32] = Sha256::digest(&preimage).into();
+
+        let selection = Selection::new(cip_peer(1), SECRET);
+        let seed = selection
+            .cip_topic_seed(
+                EpochIndex::new(0x0102_0304_0506_0708),
+                &TopicId::from_id(TOPIC),
+            )
+            .expect("an identifier and a 32-byte key");
+        assert_eq!(seed, expected);
+        // The same value, computed outside this crate.
+        assert_eq!(
+            hex::encode(seed),
+            "f817cfd283133f37e68eb43fdb64b406ba9532c82c3483b4075e5838896af9db",
+        );
+    }
+
+    // No CIP form, no seed: a topic that is a name (one of 32 bytes among
+    // them) and a node whose key is not a 32-byte key.
+    #[test]
+    fn the_cip_draw_has_no_seed_without_a_cip_form() {
+        let index = EpochIndex::new(3);
+        let keyed = Selection::new(cip_peer(1), SECRET);
+        let name_of_32_bytes: TopicId = "t".repeat(32).parse().expect("a name");
+        assert_eq!(name_of_32_bytes.as_bytes().len(), 32);
+        assert_eq!(keyed.cip_topic_seed(index, &name_of_32_bytes), None);
+        let short_name: TopicId = "t1".parse().expect("a name");
+        assert_eq!(keyed.cip_topic_seed(index, &short_name), None);
+
+        let topic = TopicId::from_id(TOPIC);
+        assert_eq!(
+            Selection::new(peer("self"), SECRET).cip_topic_seed(index, &topic),
+            None
+        );
+        let short_key = PeerId::new(PublicKey::new(vec![0xc0; 31]));
+        assert_eq!(
+            Selection::new(short_key, SECRET).cip_topic_seed(index, &topic),
+            None
+        );
+    }
+
+    // Where the CIP profile has no draw the node picks nobody, even with no
+    // gate to refuse the candidates first; the prototype profile draws on
+    // the same view.
+    #[test]
+    fn a_pick_without_a_cip_draw_dials_nobody() {
+        let topic: TopicId = "t".repeat(32).parse().expect("a name");
+        let subs = BTreeSet::from([topic.clone()]);
+        let cands = BTreeMap::from([(
+            topic.clone(),
+            Arc::new((0..20).map(cip_peer).collect::<BTreeSet<_>>()),
+        )]);
+        let self_id = cip_peer(0);
+        let selection = Selection::new(cip_peer(0), SECRET).with_pick_count(Some(4));
+
+        let cip = view_under(cip_profile(), cip_epoch(3, &ETA), &self_id, &subs, &cands);
+        assert_eq!(selection.expected_links(&cip), BTreeSet::new());
+        let prototype = view_under(
+            Profile::Prototype,
+            cip_epoch(3, &ETA),
+            &self_id,
+            &subs,
+            &cands,
+        );
+        assert_eq!(selection.expected_links(&prototype).len(), 4);
+    }
+
+    // The CIP profile's picks are the node's own. On a topic with no gate
+    // (30 members) they are the same at every heartbeat of an epoch and
+    // under any epoch randomness, they change with the epoch's index, and
+    // they change with the secret.
+    #[test]
+    fn the_cip_picks_follow_the_secret_and_the_epoch_index_and_not_the_randomness() {
+        let selection = |secret: [u8; 32]| {
+            Selection::new(cip_peer(0), secret)
+                .with_symmetric(true)
+                .with_bucket_rule(BucketRule::CipTable2)
+                .with_pick_rule(PickRule::CipSmallTopic { k: 5 })
+        };
+        let picks = dialled(&selection(SECRET), cip_profile(), 3, &ETA, 30);
+        assert_eq!(picks.len(), 5);
+
+        // The same again, and for another instance built from the same
+        // secret: a restarted node dials the peers it dialled before.
+        assert_eq!(
+            dialled(&selection(SECRET), cip_profile(), 3, &ETA, 30),
+            picks
+        );
+        // Another epoch randomness: the same picks.
+        assert_eq!(
+            dialled(&selection(SECRET), cip_profile(), 3, &[0x11; 32], 30),
+            picks,
+        );
+        // Another epoch index: other picks.
+        assert_ne!(
+            dialled(&selection(SECRET), cip_profile(), 4, &ETA, 30),
+            picks
+        );
+        // Another secret: other picks.
+        assert_ne!(
+            dialled(&selection([0xa6; 32]), cip_profile(), 3, &ETA, 30),
+            picks,
+        );
+    }
+
+    // The two profiles draw differently from one seed over one view: the
+    // prototype's draw is the per-seam derivation over the randomness.
+    #[test]
+    fn the_draw_follows_the_profile() {
+        let selection = Selection::new(cip_peer(0), SECRET).with_pick_count(Some(5));
+        let under_cip = dialled(&selection, cip_profile(), 3, &ETA, 30);
+        let under_prototype = dialled(&selection, Profile::Prototype, 3, &ETA, 30);
+        assert_eq!(under_cip.len(), 5);
+        assert_eq!(under_prototype.len(), 5);
+        assert_ne!(under_cip, under_prototype);
+        // The prototype's draw reads the randomness; the CIP's does not.
+        assert_ne!(
+            dialled(&selection, Profile::Prototype, 3, &[0x11; 32], 30),
+            under_prototype,
+        );
+    }
+
+    proptest! {
+        // Each of the four inputs of the CIP draw seed separates: two
+        // tuples that differ in the secret, the node's key, the epoch index
+        // or the topic have different seeds.
+        #[test]
+        fn the_cip_draw_seed_separates_its_inputs(
+            secret in any::<[u8; 32]>(),
+            key in any::<[u8; 32]>(),
+            index in any::<u64>(),
+            topic in any::<[u8; 32]>(),
+            other_secret in any::<[u8; 32]>(),
+            other_key in any::<[u8; 32]>(),
+            other_index in any::<u64>(),
+            other_topic in any::<[u8; 32]>(),
+        ) {
+            let id = |key: [u8; 32]| PeerId::new(PublicKey::new(key.to_vec()));
+            let seed = |secret: [u8; 32], key: [u8; 32], index: u64, topic: [u8; 32]| {
+                Selection::new(id(key), secret)
+                    .cip_topic_seed(EpochIndex::new(index), &TopicId::from_id(topic))
+                    .expect("an identifier and a 32-byte key")
+            };
+            let base = seed(secret, key, index, topic);
+            prop_assert_eq!(seed(secret, key, index, topic), base);
+            prop_assert_eq!(seed(other_secret, key, index, topic) == base, other_secret == secret);
+            prop_assert_eq!(seed(secret, other_key, index, topic) == base, other_key == key);
+            prop_assert_eq!(seed(secret, key, other_index, topic) == base, other_index == index);
+            prop_assert_eq!(seed(secret, key, index, other_topic) == base, other_topic == topic);
+        }
     }
 }

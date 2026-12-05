@@ -477,7 +477,13 @@ impl Drop for Node {
 /// and nothing else at this stage. The connection transitions (004) emit both
 /// variants, and fan-out (006) makes `Send` the primary path — one per
 /// forwarded message at the record point.
+///
+/// A `Misbehaved` that reports a link-handshake violation severed nothing
+/// and is its own warn event, `link_violation`, without the topic: the topic
+/// of such a report is whatever the offending message named, and a name is
+/// text of the peer's choosing that must not reach the log.
 async fn execute_effect(sender: &NetworkSender, self_id: &PeerId, effect: Effect) {
+    let handshake_violation = effect.is_handshake_violation();
     match effect {
         Effect::Send { to, message } => {
             if let Err(error) = sender.send(self_id, &to, message).await {
@@ -488,6 +494,15 @@ async fn execute_effect(sender: &NetworkSender, self_id: &PeerId, effect: Effect
                     "connection send failed",
                 );
             }
+        }
+        Effect::Misbehaved { peer, cause, .. } if handshake_violation => {
+            tracing::warn!(
+                target: "pubsub_node::node",
+                event = "link_violation",
+                peer = %peer,
+                cause,
+                "link handshake violation",
+            );
         }
         Effect::Misbehaved {
             peer,

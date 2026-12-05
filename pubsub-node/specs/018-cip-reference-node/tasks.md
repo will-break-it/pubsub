@@ -1,0 +1,1718 @@
+# Tasks: CIP reference implementation of the pubsub node
+
+**Input**: Design documents from `/specs/018-cip-reference-node/`
+
+**Prerequisites**: plan.md, spec.md, and the design under `design/`:
+`DESIGN.md` (authoritative; "DESIGN n" is its section n), `PLAN.md` (the work
+packages), and the area documents ("App A" to "App E":
+`encodings-keys-profile.md`, `epochs-chain.md`, `transport-wire.md`,
+`recovery.md`, `runtime-devnet.md`)
+
+**Tests**: MANDATORY-first in every package. The feature is protocol
+behaviour throughout (Constitution Principle II): in each group the test task
+comes first and its tests must fail, for the right reason, before the
+implementation task. Protocol behaviour is tested through `apply` or a pure
+function, never through logs; property tests where the rule is a "for all".
+
+**ADRs**: sixteen, 0049 to 0064 (DESIGN 19), each written by the package
+named in the summary table of `design/PLAN.md` and added to
+`docs/decisions/README.md` by that package.
+
+**Organization**: one task group per work package of `design/PLAN.md`, in the
+plan's order, which is a valid order: a package starts only after every
+package it depends on is merged, and nothing later is needed by anything
+earlier. The groups are generated from `design/PLAN.md`: the test, scope,
+file and EXP texts are the plan's own, so where a task and the plan differ
+the plan wins and the task is the defect. Each group carries the user story
+of `spec.md` it serves. Notes added to a group come from `analysis.md`.
+
+**Every package** ends with the crate compiling and the three gates passing
+at every commit, the pin test (`cargo test --features experiments --test
+experiments_pin`) among them with the digests recorded in WP01 untouched.
+Nothing under the repository's `docs/` or `formal_spec/` is written. A
+correction to the design is the smallest sound one, recorded in the
+package's ADR, or in `deviations.md` in this directory if the package has
+none, and reported.
+
+**What the pin does not guard** is listed in ADR 0064 (`analysis.md`, G1 and
+F2): it sees the gate on both sides, the pick draws, admission with its cap
+and refusal, fan-out, churn and the instrument, and nothing else. For the
+rest of the prototype's behaviour the existing unit tests are the guard, and
+they are part of what "prototype unchanged" means: a package may adapt them
+to a renamed accessor or a changed constructor, and may not remove them or
+weaken what they assert. The groups below name the tests that matter for the
+code each package edits.
+
+## Format: `[ID] [Story] Description`
+
+- **[Story]**: the user story of `spec.md` (US1–US9) the task serves
+- No task is marked parallel: a package is one sitting in the one shared
+  checkout, and one package is worked on at a time (`design/PLAN.md`, rule 1)
+- Paths are relative to `pubsub-node/`
+
+---
+
+## WP01 — Feature directory, experiments pin test, CI
+
+**Story**: US1 · **Depends on**: nothing · **Size**: S · **ADR**: 0064
+
+**Design**: DESIGN 1 (EXP, GATES), 18 (CI). The feature directory is written
+by hand from the templates, not through the Spec Kit commands (`analysis.md`,
+C3).
+
+- [x] T001 [US1] Record the starting commit and run the three gates on the
+      unmodified tree. Found: on clippy older than 1.98 the lint gate fails on
+      the name of `clippy::unused_async_trait_impl` (see T004).
+- [x] T002 [US1] Tests first: write `tests/experiments_pin.rs` — six sweeps
+      through `run_sweep` with the tool-commit string `"pin"` (`m2-smoke`,
+      `m3-smoke`, `m5-smoke` from `configs/experiments/`; three inline
+      120-node sweeps: symmetric with `bucket_count` and `accept_cap`,
+      `symmetric_ordered`, churn with per-node detail; in all three only the
+      honest class is gated, so that honest acceptors are sent requests that
+      fail the gate), SHA-256 of every
+      output file, each sweep executed twice (one worker, three workers) and
+      the two executions compared before the record. With an empty record it
+      fails and prints the digests.
+- [x] T003 [US1] Record the digests taken on the unmodified tree in
+      `tests/experiments_pin.rs`. Show that the test can fail: change, one at
+      a time, each of the four gate domains, the dialer's evaluation and the
+      acceptor's verification of each of the four gates, the accept cap of
+      each seam and the symmetric budget, the over-capacity refusal, the two
+      pick-draw domains, the topic bytes in the gate and pick preimages,
+      relay-link formation, fan-out, seeding over publisher links, the churn
+      draw, the second publish, a detail column, the manifest's strings and
+      the hex form of a key; see the named sweeps fail, restore. Note what
+      the pin cannot see (the list in ADR 0064, each entry checked by a
+      change that left the pin green).
+- [x] T004 [US1] Make the lint gate pass on toolchains on both sides of clippy
+      1.98: add `unknown_lints` to the four allowances in
+      `src/subscription_registry/in_memory.rs` and
+      `src/topic_registry/in_memory.rs`. Attributes and comments only; line
+      numbers unchanged; pin digests unchanged.
+- [x] T005 [US1] CI: in `../.github/workflows/pubsub-node-ci.yml` the build
+      step becomes `cargo build --all-targets --all-features --locked` and the
+      test step `cargo test --all-targets --all-features --locked`. No other
+      step changes.
+- [x] T006 [US1] Write ADR 0064 (Experiments pin test and all-features CI) in
+      `docs/decisions/0064-experiments-pin-and-all-features-ci.md` and create
+      `docs/decisions/README.md`, the index of all decision records, which did
+      not exist.
+- [x] T007 [US1] Copy `DESIGN.md`, `PLAN.md` and the five area documents into
+      `specs/018-cip-reference-node/design/` byte for byte; verify the working
+      copies and the committed blobs with `cmp`.
+- [x] T008 [US1] Write `specs/018-cip-reference-node/spec.md`, `plan.md` and
+      this file by hand from `.specify/templates/` and the conventions of
+      `specs/017-unified-selection/`, with one task group per work package;
+      point `.specify/feature.json` and the plan reference in `CLAUDE.md` at
+      this feature.
+- [x] T009 [US1] Consistency pass of `spec.md`, `plan.md` and `tasks.md`
+      against `design/DESIGN.md`, `design/PLAN.md`, the code and the
+      constitution; findings and resolutions in `analysis.md`.
+- [x] T010 [US1] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; `git status` clean.
+
+---
+
+## WP02 — Epoch context types and the state's epoch field
+
+**Story**: US2 · **Depends on**: WP01 · **Size**: M · **ADR**: none (covered
+by 0049, written in WP04)
+
+**Note**: the pin cannot see the byte order of the nonce, because the
+experiments keep it at zero (`analysis.md`, G1). In the pick preimage it is
+held by `draw_preimage_layout_is_pinned` in
+`src/strategies/connection/selection.rs`; in the gate preimage no existing
+test sees it. The property test against reference copies of the pre-change
+gate and pick functions over random nonces is the only guard for the gate's
+bytes and is not to be weakened because the pin is green. The EXP hint in
+T013 is therefore advice for that property test, not for the pin.
+
+**Note**: the pin cannot see the epoch fold either: the experiments never
+fire `Event::Epoch` (`analysis.md`, F2). The guards for the fold this package
+edits are `state::tests::setup::epoch_folds_nonce_for_the_next_heartbeat`
+(the nonce is stored and used by the next dial) and
+`state::tests::symmetric_links::epoch_rotation_refunds_the_admissions_budget`
+(the budget is refunded). Only the way they read the nonce may change.
+
+- [x] T011 [US2] Tests first, failing for the right reason before T012:
+      `EpochRandomness` rejects 0 and 65 bytes; `from_nonce(n).as_nonce() ==
+      Some(n)` and `as_bytes() == n.to_le_bytes()`; `EpochIndex::checked_next`
+      at `u64::MAX`; property: for random nonces and keys the prototype gate
+      and pick draws equal test-only reference copies of the pre-change
+      functions. Done: the reference copies and their comparisons
+      (`src/strategies/prototype_reference.rs`, `reference_seed` in
+      `src/strategies/connection/selection.rs`,
+      `src/state/tests/epoch_context.rs`) were committed against the
+      unchanged code, where they pass, and shown to fail under a wrong byte
+      order; the tests of the types and of the new field failed to compile
+      until T012 (`deviations.md`, W02-5).
+- [x] T012 [US2] Implement. Scope: DESIGN 3.2 (`EpochIndex`,
+      `EpochRandomness`, `EpochContext`), 6.6 (`epoch` field); App A 3.2.
+      Replace `epoch_nonce: u64` in `NodeState` and `NodeView` by
+      `EpochContext`; the prototype's `Event::Epoch` sets
+      `EpochContext::prototype(nonce)`. The public `is_valid_edge*` functions
+      keep their `u64` signatures. Files: `src/epoch/mod.rs`,
+      `src/epoch/context.rs`, `src/lib.rs`, `src/state.rs`,
+      `src/strategies/view.rs`, `src/strategies/edge.rs`,
+      `src/strategies/connection/selection.rs`, call sites under
+      `src/experiments/` and `src/state/tests/` that read the nonce. Also
+      changed: the unified acceptance strategy and the strategy test builders,
+      which read and build the replaced field (`deviations.md`, W02-1 to
+      W02-3).
+- [x] T013 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: touches the state and both
+      strategy seams. If the pin fails, compare the bytes fed to the prototype
+      gate hash (`to_le_bytes` of the nonce). Record any correction to the
+      design in this package's ADR, or in `deviations.md` if it has none; `git
+      status` clean. Done: 410 tests pass, 32 of them new; the pin digests are
+      untouched; `deviations.md` created with W02-1 to W02-5.
+
+---
+
+## WP03 — `TopicId` representation and the opaque payload
+
+**Story**: US2 · **Depends on**: WP01 · **Size**: M · **ADR**: none (0049)
+
+**Note**: the pin cannot see the signed bytes of messages and handshakes
+(`analysis.md`, G1). The signed-bytes vector captured before the change is
+their guard; capture it from the unchanged code first.
+
+- [x] T014 [US2] Tests first, failing for the right reason before T015:
+      property: for any valid name `as_bytes()` equals the name's UTF-8,
+      `Display` is the name, and `Ord` between two names is string order;
+      `Name < Id`; `from_id_hex` round trip, wrong length and non-hex
+      rejected; a prototype `signed_bytes` vector for a `Ping` message
+      captured before the change still matches; `Opaque(b)` signs as `0x01 ‖
+      b`. Done: the vectors (`tests/prototype_signed_bytes.rs`: two `Ping`
+      messages with hash and mock signature, and a handshake of each kind
+      and action) were committed on the unchanged code, where they pass,
+      agree with a computation outside the crate, and fail under sixteen
+      single changes to the encoders; the tests of the new type and of the
+      new payload failed to compile until T015 (`deviations.md`, W03-1,
+      W03-5).
+- [x] T015 [US2] Implement. Scope: DESIGN 3.2 (`TopicId`, the `as_str` removal
+      table), 6.1 (`MessagePayload::Opaque`); App A 3.2. Files:
+      `src/topic.rs`, `src/message.rs`, `src/strategies/edge.rs`,
+      `src/strategies/connection/selection.rs`,
+      `src/topic_registry/in_memory.rs`, `src/experiments/sweep.rs`,
+      `src/state/tests/mod.rs`, `src/state/tests/apply_basics.rs`,
+      `tests/common/mod.rs`. Also changed: two summary lines of `src/lib.rs`;
+      `MessagePayload::opaque_bytes` of App A 3.2 is built here
+      (`deviations.md`, W03-2, W03-3).
+- [x] T016 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: touches prototype signed bytes,
+      gate and pick preimages and the manifest's topic string. If the pin
+      fails, diff `manifest.json` first, then the signed-bytes vector. Record
+      any correction to the design in this package's ADR, or in
+      `deviations.md` if it has none; `git status` clean. Done: 441 tests
+      pass, 29 of them new; the pin digests and the vectors recorded on the
+      starting commit are untouched; `deviations.md` gains W03-1 to W03-5.
+
+---
+
+## WP04 — CIP encodings: tags, length prefix, message, gate, Table 2, topic identifier
+
+**Story**: US2 · **Depends on**: WP01 · **Size**: M · **ADR**: 0049
+
+**Note**: the build check with Rust 1.75 needs that toolchain; where it is not
+installed, compare each new dependency's declared `rust-version` with 1.75 and
+say in ADR 0049 which check was made (`analysis.md`, U1). That comparison
+was not enough here: the dependency that fails declares no `rust-version`
+(`analysis.md`, F9). The task texts below are the plan's, word for word, and
+so still name 1.75; the minimum is 1.85 since this package. "EXP: new module
+only" has one exception, a line of `src/experiments/metrics.rs` rewritten
+for a lint the new minimum turns on (`analysis.md`, F13 and F14). ADR 0049
+also justifies `ed25519-dalek` and `bech32`, which arrive in WP05
+(`analysis.md`, C2).
+
+- [x] T017 [US2] Tests first, failing for the right reason before T018: the
+      CIP message vector (150-byte preimage, hash `4f2a…906c`); the 186-byte
+      CBOR; both gate vectors; the topic identifier vector; properties:
+      `decode_cbor(encode_cbor(x)) == x`; a non-shortest integer, an
+      indefinite array, trailing bytes and an oversize payload are rejected
+      (the last before allocation); arbitrary bytes never panic;
+      `bucket_count` at every band edge and monotone; small-topic functions at
+      `n_t` 0, 1, 11, 12, 40, 41; gate symmetric in its two keys; tags
+      pairwise distinct and their `LP` forms prefix-free. Done: unit tests in
+      the files of `src/cip/`; those of the message, the gate, the table and
+      the topic identifier were run against empty bodies first. Then 37
+      single changes to the code, the length prefix and the tags among them:
+      36 fail a test and one changes no result (ADR 0049). After the review
+      two message properties were rewritten because they could not fail on
+      what they name (`analysis.md`, F11 and F12).
+- [x] T018 [US2] Implement. Scope: DESIGN 4.1, 4.3, 4.4, 4.5, 4.7, 18; App A
+      3.4, 3.5. Adds `minicbor`, `blake2`, `hex`. All tags of both blocks are
+      declared now so the distinctness test covers the final set. Check the
+      crate still builds with Rust 1.75. Files: `Cargo.toml`, `Cargo.lock`,
+      `src/cip/{mod,tags,lp,message,gate,table2,topic_id}.rs`, `src/lib.rs`,
+      `docs/decisions/0049-two-profiles-and-cip-encodings.md`. Found: the
+      crate does not build with 1.75, and `rust-version` is raised to 1.85
+      (ADR 0049, amending ADR 0001). No older toolchain is installed, so no
+      build with one was made; the result is read from the sources. The
+      build script of `minicbor` 0.25.1 prints `cargo::` instructions, at
+      which Cargo 1.75 and 1.76 stop the build, so this package's
+      dependency needs 1.77. The committed `Cargo.lock` needs 1.85 and did
+      before this feature (`clap` 4.6.1, `indexmap` 2.14.0, `hashbrown`
+      0.17.1 and others declare 1.85 and edition 2024), and the minimum is
+      the lock file's because that is what the gates build. One line of
+      `src/experiments/metrics.rs` changes for a lint the new minimum turns
+      on (`map_or(true, f)` to `is_none_or(f)`); the pin passes.
+- [x] T019 [US2] Write ADR 0049 (Two protocol profiles and the CIP encodings)
+      in `docs/decisions/0049-two-profiles-and-cip-encodings.md`, in the
+      existing ADR format, with the decision summarised in DESIGN 19, and add
+      it to `docs/decisions/README.md`.
+- [x] T020 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only; run the pin.
+      Record any correction to the design in this package's ADR, or in
+      `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP05 — Keys: Ed25519, key files, Bech32, registration proof, link preimage
+
+**Story**: US2 · **Depends on**: WP04 · **Size**: M · **ADR**: 0050
+
+**Note**: minimum Rust version check as in WP04, recorded in ADR 0050
+(`analysis.md`, U1 and F9). The crate's minimum is 1.85 since WP04 (ADR
+0049, "Minimum Rust version"), not the 1.75 the design names.
+`ed25519-dalek` 2.2.0, the release `"2"` resolves to today, declares
+`rust-version = "1.81"`, which is within it; nothing has to be held back.
+The check for this package is that no crate it adds to `Cargo.lock` needs
+more than 1.85: by its declared `rust-version` where it has one, and by
+reading its build script where it has one, since WP04's failure was the
+build script of a crate that declares no minimum.
+
+**Note**: the EXP text in T024 is wrong on one point (`analysis.md`, F4). The
+experiments' keys do not take the alias branch of `PeerId`'s `Display`: they
+are 39-byte mock keys (a seeded 32-byte draw followed by `_public`), and for
+no key the pinned sweeps write is the draw valid UTF-8, so every one is
+written by the hex fall-through, as 78 hex characters. The pin covers that
+fall-through in all six sweeps (the `publisher` field of the run rows, and
+the detail rows) and does not cover the alias branch. The new 32-byte branch
+goes between the two. The guard for the alias branch is
+`peer::tests::alias_round_trips_through_display`, with the many tests that
+name nodes by alias; the guard for the fall-through is the pin, with
+`peer::tests::non_alias_key_displays_as_hex`.
+
+**Note**: after the review of this package (`analysis.md`, F16 to F28; ADR
+0050) three things differ from the texts of T021 and T022 below.
+`cip::bech32::encode` and `decode` under a given prefix are private to the
+crate. `PeerId`'s `FromStr` reads the Bech32 text of a valid Ed25519 key as
+that key before the alias rule, so that what such an identity prints as
+reads back as it. The key-file readers read only a regular file. One
+finding is open for the owner: the owner of a secret file is not checked,
+only its mode (F24).
+
+- [x] T021 [US2] Tests first, failing for the right reason before T022: RFC
+      8032 tests 1 and 2; the signature over the CIP message vector; link v3
+      vector (167 bytes and signature); registration proof vector; Bech32
+      vectors, Bech32m and wrong prefix or length rejected; `parse_public_key`
+      rejects off-curve, non-canonical and the small-order points; strict
+      verification rejects a malleated signature; key file: refuses to
+      overwrite, mode 0600, refuses a secret file readable by others, round
+      trip; `Debug` shows no key material; property: sign then verify
+      succeeds, and fails under any other key or message. Done: unit tests
+      in the files they test (`src/crypto/{ed25519,keyfile,mod}.rs`,
+      `src/cip/{bech32,link,registration}.rs`, `src/peer.rs`), each group
+      run first against bodies that return nothing or a constant: 98 of the
+      111 failed, and the 13 that passed are accounted for in ADR 0050
+      ("Consequences"). Every vector was computed by a script independent
+      of the crate before it was written into a test. Then 65 single
+      changes to the code: 62 fail a test and three change no result (ADR
+      0050). Three tests were added after the first round because a change
+      left the tests green without them. The malleated signature (the group
+      order added to the scalar) is refused by the library's permissive
+      verification too, so it does not tell strict from permissive; a
+      signature whose point has small order does, and is pinned beside it.
+- [x] T022 [US2] Implement. Scope: DESIGN 5, 4.6, 4.8; App A 3.3, 3.4, 3.5.
+      Adds `ed25519-dalek`, `bech32`. Files: `Cargo.toml`, `Cargo.lock`,
+      `src/crypto/{mod,ed25519,keyfile}.rs`,
+      `src/cip/{bech32,registration,link}.rs`, `src/peer.rs`,
+      `docs/decisions/0050-node-keys-key-files-text-forms.md`. Found: three
+      files outside that list change, `src/cip/mod.rs` (the three modules
+      declared), `src/cip/tags.rs` (one lint allowance removed, the tag now
+      has a reader) and `src/lib.rs` (the Ed25519 names at the crate root).
+      `zeroize` is added as a direct dependency beside the two named: it was
+      in the tree already through `ed25519-dalek`, and the seed copies the
+      key files make need it. `Cargo.lock` gains 14 entries; none declares a
+      minimum above 1.85 (`zeroize` 1.9.2 and `base64ct` 1.8.3 declare
+      exactly 1.85), and the one build script among them, that of
+      `curve25519-dalek` 4.1.3, prints only instructions an older Cargo
+      reads. No older toolchain is installed, so no build with one was made.
+      The corrections to the design are in ADR 0050 ("Where the design
+      documents differ, and what was built"): the Bech32 functions are over 32 bytes, not over a slice;
+      the decoder adds the 90-character limit and refuses text that is not
+      what the encoder writes (the library ignores the padding bits); the
+      seed accessor returns a zeroizing buffer; `write_public` checks the
+      key and never overwrites; the draft link preimage is not built.
+- [x] T023 [US2] Write ADR 0050 (Node keys, key files and text forms) in
+      `docs/decisions/0050-node-keys-key-files-text-forms.md`, in the existing
+      ADR format, with the decision summarised in DESIGN 19, and add it to
+      `docs/decisions/README.md`.
+- [x] T024 [US2] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: `PeerId`'s `Display` gains a
+      branch for 32-byte keys after the existing alias rule. The experiments'
+      mock keys take the alias branch; the pin confirms. Record any correction
+      to the design in this package's ADR, or in `deviations.md` if it has
+      none; `git status` clean. Done: the three gates pass at every commit
+      of the package, 568 tests at the last; the pin passes with its
+      recorded digests. The experiments' keys take the hex fall-through, not
+      the alias branch (the note above); the new rule sits between the two
+      and applies to neither. The corrections are in ADR 0050.
+
+---
+
+## WP06 — Profile seam and CIP strategies
+
+**Story**: US3 · **Depends on**: WP02, WP03, WP05 · **Size**: M · **ADR**:
+none (0049)
+
+**Note**: `src/strategies/rules.rs` is a new file; "the unified acceptance
+strategy file" is `src/strategies/acceptance/unified.rs` (`analysis.md`, I4).
+
+**Note**: the pin sees the acceptor's gate verification through the builders
+this package edits: in the three inline sweeps honest acceptors are sent
+requests that fail the gate, and those three tests fail if an acceptor is
+built without its gate (`analysis.md`, F1). The strategy itself is also
+guarded by the tests in
+`src/strategies/acceptance/unified.rs`
+(`gate_rejects_predicate_failing_requests`, `gate_fires_before_the_cap`,
+`publisher_instances_verify_under_the_publisher_domain`,
+`symmetric_instances_verify_the_unordered_pair_predicate`,
+`ordered_instances_verify_the_dialers_direction`) and by
+`verifying_acceptor_drops_what_the_trusting_acceptor_admits` in
+`tests/model_family.rs`. The pin does not see publisher authorisation, which
+`TopicEntry` decides (`analysis.md`, F2): its guard is
+`state::tests::membership::publisher_authorization_restricted_then_open` with
+the tests in `src/topic_registry/topic_entry.rs`.
+
+**Note**: after the review of this package (`analysis.md`, F29 to F33;
+`deviations.md`, W06-9) two things differ from the texts of T026 and T027
+below. A `TopicEntry` holds which source filled it, and
+`apply_publishers_diff` leaves an entry built by `from_policy` as it is;
+`from_policy` carries a lint allowance until WP14 calls it. The unit tests
+are 628, not 620.
+
+- [x] T025 [US3] Tests first, failing for the right reason before T026:
+      `Profile::Cip` preimage and hash equal `cip::message`; `None` for a
+      named topic or a mock key; sign and verify under Ed25519; property:
+      `Profile::Prototype.message_preimage` equals `signed_bytes`;
+      `edge_holds` under `Cip` equals `cip::gate::holds` and is symmetric;
+      rule resolution (`Fixed` passes through; Table 2; small topic); under
+      `cip` strategies a topic of at most 11 members picks every peer; pick
+      order is stable for one secret and differs between secrets;
+      `PublicationPolicy::authorises` truth table including `Restricted(∅)`.
+      Found: every listed test exists, in the file of the code it holds
+      (`src/profile.rs`, `src/strategies/{edge,rules,config}.rs`, the two
+      policy files, `src/topic_registry/topic_entry.rs`), and each was shown
+      to fail on a single change to that code (`deviations.md`, W06-8). The
+      listed "`None` for a named topic" includes a name of 32 bytes, which
+      has the bytes of an identifier and is not one. Beyond the list: the
+      CIP's message vector and both gate vectors through the adapters; the
+      prototype arm of `edge_holds` against the public predicates and the
+      reference copies of WP02; the seed of the CIP profile's pick draw
+      against a preimage written out by hand and a value computed outside
+      the crate; what one node dials under the `cip` set the other end
+      admits; the count builders set the `Fixed` rules.
+- [x] T026 [US3] Implement. Scope: DESIGN 4.2, 4.9, 3.2 (`PublicationPolicy`);
+      App A 3.2, 3.6. `Profile` and its methods; `NodeState.profile` (always
+      `Prototype` so far); `edge_holds`; `BucketRule`, `PickRule`, `CapRule`;
+      `NodeStrategies::cip`; `PublicationPolicy`, `OpenRule`,
+      `TopicEntry::from_policy` with the existing `TopicEntry` API unchanged.
+      Files: `src/profile.rs`, `src/lib.rs`, `src/state.rs`,
+      `src/strategies/{view,edge,rules,config}.rs`,
+      `src/strategies/connection/selection.rs`, the unified acceptance
+      strategy file, `src/topic_registry/topic_entry.rs`.
+      Found: five files outside that list change: `src/strategies/mod.rs`
+      (the new module declared), `src/topic_registry/mod.rs` (the two policy
+      types re-exported), `src/cip/tags.rs` (one lint allowance removed, the
+      tag now has a reader), and for the tests
+      `src/strategies/test_support.rs` and
+      `src/state/tests/epoch_context.rs`. The existing `TopicEntry`
+      interface reads as before; `is_open` is compiled for the tests only,
+      having no other caller left. Nothing in the message path calls the
+      profile yet, and `NodeState::new` is still the only constructor: a
+      state in the CIP profile arrives with WP07. The corrections to the
+      design are in `deviations.md`, W06-1 to W06-6.
+- [x] T027 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: touches both strategy seams and
+      `TopicEntry`. If the pin fails, check that the builder methods still set
+      the `Fixed` variants. Record any correction to the design in this
+      package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: the three gates pass at every commit of the package, 620 unit
+      tests at the last; the pin and `tests/prototype_signed_bytes.rs` pass
+      unedited, with the pin's recorded digests. The builders set the
+      `Fixed` rules, and a test in each policy file holds that. The
+      corrections are in `deviations.md`, section WP06.
+
+---
+
+## WP07 — CIP-profile state constructor and link handshake
+
+**Story**: US3 · **Depends on**: WP06 · **Size**: M · **ADR**: 0051, 0062
+
+**Note**: `src/state/handlers/mod.rs`, among this package's files, holds
+the prototype's shared handshake helpers. The pin does not see what a dialer
+does with a `Rejected` answer, nor `Terminated` (`analysis.md`, F2). The
+guards are `state::tests::connection::rejected_dial_removes_pending_upstream`,
+`state::tests::publisher_links::publisher_rejected_removes_the_pending_publisher_dial`,
+`state::tests::symmetric_links::symmetric_rejected_drops_the_pending_dial`
+and `state::tests::connection::terminated_removes_held_entry_else_dropped`.
+
+- [x] T028 [US3] Tests first (through `apply`), failing for the right reason
+      before T029: each of checks 1a, 1b, 1c, 2 drops without changing state;
+      a signature made for another recipient or another deployment fails 1c; a
+      valid Request yields Accepted and an active link; over capacity yields
+      Rejected; a crossing request is accepted without spending; a Rejected
+      answer is remembered and the next dial pass skips that peer; **property:
+      one peer cycling Request and Terminated any number of times spends one
+      admission and is never rejected; with `m` peers interleaved
+      `|admitted[T]| ≤ min(m, cap)`**; prototype connection messages are
+      dropped by a CIP state and `Link` by a prototype state; `into_cip`
+      refuses non-symmetric strategies, publisher strategies and a self id
+      that is not 32 bytes.
+      Found: every listed test exists in `src/state/tests/cip_link.rs`
+      (42 tests, real Ed25519 keys; a reply counts only if its signature
+      verifies for the peer it is sent to), with five tests of
+      `PlainLink::signed_bytes` in `src/message.rs`. Against a link handler
+      that did nothing, 28 of the tests failed; each of 29 single changes to
+      the finished code fails at least one (ADR 0051, "Tests"; ADR 0062,
+      "Consequences"). The property is two: one peer cycling beside others,
+      and any interleaving of up to 120 steps of twelve kinds (requests,
+      terminations, acceptances, refusals, dial passes, epoch changes,
+      membership changes, another epoch's messages, relayed messages,
+      messages made for another node, outsiders) compared step by step with
+      a model of the admission set. The listed "a self id that is not 32
+      bytes" includes 32 bytes that are not a valid key. Beyond the list:
+      the order of the signature and epoch checks; a message with no CIP
+      form; a budget of zero; a Request for a link the node selected and
+      holds; a Request before readiness; an unsolicited Rejected; the epoch
+      change clearing both sets; shutdown and the dial pass in the link
+      vocabulary; the prototype's counter unchanged; the CIP strategy set
+      on topics of 40 and of 41.
+      After the review (`analysis.md`, F34 to F41) the file has 53 tests.
+      Added: a peer the node selected is never charged and never refused,
+      whatever it did with the node's dial, and the selections are of their
+      epoch; a pending dial and a held link answer across an epoch change;
+      the order of checks 1a, 1b and 1c; a dial with no CIP form; a report
+      is marked as a handshake violation and a severed link is not;
+      `into_cip` refuses an acceptance that counts the links still open.
+      After the check of those fixes (`analysis.md`, F42) the file has 56
+      tests. Added: a pick the dial pass does not ask, because it holds the
+      link or the peer refused, is a selection of the epoch; an admitted
+      peer the pass picks is selected and stays charged. The property's
+      model takes the picks of a pass from the selection strategy.
+- [x] T029 [US3] Implement. Scope: DESIGN 6.1 (`Message::Link`), 6.4
+      (`into_cip` with `CipParts { profile }`), 6.5 (`epoch_context`, here
+      always `Some`), 6.6 (`refused_dials`, `admitted`), 7.1, 7.2, 7.3, 7.5;
+      App A 3.6, 3.7. Until WP14 a CIP test state takes its epoch from the
+      existing `Event::Epoch`. Files: `src/message.rs`, `src/state.rs`,
+      `src/state/link.rs`, `src/state/handlers/mod.rs`, `src/error.rs`,
+      `src/state/tests/cip_link.rs`,
+      `docs/decisions/0051-link-preimage-v3-and-admission-set.md`,
+      `docs/decisions/0062-cip-profile-construction-and-core-accessors.md`.
+      Found: five files outside that list change: `src/lib.rs` (the two
+      message types and `ProfileError` exported), `src/profile.rs`
+      (`ProfileError`), `src/state/handlers/symmetric.rs` (the visibility of
+      `handle_accepted` only), and for the tests `src/state/tests/mod.rs`
+      (the fixture `cip_state`) and `src/state/tests/epoch_context.rs` (two
+      tests of WP06 now speak the link vocabulary to a CIP-profile state).
+      The handshake is in `src/state/link.rs` as DESIGN 7 has it, not under
+      `handlers/` as appendix A 3.7 does. `CipParts` has the one field
+      `profile`; `into_cip` and `CipParts` carry a lint allowance until
+      `Node::from_parts` calls them (WP18), `epoch_context` one until it can
+      be `None` (WP14). The drop causes are log tags until the enum of WP09.
+      The corrections to the design are in ADR 0051 and ADR 0062, each under
+      "Where the design documents differ, and what was built": a Request for
+      a link already held spends nothing; a Request before readiness is
+      dropped; a message with no CIP form fails the signature check; the
+      identity must be a valid key; the epoch change that clears the two
+      sets is `Event::Epoch` until WP14.
+      After the review: the state keeps the node's own selections of the
+      epoch (`selected`), and a Request from one of them spends nothing;
+      the acceptance strategy must count admissions as it grants them; the
+      report of a handshake violation is marked and logged without its
+      topic (`src/node.rs`, `src/strategies/acceptance/`); until WP14 the
+      epoch index does not separate epochs.
+      After the check of those fixes: the dial pass remembers as a selection
+      every pick it does not ask as well as those it asks (`src/state.rs`).
+- [x] T030 [US3] Write ADR 0051 (Link handshake preimage v3 and the admission
+      set) in `docs/decisions/0051-link-preimage-v3-and-admission-set.md`, in
+      the existing ADR format, with the decision summarised in DESIGN 19, and
+      add it to `docs/decisions/README.md`.
+- [x] T031 [US3] Write ADR 0062 (CIP-profile construction and core accessors)
+      in `docs/decisions/0062-cip-profile-construction-and-core-accessors.md`,
+      in the existing ADR format, with the decision summarised in DESIGN 19,
+      and add it to `docs/decisions/README.md`.
+- [x] T032 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: adds a dispatch arm and fields
+      to `state.rs`; prototype handlers are not edited. Record any correction
+      to the design in this package's ADR, or in `deviations.md` if it has
+      none; `git status` clean.
+      Done: the three gates pass at every commit of the package, 675 unit
+      tests at the last (628 before); the pin and
+      `tests/prototype_signed_bytes.rs` pass unedited, with the pin's
+      recorded digests. No transition of a prototype handler is edited: the
+      shared reply builders, the heartbeat and the shutdown build their
+      messages through `control_message`, which in the prototype profile is
+      the function they called before.
+
+---
+
+## WP08 — Message store and recovery value types
+
+**Story**: US3 · **Depends on**: WP02, WP03 · **Size**: M · **ADR**: 0058
+
+- [ ] T033 [US3] Tests first, failing for the right reason before T034:
+      property: the store invariants of App D 2.4 after any sequence of
+      inserts and expiries; verdicts `First`, `Conflict`, `Excess`,
+      `Duplicate`; expiry exactly at `first_epoch + R + 1`; filling one topic
+      never evicts another's bodies; early eviction takes the
+      earliest-expiring bodies of the largest stream; the two-content ceiling
+      survives eviction of one body; `SeqRange`; every
+      `RecoveryConfig::validate` minimum.
+- [ ] T034 [US3] Implement. Scope: DESIGN 14.1 (store, per-topic partition, no
+      purge), 14.10, 3.2; App D 2.2, 2.3, 2.4. `recovery::types`,
+      `recovery::config` (every field, `validate`, plus `fresh_start`),
+      `recovery::store`. Pure; nothing is wired. Files:
+      `src/recovery/{mod,types,config,store}.rs`, `src/lib.rs`,
+      `docs/decisions/0058-message-store-stream-tracking-equivocation-ceiling.md`.
+- [ ] T035 [US3] Write ADR 0058 (Message store, stream tracking and the
+      equivocation ceiling) in
+      `docs/decisions/0058-message-store-stream-tracking-equivocation-ceiling.md`,
+      in the existing ADR format, with the decision summarised in DESIGN 19,
+      and add it to `docs/decisions/README.md`.
+- [ ] T036 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP09 — CIP-profile message path, drop causes, notifications
+
+**Story**: US3 · **Depends on**: WP07, WP08 · **Size**: M · **ADR**: none
+(0058, 0062)
+
+**Note**: the experiments send correctly signed messages from authorised
+publishers only, so the pin sees the accepting path of the two functions this
+package edits and none of their refusals (`analysis.md`, F2). The guards for
+the prototype's refusals are the tests in `src/state/tests/severance.rs`,
+`state::tests::apply_basics::invalid_signature_message_dropped`,
+`state::tests::gated_receive::gate_first_then_signature_check_unchanged`,
+`state::tests::membership::publisher_authorization_restricted_then_open` and
+`state::tests::fanout::publish_drops_failed_checks_without_record_effects_or_severance`.
+
+**Note (from WP07)**: the two causes a link-handshake violation is reported
+with (`emitter_not_sender`, `invalid_link_signature`) are constants of
+`src/state/link.rs`, read by `Effect::is_handshake_violation` and by nothing
+else (ADR 0051; `analysis.md`, F37). They move into the enum of drop causes
+with the other tags, and the marker then reads the enum.
+
+**Note**: the EXP text in T039 names the `DropCause::log_tag` strings as a
+place to look if the pin fails. They cannot make it fail: no log output
+reaches an output file (`analysis.md`, F2). A changed tag changes what an
+operator reads, and logs are not a test surface, so the prototype's tags are
+compared with the strings in the code before the change by reading the diff.
+If the pin fails after this package, look at the
+guard `state.recovery.is_some()` and at the order and number of the effects
+`record_and_fanout` returns.
+
+- [ ] T037 [US3] Tests first (through `apply`), failing for the right reason
+      before T038: each check 0 to 6 yields its `DropCause` and no state
+      change; an invalid signature severs the link on receive only; a
+      byte-identical duplicate is not re-verified (counting verifier) while a
+      known hash with a different invalid signature is verified and severs; a
+      second content is delivered with `conflicts_with` and reported as
+      `Equivocation`; a third is `SequenceConflict`; an open topic accepts
+      registered node keys only; `Restricted(∅)` accepts nobody;
+      `Notify(Delivered)` precedes the `Send` effects; a prototype state never
+      emits `Notify` (property over random event sequences).
+- [ ] T038 [US3] Implement. Scope: DESIGN 6.3 (`Effect::Notify`, the driver's
+      no-op arm), 6.5 (`publisher_standing` without the tip arm,
+      `topic_retention`), 8.1, 8.2, 8.3, 14.3 (acceptance in its first form:
+      store verdict and insert, `Delivered`, `Equivocation`; no tracker yet);
+      `CipParts.recovery`; App A 3.7, App D 3. `record_and_fanout` and
+      `validate_dissemination` are edited here, once. Files:
+      `src/state/drop_cause.rs`, `src/state.rs`, `src/state/recovery.rs`,
+      `src/recovery/mod.rs`, `src/node.rs` (sink field, `Notify` arm),
+      `src/experiments/driver.rs`, `src/state/tests/cip_message.rs`.
+- [ ] T039 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: edits the two functions every
+      experiment message passes through and adds an `Effect` variant. If the
+      pin fails, the guard `state.recovery.is_some()` or the
+      `DropCause::log_tag` strings are the places to look. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP10 — Chain value types, Plutus Data, datums
+
+**Story**: US4 · **Depends on**: WP04 · **Size**: M · **ADR**: none (0054,
+written in WP13)
+
+- [ ] T040 [US4] Tests first, failing for the right reason before T041: the
+      four fixtures decode to the stated values (`parameters.hex` recomputed
+      with `withdrawal_delay` and pinned); `topic-indefinite` equals `topic`;
+      `encode(decode(x)) == x` for the definite fixtures; property:
+      `decode(encode(d)) == d` for the three datums; rejected: trailing bytes,
+      depth 17, more than 100,000 nodes, floats and text, negative or
+      over-`u64` integers, wrong constructor or arity, `t_epoch = 0`,
+      `retention = 0`, `withdrawal_delay = 0`, an empty topic list; a
+      malformed endpoint is skipped and a ninth dropped; arbitrary bytes never
+      panic.
+- [ ] T041 [US4] Implement. Scope: DESIGN 11.1 (types), 11.2; App B 2.4.
+      Files: `src/chain/{mod,types,plutus_data,datum}.rs`, `src/lib.rs`,
+      `tests/fixtures/datums/{parameters,node,topic,topic-indefinite}.hex`.
+- [ ] T042 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP11 — Epoch schedule, beacons, clocks
+
+**Story**: US4 · **Depends on**: WP02, WP10 · **Size**: M · **ADR**: 0053
+
+- [ ] T043 [US4] Tests first, failing for the right reason before T044:
+      properties: `start_slot` strictly increasing; `epoch_at(start(e)) == e`;
+      `end(e) == start(e + 1)`; continuity across a pending change and
+      equality with `promoted()`; cutoffs never decrease with `e`;
+      `max_cutoff_lead` is reached and never exceeded. Vectors for both η
+      derivations. `beacon_for` refuses the deterministic source off the
+      devnet; the ledger beacon answers `NotYet` until its source has the
+      nonce and then caches it; fixing slots at ledger epoch boundaries; the
+      margin floor check; `SlotClock` round trip and saturation before the
+      anchor.
+- [ ] T044 [US4] Implement. Scope: DESIGN 10.2, 10.3, 11.6 (`WallClock`,
+      `ManualClock`, `SlotClock`; the ticker comes in WP18); App B 2.2, 2.10.
+      Files: `src/epoch/{schedule,beacon,clock}.rs`, `src/epoch/mod.rs`,
+      `docs/decisions/0053-epoch-randomness-beacons.md`.
+- [ ] T045 [US4] Write ADR 0053 (Epoch randomness: deterministic test beacon
+      and ledger epoch nonce) in
+      `docs/decisions/0053-epoch-randomness-beacons.md`, in the existing ADR
+      format, with the decision summarised in DESIGN 19, and add it to
+      `docs/decisions/README.md`.
+- [ ] T046 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP12 — Epoch inputs, snapshot digest, narrowing
+
+**Story**: US4 · **Depends on**: WP06, WP11 · **Size**: S · **ADR**: none
+(0052, 0054)
+
+- [ ] T047 [US4] Tests first, failing for the right reason before T048: the
+      digest vector (405-byte preimage); property: changing any one field
+      changes the digest, and insertion order does not; `topic_live` at its
+      boundaries; `members` excludes and `node_keys` includes a withdrawing
+      entry; property: `permits` never becomes true again along any sequence
+      of observed policies (remove then re-add stays removed), and the
+      accumulated result does not depend on how the sequence is split.
+- [ ] T048 [US4] Implement. Scope: DESIGN 10.1, 9.6 (the `TipNarrowing` rule),
+      11.4 (`snapshot_digest`, `NarrowingAccumulator`); App B 2.3. Files:
+      `src/epoch/inputs.rs`, `src/chain/snapshot.rs`.
+- [ ] T049 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP13 — Chain source, memory chain, registry index and reader rules
+
+**Story**: US4 · **Depends on**: WP05, WP12 · **Size**: M · **ADR**: 0054
+
+- [ ] T050 [US4] Tests first, failing for the right reason before T051: rule
+      P: absent, ambiguous, token required, each immutable field changed
+      (including `withdrawal_delay`); rule N: bad proof, operator not among
+      the required signers, script operator, short deposit, duplicate node id
+      (earliest lineage wins whatever happens later), continuation keeps its
+      root, operator change re-checked; rule T: wrong derivation, no inputs,
+      duplicate topic id; a withdrawing entry stays a node key and is not a
+      member; `build_snapshot` drops an entry whose id is not a valid key;
+      properties: the view does not depend on how transactions are batched,
+      and an index rebuilt after a rollback equals a fresh one; `MemoryChain`
+      tips beyond the confirmed prefix, `rollback_to`, ledger nonces.
+- [ ] T051 [US4] Implement. Scope: DESIGN 11.1 (`ChainSource`), 11.3, 11.4
+      (`build_snapshot`), 11.5 (`MemoryChain`); App B 2.5, 2.6. First version
+      of `docs/contract-requirements.md`: the validator rules the reader
+      relies on. Files: `src/chain/{source,memory,index,snapshot}.rs`,
+      `docs/decisions/0054-chain-access-reader-rules-devnet-indexer.md`,
+      `docs/contract-requirements.md`.
+- [ ] T052 [US4] Write ADR 0054 (Chain access: source trait, reader rules,
+      devnet file chain, indexer reader) in
+      `docs/decisions/0054-chain-access-reader-rules-devnet-indexer.md`, in
+      the existing ADR format, with the decision summarised in DESIGN 19, and
+      add it to `docs/decisions/README.md`.
+- [ ] T053 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP14 — Core epoch engine I: events, install, advance, dial retries
+
+**Story**: US4 · **Depends on**: WP09, WP12 · **Size**: M · **ADR**: 0052
+
+**Note**: the install is the first caller of `TopicEntry::from_policy`
+outside the tests, so the lint allowance on it goes with this package. An
+entry built by it is not changed by `apply_publishers_diff`
+(`analysis.md`, F29), and that is all the entry guards: a `Registered`
+event replaces an entry whole, by `from_publishers`, in which the empty set
+is an open topic. The test that the four stream events are ignored in
+`Snapshots` mode therefore includes a `Registered` event with no publishers
+for a topic the snapshot has as `Restricted(∅)`, after which nobody is
+authorised.
+
+**Note (from WP07)**: `Event::Epoch` leaves a CIP-profile state at index
+zero, so until this package no event moves the index and a link message
+signed before a change of epoch is in the node's epoch after it (ADR 0051,
+"The admission set"; `analysis.md`, F41). The tests of T054 therefore
+include, through `apply` and for each of the four actions: a link message
+signed in the epoch before an install changes nothing after it and is not
+reported. The install clears `selected`, the node's own selections of the
+epoch, beside the admissions and the refusals (`analysis.md`, F34): a peer
+selected in the epoch before, and not by the install's dial pass, is an
+admission again. A dial pass remembers every pick as a selection, also one
+it does not ask because it holds the link or the peer refused
+(`analysis.md`, F42); an install clears the links and the refusals before
+its pass, which therefore asks every pick it has a message for. The tests
+of `src/state/tests/cip_link.rs` that write `state.epoch.index` reach their
+index by installs from then on.
+
+- [ ] T054 [US4] Tests first (through `apply`), failing for the right reason
+      before T055: install clears links, admissions and refusals and sets
+      topics, registered nodes, subscriptions (own active entry ∩ live topics)
+      and candidates, then dials; inputs dropped for a wrong deployment, empty
+      η, `start ≥ end`, an index not above the current one; eviction beyond
+      four prepared; with two prepared epochs already started the later is
+      installed; dial retries at 1, 2, 4, 8, 16 then every 30 slots; no
+      dialling when idle; a Request for an epoch not yet installed is ignored
+      and succeeds after the install (two states in one test); a node absent
+      from the snapshot or withdrawing has no subscriptions; property: for any
+      interleaving of ticks and inputs the current index never decreases and
+      equals the greatest prepared index whose start has passed; a prototype
+      state ignores the new events.
+- [ ] T055 [US4] Implement. Scope: DESIGN 6.2 (`SlotTick`, `EpochInputs`),
+      9.1, 9.2, 9.3, 9.4, 6.5 (`epoch_context` gated by phase,
+      `epoch_status`), `CipParts.epoch`; App B 2.11. In `Snapshots` mode the
+      four stream events are ignored; in `Streams` mode the new ones are.
+      Files: `src/event.rs`, `src/state.rs`, `src/state/epoch.rs`,
+      `src/state/tests/cip_epoch.rs`,
+      `docs/decisions/0052-epoch-engine-phases-degraded-mode.md`.
+- [ ] T056 [US4] Write ADR 0052 (Epoch engine: prepared inputs, phases and
+      degraded mode) in
+      `docs/decisions/0052-epoch-engine-phases-degraded-mode.md`, in the
+      existing ADR format, with the decision summarised in DESIGN 19, and add
+      it to `docs/decisions/README.md`.
+- [ ] T057 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: adds arms to `apply` and a
+      guard in `handle_heartbeat`. If the pin fails, check that the guard is
+      inactive in `Streams` mode. Record any correction to the design in this
+      package's ADR, or in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP15 — Core epoch engine II: tip narrowing, chain status, degraded mode
+
+**Story**: US4 · **Depends on**: WP14 · **Size**: M · **ADR**: none (0052)
+
+- [ ] T058 [US4] Tests first, failing for the right reason before T059:
+      `Overrun` at the end slot when nothing is prepared; `Stopped` after
+      `max_hold_epochs`; the `Stop` policy; `ParameterUnreadable` and
+      `ScheduleInconsistent` stop the node at the end of its epoch;
+      `SnapshotDiverged` for the current epoch stops it at once; a stopped
+      node resumes at the next install; a tip view replaces narrowings
+      wholesale and is ignored for unknown epochs; a revoked publisher's
+      message is dropped with `PublisherRevoked`; property: remove then re-add
+      stays revoked until the next install; a prepared epoch's narrowing is in
+      force from its install; `epoch_status` including `overrun_slots`.
+- [ ] T059 [US4] Implement. Scope: DESIGN 6.2 (`TipView`, `ChainStatus`), 9.5,
+      9.6, 6.5 (`publisher_standing` with `RevokedAtTip`), 8.1 check 3. Files:
+      `src/event.rs`, `src/state.rs`, `src/state/epoch.rs`,
+      `src/state/tests/cip_epoch.rs`.
+- [ ] T060 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: `state.rs` and `state/epoch.rs`
+      only, behind the mode. Record any correction to the design in this
+      package's ADR, or in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP16 — Devnet file chain
+
+**Story**: US4 · **Depends on**: WP13 · **Size**: M · **ADR**: none (0054,
+0061)
+
+- [ ] T061 [US4] Tests first, failing for the right reason before T062: the
+      block-hash vector; a `devnet_tx_hash` vector computed and pinned here; a
+      partial last line is ignored until completed; effective slots never
+      decrease; a double spend is skipped but counted as a block; a
+      transaction whose hash does not match is skipped; an over-long line is
+      rejected; two writers interleave whole lines; a stale lock is removed;
+      `ensure_block_after` appends at most one tick; `init` refuses an
+      existing genesis; property: a random history read through the file
+      equals the same history in `MemoryChain`, and two readers of one file
+      agree block by block.
+- [ ] T062 [US4] Implement. Scope: DESIGN 11.5 (file format with `signers`,
+      lock, `Durability`); App B 2.7. Files: `src/chain/devnet.rs`,
+      `src/chain/mod.rs`.
+- [ ] T063 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP17 — Follower and address book
+
+**Story**: US4 · **Depends on**: WP13 · **Size**: M · **ADR**: none (0054)
+
+**Note**: the tree has the file `src/network.rs`, not a directory. This
+package moves it to `src/network/mod.rs` unchanged before adding
+`directory.rs` beside it (`analysis.md`, I3).
+
+- [ ] T064 [US4] Tests first (MemoryChain and ManualClock; no timers), failing
+      for the right reason before T065: inputs are emitted only when the
+      horizon has passed the cutoff and η is ready; `ensure_block_after` is
+      called once the wall clock is past the cutoff; confirmation depth is
+      respected; `ParameterUnreadable` for each `ViewError`;
+      `ScheduleInconsistent`; epochs sharing a cutoff share one snapshot;
+      property: narrowings are the same whatever the poll boundaries;
+      `Addresses` only on change; `SnapshotKeys`; deep rollback with unchanged
+      content re-emits inputs with the same digest, with changed content emits
+      `SnapshotDiverged`; `Unavailable` withdraws nothing;
+      `AddressBook::is_registered` is the union of horizon and snapshot keys.
+- [ ] T065 [US4] Implement. Scope: DESIGN 11.7 (`FollowerCore::step`,
+      `AddressBook`, `PeerDirectory`); App B 2.9. Files:
+      `src/chain/{follower,address_book}.rs`, `src/network/directory.rs`,
+      `src/network/mod.rs`.
+- [ ] T066 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new modules only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP18 — Shell: `Node::from_parts`, slot ticker, follower loop; first end-to-end test
+
+**Story**: US4 · **Depends on**: WP15, WP16, WP17 · **Size**: M · **ADR**:
+none (0062)
+
+**Note (from WP07)**: the executor already logs a `Misbehaved` that
+`Effect::is_handshake_violation` marks as its own event, `link_violation`,
+with the peer and the cause and without the topic: nothing was severed, and
+the topic of such a report is whatever the offending message named (ADR
+0051; `analysis.md`, F37). The mapping of these reports to
+`report_violation(peer)` (DESIGN 7.2) branches on the same marker, and no
+log line of the shell prints a topic taken from a message that failed its
+checks. The strategy set of `NodeParts` is checked by `into_cip`, which
+refuses an acceptance that does not count admissions as it grants them, and
+`into_cip` does not check that the key and the verifier are Ed25519's: that
+is `from_parts`' to hand in (ADR 0062, "Not checked"; `analysis.md`, F39
+and F40).
+
+- [ ] T067 [US4] Tests first (tokio time paused, a manual clock, waits on
+      getters), failing for the right reason before T068: five nodes reach the
+      full mesh in epoch 0; a CIP-signed message published at one node reaches
+      all with the same hash; the next epoch has a different η and re-forms
+      the links; a policy change at the tip revokes a publisher; a node
+      registered after the cutoff participates from the next epoch; the
+      existing `Node::new` tests are untouched.
+- [ ] T068 [US4] Implement. Scope: DESIGN 6.4 (`NodeParts`, `from_parts`,
+      shared `Node::start`), 11.6 (`slot_ticker`), 11.7 (`follower_loop`). The
+      first end-to-end slice: CIP-profile nodes in one process over the
+      in-memory network and one shared chain, with real keys and CIP bytes.
+      Files: `src/node.rs`, `src/epoch/clock.rs`, `src/chain/follower.rs`,
+      `tests/common/cip.rs`, `tests/cip_in_process.rs`.
+- [ ] T069 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: `node.rs` is refactored to
+      share `Node::start`. The experiments do not use `Node`, so the pin
+      cannot be affected; the existing node tests guard the prototype shell.
+      Record any correction to the design in this package's ADR, or in
+      `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP19 — Wire codec
+
+**Story**: US5 · **Depends on**: WP09 · **Size**: M · **ADR**: 0055
+
+- [ ] T070 [US5] Tests first, failing for the right reason before T071: exact
+      bytes of a link control message (139 bytes for a small epoch); the
+      188-byte dissemination message of the CIP vector; property round trips;
+      every non-shortest integer form, trailing bytes and each truncation
+      length are rejected without panicking; kinds 6 and 2^40 are
+      `UnknownKind`; action 4 is rejected; prototype values are
+      `NotEncodable`; `from_wire` rejects an emitter that is not a valid key;
+      arbitrary bytes never panic and never allocate more than the input
+      length.
+- [ ] T071 [US5] Implement. Scope: DESIGN 12 (envelope, kinds 0 and 1,
+      `UnknownKind`, `convert`); App C 2.3. Files:
+      `src/wire/{mod,link,convert}.rs`, `src/lib.rs`, `src/error.rs`,
+      `docs/decisions/0055-wire-codec-envelope-and-kinds.md`.
+- [ ] T072 [US5] Write ADR 0055 (Wire codec: deterministic CBOR envelope and
+      message kinds) in
+      `docs/decisions/0055-wire-codec-envelope-and-kinds.md`, in the existing
+      ADR format, with the decision summarised in DESIGN 19, and add it to
+      `docs/decisions/README.md`.
+- [ ] T073 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP20 — Session handshake and frame layer
+
+**Story**: US5 · **Depends on**: WP05 · **Size**: M · **ADR**: 0057
+
+**Note**: minimum Rust version check as in WP04, recorded in ADR 0057
+(`analysis.md`, U1 and F9). The crate's minimum is 1.85 since WP04 (ADR
+0049), not the 1.75 of the task text below; the check is that no crate this
+package adds to `Cargo.lock` needs more than 1.85, by its declared
+`rust-version` and by its build script.
+
+- [ ] T074 [US5] Tests first, failing for the right reason before T075: the
+      vectors (hello bytes, transcript, signature preimages, keys, a sealed
+      frame); two in-memory parties derive matching keys; any flipped bit in
+      Hello, Reply or Finish fails; wrong deployment, wrong responder, self as
+      initiator; a responder signature reflected as an initiator's fails; a
+      low-order ephemeral key is `NonContributory`; a Reply replayed against a
+      new Hello fails; frames: wrong sequence, reorder, replay and truncation
+      fail the tag; lengths 0 and above the maximum are refused before
+      reading; property: seal then open round trips; `resolve_collision` makes
+      both sides keep the same session.
+- [ ] T075 [US5] Implement. Scope: DESIGN 13.1, 13.3 (the pure parts); App C
+      2.4.6, 2.5 and its Appendix A vectors. Adds `x25519-dalek`; checks the
+      build with Rust 1.75. Files: `Cargo.toml`, `Cargo.lock`,
+      `src/network/tcp/{mod,session,frame}.rs`,
+      `docs/decisions/0057-session-authentication-and-frame-integrity.md`.
+- [ ] T076 [US5] Write ADR 0057 (Session authentication and frame integrity)
+      in `docs/decisions/0057-session-authentication-and-frame-integrity.md`,
+      in the existing ADR format, with the decision summarised in DESIGN 19,
+      and add it to `docs/decisions/README.md`.
+- [ ] T077 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP21 — Network seam reshaping and `PeerDisconnected`
+
+**Story**: US5 · **Depends on**: WP18, WP19 · **Size**: M · **ADR**: none
+(0056, written in WP24)
+
+**Note**: `src/network/in_memory.rs` does not exist yet: the in-memory network
+is split out of `src/network/mod.rs` here (`analysis.md`, I3).
+
+- [ ] T078 [US5] Tests first, failing for the right reason before T079: the
+      in-memory network's existing tests pass unchanged; `InboundWindow`:
+      `admit` waits at capacity, `release_one` once per frame, no underflow
+      for injected events; through `apply`: `PeerDisconnected` removes the
+      peer's links in both directions on every topic, emits no `Misbehaved`,
+      keeps `admitted`, the next dial pass re-requests, and the peer's own
+      re-request is granted without spending; a prototype state ignores the
+      event.
+- [ ] T079 [US5] Implement. Scope: DESIGN 13.5, 6.2 (`PeerDisconnected`), 7.4;
+      App C 2.2, 2.9. `Inbound`, the `NetworkSender` enum, `InboundWindow`,
+      the mailbox producer's mapping, the shell's mapping of link-signature
+      misbehaviour to `report_violation`. Files: `src/network/mod.rs`,
+      `src/network/in_memory.rs`, `src/node.rs`, `src/event.rs`,
+      `src/state.rs`, `src/state/link.rs`, `src/error.rs`.
+- [ ] T080 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: `network` and `node.rs` are
+      refactored; the experiments use neither. Run the pin and the existing
+      integration tests. Record any correction to the design in this package's
+      ADR, or in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP22 — TCP network I: listener, dial, handshake, session I/O
+
+**Story**: US5 · **Depends on**: WP20, WP21 · **Size**: M · **ADR**: none
+(0056)
+
+**Note**: the tokio features added here are recorded by ADR 0056, written in
+WP24; name them in this package's commit message (`analysis.md`, C2).
+
+- [ ] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
+      time), failing for the right reason before T082: two networks exchange
+      link and dissemination messages; a different deployment yields no
+      session; an unregistered initiator is refused; a hello slower than one
+      second is closed; a bad tag closes without cool-off; a malformed
+      protocol body closes with `Close(Violation)`; the address policy table;
+      endpoints are tried in order and the first success wins; a send before
+      the session exists is queued and delivered after the handshake;
+      registering an identity other than the signer's fails.
+- [ ] T082 [US5] Implement. Scope: DESIGN 13.2 (both procedures and their
+      deadlines), 13.4 (`TcpConfig`, `TcpNetwork::bind`), 13.5 (send path);
+      App C 2.6 (dial procedure, address policy). One session per peer,
+      protocol frames in both directions, the registered check. No limits
+      beyond the frame size yet. Adds tokio features `net`, `io-util`. Files:
+      `Cargo.toml`, `src/network/tcp/{mod,peer,dial}.rs`,
+      `tests/tcp_transport.rs`.
+- [ ] T083 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: new module only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP23 — TCP network II: peer table, collision, queues, disconnect, shutdown
+
+**Story**: US5 · **Depends on**: WP22 · **Size**: M · **ADR**: none (0056)
+
+- [ ] T084 [US5] Tests first, failing for the right reason before T085: a
+      simultaneous open from both sides ends with exactly one session, the one
+      initiated by the smaller key, and no queued message is lost; **a forged
+      hello naming a victim identity, left unfinished, neither cancels nor
+      delays the node's own dial to the victim**; a reconnect in the same
+      direction replaces the old session; `PeerDisconnected` is delivered once
+      when the last session ends and not on replacement; control frames
+      overtake queued data; a full data queue drops the oldest data and never
+      a control frame; `flush_and_close` delivers queued frames and then
+      `Close(Shutdown)`; the peer's `Close(Shutdown)` yields
+      `PeerDisconnected`.
+- [ ] T085 [US5] Implement. Scope: DESIGN 13.2 (collision and replacement
+      rule), 13.5 (`PeerDisconnected` emission, `flush_and_close`); App C
+      2.7.1 to 2.7.3. Files: `src/network/tcp/{manager,peer,mod}.rs`,
+      `tests/tcp_transport.rs`.
+- [ ] T086 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: transport only. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP24 — TCP network III: limits, admission policy, eviction, backoff
+
+**Story**: US5 · **Depends on**: WP23 · **Size**: M · **ADR**: 0056
+
+- [ ] T087 [US5] Tests first, failing for the right reason before T088: a full
+      pending table evicts the oldest and the newest proceeds; a third pending
+      hello for one claimed identity evicts the oldest of the three; a
+      registered but inadmissible peer is refused; a linked peer and a young
+      session are never evicted; with nothing evictable the newcomer gets
+      `Close(Busy)`, and a linked peer never does; per-class inbound limits;
+      cool-off after a violation; the backoff sequence is repeatable under
+      `jitter_seed` and keyed by identity and address; a ping timeout closes
+      with `Close(Timeout)`; two outstanding recovery requests per peer;
+      `session_admissible` truth table through the core (pending dial;
+      candidate passing the gate; member of a prepared epoch; none).
+- [ ] T088 [US5] Implement. Scope: DESIGN 13.2 (pending-handshake table), 13.3
+      (`Close(Busy)` rule), 13.4 (`SessionPolicy`, `session_admissible`,
+      `linked_peers`, eviction, backoff, `jitter_seed`); App C 2.7.4, 2.7.5,
+      2.8. Adds the tokio dev feature `test-util`. Files:
+      `src/network/tcp/{limits,manager,dial}.rs`, `src/network/directory.rs`,
+      `src/state.rs`, `src/node.rs`, `tests/tcp_transport.rs`,
+      `docs/decisions/0056-connection-manager-admission-policy-network-seam.md`.
+- [ ] T089 [US5] Write ADR 0056 (Connection manager, admission policy and the
+      network seam) in
+      `docs/decisions/0056-connection-manager-admission-policy-network-seam.md`,
+      in the existing ADR format, with the decision summarised in DESIGN 19,
+      and add it to `docs/decisions/README.md`.
+- [ ] T090 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: two read-only getters on
+      `NodeState`. Record any correction to the design in this package's ADR,
+      or in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP25 — Configuration, command skeleton, key commands
+
+**Story**: US6 · **Depends on**: WP18, WP24 · **Size**: M · **ADR**: 0060
+
+- [ ] T091 [US6] Tests first, failing for the right reason before T092: golden
+      files parse to the expected `NodeConfig`; an unknown key anywhere is
+      rejected; each validation rule (indexer needs magic and token; plain
+      HTTP only to loopback; TCP control needs loopback and a token file;
+      confirmation depth floor on Cardano networks; population range order;
+      chain-log clock only on a devnet; indexer configured in a build without
+      the feature); the profile digest vector and its sensitivity to each
+      field; the moved prototype flag tests pass; `key generate` refuses to
+      overwrite and prints Bech32 then hex; `key show` round trip; the printed
+      registration proof verifies.
+- [ ] T092 [US6] Implement. Scope: DESIGN 15.1, 15.2, 18 (`serde_json`
+      unconditional, feature table); App E 2.2, 2.3. The `prototype`
+      subcommand is today's `main` moved; `key generate | show |
+      registration-proof`. Files: `Cargo.toml`, `src/main.rs`,
+      `src/cli/{mod,prototype,key}.rs`, `src/config/{mod,raw,validate}.rs`,
+      `src/error.rs`, `src/lib.rs`, `tests/fixtures/config/*.toml`,
+      `tests/cli_commands.rs`,
+      `docs/decisions/0060-node-runtime-commands-configuration-local-interface.md`,
+      `docs/configuration.md`.
+- [ ] T093 [US6] Write ADR 0060 (Node runtime: commands, configuration and the
+      local interface) in
+      `docs/decisions/0060-node-runtime-commands-configuration-local-interface.md`,
+      in the existing ADR format, with the decision summarised in DESIGN 19,
+      and add it to `docs/decisions/README.md`.
+- [ ] T094 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: `main.rs` becomes a dispatcher
+      and its body moves to `cli/prototype.rs`; the experiments binary is
+      separate and untouched. Record any correction to the design in this
+      package's ADR, or in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP26 — Local publish path and status
+
+**Story**: US6 · **Depends on**: WP18 · **Size**: M · **ADR**: none (0060,
+0062)
+
+- [ ] T095 [US6] Tests first (through `apply`), failing for the right reason
+      before T096: each rejection in its order, with no state change;
+      sequences 0 then 1 with the parent linked; a publisher key from
+      `local_signers`; `NoLocalKey`; a 65,537-byte payload; not participating
+      when idle or stopped; `publish_signed` duplicate, bad signature, third
+      content; `PublishOutcome` is the last effect; `forwarded_to` equals the
+      number of sends; a prototype state answers `UnsupportedProfile`; the
+      status of a known state (links, members, bucket count, admissions,
+      revoked keys capped at 16, `population_in_range`); `watch_status`
+      changes only when the status does.
+- [ ] T096 [US6] Implement. Scope: DESIGN 6.2 (`PublishLocal`,
+      `PublishSigned`), 6.3 (`PublishOutcome`), 8.4, 15.5 (`CoreStatus`,
+      `watch_status`), `CipParts.local_signers`; App E 2.4, 2.7.
+      `next_publication` in its first form: a known cursor, else the stream's
+      head plus one, else sequence 0 (the catch-up gate arrives in WP33).
+      Files: `src/event.rs`, `src/state.rs`, `src/state/{publish,status}.rs`,
+      `src/recovery/mod.rs`, `src/node.rs`, `src/experiments/driver.rs`.
+- [ ] T097 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: two `apply` arms and one
+      `Effect` variant with a no-op driver arm. Record any correction to the
+      design in this package's ADR, or in `deviations.md` if it has none; `git
+      status` clean.
+
+---
+
+## WP27 — Local control interface and notification hub
+
+**Story**: US6 · **Depends on**: WP25, WP26 · **Size**: M · **ADR**: none
+(0060)
+
+- [ ] T098 [US6] Tests first (one process, in-memory network, memory chain),
+      failing for the right reason before T099: golden request and response
+      lines; `publish` then a `message` event with `origin: local`; topic
+      filter and cursor on `subscribe`; property on the hub: cursors strictly
+      increase, no entry is delivered twice, and a reader that falls behind
+      gets `lagged` with the exact count; a non-object line gets `bad_request`
+      and the connection closes; an over-long line; the 65th connection is
+      `busy`; TCP without a token, with a wrong token, with the right one; the
+      token file is created with mode 0600; an unknown notification variant
+      renders as `unknown`; the status view golden.
+- [ ] T099 [US6] Implement. Scope: DESIGN 15.4, 15.5 (`StatusView`); App E 2.5
+      (hub), 2.6. Requests `hello`, `status`, `watch_status`, `publish`,
+      `publish_signed`, `subscribe`, `shutdown`; `gaps`, `equivocation` and
+      `messages` answer from what exists and are completed in WP36. Files:
+      `src/control/{mod,codec,server,client}.rs`, `src/runtime/{mod,hub}.rs`,
+      `src/lib.rs`, `tests/control_interface.rs`,
+      `tests/fixtures/control/*.jsonl`, `docs/local-interface.md`.
+- [ ] T100 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: not touched. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP28 — Runtime assembly and `run`
+
+**Story**: US6 · **Depends on**: WP24, WP27 · **Size**: M · **ADR**: none
+(0060)
+
+- [ ] T101 [US6] Tests first, failing for the right reason before T102:
+      started on a temporary devnet directory the node reaches phase
+      `running`; while the clock anchor is unavailable (a source that fails a
+      set number of times) the phase is `starting` and the local interface
+      answers; a second instance on the same data directory is
+      `AlreadyRunning`; shutdown sends `Terminated` on every link and removes
+      the socket; a stopped event loop gives `StopReason::EventLoopStopped`;
+      each `RuntimeError` maps to its exit code.
+- [ ] T102 [US6] Implement. Scope: DESIGN 15.3; App E 2.5, E8 (start-up line),
+      E9 (single instance); signals and end-of-input on standard input. Files:
+      `src/runtime/{mod,signals}.rs`, `src/cli/run.rs`, `src/cli/mod.rs`,
+      `tests/runtime_start.rs`.
+- [ ] T103 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: not touched. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP29 — Devnet tooling
+
+**Story**: US6 · **Depends on**: WP16, WP25 · **Size**: M · **ADR**: 0061
+
+- [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
+      with a seed is reproducible byte for byte; every written `node.toml`
+      validates; every genesis entry is in the epoch 0 snapshot (cutoff `s0 +
+      1`); each builder's refusals, including a claim before `claimable_from`
+      and an operator missing from the signers; property: after any sequence
+      of builder transactions the ledger scan equals the registry index's
+      view; `LogClock` never goes back and `tick` appends exactly one record;
+      `ctl` exit codes against an in-process node.
+- [ ] T105 [US6] Implement. Scope: DESIGN 16.1, 16.2, 16.3; App E 2.8. `devnet
+      init | tx | tick | show` and `ctl`. Files:
+      `src/devnet/{mod,tx,ledger,log_clock}.rs`, `src/cli/{devnet,ctl}.rs`,
+      `src/lib.rs`, `tests/cli_commands.rs`,
+      `docs/decisions/0061-local-devnet-and-process-tests.md`,
+      `docs/running-a-devnet.md`.
+- [ ] T106 [US6] Write ADR 0061 (Local devnet and process tests) in
+      `docs/decisions/0061-local-devnet-and-process-tests.md`, in the existing
+      ADR format, with the decision summarised in DESIGN 19, and add it to
+      `docs/decisions/README.md`.
+- [ ] T107 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: not touched. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP30 — Process harness, devnet scenarios, `devnet up`
+
+**Story**: US6 · **Depends on**: WP28, WP29 · **Size**: M · **ADR**: none
+(0061)
+
+**Note**: the 40 s bound is measured at the end of the package and recorded in
+`analysis.md`; it is not a test assertion, because no assertion may depend on
+wall-clock time (`analysis.md`, C1).
+
+- [ ] T108 [US6] Tests first (separate processes, chain-log clock, no sleeps),
+      failing for the right reason before T109: five processes form the full
+      mesh; a message published through one node's local interface is
+      delivered by all with a verified signature; epoch rotation; a late
+      joiner participates from the next epoch; retirement; a policy change
+      revokes a publisher at the tip and the publisher stays revoked when
+      re-added; topic end; a killed and restarted node re-forms its links and
+      receives new messages; two devnets on one machine form no session with
+      each other. Acceptance: the suite completes within 40 s.
+- [ ] T109 [US6] Implement. Scope: DESIGN 16.4; App E 2.9 and the non-recovery
+      scenarios of its section 4; `src/devnet/supervisor.rs`. Adds the tokio
+      feature `process`. Files: `Cargo.toml`, `tests/common/procnet.rs`,
+      `tests/devnet_process.rs`, `src/devnet/supervisor.rs`,
+      `src/cli/devnet.rs`.
+- [ ] T110 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: not touched. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP31 — Stream tracker, chain checks, gap reporting
+
+**Story**: US7 · **Depends on**: WP15 · **Size**: M · **ADR**: none (0058)
+
+- [ ] T111 [US7] Tests first, failing for the right reason before T112:
+      property: tracker invariants under random sequences; the grace period;
+      `Detected`, `Updated`, `Finalised`; the horizon example of App D 2.5; a
+      message for a given-up position is delivered once with `late: true`, a
+      settled one is dropped, the bounded record forgets its lowest range; the
+      chain vectors `m0` to `m3` with the fork; an empty rate bucket drops and
+      the message is accepted later; evidence map pruning and cap; an
+      authorisation change parks gaps, keeps bodies, stops forwarding; bodies
+      of an ended topic stay until expiry; property: every accepted message is
+      notified exactly once.
+- [ ] T112 [US7] Implement. Scope: DESIGN 14.1 (rate bucket, evidence
+      pruning), 14.2, 14.3 (acceptance in full, `ChainCheck`, `on_tick`),
+      14.4; App D 2.5, 2.6 and the `accept`, `on_tick`, `on_epoch_installed`
+      and `on_authorisation_changed` algorithms of its section 3. Files:
+      `src/recovery/{tracker,chain,mod,types}.rs`, `src/state/recovery.rs`,
+      `src/state/epoch.rs`, `src/state/tests/cip_recovery.rs`.
+- [ ] T113 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: the record path, behind
+      `state.recovery.is_some()`. Record any correction to the design in this
+      package's ADR, or in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP32 — Recovery wire bodies and serving
+
+**Story**: US7 · **Depends on**: WP19, WP31 · **Size**: M · **ADR**: none
+(0055, 0059)
+
+- [ ] T114 [US7] Tests first, failing for the right reason before T115: the
+      body vectors of App D 2.7, with the two response vectors re-pinned using
+      real signatures; limits enforced before allocation; property round
+      trips; `serve_range` exactly (consecutive, parent-linked run; conflicts;
+      `Complete`, `Partial`, `Empty`, `Busy`); `serve_heads` paging; requests
+      refused from an unlinked peer, for another epoch, for an unsubscribed
+      topic; budgets per peer and global; admitted peers that exhaust their
+      half leave a self-selected peer's allowance intact; a revoked
+      publisher's stream is answered `Empty`.
+- [ ] T115 [US7] Implement. Scope: DESIGN 12 (kinds 2 to 5), 14.5, 14.8, 6.1
+      (`Message::Recovery`); App D 2.7, 2.9. Files:
+      `src/recovery/{wire,serve,mod}.rs`, `src/wire/{mod,convert}.rs`,
+      `src/message.rs`, `src/state/recovery.rs`, `src/state.rs`.
+- [ ] T116 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: one `Message` variant, dropped
+      by a prototype state. Record any correction to the design in this
+      package's ADR, or in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP33 — Catch-up and the publisher cursor
+
+**Story**: US7 · **Depends on**: WP26, WP32 · **Size**: M · **ADR**: 0059
+
+- [ ] T117 [US7] Tests first (through `apply`, several states exchanging
+      effects), failing for the right reason before T118: a round starts at
+      every install; the peer order differs between secrets and is stable for
+      one; the first page starts just below the node's own key; `Busy` re-asks
+      the same peer after the refill and is not counted; fallback up to six
+      peers; `CatchUpCompleted` counts; heads go through the whole message
+      path (an unauthorised head is dropped, a forged one strikes the peer);
+      the publication gate: known cursor; pending until a round is answered;
+      no answering peer keeps `CatchUpPending`; `fresh_start` gives sequence
+      0; a known head gives head plus one with its hash as parent; two heads
+      give `OwnEquivocation`; a state restarted without a cursor learns its
+      own head and continues the sequence.
+- [ ] T118 [US7] Implement. Scope: DESIGN 14.6; App D 2.8 and the catch-up
+      algorithm of its section 3. Files: `src/recovery/{requester,mod}.rs`,
+      `src/state/recovery.rs`, `src/state/publish.rs`,
+      `docs/decisions/0059-catch-up-range-recovery-serving-persistence.md`.
+- [ ] T119 [US7] Write ADR 0059 (Catch-up, range recovery, serving budgets and
+      persistence) in
+      `docs/decisions/0059-catch-up-range-recovery-serving-persistence.md`, in
+      the existing ADR format, with the decision summarised in DESIGN 19, and
+      add it to `docs/decisions/README.md`.
+- [ ] T120 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: CIP-only code. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP34 — Range recovery
+
+**Story**: US7 · **Depends on**: WP33 · **Size**: M · **ADR**: none (0059)
+
+- [ ] T121 [US7] Tests first, failing for the right reason before T122: a gap
+      filled from one peer; chunks of 64; at most eight requests in flight and
+      two per peer; three peers asked without progress give one report, the
+      range is parked and retried with a fresh pass; the hint is asked once; a
+      timeout excludes with doubling and a valid answer clears it; a
+      disconnect fails pending requests without exclusion; each kind of
+      structurally invalid response strikes and is reported; property: with
+      one honest linked peer holding the range and the others silent, empty or
+      busy in any pattern, the range is filled within a bounded number of
+      ticks.
+- [ ] T122 [US7] Implement. Scope: DESIGN 14.7; the scheduling, range-response
+      and timeout algorithms of App D section 3. Files:
+      `src/recovery/requester.rs`, `src/state/recovery.rs`,
+      `src/state/tests/cip_recovery.rs`.
+- [ ] T123 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: CIP-only code. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP35 — Recovery persistence
+
+**Story**: US7 · **Depends on**: WP28, WP33 · **Size**: M · **ADR**: none
+(0059)
+
+- [ ] T124 [US7] Tests first, failing for the right reason before T125: the
+      48-byte cursor vector; a torn segment tail is truncated; a corrupt
+      tracker file is set aside, a corrupt cursor file is an error; another
+      deployment's state is refused; the cursor write precedes the sends in
+      the effect order, and with a persistence that fails the loop stops and
+      nothing is sent; property: snapshot then restore yields the same tracker
+      and cursors; `DropBodiesBefore`; the evidence log rotates at its cap and
+      holds one record per stream per epoch.
+- [ ] T125 [US7] Implement. Scope: DESIGN 14.9, 6.3 (`Effect::Persist`),
+      `CipParts.restored`, `NodeParts.persistence`; App D 2.10 and the restore
+      algorithm. Files: `src/recovery/persist.rs`, `src/state/recovery.rs`,
+      `src/state.rs`, `src/node.rs`, `src/runtime/mod.rs`,
+      `src/experiments/driver.rs`, `tests/recovery_persistence.rs`.
+- [ ] T126 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: one `Effect` variant with a
+      no-op driver arm. Record any correction to the design in this package's
+      ADR, or in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP36 — Recovery process scenarios and control queries
+
+**Story**: US7 · **Depends on**: WP30, WP34, WP35 · **Size**: S · **ADR**:
+none
+
+**Note**: the 40 s bound is measured again and recorded, as in WP30
+(`analysis.md`, C1).
+
+- [ ] T127 [US7] Tests first (separate processes), failing for the right
+      reason before T128: a node that was down during publications reports the
+      gap and fills it after restart; a restarted publisher continues its
+      sequence with persistence, and after catch-up without it; two
+      conflicting signed messages submitted at two nodes are both delivered
+      everywhere and the evidence is returned by `equivocation`; `messages`
+      returns a retained range; the whole process suite still completes within
+      40 s.
+- [ ] T128 [US7] Implement. Scope: DESIGN 15.4 (`gaps`, `equivocation`,
+      `messages`), 16.4; the recovery scenarios of App E section 4. Files:
+      `src/control/{mod,server,client}.rs`, `src/cli/ctl.rs`,
+      `tests/devnet_process.rs`, `tests/control_interface.rs`.
+- [ ] T129 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: not touched. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP37 — Indexer-backed reader
+
+**Story**: US8 · **Depends on**: WP13 · **Size**: M · **ADR**: none (amends
+0054 with the verified endpoint list)
+
+- [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
+      loopback port serving fixtures), failing for the right reason before
+      T131: tip, block at a height, genesis to `ClockAnchor`; transactions
+      paged and ordered by height then index; inline datum bytes; required
+      signers; the ledger nonce; malformed, oversize and error responses map
+      to `Malformed` or `Unavailable`; the URL policy; the bearer token
+      header; the same registry history served by the stub and by
+      `MemoryChain` gives the same snapshot digest.
+- [ ] T131 [US8] Implement. Scope: DESIGN 11.8, 18; App B 2.8. First step,
+      before any code: check each endpoint and field of DESIGN 11.8 against
+      the Koios API documentation, correct the table and the fixtures, and
+      check that `ureq` with `tls` builds; record the outcome in ADR 0054.
+      Files: `Cargo.toml`, `Cargo.lock`, `src/chain/koios.rs`,
+      `src/chain/mod.rs`, `tests/fixtures/koios/*.json`,
+      `tests/koios_reader.rs`, `docs/decisions/0054-…md`.
+- [ ] T132 [US8] Amend ADR 0054 with the verified endpoint list, the corrected
+      field table and the outcome of the TLS build check.
+- [ ] T133 [US8] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: behind a feature that is off by
+      default. Record any correction to the design in this package's ADR, or
+      in `deviations.md` if it has none; `git status` clean.
+
+---
+
+## WP38 — Ledger-nonce wiring, cross-check, rollback hardening
+
+**Story**: US8 · **Depends on**: WP17, WP28, WP37 · **Size**: M · **ADR**:
+0063
+
+- [ ] T134 [US8] Tests first, failing for the right reason before T135:
+      `CrossChecked` passes agreement and turns a differing block hash or
+      transaction list into `Unavailable`, on which the node holds; the
+      runtime refuses a margin below the floor, a descriptor that does not
+      match the network, and the deterministic beacon on a Cardano network; a
+      node on `MemoryChain` with the ledger-nonce beacon rotates across a
+      ledger epoch boundary (`NotYet`, brief overrun, install); a rollback
+      deeper than the confirmation depth with unchanged content continues,
+      with a changed running snapshot stops the node, which resumes at the
+      next epoch.
+- [ ] T135 [US8] Implement. Scope: DESIGN 10.3 (rules), 11.7 (deep rollback),
+      11.9, 15.3 (steps 5 and 10). Files:
+      `src/chain/{cross_check,follower,mod}.rs`, `src/runtime/mod.rs`,
+      `src/config/validate.rs`, `tests/cip_in_process.rs`,
+      `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`.
+- [ ] T136 [US8] Write ADR 0063 (Indexer trust, cross-checking and rollback
+      handling) in
+      `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`, in the
+      existing ADR format, with the decision summarised in DESIGN 19, and add
+      it to `docs/decisions/README.md`.
+- [ ] T137 [US8] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: not touched. Record any
+      correction to the design in this package's ADR, or in `deviations.md` if
+      it has none; `git status` clean.
+
+---
+
+## WP39 — Documentation and correspondence update
+
+**Story**: US9 · **Depends on**: WP36, WP38 · **Size**: M · **ADR**: none
+
+**Note**: one item of CIP feedback beside the 35 of DESIGN 20, from the
+review of WP05 (`analysis.md`, F28; ADR 0050, Consequences). The
+registration proof signs the node key and the operator credential and
+nothing else, so it is a bearer token for that pair: it is public once
+registered, and that operator can present it again in another deployment,
+or in the same one after the node's holder withdrew, without the holder
+taking part. The feedback is that a later version of the proof bind the
+deployment's script hash and say whether a proof outlives a withdrawal.
+`docs/cip-feedback.md` carries it with the others.
+
+- [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
+      behaviour. Doc tests pass; every test named in `correspondence.md`
+      exists (checked by a small test that reads the table and greps the test
+      names); all gates.
+- [ ] T139 [US9] Implement. Scope: DESIGN 20 and 21; the constitution's
+      traceability and analysis-ledger rules. Write `docs/cip-feedback.md`
+      (the 35 items), finish `docs/contract-requirements.md`, complete the
+      three operator documents, update the README and `specs/ROADMAP.md` and
+      `specs/IMPLEMENTATION_NOTES.md`, and write
+      `specs/018-cip-reference-node/correspondence.md`: for every CIP MUST,
+      the function that implements it and the test that checks it. Run the
+      consistency pass that verifies those claims against the code and record
+      it in `analysis.md`. Files: `docs/cip-feedback.md`,
+      `docs/contract-requirements.md`, `docs/running-a-devnet.md`,
+      `docs/configuration.md`, `docs/local-interface.md`,
+      `docs/decisions/README.md`, `README.md`, `specs/ROADMAP.md`,
+      `specs/IMPLEMENTATION_NOTES.md`,
+      `specs/018-cip-reference-node/{correspondence.md,analysis.md}`.
+- [ ] T140 [US9] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      --all-targets --all-features -- -D warnings`, `cargo test --all-targets
+      --all-features --locked`; the pin test `experiments_pin` is part of the
+      run and its digests are not edited. EXP: not touched; the final pin run
+      is recorded in `analysis.md`. Record any correction to the design in
+      this package's ADR, or in `deviations.md` if it has none; `git status`
+      clean.
+
+---
+
+## Dependencies & Execution Order
+
+140 tasks in 39 groups. The dependencies are those of the summary table
+of `design/PLAN.md`:
+
+| Package | Story | Depends on | Tasks |
+| --- | --- | --- | --- |
+| WP01 | US1 | nothing | T001–T010 |
+| WP02 | US2 | WP01 | T011–T013 |
+| WP03 | US2 | WP01 | T014–T016 |
+| WP04 | US2 | WP01 | T017–T020 |
+| WP05 | US2 | WP04 | T021–T024 |
+| WP06 | US3 | WP02, WP03, WP05 | T025–T027 |
+| WP07 | US3 | WP06 | T028–T032 |
+| WP08 | US3 | WP02, WP03 | T033–T036 |
+| WP09 | US3 | WP07, WP08 | T037–T039 |
+| WP10 | US4 | WP04 | T040–T042 |
+| WP11 | US4 | WP02, WP10 | T043–T046 |
+| WP12 | US4 | WP06, WP11 | T047–T049 |
+| WP13 | US4 | WP05, WP12 | T050–T053 |
+| WP14 | US4 | WP09, WP12 | T054–T057 |
+| WP15 | US4 | WP14 | T058–T060 |
+| WP16 | US4 | WP13 | T061–T063 |
+| WP17 | US4 | WP13 | T064–T066 |
+| WP18 | US4 | WP15, WP16, WP17 | T067–T069 |
+| WP19 | US5 | WP09 | T070–T073 |
+| WP20 | US5 | WP05 | T074–T077 |
+| WP21 | US5 | WP18, WP19 | T078–T080 |
+| WP22 | US5 | WP20, WP21 | T081–T083 |
+| WP23 | US5 | WP22 | T084–T086 |
+| WP24 | US5 | WP23 | T087–T090 |
+| WP25 | US6 | WP18, WP24 | T091–T094 |
+| WP26 | US6 | WP18 | T095–T097 |
+| WP27 | US6 | WP25, WP26 | T098–T100 |
+| WP28 | US6 | WP24, WP27 | T101–T103 |
+| WP29 | US6 | WP16, WP25 | T104–T107 |
+| WP30 | US6 | WP28, WP29 | T108–T110 |
+| WP31 | US7 | WP15 | T111–T113 |
+| WP32 | US7 | WP19, WP31 | T114–T116 |
+| WP33 | US7 | WP26, WP32 | T117–T120 |
+| WP34 | US7 | WP33 | T121–T123 |
+| WP35 | US7 | WP28, WP33 | T124–T126 |
+| WP36 | US7 | WP30, WP34, WP35 | T127–T129 |
+| WP37 | US8 | WP13 | T130–T133 |
+| WP38 | US8 | WP17, WP28, WP37 | T134–T137 |
+| WP39 | US9 | WP36, WP38 | T138–T140 |
+
+Within a group the order is fixed: tests, implementation, ADR, gates.
+
+The packages are worked on one at a time, in the plan's order, in the one
+shared checkout (`design/PLAN.md`, rule 1; `spec.md`, Assumptions). The
+"Depends on" column says what must be merged first; it is not a licence to
+run packages side by side (`analysis.md`, F3).
+
+## Implementation Strategy
+
+Slice by slice, in the plan's order; each slice ends with something that
+works and can be shown (the table in `plan.md`):
+
+1. **WP01** — the pin and CI. Nothing else starts before it.
+2. **WP02–WP05** — CIP bytes and keys, pinned by vectors.
+3. **WP06–WP09** — the CIP profile in the core, through `apply`.
+4. **WP10–WP18** — epochs from a chain; the first end-to-end test in one
+   process.
+5. **WP19–WP24** — the wire codec and the TCP transport.
+6. **WP25–WP30** — the runtime, the devnet and the process tests.
+7. **WP31–WP36** — recovery.
+8. **WP37–WP38** — the indexer reader and the ledger-nonce beacon.
+9. **WP39** — the documents and the correspondence table; the final
+   consistency pass against the code goes into `analysis.md`.
+
+A package that cannot be completed as designed stops at its last green
+commit and reports why; it does not leave stubs or ignored tests behind.
