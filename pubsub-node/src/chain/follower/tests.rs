@@ -8,7 +8,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 
 use super::{
-    unbuildable, without_randomness, FollowerConfig, FollowerCore, FollowerOutput, Interrupted,
+    without_randomness, BuildSnapshot, FollowerConfig, FollowerCore, FollowerOutput, Interrupted,
 };
 use crate::chain::{
     build_snapshot, encode_node, encode_parameters, encode_topic, Authority, BeaconSource,
@@ -1773,16 +1773,62 @@ fn before_any_epoch_was_given_an_unreadable_horizon_names_epoch_zero() {
 
 #[test]
 fn registries_that_make_no_snapshot_make_the_epoch_unreadable() {
-    let epoch = EpochIndex::new(7);
-    for error in [
-        SnapshotError::Schedule(ScheduleError::ZeroLength),
-        SnapshotError::NoDigest,
-    ] {
+    // No chain of a test has registries that make no snapshot, so the
+    // follower is given another function to make one with.
+    let refusals: [(&str, BuildSnapshot); 2] = [
+        ("no schedule", |_, _, _| {
+            Err(SnapshotError::Schedule(ScheduleError::ZeroLength))
+        }),
+        ("no digest", |_, _, _| Err(SnapshotError::NoDigest)),
+    ];
+    for (which, refuse) in refusals {
+        let mut world = World::deployed();
+        // The cutoffs of epochs 3 and 4 are final, and both can be read.
+        let b2 = world.block(1090, Vec::new());
+        world.core.build_snapshot = refuse;
         assert_eq!(
-            unbuildable(epoch, &error),
-            ChainStatus::ParameterUnreadable { epoch },
+            world.poll_at(1050),
+            vec![
+                Seen::Addresses(genesis_addresses()),
+                healthy(b2),
+                unreadable(3)
+            ],
+            "{which}"
+        );
+        // Said at every poll. No keys and no inputs are given, and the
+        // pass ends at the epoch: nothing is said of epoch 4.
+        assert_eq!(world.poll(), vec![healthy(b2), unreadable(3)], "{which}");
+
+        // The registries at the cutoff are read again at every poll: once
+        // they make a snapshot, the epoch is given.
+        world.core.build_snapshot = build_snapshot;
+        assert_eq!(
+            world.poll(),
+            vec![
+                healthy(b2),
+                Seen::Keys(keys(&[1, 2])),
+                inputs(&world.source, 3),
+                inputs(&world.source, 4),
+            ],
+            "{which}"
         );
     }
+}
+
+#[test]
+fn an_epoch_given_before_whose_registries_make_no_snapshot_any_more_has_diverged() {
+    let (mut world, given) = given_epoch_three();
+    world.source.chain().rollback_to(1);
+    let b2 = world.block(987, Vec::new());
+    world.core.build_snapshot = |_, _, _| Err(SnapshotError::NoDigest);
+    assert_eq!(
+        world.poll(),
+        vec![rolled_back(2), healthy(b2), unreadable(3), diverged(3)],
+    );
+    assert_eq!(world.poll(), vec![healthy(b2), unreadable(3), diverged(3)]);
+
+    world.core.build_snapshot = build_snapshot;
+    assert_eq!(world.poll(), vec![healthy(b2), given]);
 }
 
 // ---- a schedule that does not place an epoch -----------------------------------------

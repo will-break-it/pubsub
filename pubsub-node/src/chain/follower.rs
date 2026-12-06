@@ -209,12 +209,23 @@ pub enum FollowerOutput {
     SnapshotKeys(Arc<BTreeSet<PublicKey>>),
 }
 
+/// What makes the snapshot of the registries at a cutoff:
+/// [`build_snapshot`].
+type BuildSnapshot =
+    fn(&RegistryView, DeploymentId, Slot) -> Result<RegistrySnapshot, SnapshotError>;
+
 /// Reads one deployment from a chain source, poll by poll. See the
 /// [module documentation](self).
 pub struct FollowerCore {
     config: FollowerConfig,
     deployment: DeploymentId,
     rules: Arc<dyn RegistryRules>,
+    /// [`build_snapshot`]. It is held as a value so that a test can put a
+    /// function that makes no snapshot in its place: `build_snapshot`
+    /// fails only for a schedule that no datum that decodes states and for
+    /// more entries than a digest can count, and no chain of a test has
+    /// either.
+    build_snapshot: BuildSnapshot,
     nonces: Option<SharedNonces>,
     /// The beacon, with the descriptor it was built for.
     beacon: Option<(BeaconSource, Box<dyn Beacon>)>,
@@ -382,6 +393,7 @@ impl FollowerCore {
     ) -> Self {
         Self {
             deployment: DeploymentId::from_script_hash(config.deployment.parameter_script),
+            build_snapshot,
             nonces: nonces.map(|nonces| SharedNonces(Arc::new(Mutex::new(nonces)))),
             beacon: None,
             horizon: None,
@@ -790,7 +802,7 @@ impl FollowerCore {
             let Ok(view) = self.cursor.index.view() else {
                 return Ok(Read::Refused(ChainStatus::ParameterUnreadable { epoch }));
             };
-            let snapshot = match build_snapshot(&view, self.deployment, cutoff) {
+            let snapshot = match (self.build_snapshot)(&view, self.deployment, cutoff) {
                 Ok(snapshot) => Arc::new(snapshot),
                 Err(error) => return Ok(Read::Refused(unbuildable(epoch, &error))),
             };
