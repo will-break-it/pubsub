@@ -156,6 +156,11 @@ pub(crate) struct NodeState {
     /// applied, so the node is at/near the chain tip (ADR 0020). `false` while
     /// `Syncing`; set once by the `Synced` transition, which also establishes
     /// connections. The behavioural mode marker the dial waits on.
+    ///
+    /// A state of the CIP profile ignores the registry streams and the
+    /// `Synced` signal. There the flag is set by the install of the node's
+    /// first epoch, which fixes the topics and their members in one step,
+    /// and by nothing else.
     synced: bool,
     /// Peer-initiated admissions granted this epoch, per (topic, kind) —
     /// the admissions budget's spent count (ADR 0042). Incremented at the
@@ -493,8 +498,10 @@ impl NodeState {
         }
     }
 
-    /// Whether the node has synced (both registry snapshots applied). `false`
-    /// while still replaying the registries at startup.
+    /// Whether the node is ready. In the prototype profile: whether it has
+    /// synced (both registry snapshots applied), `false` while still
+    /// replaying the registries at startup. In the CIP profile: whether it
+    /// has installed its first epoch; the `Synced` signal is ignored there.
     #[must_use]
     pub(crate) fn is_synced(&self) -> bool {
         self.synced
@@ -974,15 +981,14 @@ fn handle_synced(state: &mut NodeState) -> Vec<Effect> {
 /// choice, via a following `Heartbeat`. Keeping the fold and the dial separate
 /// is what lets a driver run a two-phase barrier (advance every node's epoch,
 /// then dial), narrowing the cross-node verification skew an epoch change opens.
+///
+/// Reached in the prototype profile only. A state of the CIP profile ignores
+/// the event: its epoch changes by an install of the epoch engine
+/// ([`epoch`]), which clears what that profile keeps per epoch.
 fn handle_epoch(state: &mut NodeState, nonce: u64) -> Vec<Effect> {
     state.epoch = EpochContext::prototype(nonce);
     // The admissions budget is per-epoch (ADR 0042): rotation refunds it.
     state.admitted_counts.clear();
-    // So are the CIP profile's admitted peers, refused dials and own
-    // selections, all three empty in the prototype profile.
-    state.admitted.clear();
-    state.refused_dials.clear();
-    state.selected.clear();
     Vec::new()
 }
 
