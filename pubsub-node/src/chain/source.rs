@@ -6,12 +6,14 @@
 //! slots relate to wall-clock time, where the chain's tip is, which block
 //! stands at a height, and which transactions in a range of blocks touch
 //! one of a set of payment credentials. The registries at any position are
-//! rebuilt from the answers to the last, so a source is never asked for the
-//! state of the chain at a position.
+//! rebuilt from the answers to the last ([`RegistryIndex`]), so a source is
+//! never asked for the state of the chain at a position.
 //!
 //! [`ChainError`] is what a source answers when it cannot. The ledger epoch
 //! nonce, which a beacon reads, comes from the same place and fails in the
 //! same ways.
+//!
+//! [`RegistryIndex`]: super::index::RegistryIndex
 
 use super::types::{BlockRef, ChainTx, ClockAnchor, Hash28, NetworkKind, Slot};
 

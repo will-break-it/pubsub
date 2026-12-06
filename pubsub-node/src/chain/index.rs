@@ -1,0 +1,2921 @@
+//! The registries as the chain's transactions leave them, and the rules by
+//! which an output counts as an entry.
+//!
+//! A [`RegistryIndex`] is given every confirmed transaction that touches the
+//! deployment's scripts, in the order of the chain, and holds what they
+//! leave unspent. Its [view](RegistryIndex::view) is the registries at the
+//! position of the last transaction applied: the parameters, one entry for
+//! each node identity and one for each topic.
+//!
+//! # Why the reader has rules of its own
+//!
+//! A script runs when an output it locks is spent. Nothing runs when an
+//! output is created: anyone can pay to a script's address, with any datum.
+//! So an output at a registry is at first only a claim, written by whoever
+//! submitted the transaction, and the reader decides whether it is an
+//! entry. What it holds an output to:
+//!
+//! - **The parameter output.** Exactly one output at the parameter script
+//!   whose datum decodes and which, if the deployment names a token, holds
+//!   exactly one of it. None, or more than one, and there is no view. The
+//!   two registries, the beacon, the cutoff margin, the minimum notice, the
+//!   deposit and the withdrawal delay must be those of the first parameter
+//!   output the index read, or there is no view.
+//! - **A node entry.** The datum carries a signature by the node's identity
+//!   key over that key and the operator credential; the operator is a
+//!   verification key whose hash is among the required signers of the
+//!   transaction that created the entry; the output holds at least the
+//!   deposit, and the datum states at least the deposit. Of several such
+//!   entries with one identity key the earliest registered is the entry and
+//!   the others do not exist.
+//! - **A topic entry.** Its identifier is the one derived from the first
+//!   input of the transaction that created it. Of several such entries with
+//!   one identifier the earliest is the entry.
+//!
+//! Spending an entry does run its script. A transaction that spends an
+//! entry and pays the registry an output with the same identity key, or the
+//! same topic identifier, continues it: the new output stands where the
+//! spent one stood, as early as it was registered, as authorised by its
+//! operator and as derived as it was. The reader relies on the script for
+//! who may do that. What it does not take from the spent entry it checks
+//! again on every output: the proof, the deposit, and the signature of an
+//! operator the entry did not have before.
+//!
+//! # What does not count
+//!
+//! An output at a registry created before the transaction that creates the
+//! first parameter output is not read: until then the index does not know
+//! which scripts are the registries. An output with no inline datum, or
+//! with a datum that does not decode, is not an entry; it is
+//! [counted](RegistryIndex::unread) and otherwise ignored.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use super::datum::{
+    decode_node, decode_parameters, decode_topic, BeaconSource, Credential, DatumPolicy, NodeDatum,
+    ParametersDatum, TopicDatum,
+};
+use super::types::{ChainTx, Hash28, OutputRef, Token, TxOutput, TxPosition};
+use crate::cip::{registration, topic_id};
+use crate::crypto::ed25519::Ed25519Verifier;
+
+/// What identifies a deployment on the chain.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeploymentConfig {
+    /// The hash of the script that locks the parameter output.
+    pub parameter_script: Hash28,
+    /// The minting policy and the asset name of the token that marks the
+    /// parameter output. `None` only on a devnet, where every output at the
+    /// script with a datum that decodes is taken for a parameter output.
+    pub parameter_token: Option<(Hash28, Vec<u8>)>,
+}
+
+/// The two checks of an entry that are computed from the CIP's encodings.
+/// They are a trait so that the index can be tested apart from them.
+pub trait RegistryRules: Send + Sync {
+    /// Whether `proof` is a signature by the node identity key `node_id`
+    /// that binds it to `operator`.
+    fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool;
+
+    /// The identifier of a topic created by a transaction whose first
+    /// input, in the CIP's order, is `first_input`.
+    fn topic_id(&self, first_input: &OutputRef) -> [u8; 32];
+}
+
+/// The checks as the CIP states them: the registration proof is an Ed25519
+/// signature by the node identity key, verified strictly, over the key and
+/// the raw hash of the operator credential; a topic's identifier is the
+/// CIP's derivation from an output reference.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CipRules;
+
+impl RegistryRules for CipRules {
+    fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool {
+        let (Credential::Key(hash) | Credential::Script(hash)) = operator;
+        registration::verify_proof(&Ed25519Verifier, node_id, hash, proof)
+    }
+
+    fn topic_id(&self, first_input: &OutputRef) -> [u8; 32] {
+        topic_id::derive(first_input)
+    }
+}
+
+/// The registries at one position of the chain.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryView {
+    /// The parameter output's datum.
+    pub parameters: ParametersDatum,
+    /// The node entries, by identity key. A datum here passed the reader's
+    /// rules; its identity key is not thereby a key the node accepts.
+    pub nodes: BTreeMap<[u8; 32], NodeDatum>,
+    /// The topic entries, by topic identifier.
+    pub topics: BTreeMap<[u8; 32], TopicDatum>,
+}
+
+/// Why the registries cannot be read at a position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ViewError {
+    /// No output is the parameter output.
+    #[error("no readable parameter output")]
+    ParameterAbsent,
+    /// More than one output could be the parameter output.
+    #[error("more than one candidate parameter output")]
+    ParameterAmbiguous,
+    /// The parameter output names other registries than it first did.
+    #[error("registry script hashes changed")]
+    RegistriesChanged,
+    /// The parameter output states another beacon, cutoff margin, minimum
+    /// notice, deposit or withdrawal delay than it first did.
+    #[error("beacon, cutoff margin, notice, deposit or withdrawal delay changed")]
+    ImmutableFieldChanged,
+}
+
+/// A transaction was given to the index that does not come after the last
+/// one it applied. Nothing of it was applied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error(
+    "transaction {} of block {} does not follow transaction {} of block {}",
+    got.tx_index, got.height, last.tx_index, last.height
+)]
+pub struct OutOfOrder {
+    /// The position of the last transaction applied.
+    pub last: TxPosition,
+    /// The position of the transaction that was refused.
+    pub got: TxPosition,
+}
+
+/// What applying one transaction did that the registries' view at the end
+/// of a range of transactions does not show.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Applied {
+    /// For each topic one of whose entries the transaction spent or
+    /// created, and which has an entry after it: the identifier and the
+    /// publication policy that entry states. Ascending by identifier.
+    ///
+    /// Each is a policy state the chain confirms at the transaction's
+    /// position. It need not differ from the one before.
+    pub policies: Vec<([u8; 32], DatumPolicy)>,
+}
+
+/// Where an entry was registered: the position of the transaction that
+/// created the first output of its line of continuations, and that output's
+/// index. The derived order is the order of registration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Root {
+    position: TxPosition,
+    index: u32,
+}
+
+/// The order of precedence among outputs with one identity key or one
+/// topic identifier: by where they were registered, then by output
+/// reference. The first valid one in this order is the entry.
+type Precedence = (Root, OutputRef);
+
+/// What of the first parameter output read stays the measure of every later
+/// one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Fixed {
+    node_registry: Hash28,
+    topic_registry: Hash28,
+    beacon: BeaconSource,
+    cutoff_margin: u64,
+    min_notice: u64,
+    deposit: u64,
+    withdrawal_delay: u64,
+}
+
+impl Fixed {
+    fn of(parameters: &ParametersDatum) -> Self {
+        Self {
+            node_registry: parameters.node_registry,
+            topic_registry: parameters.topic_registry,
+            beacon: parameters.beacon.clone(),
+            cutoff_margin: parameters.cutoff_margin,
+            min_notice: parameters.min_notice,
+            deposit: parameters.deposit,
+            withdrawal_delay: parameters.withdrawal_delay,
+        }
+    }
+}
+
+/// An unspent output at the node registry whose datum decodes.
+#[derive(Clone, Debug)]
+struct NodeOutput {
+    datum: NodeDatum,
+    root: Root,
+    /// Whether the operator authorised the entry: decided when the entry
+    /// was registered and again whenever its operator changed.
+    operator_ok: bool,
+}
+
+/// An unspent output at the topic registry whose datum decodes.
+#[derive(Clone, Debug)]
+struct TopicOutput {
+    datum: TopicDatum,
+    root: Root,
+    /// Whether the identifier is the one derived from the first input of
+    /// the transaction that created the entry. Only such an output can be
+    /// the entry.
+    derived: bool,
+}
+
+/// What a spent node output hands on to an output that continues it.
+#[derive(Clone, Copy, Debug)]
+struct NodeLine {
+    precedence: Precedence,
+    operator: Credential,
+    operator_ok: bool,
+}
+
+/// What a spent topic output hands on to an output that continues it.
+#[derive(Clone, Copy, Debug)]
+struct TopicLine {
+    precedence: Precedence,
+    derived: bool,
+}
+
+/// What the inputs of one transaction spent, by identity key and by topic
+/// identifier. Of several spent outputs with one key or one identifier the
+/// first in precedence is kept, whatever the order of the inputs.
+#[derive(Debug, Default)]
+struct Spent {
+    nodes: BTreeMap<[u8; 32], NodeLine>,
+    topics: BTreeMap<[u8; 32], TopicLine>,
+}
+
+/// The registries as the transactions applied so far leave them. See the
+/// [module documentation](self).
+///
+/// The index holds every unspent output at a registry whose datum decodes,
+/// entry or not: an output that is no entry can be spent and continued
+/// like any other, and what continues it stands where it stood. What
+/// bounds their number is what the ledger asks of whoever creates an
+/// output.
+#[derive(Clone)]
+pub struct RegistryIndex {
+    config: DeploymentConfig,
+    rules: Arc<dyn RegistryRules>,
+    /// The position of the last transaction applied.
+    last: Option<TxPosition>,
+    /// The fixed values of the first parameter output read.
+    fixed: Option<Fixed>,
+    parameters: BTreeMap<OutputRef, ParametersDatum>,
+    nodes: BTreeMap<OutputRef, NodeOutput>,
+    topics: BTreeMap<OutputRef, TopicOutput>,
+    /// The valid node outputs, by identity key, in precedence.
+    node_order: BTreeMap<[u8; 32], BTreeSet<Precedence>>,
+    /// The derived topic outputs, by topic identifier, in precedence.
+    topic_order: BTreeMap<[u8; 32], BTreeSet<Precedence>>,
+    unread: u64,
+}
+
+impl RegistryIndex {
+    /// An index of the deployment `config` names that has applied nothing.
+    #[must_use]
+    pub fn new(config: DeploymentConfig, rules: Arc<dyn RegistryRules>) -> Self {
+        Self {
+            config,
+            rules,
+            last: None,
+            fixed: None,
+            parameters: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            topics: BTreeMap::new(),
+            node_order: BTreeMap::new(),
+            topic_order: BTreeMap::new(),
+            unread: 0,
+        }
+    }
+
+    /// Applies one confirmed transaction.
+    ///
+    /// Transactions are applied in the order of the chain: one whose
+    /// position is not after that of the last one applied is refused, and
+    /// the index is as it was.
+    ///
+    /// The transaction has to carry every output it pays to a credential
+    /// that is [watched](Self::watched) once it is applied. A source that
+    /// was asked for the parameter script alone leaves the registries'
+    /// outputs out of the transaction that names the registries, so that
+    /// transaction, and those after it, are asked for again with the
+    /// registries watched and applied to the index as it was before.
+    pub fn apply(&mut self, tx: &ChainTx) -> Result<Applied, OutOfOrder> {
+        if let Some(last) = self.last {
+            if tx.position <= last {
+                return Err(OutOfOrder {
+                    last,
+                    got: tx.position,
+                });
+            }
+        }
+        self.last = Some(tx.position);
+
+        // What the transaction spends, and the topics it touches.
+        let mut spent = Spent::default();
+        let mut touched = BTreeSet::new();
+        for input in &tx.inputs {
+            self.spend(input, &mut spent, &mut touched);
+        }
+
+        // Its outputs, by index: nothing below depends on the order in
+        // which a source lists them.
+        let mut outputs: Vec<&TxOutput> = tx.outputs.iter().collect();
+        outputs.sort_by_key(|output| output.index);
+
+        // Parameter outputs first, so that the registries a transaction
+        // names are known for its other outputs.
+        let mut others = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            if !self.read_parameters(tx, output) {
+                others.push(output);
+            }
+        }
+        for output in others {
+            let read = self.read_node(tx, output, &spent)
+                || self.read_topic(tx, output, &spent, &mut touched);
+            if !read && self.watches(&output.payment) {
+                self.unread = self.unread.saturating_add(1);
+            }
+        }
+
+        let policies = touched
+            .into_iter()
+            .filter_map(|id| {
+                let (_, entry) = self.topic_order.get(&id)?.first()?;
+                Some((id, self.topics.get(entry)?.datum.policy.clone()))
+            })
+            .collect();
+        Ok(Applied { policies })
+    }
+
+    /// The payment credentials whose transactions the index has to be
+    /// given: the parameter script, and both registries from the first
+    /// parameter output on.
+    #[must_use]
+    pub fn watched(&self) -> Vec<Hash28> {
+        let mut watched = vec![self.config.parameter_script];
+        if let Some(fixed) = &self.fixed {
+            for registry in [fixed.node_registry, fixed.topic_registry] {
+                if !watched.contains(&registry) {
+                    watched.push(registry);
+                }
+            }
+        }
+        watched
+    }
+
+    /// The registries at the position of the last transaction applied.
+    pub fn view(&self) -> Result<RegistryView, ViewError> {
+        let mut outputs = self.parameters.values();
+        let (Some(parameters), Some(fixed)) = (outputs.next(), &self.fixed) else {
+            return Err(ViewError::ParameterAbsent);
+        };
+        if outputs.next().is_some() {
+            return Err(ViewError::ParameterAmbiguous);
+        }
+        let now = Fixed::of(parameters);
+        if (now.node_registry, now.topic_registry) != (fixed.node_registry, fixed.topic_registry) {
+            return Err(ViewError::RegistriesChanged);
+        }
+        if now != *fixed {
+            return Err(ViewError::ImmutableFieldChanged);
+        }
+
+        let nodes = self
+            .node_order
+            .iter()
+            .filter_map(|(id, order)| {
+                let (_, entry) = order.first()?;
+                Some((*id, self.nodes.get(entry)?.datum.clone()))
+            })
+            .collect();
+        let topics = self
+            .topic_order
+            .iter()
+            .filter_map(|(id, order)| {
+                let (_, entry) = order.first()?;
+                Some((*id, self.topics.get(entry)?.datum.clone()))
+            })
+            .collect();
+        Ok(RegistryView {
+            parameters: parameters.clone(),
+            nodes,
+            topics,
+        })
+    }
+
+    /// How many outputs at a watched credential were read as nothing: with
+    /// no inline datum, with a datum that does not decode as what the
+    /// credential holds, or at the parameter script without the token.
+    #[must_use]
+    pub fn unread(&self) -> u64 {
+        self.unread
+    }
+
+    fn watches(&self, payment: &Hash28) -> bool {
+        *payment == self.config.parameter_script
+            || self.fixed.as_ref().is_some_and(|fixed| {
+                *payment == fixed.node_registry || *payment == fixed.topic_registry
+            })
+    }
+
+    /// Removes the output `input` names, if the index holds it, and notes
+    /// in `spent` what it hands on, and in `touched` the topic it was an
+    /// output of.
+    fn spend(&mut self, input: &OutputRef, spent: &mut Spent, touched: &mut BTreeSet<[u8; 32]>) {
+        if self.parameters.remove(input).is_some() {
+            return;
+        }
+        if let Some(output) = self.forget_node(input) {
+            let line = NodeLine {
+                precedence: (output.root, *input),
+                operator: output.datum.operator,
+                operator_ok: output.operator_ok,
+            };
+            spent
+                .nodes
+                .entry(output.datum.node_id)
+                .and_modify(|kept| {
+                    if line.precedence < kept.precedence {
+                        *kept = line;
+                    }
+                })
+                .or_insert(line);
+        } else if let Some(output) = self.forget_topic(input) {
+            let line = TopicLine {
+                precedence: (output.root, *input),
+                derived: output.derived,
+            };
+            touched.insert(output.datum.topic_id);
+            spent
+                .topics
+                .entry(output.datum.topic_id)
+                .and_modify(|kept| {
+                    if line.precedence < kept.precedence {
+                        *kept = line;
+                    }
+                })
+                .or_insert(line);
+        }
+    }
+
+    fn forget_node(&mut self, reference: &OutputRef) -> Option<NodeOutput> {
+        let output = self.nodes.remove(reference)?;
+        if let Some(order) = self.node_order.get_mut(&output.datum.node_id) {
+            order.remove(&(output.root, *reference));
+            if order.is_empty() {
+                self.node_order.remove(&output.datum.node_id);
+            }
+        }
+        Some(output)
+    }
+
+    fn forget_topic(&mut self, reference: &OutputRef) -> Option<TopicOutput> {
+        let output = self.topics.remove(reference)?;
+        if let Some(order) = self.topic_order.get_mut(&output.datum.topic_id) {
+            order.remove(&(output.root, *reference));
+            if order.is_empty() {
+                self.topic_order.remove(&output.datum.topic_id);
+            }
+        }
+        Some(output)
+    }
+
+    /// Makes room for an output under `reference`. A reference the index
+    /// already holds can only come from a source that gave one transaction
+    /// identifier, or one output index, twice; what it held goes.
+    fn replace(&mut self, reference: &OutputRef) {
+        self.parameters.remove(reference);
+        self.forget_node(reference);
+        self.forget_topic(reference);
+    }
+
+    /// Reads `output` as a parameter output, if it is one: at the parameter
+    /// script, with a datum that decodes, and holding exactly one of the
+    /// token if the deployment has one.
+    fn read_parameters(&mut self, tx: &ChainTx, output: &TxOutput) -> bool {
+        if output.payment != self.config.parameter_script {
+            return false;
+        }
+        let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_parameters) else {
+            return false;
+        };
+        if let Some((policy, name)) = &self.config.parameter_token {
+            if held(&output.tokens, policy, name) != Some(1) {
+                return false;
+            }
+        }
+        let reference = reference(tx, output);
+        self.replace(&reference);
+        if self.fixed.is_none() {
+            self.fixed = Some(Fixed::of(&datum));
+        }
+        self.parameters.insert(reference, datum);
+        true
+    }
+
+    /// Reads `output` as a node registration, if it is at the node registry
+    /// and its datum decodes as one.
+    fn read_node(&mut self, tx: &ChainTx, output: &TxOutput, spent: &Spent) -> bool {
+        let Some(fixed) = &self.fixed else {
+            return false;
+        };
+        if output.payment != fixed.node_registry {
+            return false;
+        }
+        let deposit = fixed.deposit;
+        let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_node) else {
+            return false;
+        };
+        let reference = reference(tx, output);
+
+        let continued = spent.nodes.get(&datum.node_id);
+        let root = continued.map_or(
+            Root {
+                position: tx.position,
+                index: output.index,
+            },
+            |line| line.precedence.0,
+        );
+        let operator_ok = match continued {
+            Some(line) if line.operator == datum.operator => line.operator_ok,
+            _ => matches!(
+                datum.operator,
+                Credential::Key(hash) if tx.required_signers.contains(&hash)
+            ),
+        };
+        // Whether the output passes every rule, and so is among those of
+        // which the first in precedence is the entry. The signature is
+        // verified last: it is what costs.
+        let valid = operator_ok
+            && output.lovelace >= deposit
+            && datum.deposit >= deposit
+            && self
+                .rules
+                .proof_valid(&datum.node_id, &datum.operator, &datum.proof);
+
+        self.replace(&reference);
+        if valid {
+            self.node_order
+                .entry(datum.node_id)
+                .or_default()
+                .insert((root, reference));
+        }
+        self.nodes.insert(
+            reference,
+            NodeOutput {
+                datum,
+                root,
+                operator_ok,
+            },
+        );
+        true
+    }
+
+    /// Reads `output` as a topic registration, if it is at the topic
+    /// registry and its datum decodes as one.
+    fn read_topic(
+        &mut self,
+        tx: &ChainTx,
+        output: &TxOutput,
+        spent: &Spent,
+        touched: &mut BTreeSet<[u8; 32]>,
+    ) -> bool {
+        let Some(fixed) = &self.fixed else {
+            return false;
+        };
+        if output.payment != fixed.topic_registry {
+            return false;
+        }
+        let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_topic) else {
+            return false;
+        };
+        let reference = reference(tx, output);
+
+        let (root, derived) = match spent.topics.get(&datum.topic_id) {
+            Some(line) => (line.precedence.0, line.derived),
+            None => (
+                Root {
+                    position: tx.position,
+                    index: output.index,
+                },
+                tx.inputs
+                    .iter()
+                    .min()
+                    .is_some_and(|first| self.rules.topic_id(first) == datum.topic_id),
+            ),
+        };
+
+        self.replace(&reference);
+        touched.insert(datum.topic_id);
+        if derived {
+            self.topic_order
+                .entry(datum.topic_id)
+                .or_default()
+                .insert((root, reference));
+        }
+        self.topics.insert(
+            reference,
+            TopicOutput {
+                datum,
+                root,
+                derived,
+            },
+        );
+        true
+    }
+}
+
+/// The reference of `output`, which `tx` created.
+fn reference(tx: &ChainTx, output: &TxOutput) -> OutputRef {
+    OutputRef {
+        tx_id: tx.tx_hash,
+        index: output.index,
+    }
+}
+
+/// How many of the token `name` under `policy` the list `tokens` holds, or
+/// `None` if the quantities do not add up within 64 bits.
+fn held(tokens: &[Token], policy: &Hash28, name: &[u8]) -> Option<u64> {
+    tokens
+        .iter()
+        .filter(|token| token.policy == *policy && token.name == name)
+        .try_fold(0_u64, |sum, token| sum.checked_add(token.quantity))
+}
+
+impl fmt::Debug for RegistryIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryIndex")
+            .field("config", &self.config)
+            .field("last", &self.last)
+            .field("parameter_outputs", &self.parameters.len())
+            .field("node_outputs", &self.nodes.len())
+            .field("topic_outputs", &self.topics.len())
+            .field("unread", &self.unread)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, OnceLock};
+
+    use proptest::prelude::*;
+    use sha2::{Digest, Sha256};
+
+    use super::{
+        Applied, CipRules, DeploymentConfig, OutOfOrder, RegistryIndex, RegistryRules,
+        RegistryView, ViewError,
+    };
+    use crate::chain::{
+        decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
+        Authority, BeaconSource, ChainSource, ChainTx, ClockAnchor, Credential, DatumPolicy,
+        Hash28, MemoryChain, MemoryOutput, MemoryTx, NetworkKind, NodeDatum, NodeEntryState,
+        OutputRef, ParametersDatum, PendingChange, Slot, Token, TopicDatum, TopicEntryState,
+        TxOutput, TxPosition,
+    };
+    use crate::cip::registration::{sign_proof, verify_proof};
+    use crate::cip::topic_id;
+    use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
+    use crate::epoch::EpochIndex;
+
+    // ---- the deployment of the tests ----
+
+    const PARAMS: Hash28 = [0x50; 28];
+    const NODES: Hash28 = [0x4e; 28];
+    const TOPICS: Hash28 = [0x54; 28];
+    const ELSEWHERE: Hash28 = [0xee; 28];
+    const DEPOSIT: u64 = 100;
+
+    /// The token of the deployments that have one.
+    const POLICY: Hash28 = [0x70; 28];
+    const NAME: &[u8] = b"params";
+
+    /// Operators' key hashes. Mallory's is the one an adversary signs with.
+    const ALICE: Hash28 = [0xa1; 28];
+    const BOB: Hash28 = [0xb0; 28];
+    const MALLORY: Hash28 = [0x66; 28];
+
+    fn parameters() -> ParametersDatum {
+        ParametersDatum {
+            node_registry: NODES,
+            topic_registry: TOPICS,
+            t_epoch: 600,
+            anchor_epoch: EpochIndex::new(2),
+            anchor_slot: Slot(1000),
+            pending: None,
+            authority: Authority::Authorised(Credential::Key([0xa7; 28])),
+            cutoff_margin: 5,
+            min_notice: 20,
+            deposit: DEPOSIT,
+            withdrawal_delay: 2,
+            beacon: BeaconSource::Deterministic {
+                seed: b"seed".to_vec(),
+                lead: 10,
+            },
+        }
+    }
+
+    fn signer(n: u8) -> Ed25519Signer {
+        Ed25519Signer::from_seed(&[n; 32])
+    }
+
+    /// The identity key of node `n`.
+    fn key(n: u8) -> [u8; 32] {
+        signer(n).public_key_bytes()
+    }
+
+    /// The proof by node `n`'s key that binds it to `operator`.
+    fn proof(n: u8, operator: &Hash28) -> [u8; 64] {
+        sign_proof(&signer(n), operator).expect("an Ed25519 signer")
+    }
+
+    /// The registration of node `n` under `operator`, with its proof and
+    /// the deposit.
+    fn registration(n: u8, operator: Credential) -> NodeDatum {
+        let (Credential::Key(hash) | Credential::Script(hash)) = operator;
+        NodeDatum {
+            node_id: key(n),
+            operator,
+            topics: BTreeSet::from([[0x71; 32]]),
+            endpoints: Vec::new(),
+            deposit: DEPOSIT,
+            registered_epoch: EpochIndex::new(3),
+            state: NodeEntryState::Active,
+            proof: proof(n, &hash),
+        }
+    }
+
+    fn topic(id: [u8; 32], policy: DatumPolicy) -> TopicDatum {
+        TopicDatum {
+            topic_id: id,
+            owner: Credential::Key([0x0e; 28]),
+            policy,
+            retention: 3,
+            state: TopicEntryState::Live,
+        }
+    }
+
+    fn restricted(publishers: &[u8]) -> DatumPolicy {
+        DatumPolicy::Restricted(publishers.iter().map(|byte| [*byte; 32]).collect())
+    }
+
+    /// The identifier a topic has whose creating transaction's first input
+    /// is `seed`.
+    fn derived(seed: OutputRef) -> [u8; 32] {
+        topic_id::derive(&seed)
+    }
+
+    // ---- transactions ----
+
+    fn r(tx: u8, index: u32) -> OutputRef {
+        OutputRef {
+            tx_id: [tx; 32],
+            index,
+        }
+    }
+
+    /// A transaction under construction. Its identifier is `id` repeated;
+    /// its outputs are numbered as they are added.
+    #[derive(Clone, Debug)]
+    struct Tx {
+        id: u8,
+        inputs: Vec<OutputRef>,
+        outputs: Vec<TxOutput>,
+        signers: Vec<Hash28>,
+    }
+
+    fn tx(id: u8) -> Tx {
+        Tx {
+            id,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            signers: Vec::new(),
+        }
+    }
+
+    impl Tx {
+        fn spends(self, tx: u8, index: u32) -> Self {
+            self.spends_ref(r(tx, index))
+        }
+
+        fn spends_ref(mut self, input: OutputRef) -> Self {
+            self.inputs.push(input);
+            self
+        }
+
+        fn signed_by(mut self, signer: Hash28) -> Self {
+            self.signers.push(signer);
+            self
+        }
+
+        fn with(mut self, mut output: TxOutput) -> Self {
+            output.index = u32::try_from(self.outputs.len()).expect("a few outputs");
+            self.outputs.push(output);
+            self
+        }
+
+        fn pays(self, payment: Hash28, lovelace: u64, datum: Option<Vec<u8>>) -> Self {
+            self.with(TxOutput {
+                index: 0,
+                payment,
+                lovelace,
+                tokens: Vec::new(),
+                inline_datum: datum,
+            })
+        }
+
+        fn parameters(self, datum: &ParametersDatum) -> Self {
+            self.pays(PARAMS, 2, Some(encode_parameters(datum)))
+        }
+
+        fn node(self, datum: &NodeDatum) -> Self {
+            self.pays(NODES, DEPOSIT, Some(encode_node(datum)))
+        }
+
+        fn topic(self, datum: &TopicDatum) -> Self {
+            self.pays(TOPICS, 2, Some(encode_topic(datum)))
+        }
+
+        /// The transaction as the index is given it, at a position.
+        fn placed(self, height: u64, tx_index: u32) -> ChainTx {
+            ChainTx {
+                position: TxPosition { height, tx_index },
+                slot: Slot(height),
+                tx_hash: [self.id; 32],
+                inputs: self.inputs,
+                outputs: self.outputs,
+                required_signers: self.signers,
+            }
+        }
+
+        fn at(&self, height: u64, tx_index: u32) -> ChainTx {
+            self.clone().placed(height, tx_index)
+        }
+    }
+
+    fn index_of(config: DeploymentConfig) -> RegistryIndex {
+        RegistryIndex::new(config, Arc::new(CipRules))
+    }
+
+    fn untokened() -> DeploymentConfig {
+        DeploymentConfig {
+            parameter_script: PARAMS,
+            parameter_token: None,
+        }
+    }
+
+    fn tokened() -> DeploymentConfig {
+        DeploymentConfig {
+            parameter_script: PARAMS,
+            parameter_token: Some((POLICY, NAME.to_vec())),
+        }
+    }
+
+    /// An index and the height of the last block given to it: each
+    /// transaction applied is a block of its own.
+    struct Reader {
+        index: RegistryIndex,
+        height: u64,
+    }
+
+    impl Reader {
+        fn of(config: DeploymentConfig) -> Self {
+            Self {
+                index: index_of(config),
+                height: 0,
+            }
+        }
+
+        /// A reader of a deployment with no token that has read nothing.
+        fn new() -> Self {
+            Self::of(untokened())
+        }
+
+        /// A reader that has read the parameter output, which transaction
+        /// `d0` created as its output 0.
+        fn deployed() -> Self {
+            let mut reader = Self::new();
+            reader.apply(tx(0xd0).parameters(&parameters()));
+            reader
+        }
+
+        fn apply(&mut self, tx: Tx) -> Applied {
+            self.height += 1;
+            self.index
+                .apply(&tx.placed(self.height, 0))
+                .expect("a transaction after the last")
+        }
+
+        fn view(&self) -> RegistryView {
+            self.index.view().expect("the registries can be read")
+        }
+
+        fn node(&self, n: u8) -> Option<NodeDatum> {
+            self.view().nodes.get(&key(n)).cloned()
+        }
+
+        fn topic(&self, id: [u8; 32]) -> Option<TopicDatum> {
+            self.view().topics.get(&id).cloned()
+        }
+    }
+
+    // ---- the parameter output ----
+
+    #[test]
+    fn without_a_parameter_output_there_is_no_view() {
+        let mut reader = Reader::new();
+        assert_eq!(reader.index.view(), Err(ViewError::ParameterAbsent));
+        assert_eq!(reader.index.watched(), [PARAMS]);
+
+        reader.apply(tx(1).pays(ELSEWHERE, 5, None));
+        reader.apply(
+            tx(2)
+                .signed_by(ALICE)
+                .node(&registration(1, Credential::Key(ALICE))),
+        );
+        assert_eq!(reader.index.view(), Err(ViewError::ParameterAbsent));
+        assert_eq!(reader.index.watched(), [PARAMS]);
+    }
+
+    #[test]
+    fn the_parameter_output_is_read() {
+        let mut reader = Reader::new();
+        let applied = reader.apply(tx(1).parameters(&parameters()));
+        assert_eq!(
+            reader.index.view(),
+            Ok(RegistryView {
+                parameters: parameters(),
+                nodes: BTreeMap::new(),
+                topics: BTreeMap::new(),
+            }),
+        );
+        assert_eq!(reader.index.watched(), [PARAMS, NODES, TOPICS]);
+        assert_eq!(reader.index.unread(), 0);
+        assert_eq!(applied, Applied::default());
+    }
+
+    #[test]
+    fn an_output_whose_datum_is_not_parameters_is_no_parameter_output() {
+        let node = encode_node(&registration(1, Credential::Key(ALICE)));
+        let mut cut = encode_parameters(&parameters());
+        cut.pop();
+        let cases: Vec<(&str, Option<Vec<u8>>)> = vec![
+            ("no inline datum", None),
+            ("no bytes", Some(Vec::new())),
+            ("not Plutus Data", Some(vec![0xff])),
+            ("another datum", Some(node)),
+            ("cut short", Some(cut)),
+        ];
+        for (what, datum) in cases {
+            let mut reader = Reader::new();
+            reader.apply(tx(1).pays(PARAMS, 2, datum));
+            assert_eq!(
+                reader.index.view(),
+                Err(ViewError::ParameterAbsent),
+                "{what}"
+            );
+            assert_eq!(reader.index.watched(), [PARAMS], "{what}");
+            assert_eq!(reader.index.unread(), 1, "{what}");
+        }
+
+        // The datum at another credential is nothing to the reader.
+        let mut reader = Reader::new();
+        reader.apply(tx(1).pays(ELSEWHERE, 2, Some(encode_parameters(&parameters()))));
+        assert_eq!(reader.index.view(), Err(ViewError::ParameterAbsent));
+        assert_eq!(reader.index.unread(), 0);
+    }
+
+    /// No script runs when an output is created, so anyone can pay the
+    /// parameter script a second output. Without a token to tell them
+    /// apart the reader has no parameters.
+    #[test]
+    fn a_second_parameter_output_makes_the_parameters_ambiguous() {
+        let mut theirs = parameters();
+        theirs.t_epoch = 1;
+        for second in [parameters(), theirs] {
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).parameters(&second));
+            assert_eq!(reader.index.view(), Err(ViewError::ParameterAmbiguous));
+
+            // Until one of the two is spent.
+            reader.apply(tx(2).spends(1, 0));
+            assert_eq!(reader.view().parameters, parameters());
+        }
+    }
+
+    #[test]
+    fn two_parameter_outputs_of_one_transaction_are_ambiguous() {
+        let mut reader = Reader::new();
+        reader.apply(tx(1).parameters(&parameters()).parameters(&parameters()));
+        assert_eq!(reader.index.view(), Err(ViewError::ParameterAmbiguous));
+    }
+
+    #[test]
+    fn a_spent_parameter_output_is_absent_until_it_is_made_again() {
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).spends(0xd0, 0));
+        assert_eq!(reader.index.view(), Err(ViewError::ParameterAbsent));
+        // The registries stay watched: their entries are still followed.
+        assert_eq!(reader.index.watched(), [PARAMS, NODES, TOPICS]);
+
+        reader.apply(tx(2).parameters(&parameters()));
+        assert_eq!(reader.view().parameters, parameters());
+    }
+
+    fn token(policy: Hash28, name: &[u8], quantity: u64) -> Token {
+        Token {
+            policy,
+            name: name.to_vec(),
+            quantity,
+        }
+    }
+
+    /// An output at the parameter script with the deployment's parameters
+    /// and these tokens.
+    fn holding(tokens: Vec<Token>) -> TxOutput {
+        TxOutput {
+            index: 0,
+            payment: PARAMS,
+            lovelace: 2,
+            tokens,
+            inline_datum: Some(encode_parameters(&parameters())),
+        }
+    }
+
+    #[test]
+    fn with_a_token_the_parameter_output_is_the_one_that_holds_exactly_one() {
+        let other_policy = [0x71; 28];
+        let refused: Vec<(&str, Vec<Token>)> = vec![
+            ("no token", vec![]),
+            ("another policy", vec![token(other_policy, NAME, 1)]),
+            ("a shorter name", vec![token(POLICY, b"param", 1)]),
+            ("a longer name", vec![token(POLICY, b"params2", 1)]),
+            ("no name", vec![token(POLICY, b"", 1)]),
+            ("none of it", vec![token(POLICY, NAME, 0)]),
+            ("two of it", vec![token(POLICY, NAME, 2)]),
+            (
+                "one and one",
+                vec![token(POLICY, NAME, 1), token(POLICY, NAME, 1)],
+            ),
+            (
+                "quantities that wrap around to one",
+                vec![token(POLICY, NAME, u64::MAX), token(POLICY, NAME, 2)],
+            ),
+        ];
+        for (what, tokens) in refused {
+            let mut reader = Reader::of(tokened());
+            reader.apply(tx(1).with(holding(tokens)));
+            assert_eq!(
+                reader.index.view(),
+                Err(ViewError::ParameterAbsent),
+                "{what}"
+            );
+            assert_eq!(reader.index.watched(), [PARAMS], "{what}");
+            assert_eq!(reader.index.unread(), 1, "{what}");
+        }
+
+        let accepted: Vec<(&str, Vec<Token>)> = vec![
+            ("one", vec![token(POLICY, NAME, 1)]),
+            (
+                "one beside other tokens",
+                vec![
+                    token(other_policy, NAME, 5),
+                    token(POLICY, NAME, 1),
+                    token(POLICY, b"other", 3),
+                ],
+            ),
+            (
+                "one and none",
+                vec![token(POLICY, NAME, 0), token(POLICY, NAME, 1)],
+            ),
+        ];
+        for (what, tokens) in accepted {
+            let mut reader = Reader::of(tokened());
+            reader.apply(tx(1).with(holding(tokens)));
+            assert_eq!(reader.view().parameters, parameters(), "{what}");
+            assert_eq!(reader.index.unread(), 0, "{what}");
+        }
+    }
+
+    /// Someone pays the parameter script outputs that name registries of
+    /// their own, before the deployment's output and after it. They hold no
+    /// token: they are not parameter outputs, do not make the parameters
+    /// ambiguous, and their registries are never watched.
+    #[test]
+    fn an_output_without_the_token_is_no_second_parameter_output() {
+        let mut theirs = parameters();
+        theirs.node_registry = [0x99; 28];
+        theirs.topic_registry = [0x98; 28];
+        theirs.deposit = 1;
+
+        let mut reader = Reader::of(tokened());
+        reader.apply(tx(1).parameters(&theirs));
+        reader.apply(tx(2).with(holding(vec![token(POLICY, NAME, 1)])));
+        reader.apply(tx(3).parameters(&theirs));
+
+        assert_eq!(reader.view().parameters, parameters());
+        assert_eq!(reader.index.watched(), [PARAMS, NODES, TOPICS]);
+        assert_eq!(reader.index.unread(), 2);
+    }
+
+    /// One change to the parameters.
+    type Change = Box<dyn Fn(&mut ParametersDatum)>;
+
+    /// The view after the parameter output is spent and made again with
+    /// `change` made to its datum.
+    fn after(change: &dyn Fn(&mut ParametersDatum)) -> Result<RegistryView, ViewError> {
+        let mut reader = Reader::deployed();
+        let mut changed = parameters();
+        change(&mut changed);
+        assert_ne!(changed, parameters(), "the change changes something");
+        reader.apply(tx(1).spends(0xd0, 0).parameters(&changed));
+        reader.index.view()
+    }
+
+    #[test]
+    fn the_registries_cannot_change() {
+        let changes: Vec<(&str, Change)> = vec![
+            ("node registry", Box::new(|p| p.node_registry = [0x99; 28])),
+            (
+                "topic registry",
+                Box::new(|p| p.topic_registry = [0x99; 28]),
+            ),
+            (
+                "exchanged",
+                Box::new(|p| std::mem::swap(&mut p.node_registry, &mut p.topic_registry)),
+            ),
+            (
+                "a registry and the deposit",
+                Box::new(|p| {
+                    p.topic_registry = [0x99; 28];
+                    p.deposit += 1;
+                }),
+            ),
+        ];
+        for (what, change) in changes {
+            assert_eq!(after(&change), Err(ViewError::RegistriesChanged), "{what}");
+        }
+    }
+
+    #[test]
+    fn the_fixed_parameters_cannot_change() {
+        let ledger = BeaconSource::LedgerEpochNonce {
+            zero_epoch: 4,
+            zero_slot: 345_600,
+            epoch_length: 86_400,
+            stabilisation_window: 34_560,
+        };
+        let changes: Vec<(&str, Change)> = vec![
+            ("cutoff margin", Box::new(|p| p.cutoff_margin += 1)),
+            ("minimum notice", Box::new(|p| p.min_notice += 1)),
+            ("a greater deposit", Box::new(|p| p.deposit += 1)),
+            ("a smaller deposit", Box::new(|p| p.deposit -= 1)),
+            ("withdrawal delay", Box::new(|p| p.withdrawal_delay += 1)),
+            (
+                "the beacon's seed",
+                Box::new(|p| {
+                    p.beacon = BeaconSource::Deterministic {
+                        seed: b"seee".to_vec(),
+                        lead: 10,
+                    };
+                }),
+            ),
+            (
+                "the beacon's lead",
+                Box::new(|p| {
+                    p.beacon = BeaconSource::Deterministic {
+                        seed: b"seed".to_vec(),
+                        lead: 11,
+                    };
+                }),
+            ),
+            (
+                "the kind of beacon",
+                Box::new(move |p| p.beacon = ledger.clone()),
+            ),
+        ];
+        for (what, change) in changes {
+            assert_eq!(
+                after(&change),
+                Err(ViewError::ImmutableFieldChanged),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_schedule_and_the_authority_may_change() {
+        let changes: Vec<(&str, Change)> = vec![
+            ("epoch length", Box::new(|p| p.t_epoch = 700)),
+            (
+                "anchor",
+                Box::new(|p| {
+                    p.anchor_epoch = EpochIndex::new(5);
+                    p.anchor_slot = Slot(2800);
+                }),
+            ),
+            (
+                "pending change",
+                Box::new(|p| {
+                    p.pending = Some(PendingChange {
+                        t_epoch: 900,
+                        effective_from: EpochIndex::new(7),
+                    });
+                }),
+            ),
+            (
+                "no authority",
+                Box::new(|p| p.authority = Authority::Immutable),
+            ),
+            (
+                "another authority",
+                Box::new(|p| p.authority = Authority::Authorised(Credential::Script([1; 28]))),
+            ),
+        ];
+        for (what, change) in changes {
+            let mut expected = parameters();
+            change(&mut expected);
+            assert_eq!(
+                after(&change).map(|view| view.parameters),
+                Ok(expected),
+                "{what}"
+            );
+        }
+    }
+
+    /// The measure is the first parameter output read, not the one before
+    /// the current: a second change does not settle a first, and a return
+    /// to the first values does.
+    #[test]
+    fn the_values_first_read_stay_the_measure() {
+        let mut reader = Reader::deployed();
+        let mut changed = parameters();
+        changed.deposit = DEPOSIT + 1;
+        reader.apply(tx(1).spends(0xd0, 0).parameters(&changed));
+        assert_eq!(reader.index.view(), Err(ViewError::ImmutableFieldChanged));
+
+        reader.apply(tx(2).spends(1, 0).parameters(&changed));
+        assert_eq!(reader.index.view(), Err(ViewError::ImmutableFieldChanged));
+
+        reader.apply(tx(3).spends(2, 0).parameters(&parameters()));
+        assert_eq!(reader.view().parameters, parameters());
+    }
+
+    /// On a deployment with no token, someone pays the script a second
+    /// output that names a registry of their own, and the first output is
+    /// then spent. Theirs is the only one left, and it is not read as the
+    /// deployment's: the registries stay the ones first read.
+    #[test]
+    fn a_later_output_that_names_other_registries_does_not_move_them() {
+        let mut theirs = parameters();
+        theirs.node_registry = [0x99; 28];
+
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).parameters(&theirs));
+        reader.apply(tx(2).spends(0xd0, 0));
+        assert_eq!(reader.index.view(), Err(ViewError::RegistriesChanged));
+        assert_eq!(reader.index.watched(), [PARAMS, NODES, TOPICS]);
+    }
+
+    // ---- node entries ----
+
+    #[test]
+    fn a_registration_with_proof_signature_and_deposit_is_an_entry() {
+        let mut reader = Reader::deployed();
+        let entry = registration(1, Credential::Key(ALICE));
+        let applied = reader.apply(tx(1).signed_by(BOB).signed_by(ALICE).node(&entry));
+        assert_eq!(reader.view().nodes, BTreeMap::from([(key(1), entry)]));
+        assert!(reader.view().topics.is_empty());
+        assert!(applied.policies.is_empty());
+        assert_eq!(reader.index.unread(), 0);
+    }
+
+    /// Mallory wants the entry of node 1, whose key she does not hold. She
+    /// names herself operator, signs the transaction and locks the deposit.
+    /// What she cannot make is the signature by the node's key.
+    #[test]
+    fn a_registration_without_the_node_key_s_proof_is_not_an_entry() {
+        let honest = registration(1, Credential::Key(ALICE));
+        let hers = registration(1, Credential::Key(MALLORY));
+        let mut one_bit = hers.proof;
+        one_bit[63] ^= 0x01;
+        let forged: Vec<(&str, [u8; 64])> = vec![
+            ("signed with her own node key", proof(2, &MALLORY)),
+            ("the proof of the honest registration", honest.proof),
+            ("no signature", [0; 64]),
+            ("a signature with one bit changed", one_bit),
+        ];
+        for (what, proof) in forged {
+            let mut reader = Reader::deployed();
+            let entry = NodeDatum {
+                proof,
+                ..hers.clone()
+            };
+            reader.apply(tx(1).signed_by(MALLORY).node(&entry));
+            assert_eq!(reader.node(1), None, "{what}");
+            assert_eq!(reader.index.unread(), 0, "{what}");
+        }
+
+        // The control: with the node key's signature it is an entry.
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).signed_by(MALLORY).node(&hers));
+        assert_eq!(reader.node(1), Some(hers));
+    }
+
+    /// The datum of a registration is public, proof and all. Mallory copies
+    /// Alice's into a transaction of her own, which Alice does not sign.
+    #[test]
+    fn a_registration_the_operator_did_not_sign_is_not_an_entry() {
+        let entry = registration(1, Credential::Key(ALICE));
+        for signers in [vec![], vec![MALLORY], vec![BOB, MALLORY]] {
+            let mut reader = Reader::deployed();
+            let mut copy = tx(1).node(&entry);
+            copy.signers.clone_from(&signers);
+            reader.apply(copy);
+            assert_eq!(reader.node(1), None, "{signers:?}");
+        }
+    }
+
+    /// A script's authorisation cannot be read from a transaction's
+    /// required signers, so a script operator makes no entry: not even
+    /// when its hash is listed as a signer and the proof is over that hash.
+    #[test]
+    fn a_script_cannot_be_the_operator() {
+        let mut reader = Reader::deployed();
+        let entry = registration(1, Credential::Script(ALICE));
+        assert!(verify_proof(
+            &Ed25519Verifier,
+            &entry.node_id,
+            &ALICE,
+            &entry.proof
+        ));
+        reader.apply(tx(1).signed_by(ALICE).node(&entry));
+        assert_eq!(reader.node(1), None);
+    }
+
+    #[test]
+    fn a_registration_that_does_not_lock_the_deposit_is_not_an_entry() {
+        let cases = [
+            (DEPOSIT - 1, DEPOSIT, false),
+            (DEPOSIT, DEPOSIT - 1, false),
+            (0, DEPOSIT, false),
+            (DEPOSIT, 0, false),
+            (u64::MAX, DEPOSIT - 1, false),
+            (DEPOSIT - 1, u64::MAX, false),
+            (DEPOSIT, DEPOSIT, true),
+            (DEPOSIT + 1, DEPOSIT, true),
+            (DEPOSIT, DEPOSIT + 1, true),
+            (u64::MAX, u64::MAX, true),
+        ];
+        for (held, stated, is_entry) in cases {
+            let mut reader = Reader::deployed();
+            let entry = NodeDatum {
+                deposit: stated,
+                ..registration(1, Credential::Key(ALICE))
+            };
+            reader.apply(
+                tx(1)
+                    .signed_by(ALICE)
+                    .pays(NODES, held, Some(encode_node(&entry))),
+            );
+            assert_eq!(
+                reader.node(1).is_some(),
+                is_entry,
+                "{held} held, {stated} stated"
+            );
+        }
+    }
+
+    /// The deposit is the one the parameters first stated, also for an
+    /// entry created while the parameter output is spent.
+    #[test]
+    fn the_deposit_is_read_from_the_parameters() {
+        let mut richer = parameters();
+        richer.deposit = DEPOSIT + 50;
+        let mut reader = Reader::new();
+        reader.apply(tx(0xd0).parameters(&richer));
+        reader.apply(tx(0xd1).spends(0xd0, 0));
+        let entry = registration(1, Credential::Key(ALICE));
+        reader.apply(tx(1).signed_by(ALICE).node(&entry));
+        reader.apply(tx(0xd2).parameters(&richer));
+        assert_eq!(reader.node(1), None);
+    }
+
+    /// One key, two registrations that each pass every rule: the key's
+    /// holder signed a proof for each operator. The earlier is the entry,
+    /// whatever happens to either afterwards.
+    #[test]
+    fn of_two_registrations_of_one_key_the_earlier_is_the_entry() {
+        let mut reader = Reader::deployed();
+        let first = registration(1, Credential::Key(ALICE));
+        let second = registration(1, Credential::Key(BOB));
+        // The earlier has the greater transaction identifier: what decides
+        // is the place on the chain.
+        reader.apply(tx(0x90).signed_by(ALICE).node(&first));
+        reader.apply(tx(0x10).signed_by(BOB).node(&second));
+        assert_eq!(reader.node(1), Some(first.clone()));
+
+        // The later one is updated.
+        let second = NodeDatum {
+            topics: BTreeSet::from([[0x72; 32]]),
+            ..second
+        };
+        reader.apply(tx(0x11).spends(0x10, 0).node(&second));
+        assert_eq!(reader.node(1), Some(first.clone()));
+
+        // The earlier one is updated, after everything that happened to the
+        // later: it keeps the place of its registration.
+        let first = NodeDatum {
+            topics: BTreeSet::from([[0x73; 32]]),
+            ..first
+        };
+        reader.apply(tx(0x91).spends(0x90, 0).node(&first));
+        assert_eq!(reader.node(1), Some(first));
+
+        // The earlier one is spent and not made again: the later is the
+        // entry.
+        reader.apply(tx(0x92).spends(0x91, 0));
+        assert_eq!(reader.node(1), Some(second));
+
+        reader.apply(tx(0x12).spends(0x11, 0));
+        assert_eq!(reader.node(1), None);
+    }
+
+    /// An output that fails a rule is no entry at all, so it does not stand
+    /// in the way of the key's holder: Mallory squats node 1's key twice
+    /// before node 1 registers.
+    #[test]
+    fn an_output_that_is_no_entry_does_not_take_the_key() {
+        let mut reader = Reader::deployed();
+        let honest = registration(1, Credential::Key(ALICE));
+        let unproven = NodeDatum {
+            proof: proof(2, &MALLORY),
+            ..registration(1, Credential::Key(MALLORY))
+        };
+        reader.apply(tx(1).signed_by(MALLORY).node(&unproven));
+        reader.apply(tx(2).signed_by(MALLORY).node(&honest));
+        assert_eq!(reader.node(1), None);
+
+        reader.apply(tx(3).signed_by(ALICE).node(&honest));
+        assert_eq!(reader.node(1), Some(honest));
+    }
+
+    /// An update spends the entry, which runs the registry's script: the
+    /// reader takes the operator's authorisation from the entry it
+    /// continues and asks for no signature while the operator stays.
+    #[test]
+    fn an_update_continues_the_entry() {
+        let mut reader = Reader::deployed();
+        let first = registration(1, Credential::Key(ALICE));
+        reader.apply(tx(1).signed_by(ALICE).node(&first));
+        let retired = NodeDatum {
+            state: NodeEntryState::Withdrawing {
+                claimable_from: EpochIndex::new(9),
+            },
+            ..first
+        };
+        reader.apply(tx(2).spends(1, 0).node(&retired));
+        assert_eq!(reader.node(1), Some(retired));
+    }
+
+    #[test]
+    fn a_changed_operator_is_checked_again() {
+        let first = registration(1, Credential::Key(ALICE));
+        let moved = registration(1, Credential::Key(BOB));
+        let to_script = registration(1, Credential::Script(ALICE));
+        let cases = [
+            ("the new operator signs", moved.clone(), vec![BOB], true),
+            (
+                "only the old operator signs",
+                moved.clone(),
+                vec![ALICE],
+                false,
+            ),
+            ("nobody signs", moved, vec![], false),
+            (
+                "the key hash becomes a script hash",
+                to_script,
+                vec![ALICE],
+                false,
+            ),
+        ];
+        for (what, next, signers, is_entry) in cases {
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).signed_by(ALICE).node(&first));
+            let mut update = tx(2).spends(1, 0).node(&next);
+            update.signers = signers;
+            reader.apply(update);
+            assert_eq!(reader.node(1), is_entry.then_some(next), "{what}");
+        }
+    }
+
+    /// Mallory makes an output under node 1's key early, with herself as
+    /// operator and no proof. When node 1 has registered she spends her
+    /// output and puts a copy of the honest datum in its place. The copy
+    /// stands as early as her output did and carries a valid proof, but its
+    /// operator is new to it and did not sign.
+    #[test]
+    fn a_copied_registration_gains_nothing_by_continuing_another_output() {
+        let mut reader = Reader::deployed();
+        let honest = registration(1, Credential::Key(ALICE));
+        let squat = NodeDatum {
+            proof: [0; 64],
+            ..registration(1, Credential::Key(MALLORY))
+        };
+        reader.apply(tx(1).signed_by(MALLORY).node(&squat));
+        reader.apply(tx(2).signed_by(ALICE).node(&honest));
+        reader.apply(tx(3).spends(1, 0).signed_by(MALLORY).node(&honest));
+        assert_eq!(reader.node(1), Some(honest));
+
+        // Her copy is no entry either once the honest one is gone.
+        reader.apply(tx(4).spends(2, 0));
+        assert_eq!(reader.node(1), None);
+    }
+
+    /// What the creating transaction lacked, a later one does not supply
+    /// while the operator stays the same: the entry is as authorised as it
+    /// was created.
+    #[test]
+    fn an_entry_the_operator_did_not_sign_stays_unauthorised_when_continued() {
+        let mut reader = Reader::deployed();
+        let entry = registration(1, Credential::Key(ALICE));
+        reader.apply(tx(1).node(&entry));
+        reader.apply(tx(2).spends(1, 0).signed_by(ALICE).node(&entry));
+        assert_eq!(reader.node(1), None);
+    }
+
+    #[test]
+    fn a_continuation_is_held_to_the_proof_and_the_deposit_again() {
+        let first = registration(1, Credential::Key(ALICE));
+        let unproven = NodeDatum {
+            proof: [0; 64],
+            ..first.clone()
+        };
+        let understated = NodeDatum {
+            deposit: DEPOSIT - 1,
+            ..first.clone()
+        };
+        let updates = [
+            ("no proof", tx(2).spends(1, 0).node(&unproven)),
+            ("less stated", tx(2).spends(1, 0).node(&understated)),
+            (
+                "less held",
+                tx(2)
+                    .spends(1, 0)
+                    .pays(NODES, DEPOSIT - 1, Some(encode_node(&first))),
+            ),
+        ];
+        for (what, update) in updates {
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).signed_by(ALICE).node(&first));
+            reader.apply(update);
+            assert_eq!(reader.node(1), None, "{what}");
+        }
+    }
+
+    /// An entry that loses its proof and gets it back stands where it was
+    /// registered: an entry registered in between counts only meanwhile.
+    #[test]
+    fn a_continuation_keeps_the_place_of_its_registration() {
+        let mut reader = Reader::deployed();
+        let first = registration(1, Credential::Key(ALICE));
+        let second = registration(1, Credential::Key(BOB));
+        let unproven = NodeDatum {
+            proof: [0; 64],
+            ..first.clone()
+        };
+        reader.apply(tx(1).signed_by(ALICE).node(&first));
+        reader.apply(tx(2).spends(1, 0).node(&unproven));
+        reader.apply(tx(3).signed_by(BOB).node(&second));
+        assert_eq!(reader.node(1), Some(second));
+
+        reader.apply(tx(4).spends(2, 0).node(&first));
+        assert_eq!(reader.node(1), Some(first));
+    }
+
+    /// A transaction spends Alice's entry for node 1 and pays the registry
+    /// an output under node 2's key, with Alice as operator and node 2's
+    /// proof. The output continues nothing: it is a registration of node 2
+    /// and needs Alice's signature as one.
+    #[test]
+    fn spending_an_entry_lends_its_standing_to_no_other_key() {
+        let first = registration(1, Credential::Key(ALICE));
+        let other = registration(2, Credential::Key(ALICE));
+        for (signers, is_entry) in [(vec![], false), (vec![ALICE], true)] {
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).signed_by(ALICE).node(&first));
+            let mut next = tx(2).spends(1, 0).node(&other);
+            next.signers = signers;
+            reader.apply(next);
+            assert_eq!(reader.node(1), None);
+            assert_eq!(reader.node(2), is_entry.then_some(other.clone()));
+        }
+    }
+
+    /// A key registered again after its entry was spent is registered then,
+    /// and stands behind what was registered in between.
+    #[test]
+    fn a_registration_after_the_entry_was_spent_starts_anew() {
+        let mut reader = Reader::deployed();
+        let first = registration(1, Credential::Key(ALICE));
+        let second = registration(1, Credential::Key(BOB));
+        reader.apply(tx(1).signed_by(ALICE).node(&first));
+        reader.apply(tx(2).signed_by(BOB).node(&second));
+        reader.apply(tx(3).spends(1, 0));
+        reader.apply(tx(4).signed_by(ALICE).node(&first));
+        assert_eq!(reader.node(1), Some(second));
+    }
+
+    #[test]
+    fn of_two_outputs_that_continue_one_entry_the_lower_is_the_entry() {
+        let mut reader = Reader::deployed();
+        let first = registration(1, Credential::Key(ALICE));
+        let lower = NodeDatum {
+            topics: BTreeSet::from([[0x72; 32]]),
+            ..first.clone()
+        };
+        let upper = NodeDatum {
+            topics: BTreeSet::from([[0x73; 32]]),
+            ..first.clone()
+        };
+        reader.apply(tx(1).signed_by(ALICE).node(&first));
+        reader.apply(tx(2).spends(1, 0).node(&lower).node(&upper));
+        assert_eq!(reader.node(1), Some(lower));
+        reader.apply(tx(3).spends(2, 0));
+        assert_eq!(reader.node(1), Some(upper));
+    }
+
+    /// When a transaction spends two outputs under one key, an output that
+    /// continues them stands where the earlier registered of the two stood
+    /// and is as authorised as that one was, in whatever order the
+    /// transaction lists its inputs.
+    #[test]
+    fn a_continuation_of_two_outputs_continues_the_earlier_registered() {
+        let entry = registration(1, Credential::Key(ALICE));
+        for inputs in [[r(1, 0), r(2, 0)], [r(2, 0), r(1, 0)]] {
+            // The earlier was not signed, the later was.
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).node(&entry));
+            reader.apply(tx(2).signed_by(ALICE).node(&entry));
+            let merged = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
+            reader.apply(merged.node(&entry));
+            assert_eq!(reader.node(1), None, "{inputs:?}");
+
+            // The earlier was signed, the later was not.
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).signed_by(ALICE).node(&entry));
+            reader.apply(tx(2).node(&entry));
+            let merged = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
+            reader.apply(merged.node(&entry));
+            assert_eq!(reader.node(1), Some(entry.clone()), "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn a_withdrawing_entry_stays_an_entry_until_its_output_is_spent() {
+        let mut reader = Reader::deployed();
+        let withdrawing = NodeDatum {
+            state: NodeEntryState::Withdrawing {
+                claimable_from: EpochIndex::new(9),
+            },
+            ..registration(1, Credential::Key(ALICE))
+        };
+        reader.apply(tx(1).signed_by(ALICE).node(&withdrawing));
+        assert_eq!(reader.node(1), Some(withdrawing));
+        reader.apply(tx(2).spends(1, 0));
+        assert_eq!(reader.node(1), None);
+    }
+
+    // ---- topic entries ----
+
+    /// The CIP's vector for the derivation, through the rules the index is
+    /// given.
+    #[test]
+    fn a_topic_derived_from_its_first_input_is_an_entry() {
+        let mut tx_id = [0; 32];
+        tx_id[31] = 0x01;
+        let seed = OutputRef { tx_id, index: 0 };
+        let id: [u8; 32] =
+            hex::decode("852f36c8c08fd0013031bbb81b7bd5ac397393cd784556adf54c506cad41d37a")
+                .expect("the vector is hexadecimal")
+                .try_into()
+                .expect("32 bytes");
+        assert_eq!(CipRules.topic_id(&seed), id);
+
+        let mut reader = Reader::deployed();
+        let entry = topic(id, restricted(&[7]));
+        let applied = reader.apply(tx(1).spends_ref(seed).topic(&entry));
+        assert_eq!(reader.view().topics, BTreeMap::from([(id, entry)]));
+        assert!(reader.view().nodes.is_empty());
+        assert_eq!(applied.policies, [(id, restricted(&[7]))]);
+    }
+
+    #[test]
+    fn the_first_input_is_the_smallest_in_whatever_order_they_are_listed() {
+        let pairs = [
+            (r(3, 7), r(4, 0)),
+            (r(3, 1), r(3, 2)),
+            (r(3, 2), r(3, 0x0100)),
+        ];
+        for (small, large) in pairs {
+            for inputs in [[small, large], [large, small]] {
+                let from = |seed: OutputRef| {
+                    let mut reader = Reader::deployed();
+                    let id = derived(seed);
+                    let creation = tx(1).spends_ref(inputs[0]).spends_ref(inputs[1]);
+                    reader.apply(creation.topic(&topic(id, DatumPolicy::Open)));
+                    reader.topic(id).is_some()
+                };
+                assert!(from(small), "{inputs:?}");
+                assert!(!from(large), "{inputs:?}");
+            }
+        }
+    }
+
+    /// A topic restricted to one publisher. Someone else pays the registry
+    /// an output with the same identifier and an open policy: after the
+    /// topic exists, and, seeing its creation coming, before. Their
+    /// transaction cannot spend the input the identifier derives from.
+    #[test]
+    fn an_output_with_an_identifier_it_does_not_derive_is_no_topic_entry() {
+        let id = derived(r(9, 0));
+        let owners = topic(id, restricted(&[7]));
+        let theirs = topic(id, DatumPolicy::Open);
+
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).spends(9, 0).topic(&owners));
+        let applied = reader.apply(tx(2).spends(9, 1).topic(&theirs));
+        assert_eq!(reader.topic(id), Some(owners.clone()));
+        // The policy that is confirmed for the topic is the owner's.
+        assert_eq!(applied.policies, [(id, restricted(&[7]))]);
+
+        let mut reader = Reader::deployed();
+        let applied = reader.apply(tx(2).spends(9, 1).topic(&theirs));
+        assert_eq!(reader.topic(id), None);
+        assert!(applied.policies.is_empty());
+        reader.apply(tx(1).spends(9, 0).topic(&owners));
+        assert_eq!(reader.topic(id), Some(owners));
+    }
+
+    #[test]
+    fn a_topic_created_by_a_transaction_without_inputs_is_no_entry() {
+        for id in [[0x7a; 32], [0; 32], derived(r(0, 0))] {
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).topic(&topic(id, DatumPolicy::Open)));
+            assert_eq!(reader.topic(id), None);
+            assert_eq!(reader.index.unread(), 0);
+        }
+    }
+
+    #[test]
+    fn of_two_outputs_one_transaction_creates_for_a_topic_the_lower_is_the_entry() {
+        let id = derived(r(9, 0));
+        let lower = topic(id, DatumPolicy::Open);
+        let upper = topic(id, restricted(&[7]));
+
+        let mut reader = Reader::deployed();
+        let applied = reader.apply(tx(1).spends(9, 0).topic(&lower).topic(&upper));
+        assert_eq!(reader.topic(id), Some(lower));
+        assert_eq!(applied.policies, [(id, DatumPolicy::Open)]);
+
+        // The lower one is spent and not made again. The other is the entry
+        // now, and its policy is one the chain confirms with this
+        // transaction.
+        let applied = reader.apply(tx(2).spends(1, 0));
+        assert_eq!(reader.topic(id), Some(upper));
+        assert_eq!(applied.policies, [(id, restricted(&[7]))]);
+
+        let applied = reader.apply(tx(3).spends(1, 1));
+        assert_eq!(reader.topic(id), None);
+        assert!(applied.policies.is_empty());
+    }
+
+    /// A change of policy spends the entry and makes it again. The
+    /// transaction's first input is then not the one the identifier derives
+    /// from, and need not be: the entry continues.
+    #[test]
+    fn a_changed_policy_continues_the_topic() {
+        let id = derived(r(9, 0));
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).spends(9, 0).topic(&topic(id, restricted(&[7, 8]))));
+
+        let narrowed = topic(id, restricted(&[8]));
+        let applied = reader.apply(tx(2).spends(0, 5).spends(1, 0).topic(&narrowed));
+        assert_eq!(reader.topic(id), Some(narrowed));
+        assert_eq!(applied.policies, [(id, restricted(&[8]))]);
+
+        let ending = TopicDatum {
+            state: TopicEntryState::Ending {
+                ends_at: EpochIndex::new(12),
+            },
+            ..topic(id, DatumPolicy::Open)
+        };
+        let applied = reader.apply(tx(3).spends(2, 0).topic(&ending));
+        assert_eq!(reader.topic(id), Some(ending));
+        assert_eq!(applied.policies, [(id, DatumPolicy::Open)]);
+    }
+
+    /// An output that was no entry does not become one by being spent and
+    /// made again.
+    #[test]
+    fn a_continuation_of_an_output_that_was_no_entry_is_no_entry() {
+        let id = derived(r(9, 0));
+        let theirs = topic(id, DatumPolicy::Open);
+        let owners = topic(id, restricted(&[7]));
+
+        let mut reader = Reader::deployed();
+        reader.apply(tx(2).spends(9, 1).topic(&theirs));
+        let applied = reader.apply(tx(3).spends(2, 0).topic(&theirs));
+        assert_eq!(reader.topic(id), None);
+        assert!(applied.policies.is_empty());
+
+        reader.apply(tx(1).spends(9, 0).topic(&owners));
+        assert_eq!(reader.topic(id), Some(owners.clone()));
+        let applied = reader.apply(tx(4).spends(3, 0).topic(&theirs));
+        assert_eq!(reader.topic(id), Some(owners));
+        assert_eq!(applied.policies, [(id, restricted(&[7]))]);
+    }
+
+    /// Whoever owns one topic cannot spend its entry to make an entry of
+    /// another: an output with another identifier continues nothing.
+    #[test]
+    fn spending_a_topic_lends_its_standing_to_no_other_identifier() {
+        let mine = derived(r(9, 0));
+        let other = derived(r(9, 1));
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).spends(9, 0).topic(&topic(mine, DatumPolicy::Open)));
+        let applied = reader.apply(tx(2).spends(1, 0).topic(&topic(other, DatumPolicy::Open)));
+        assert_eq!(reader.topic(mine), None);
+        assert_eq!(reader.topic(other), None);
+        assert!(applied.policies.is_empty());
+    }
+
+    #[test]
+    fn a_transaction_reports_the_policies_of_the_topics_it_touches_in_order() {
+        let (low, high) = {
+            let (a, b) = (derived(r(9, 0)), derived(r(8, 0)));
+            (a.min(b), a.max(b))
+        };
+        let seed_of = |id: [u8; 32]| {
+            if id == derived(r(9, 0)) {
+                r(9, 0)
+            } else {
+                r(8, 0)
+            }
+        };
+        let mut reader = Reader::deployed();
+        reader.apply(
+            tx(1)
+                .spends_ref(seed_of(high))
+                .topic(&topic(high, DatumPolicy::Open)),
+        );
+        reader.apply(
+            tx(2)
+                .spends_ref(seed_of(low))
+                .topic(&topic(low, DatumPolicy::Open)),
+        );
+        let entry = registration(1, Credential::Key(ALICE));
+        let applied = reader.apply(
+            tx(3)
+                .spends(1, 0)
+                .spends(2, 0)
+                .signed_by(ALICE)
+                .topic(&topic(high, restricted(&[1])))
+                .node(&entry)
+                .topic(&topic(low, restricted(&[2]))),
+        );
+        assert_eq!(
+            applied.policies,
+            [(low, restricted(&[2])), (high, restricted(&[1]))],
+        );
+        assert_eq!(reader.node(1), Some(entry));
+    }
+
+    // ---- what is read, and when ----
+
+    /// Until the first parameter output is read the index does not know
+    /// the registries, and an output created at one before that is never an
+    /// entry. Spent and made again later, it is a registration like any
+    /// other and held to the rules as one.
+    #[test]
+    fn outputs_at_a_registry_before_the_parameter_output_are_not_read() {
+        let mut reader = Reader::new();
+        let entry = registration(1, Credential::Key(ALICE));
+        let id = derived(r(9, 0));
+        let open = topic(id, DatumPolicy::Open);
+        reader.apply(
+            tx(1)
+                .spends(9, 0)
+                .signed_by(ALICE)
+                .node(&entry)
+                .topic(&open),
+        );
+        reader.apply(tx(2).parameters(&parameters()));
+        assert!(reader.view().nodes.is_empty());
+        assert!(reader.view().topics.is_empty());
+        assert_eq!(reader.index.unread(), 0);
+
+        reader.apply(tx(3).spends(1, 0).signed_by(ALICE).node(&entry));
+        assert_eq!(reader.node(1), Some(entry));
+        // The topic's identifier does not derive from this transaction.
+        reader.apply(tx(4).spends(1, 1).topic(&open));
+        assert_eq!(reader.topic(id), None);
+    }
+
+    #[test]
+    fn the_transaction_that_creates_the_parameter_output_can_create_entries() {
+        let mut reader = Reader::new();
+        let entry = registration(1, Credential::Key(ALICE));
+        let id = derived(r(9, 0));
+        let open = topic(id, DatumPolicy::Open);
+        let applied = reader.apply(
+            tx(1)
+                .spends(9, 0)
+                .signed_by(ALICE)
+                .node(&entry)
+                .topic(&open)
+                .parameters(&parameters()),
+        );
+        assert_eq!(
+            reader.index.view(),
+            Ok(RegistryView {
+                parameters: parameters(),
+                nodes: BTreeMap::from([(key(1), entry)]),
+                topics: BTreeMap::from([(id, open)]),
+            }),
+        );
+        assert_eq!(applied.policies, [(id, DatumPolicy::Open)]);
+    }
+
+    #[test]
+    fn outputs_read_as_nothing_are_counted_and_otherwise_ignored() {
+        let mut reader = Reader::deployed();
+        let node = encode_node(&registration(1, Credential::Key(ALICE)));
+        let topic_datum = encode_topic(&topic(derived(r(9, 0)), DatumPolicy::Open));
+        reader.apply(
+            tx(1)
+                .spends(9, 0)
+                .signed_by(ALICE)
+                .pays(NODES, DEPOSIT, None)
+                .pays(NODES, DEPOSIT, Some(vec![0xff]))
+                .pays(NODES, DEPOSIT, Some(topic_datum.clone()))
+                .pays(TOPICS, DEPOSIT, Some(node.clone()))
+                .pays(TOPICS, DEPOSIT, None)
+                .pays(PARAMS, DEPOSIT, Some(node.clone()))
+                .pays(ELSEWHERE, DEPOSIT, Some(node))
+                .pays(ELSEWHERE, DEPOSIT, Some(topic_datum)),
+        );
+        assert_eq!(reader.index.unread(), 6);
+        assert_eq!(
+            reader.index.view(),
+            Ok(RegistryView {
+                parameters: parameters(),
+                nodes: BTreeMap::new(),
+                topics: BTreeMap::new(),
+            }),
+        );
+    }
+
+    /// A deployment whose three scripts are one: each output is read as
+    /// whichever of the three datums it holds.
+    #[test]
+    fn one_script_can_be_all_three() {
+        let mut one = parameters();
+        one.node_registry = PARAMS;
+        one.topic_registry = PARAMS;
+        let entry = registration(1, Credential::Key(ALICE));
+        let id = derived(r(9, 0));
+        let open = topic(id, DatumPolicy::Open);
+
+        let mut reader = Reader::new();
+        reader.apply(tx(1).pays(PARAMS, 2, Some(encode_parameters(&one))));
+        assert_eq!(reader.index.watched(), [PARAMS]);
+        reader.apply(
+            tx(2)
+                .spends(9, 0)
+                .signed_by(ALICE)
+                .pays(PARAMS, DEPOSIT, Some(encode_node(&entry)))
+                .pays(PARAMS, 2, Some(encode_topic(&open)))
+                .pays(PARAMS, 2, Some(vec![0xff])),
+        );
+        assert_eq!(
+            reader.index.view(),
+            Ok(RegistryView {
+                parameters: one,
+                nodes: BTreeMap::from([(key(1), entry)]),
+                topics: BTreeMap::from([(id, open)]),
+            }),
+        );
+        assert_eq!(reader.index.unread(), 1);
+    }
+
+    #[test]
+    fn a_transaction_that_does_not_follow_the_last_is_refused_and_changes_nothing() {
+        let mut index = index_of(untokened());
+        let deploy = tx(0xd0).parameters(&parameters());
+        assert_eq!(index.apply(&deploy.at(5, 2)), Ok(Applied::default()));
+        let before = index.view();
+
+        let entry = registration(1, Credential::Key(ALICE));
+        let register = tx(1).signed_by(ALICE).node(&entry).pays(NODES, 1, None);
+        let last = TxPosition {
+            height: 5,
+            tx_index: 2,
+        };
+        for (height, tx_index) in [(5, 2), (5, 1), (4, 9), (0, 0)] {
+            let got = TxPosition { height, tx_index };
+            assert_eq!(
+                index.apply(&register.at(height, tx_index)),
+                Err(OutOfOrder { last, got }),
+            );
+            assert_eq!(index.view(), before);
+            assert_eq!(index.unread(), 0);
+        }
+
+        // The refusal does not move the position: the next one is measured
+        // against the last transaction applied.
+        assert!(index.apply(&register.at(5, 3)).is_ok());
+        assert_eq!(index.view().map(|view| view.nodes.len()), Ok(1));
+        assert_eq!(index.unread(), 1);
+        assert!(index.apply(&tx(2).at(6, 0)).is_ok());
+        assert!(index.apply(&tx(3).at(5, 9)).is_err());
+    }
+
+    /// A source that hands over two transactions with one identifier gives
+    /// one output reference twice. The index holds what came last under it
+    /// and nothing of what came first.
+    #[test]
+    fn an_output_reference_given_twice_holds_what_came_last() {
+        let mut reader = Reader::deployed();
+        let entry = registration(1, Credential::Key(ALICE));
+        let id = derived(r(9, 0));
+        let open = topic(id, DatumPolicy::Open);
+        reader.apply(tx(1).signed_by(ALICE).node(&entry));
+        reader.apply(tx(1).spends(9, 0).topic(&open));
+        assert_eq!(reader.node(1), None);
+        assert_eq!(reader.topic(id), Some(open));
+
+        reader.apply(tx(1).signed_by(ALICE).node(&entry));
+        assert_eq!(reader.node(1), Some(entry));
+        assert_eq!(reader.topic(id), None);
+
+        reader.apply(tx(2).spends(1, 0));
+        assert_eq!(reader.node(1), None);
+        assert_eq!(reader.topic(id), None);
+    }
+
+    /// The same for two outputs of one transaction that carry one index.
+    #[test]
+    fn an_output_index_given_twice_holds_one_output() {
+        let mut reader = Reader::deployed();
+        let first = registration(1, Credential::Key(ALICE));
+        let second = registration(2, Credential::Key(ALICE));
+        let mut twice = tx(1).signed_by(ALICE).node(&first).node(&second);
+        twice.outputs[1].index = 0;
+        reader.apply(twice);
+        assert_eq!(reader.view().nodes.len(), 1);
+        reader.apply(tx(2).spends(1, 0));
+        assert!(reader.view().nodes.is_empty());
+    }
+
+    // ---- generated histories ----
+
+    /// The proofs of the generated histories: node `n` (1 or 2) for Alice
+    /// and for Bob. Signing is the slow part of a registration.
+    fn generated_proof(n: u8, operator: &Hash28) -> [u8; 64] {
+        static PROOFS: OnceLock<Vec<[u8; 64]>> = OnceLock::new();
+        let proofs = PROOFS.get_or_init(|| {
+            vec![
+                proof(1, &ALICE),
+                proof(1, &BOB),
+                proof(2, &ALICE),
+                proof(2, &BOB),
+            ]
+        });
+        let which = usize::from(n - 1) * 2 + usize::from(*operator == BOB);
+        proofs[which]
+    }
+
+    fn generated_key(n: u8) -> [u8; 32] {
+        static KEYS: OnceLock<[[u8; 32]; 2]> = OnceLock::new();
+        KEYS.get_or_init(|| [key(1), key(2)])[usize::from(n - 1)]
+    }
+
+    /// One output of a generated transaction.
+    #[derive(Clone, Debug)]
+    enum Out {
+        /// A parameter output: the deployment's, or with a change to the
+        /// schedule, to the deposit, or to a registry.
+        Parameters(u8),
+        /// A node registration. With `continues`, of the key and operator
+        /// of a node output the transaction spends, if it spends one.
+        Node {
+            continues: bool,
+            key: u8,
+            operator: u8,
+            proven: bool,
+            held: bool,
+            stated: bool,
+            withdrawing: bool,
+        },
+        /// A topic registration: with the identifier of a topic output the
+        /// transaction spends, with the one its first input derives, or
+        /// with a fixed one.
+        Topic {
+            identifier: u8,
+            policy: u8,
+        },
+        /// An output at one of the three scripts with a datum that is none.
+        Junk(u8),
+        Elsewhere,
+    }
+
+    /// One generated transaction: which earlier outputs it spends, how many
+    /// outputs of nobody's it spends besides, what it creates, who signs.
+    #[derive(Clone, Debug)]
+    struct Step {
+        spends: Vec<usize>,
+        fuel: u8,
+        outputs: Vec<Out>,
+        signers: u8,
+    }
+
+    fn any_out() -> impl Strategy<Value = Out> {
+        let node = (
+            any::<bool>(),
+            1_u8..3,
+            prop_oneof![4 => Just(0_u8), 4 => Just(1_u8), 1 => Just(2_u8)],
+            prop::bool::weighted(0.85),
+            prop::bool::weighted(0.9),
+            prop::bool::weighted(0.9),
+            prop::bool::weighted(0.2),
+        )
+            .prop_map(
+                |(continues, key, operator, proven, held, stated, withdrawing)| Out::Node {
+                    continues,
+                    key,
+                    operator,
+                    proven,
+                    held,
+                    stated,
+                    withdrawing,
+                },
+            );
+        let topic =
+            (0_u8..4, 0_u8..3).prop_map(|(identifier, policy)| Out::Topic { identifier, policy });
+        prop_oneof![
+            1 => (0_u8..4).prop_map(Out::Parameters),
+            8 => node,
+            6 => topic,
+            1 => (0_u8..3).prop_map(Out::Junk),
+            1 => Just(Out::Elsewhere),
+        ]
+    }
+
+    fn any_step() -> impl Strategy<Value = Step> {
+        (
+            proptest::collection::vec(0_usize..64, 0..3),
+            0_u8..3,
+            proptest::collection::vec(any_out(), 0..4),
+            prop_oneof![1 => Just(0_u8), 2 => Just(1_u8), 2 => Just(2_u8), 5 => Just(3_u8)],
+        )
+            .prop_map(|(spends, fuel, outputs, signers)| Step {
+                spends,
+                fuel,
+                outputs,
+                signers,
+            })
+    }
+
+    /// A history: whether it begins with the deployment's parameter output,
+    /// and its transactions.
+    fn any_history(max: usize) -> impl Strategy<Value = (bool, Vec<Step>)> {
+        (
+            prop::bool::weighted(0.9),
+            proptest::collection::vec(any_step(), 0..max),
+        )
+    }
+
+    /// What a generated output is, for a later transaction that spends it.
+    #[derive(Clone, Copy)]
+    enum Made {
+        Node([u8; 32], Credential),
+        Topic([u8; 32]),
+        Other,
+    }
+
+    /// Writes the transactions of a history. Each has an identifier of its
+    /// own, derived from its number and from `fork`, so that two histories
+    /// that part ways have different transactions from there on.
+    struct Writer {
+        made: Vec<(OutputRef, Made)>,
+        number: u32,
+    }
+
+    impl Writer {
+        fn new() -> Self {
+            Self {
+                made: Vec::new(),
+                number: 0,
+            }
+        }
+
+        fn identifier(&mut self, fork: u8) -> [u8; 32] {
+            self.number += 1;
+            let mut hash = Sha256::new();
+            hash.update(self.number.to_be_bytes());
+            hash.update([fork]);
+            hash.finalize().into()
+        }
+
+        /// The transaction that creates the deployment's parameter output.
+        /// No generated transaction spends that output: one that did would
+        /// leave most histories without parameters.
+        fn deployment(&mut self) -> MemoryTx {
+            let tx_hash = self.identifier(0);
+            MemoryTx {
+                tx_hash,
+                inputs: Vec::new(),
+                outputs: vec![MemoryOutput {
+                    payment: PARAMS,
+                    lovelace: 2,
+                    tokens: Vec::new(),
+                    inline_datum: Some(encode_parameters(&parameters())),
+                }],
+                required_signers: Vec::new(),
+            }
+        }
+
+        fn write(&mut self, step: &Step, fork: u8) -> MemoryTx {
+            let tx_hash = self.identifier(fork);
+            let mut spent = Vec::new();
+            let mut inputs = Vec::new();
+            if !self.made.is_empty() {
+                for which in &step.spends {
+                    let (reference, made) = self.made[which % self.made.len()];
+                    inputs.push(reference);
+                    spent.push(made);
+                }
+            }
+            for n in 0..step.fuel {
+                let mut tx_id = tx_hash;
+                tx_id[0] = n;
+                tx_id[1] = 0xf0;
+                inputs.push(OutputRef { tx_id, index: 0 });
+            }
+            let first = inputs.iter().min().copied();
+
+            let mut outputs = Vec::new();
+            for (out, index) in step.outputs.iter().zip(0_u32..) {
+                let (output, made) = Self::output(out, &spent, first);
+                self.made.push((
+                    OutputRef {
+                        tx_id: tx_hash,
+                        index,
+                    },
+                    made,
+                ));
+                outputs.push(output);
+            }
+            let required_signers = [ALICE, BOB]
+                .into_iter()
+                .zip([1_u8, 2])
+                .filter(|(_, bit)| step.signers & bit != 0)
+                .map(|(signer, _)| signer)
+                .collect();
+            MemoryTx {
+                tx_hash,
+                inputs,
+                outputs,
+                required_signers,
+            }
+        }
+
+        fn output(out: &Out, spent: &[Made], first: Option<OutputRef>) -> (MemoryOutput, Made) {
+            let pays = |payment: Hash28, lovelace: u64, datum: Vec<u8>| MemoryOutput {
+                payment,
+                lovelace,
+                tokens: Vec::new(),
+                inline_datum: Some(datum),
+            };
+            match *out {
+                Out::Parameters(which) => {
+                    let mut datum = parameters();
+                    match which {
+                        1 => datum.t_epoch = 700,
+                        2 => datum.deposit = DEPOSIT - 1,
+                        3 => datum.node_registry = ELSEWHERE,
+                        _ => {}
+                    }
+                    (pays(PARAMS, 2, encode_parameters(&datum)), Made::Other)
+                }
+                Out::Node {
+                    continues,
+                    key,
+                    operator,
+                    proven,
+                    held,
+                    stated,
+                    withdrawing,
+                } => {
+                    let own = (
+                        generated_key(key),
+                        [
+                            Credential::Key(ALICE),
+                            Credential::Key(BOB),
+                            Credential::Script(ALICE),
+                        ][usize::from(operator)],
+                        key,
+                    );
+                    let (node_id, operator, key) = spent
+                        .iter()
+                        .find_map(|made| match made {
+                            Made::Node(id, operator) if continues => {
+                                let key = if *id == generated_key(1) { 1 } else { 2 };
+                                Some((*id, *operator, key))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(own);
+                    let (Credential::Key(hash) | Credential::Script(hash)) = operator;
+                    let datum = NodeDatum {
+                        node_id,
+                        operator,
+                        topics: BTreeSet::from([[0x71; 32]]),
+                        endpoints: Vec::new(),
+                        deposit: if stated { DEPOSIT } else { DEPOSIT - 1 },
+                        registered_epoch: EpochIndex::new(3),
+                        state: if withdrawing {
+                            NodeEntryState::Withdrawing {
+                                claimable_from: EpochIndex::new(9),
+                            }
+                        } else {
+                            NodeEntryState::Active
+                        },
+                        proof: if proven {
+                            generated_proof(key, &hash)
+                        } else {
+                            [0; 64]
+                        },
+                    };
+                    let lovelace = if held { DEPOSIT } else { DEPOSIT - 1 };
+                    (
+                        pays(NODES, lovelace, encode_node(&datum)),
+                        Made::Node(node_id, operator),
+                    )
+                }
+                Out::Topic { identifier, policy } => {
+                    let fixed = [0x7b; 32];
+                    let derives = first.map_or(fixed, derived);
+                    let continued = spent.iter().find_map(|made| match made {
+                        Made::Topic(id) => Some(*id),
+                        _ => None,
+                    });
+                    let id = match identifier {
+                        0 => fixed,
+                        1 => derives,
+                        _ => continued.unwrap_or(derives),
+                    };
+                    let policy = match policy {
+                        0 => DatumPolicy::Open,
+                        1 => restricted(&[7]),
+                        _ => restricted(&[7, 8]),
+                    };
+                    (
+                        pays(TOPICS, 2, encode_topic(&topic(id, policy))),
+                        Made::Topic(id),
+                    )
+                }
+                Out::Junk(at) => {
+                    let payment = [PARAMS, NODES, TOPICS][usize::from(at)];
+                    (pays(payment, DEPOSIT, vec![0xff]), Made::Other)
+                }
+                Out::Elsewhere => (pays(ELSEWHERE, 1, vec![0xff]), Made::Other),
+            }
+        }
+    }
+
+    /// The transactions of a history, each written with `fork`.
+    fn written(writer: &mut Writer, steps: &[Step], fork: u8) -> Vec<MemoryTx> {
+        steps.iter().map(|step| writer.write(step, fork)).collect()
+    }
+
+    /// Pushes `txs` onto `chain` in blocks of the sizes `sizes` gives in
+    /// turn, the last block taking what is left.
+    fn push(chain: &mut MemoryChain, txs: &[MemoryTx], sizes: &[usize]) {
+        let mut rest = txs;
+        let mut sizes = sizes.iter().copied().cycle();
+        while !rest.is_empty() {
+            let size = sizes.next().unwrap_or(1).clamp(1, rest.len());
+            let (block, later) = rest.split_at(size);
+            let slot = chain.tip().expect("a tip").slot.0 + 3;
+            chain.push_block(Slot(slot), block.to_vec());
+            rest = later;
+        }
+    }
+
+    fn memory_chain() -> MemoryChain {
+        let anchor = ClockAnchor {
+            slot: Slot(0),
+            unix_ms: 0,
+            slot_length_ms: 1000,
+        };
+        MemoryChain::new(anchor, NetworkKind::Devnet)
+    }
+
+    /// Every credential the generated histories pay to: the three scripts,
+    /// and the one a generated parameter output can name as a registry.
+    const ALL: [Hash28; 4] = [PARAMS, NODES, TOPICS, ELSEWHERE];
+
+    /// Every transaction of `chain` that touches one of those.
+    fn all_of(chain: &mut MemoryChain) -> Vec<ChainTx> {
+        let tip = chain.tip().expect("a tip").height;
+        chain.transactions(&ALL, 0, tip).expect("up to the tip")
+    }
+
+    /// Reads the blocks above `after` up to `upto` into `index` as a
+    /// reader that follows a chain does: it asks for the credentials the
+    /// index says to watch, and when what it was given names the registries
+    /// it leaves the index as it was and asks for the same blocks again,
+    /// with the registries watched.
+    fn ingest(chain: &mut MemoryChain, index: &mut RegistryIndex, after: u64, upto: u64) {
+        let mut watched = index.watched();
+        loop {
+            let mut read = index.clone();
+            for tx in chain
+                .transactions(&watched, after, upto)
+                .expect("up to the tip")
+            {
+                read.apply(&tx).expect("the chain's order");
+            }
+            if read.watched() == watched {
+                *index = read;
+                return;
+            }
+            watched = read.watched();
+        }
+    }
+
+    /// An index that has read all of `chain` at once.
+    fn read_whole(chain: &mut MemoryChain) -> RegistryIndex {
+        let mut index = index_of(untokened());
+        let tip = chain.tip().expect("a tip").height;
+        ingest(chain, &mut index, 0, tip);
+        index
+    }
+
+    /// The reader's rules written a second time, over a list that is
+    /// searched from end to end at every step: every output held with what
+    /// was decided about it when it was created.
+    #[derive(Default)]
+    struct Model {
+        first: Option<ParametersDatum>,
+        held: Vec<(OutputRef, Held)>,
+    }
+
+    type Place = (TxPosition, u32);
+
+    fn reference_of(tx: &ChainTx, output: &TxOutput) -> OutputRef {
+        OutputRef {
+            tx_id: tx.tx_hash,
+            index: output.index,
+        }
+    }
+
+    fn datum_of(output: &TxOutput) -> Vec<u8> {
+        output.inline_datum.clone().unwrap_or_default()
+    }
+
+    #[derive(Clone)]
+    enum Held {
+        Parameters(ParametersDatum),
+        Node {
+            datum: NodeDatum,
+            registered: Place,
+            authorised: bool,
+            valid: bool,
+        },
+        Topic {
+            datum: TopicDatum,
+            created: Place,
+            derived: bool,
+        },
+    }
+
+    impl Model {
+        /// Applies `tx` and returns the identifiers of the topics it spent
+        /// or created an output of.
+        fn apply(&mut self, tx: &ChainTx) -> BTreeSet<[u8; 32]> {
+            let (spent, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+                .into_iter()
+                .partition(|(reference, _)| tx.inputs.contains(reference));
+            self.held = kept;
+            let mut touched: BTreeSet<[u8; 32]> = spent
+                .iter()
+                .filter_map(|(_, held)| match held {
+                    Held::Topic { datum, .. } => Some(datum.topic_id),
+                    _ => None,
+                })
+                .collect();
+
+            let mut outputs: Vec<&TxOutput> = tx.outputs.iter().collect();
+            outputs.sort_by_key(|output| output.index);
+            for output in &outputs {
+                if output.payment == PARAMS {
+                    if let Ok(parameters) = decode_parameters(&datum_of(output)) {
+                        self.first.get_or_insert_with(|| parameters.clone());
+                        self.held
+                            .push((reference_of(tx, output), Held::Parameters(parameters)));
+                    }
+                }
+            }
+            let Some(first) = self.first.clone() else {
+                return touched;
+            };
+            for output in &outputs {
+                if output.payment == first.node_registry {
+                    if let Ok(node) = decode_node(&datum_of(output)) {
+                        let held = Self::node(tx, output, node, &spent, first.deposit);
+                        self.held.push((reference_of(tx, output), held));
+                    }
+                } else if output.payment == first.topic_registry {
+                    if let Ok(topic) = decode_topic(&datum_of(output)) {
+                        touched.insert(topic.topic_id);
+                        let held = Self::topic(tx, output, topic, &spent);
+                        self.held.push((reference_of(tx, output), held));
+                    }
+                }
+            }
+            touched
+        }
+
+        /// What is decided about a node output when it is created.
+        fn node(
+            tx: &ChainTx,
+            output: &TxOutput,
+            node: NodeDatum,
+            spent: &[(OutputRef, Held)],
+            deposit: u64,
+        ) -> Held {
+            let continued = spent
+                .iter()
+                .filter_map(|(reference, held)| match held {
+                    Held::Node {
+                        datum,
+                        registered,
+                        authorised,
+                        ..
+                    } if datum.node_id == node.node_id => {
+                        Some((*registered, *reference, datum.operator, *authorised))
+                    }
+                    _ => None,
+                })
+                .min();
+            let signed = matches!(
+                node.operator,
+                Credential::Key(hash) if tx.required_signers.contains(&hash)
+            );
+            let (registered, authorised) = match continued {
+                Some((registered, _, operator, authorised)) => (
+                    registered,
+                    if operator == node.operator {
+                        authorised
+                    } else {
+                        signed
+                    },
+                ),
+                None => ((tx.position, output.index), signed),
+            };
+            let (Credential::Key(hash) | Credential::Script(hash)) = node.operator;
+            let valid = authorised
+                && verify_proof(&Ed25519Verifier, &node.node_id, &hash, &node.proof)
+                && output.lovelace >= deposit
+                && node.deposit >= deposit;
+            Held::Node {
+                datum: node,
+                registered,
+                authorised,
+                valid,
+            }
+        }
+
+        /// What is decided about a topic output when it is created.
+        fn topic(
+            tx: &ChainTx,
+            output: &TxOutput,
+            topic: TopicDatum,
+            spent: &[(OutputRef, Held)],
+        ) -> Held {
+            let continued = spent
+                .iter()
+                .filter_map(|(reference, held)| match held {
+                    Held::Topic {
+                        datum,
+                        created,
+                        derived,
+                    } if datum.topic_id == topic.topic_id => Some((*created, *reference, *derived)),
+                    _ => None,
+                })
+                .min();
+            let (created, derived) = match continued {
+                Some((created, _, derived)) => (created, derived),
+                None => (
+                    (tx.position, output.index),
+                    tx.inputs
+                        .iter()
+                        .min()
+                        .is_some_and(|input| topic_id::derive(input) == topic.topic_id),
+                ),
+            };
+            Held::Topic {
+                datum: topic,
+                created,
+                derived,
+            }
+        }
+
+        fn nodes(&self) -> BTreeMap<[u8; 32], NodeDatum> {
+            let mut best: BTreeMap<[u8; 32], (Place, OutputRef, &NodeDatum)> = BTreeMap::new();
+            for (reference, held) in &self.held {
+                if let Held::Node {
+                    datum,
+                    registered,
+                    valid: true,
+                    ..
+                } = held
+                {
+                    let this = (*registered, *reference, datum);
+                    let kept = best.entry(datum.node_id).or_insert(this);
+                    if (this.0, this.1) < (kept.0, kept.1) {
+                        *kept = this;
+                    }
+                }
+            }
+            best.into_iter()
+                .map(|(id, (_, _, datum))| (id, datum.clone()))
+                .collect()
+        }
+
+        fn topics(&self) -> BTreeMap<[u8; 32], TopicDatum> {
+            let mut best: BTreeMap<[u8; 32], (Place, OutputRef, &TopicDatum)> = BTreeMap::new();
+            for (reference, held) in &self.held {
+                if let Held::Topic {
+                    datum,
+                    created,
+                    derived: true,
+                } = held
+                {
+                    let this = (*created, *reference, datum);
+                    let kept = best.entry(datum.topic_id).or_insert(this);
+                    if (this.0, this.1) < (kept.0, kept.1) {
+                        *kept = this;
+                    }
+                }
+            }
+            best.into_iter()
+                .map(|(id, (_, _, datum))| (id, datum.clone()))
+                .collect()
+        }
+
+        fn view(&self) -> Result<RegistryView, ViewError> {
+            let outputs: Vec<&ParametersDatum> = self
+                .held
+                .iter()
+                .filter_map(|(_, held)| match held {
+                    Held::Parameters(datum) => Some(datum),
+                    _ => None,
+                })
+                .collect();
+            let parameters = match outputs.as_slice() {
+                [] => return Err(ViewError::ParameterAbsent),
+                [one] => (*one).clone(),
+                _ => return Err(ViewError::ParameterAmbiguous),
+            };
+            let first = self.first.as_ref().expect("an output was read");
+            if (parameters.node_registry, parameters.topic_registry)
+                != (first.node_registry, first.topic_registry)
+            {
+                return Err(ViewError::RegistriesChanged);
+            }
+            if parameters.deposit != first.deposit {
+                return Err(ViewError::ImmutableFieldChanged);
+            }
+            Ok(RegistryView {
+                parameters,
+                nodes: self.nodes(),
+                topics: self.topics(),
+            })
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(192))]
+
+        /// After every transaction of any history the view is what the
+        /// rules say, and the policies reported are those of the topics the
+        /// transaction touched.
+        #[test]
+        fn the_view_is_what_the_rules_say(
+            (deployed, steps) in any_history(24),
+            sizes in proptest::collection::vec(1_usize..4, 1..4),
+        ) {
+            let mut writer = Writer::new();
+            let mut txs = Vec::new();
+            if deployed {
+                txs.push(writer.deployment());
+            }
+            txs.extend(written(&mut writer, &steps, 0));
+            let mut chain = memory_chain();
+            push(&mut chain, &txs, &sizes);
+
+            let mut index = index_of(untokened());
+            let mut model = Model::default();
+            for tx in all_of(&mut chain) {
+                let applied = index.apply(&tx).expect("the chain's order");
+                let touched = model.apply(&tx);
+                prop_assert_eq!(index.view(), model.view());
+
+                let topics = model.topics();
+                let expected: Vec<([u8; 32], DatumPolicy)> = touched
+                    .iter()
+                    .filter_map(|id| topics.get(id).map(|topic| (*id, topic.policy.clone())))
+                    .collect();
+                prop_assert_eq!(applied.policies, expected);
+            }
+        }
+
+        /// The view does not depend on how the reading of the chain was
+        /// divided: read at once with every script watched from the start,
+        /// and read in ranges watching what the index says to watch, the
+        /// registries are the same.
+        #[test]
+        fn the_view_does_not_depend_on_how_the_transactions_are_batched(
+            (deployed, steps) in any_history(24),
+            sizes in proptest::collection::vec(1_usize..4, 1..4),
+            cuts in proptest::collection::vec(0_u64..25, 0..5),
+        ) {
+            let mut writer = Writer::new();
+            let mut txs = written(&mut writer, &steps[..steps.len() / 3], 0);
+            if deployed {
+                txs.push(writer.deployment());
+            }
+            txs.extend(written(&mut writer, &steps[steps.len() / 3..], 0));
+            let mut chain = memory_chain();
+            push(&mut chain, &txs, &sizes);
+            let tip = chain.tip().expect("a tip").height;
+
+            let mut at_once = index_of(untokened());
+            for tx in all_of(&mut chain) {
+                at_once.apply(&tx).expect("the chain's order");
+            }
+
+            let mut in_ranges = index_of(untokened());
+            let mut cuts: Vec<u64> = cuts.into_iter().map(|cut| cut.min(tip)).collect();
+            cuts.push(tip);
+            cuts.sort_unstable();
+            let mut after = 0;
+            for upto in cuts {
+                ingest(&mut chain, &mut in_ranges, after, upto);
+                after = upto;
+            }
+
+            prop_assert_eq!(in_ranges.view(), at_once.view());
+            prop_assert_eq!(in_ranges.unread(), at_once.unread());
+            prop_assert_eq!(in_ranges.watched(), at_once.watched());
+        }
+
+        /// A reader that has read blocks which the chain then replaces
+        /// builds its index again from the start. What it gets is the
+        /// index of a reader that never saw the replaced blocks.
+        #[test]
+        fn an_index_rebuilt_after_a_rollback_is_a_fresh_one(
+            (deployed, kept) in any_history(12),
+            (_, dropped) in any_history(12),
+            (_, then) in any_history(12),
+            sizes in proptest::collection::vec(1_usize..4, 1..4),
+        ) {
+            let mut writer = Writer::new();
+            let mut common = Vec::new();
+            if deployed {
+                common.push(writer.deployment());
+            }
+            common.extend(written(&mut writer, &kept, 0));
+            let (made, number) = (writer.made.clone(), writer.number);
+            let replaced = written(&mut writer, &dropped, 1);
+            let mut writer = Writer { made, number };
+            let replacing = written(&mut writer, &then, 2);
+
+            let mut chain = memory_chain();
+            push(&mut chain, &common, &sizes);
+            let fork = chain.tip().expect("a tip").height;
+            push(&mut chain, &replaced, &sizes);
+            // A reader reads the blocks that are then replaced. Its index
+            // is of no further use: an index has no way back.
+            read_whole(&mut chain);
+            chain.rollback_to(fork);
+            push(&mut chain, &replacing, &sizes);
+            let rebuilt = read_whole(&mut chain);
+
+            let mut never = memory_chain();
+            push(&mut never, &common, &sizes);
+            push(&mut never, &replacing, &sizes);
+            let fresh = read_whole(&mut never);
+
+            prop_assert_eq!(rebuilt.view(), fresh.view());
+            prop_assert_eq!(rebuilt.unread(), fresh.unread());
+            prop_assert_eq!(rebuilt.watched(), fresh.watched());
+        }
+    }
+
+    /// The generated histories reach what the properties are about: views
+    /// with entries, keys and topics with several outputs, continuations,
+    /// and the states with no view.
+    #[test]
+    fn the_generated_histories_reach_the_cases() {
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+        let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
+        let mut runner = TestRunner::new_with_rng(Config::default(), rng);
+        let (mut with_nodes, mut with_topics, mut contested, mut continued) = (0, 0, 0, 0);
+        let (mut absent, mut ambiguous, mut changed, mut invalid) = (0, 0, 0, 0);
+        for _ in 0..256 {
+            let (deployed, steps) = any_history(24)
+                .new_tree(&mut runner)
+                .expect("a history")
+                .current();
+            let mut writer = Writer::new();
+            let mut txs = Vec::new();
+            if deployed {
+                txs.push(writer.deployment());
+            }
+            txs.extend(written(&mut writer, &steps, 0));
+            let mut chain = memory_chain();
+            push(&mut chain, &txs, &[1]);
+            let mut model = Model::default();
+            let mut positions = BTreeMap::new();
+            for tx in all_of(&mut chain) {
+                model.apply(&tx);
+                positions.insert(tx.tx_hash, tx.position);
+            }
+            let valid_nodes: Vec<[u8; 32]> = model
+                .held
+                .iter()
+                .filter_map(|(_, held)| match held {
+                    Held::Node {
+                        datum, valid: true, ..
+                    } => Some(datum.node_id),
+                    _ => None,
+                })
+                .collect();
+            let distinct: BTreeSet<[u8; 32]> = valid_nodes.iter().copied().collect();
+            contested += usize::from(valid_nodes.len() > distinct.len());
+            // A valid output that stands where an earlier transaction's
+            // output stood.
+            continued += usize::from(model.held.iter().any(|(reference, held)| match held {
+                Held::Node {
+                    registered,
+                    valid: true,
+                    ..
+                } => positions.get(&reference.tx_id) != Some(&registered.0),
+                _ => false,
+            }));
+            invalid += usize::from(model.held.iter().any(|(_, held)| {
+                matches!(
+                    held,
+                    Held::Node { valid: false, .. } | Held::Topic { derived: false, .. }
+                )
+            }));
+            match model.view() {
+                Ok(view) => {
+                    with_nodes += usize::from(!view.nodes.is_empty());
+                    with_topics += usize::from(!view.topics.is_empty());
+                }
+                Err(ViewError::ParameterAbsent) => absent += 1,
+                Err(ViewError::ParameterAmbiguous) => ambiguous += 1,
+                Err(ViewError::RegistriesChanged | ViewError::ImmutableFieldChanged) => {
+                    changed += 1;
+                }
+            }
+        }
+        for (what, count, least) in [
+            ("a view with a node entry", with_nodes, 64),
+            ("a view with a topic entry", with_topics, 64),
+            ("two valid outputs under one key", contested, 32),
+            ("a valid continuation", continued, 16),
+            ("an output that is no entry", invalid, 64),
+            ("no parameter output", absent, 8),
+            ("two parameter outputs", ambiguous, 8),
+            ("changed parameters", changed, 1),
+        ] {
+            assert!(
+                count >= least,
+                "{what}: {count} of 256, at least {least} wanted"
+            );
+        }
+    }
+}

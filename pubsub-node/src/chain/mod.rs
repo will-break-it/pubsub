@@ -14,12 +14,15 @@
 //! - [`source`]: the questions the reader asks of whatever the chain is read
 //!   from, and the error such a source answers with.
 //! - [`memory`]: a chain held in memory, written by calls, with rollbacks.
+//! - [`index`]: the registries as the chain's transactions leave them, and
+//!   the rules by which an output at a registry counts as an entry.
 //! - [`snapshot`]: the digest of a registry snapshot, and the fold of the
 //!   policy states confirmed after an epoch's cutoff into its narrowings.
 //!
 //! Nothing here performs I/O or knows the node's state.
 
 pub mod datum;
+pub mod index;
 pub mod memory;
 pub mod plutus_data;
 pub mod snapshot;
@@ -30,6 +33,10 @@ pub use datum::{
     decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
     Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,
     NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
+};
+pub use index::{
+    Applied, CipRules, DeploymentConfig, OutOfOrder, RegistryIndex, RegistryRules, RegistryView,
+    ViewError,
 };
 pub use memory::{MemoryChain, MemoryOutput, MemoryTx};
 pub use plutus_data::{CborFault, PlutusData};
