@@ -1146,16 +1146,18 @@ index by installs from then on.
       interleaving of ticks and inputs the current index never decreases and
       equals the greatest prepared index whose start has passed; a prototype
       state ignores the new events.
-      Done: 33 tests in `src/state/tests/cip_epoch.rs`, through `apply`, on
+      Done: 32 tests in `src/state/tests/cip_epoch.rs` (33 before the
+      review, see the note below), through `apply`, on
       states built by `into_cip` with Ed25519 keys; the fixtures for a
       snapshot, the inputs of an epoch and an install are in
       `src/state/tests/mod.rs` (`cip_snapshot`, `cip_inputs`,
       `cip_install`). Against handlers of the two events that do nothing,
-      28 of the 33 fail; the five that pass hold that something does not
-      happen, or are the test of the randomness type, and each of the
-      first four fails under a single change of the list in ADR 0052,
-      "Tests". Empty randomness has no test through `apply`: the type of
-      the field has no such value (`randomness_of_no_bytes_is_not_a_value`).
+      28 of the 32 fail; the four that pass hold that something does not
+      happen, and each fails under a single change of the list in ADR
+      0052, "Tests". Empty randomness has no test through `apply`: the
+      type of the field has no such value, and the test of that is with
+      the type (`randomness_rejects_zero_and_sixty_five_bytes`,
+      `src/epoch/context.rs`).
       Beyond the list: the clock keeps the greatest slot; a topic that ends
       is dropped at its last boundary; inputs for a prepared index replace
       the ones kept; a pass is made once and the next gap counted from it;
@@ -1169,7 +1171,9 @@ index by installs from then on.
       the engine, to the arms of `apply`, to `into_cip` and to the dial
       pass: 59 fail a test, and the two that pass change nothing a test
       could see (ADR 0052, "Tests"). One test was strengthened by that
-      round (an interval of zero).
+      round (an interval of zero). The review found a third change that
+      passed and that this record did not name, the guard of the dial pass
+      removed; it fails a test since (the note below).
       The tests of earlier packages that fed a CIP-profile state by the
       registry streams, by `Event::Epoch` or by writing `state.epoch.index`
       are on installs: `cip_link.rs` (with a test dial strategy whose picks
@@ -1223,6 +1227,24 @@ index by installs from then on.
       the library with all features (1406 before), the 12 of the allocation
       test and the six pin tests with their recorded digests.
 
+**Note**: after the review of this package (`analysis.md`, Addendum 22, F123
+to F130). `into_cip` drops what the state held of topics, members,
+subscriptions, links, the admission count and readiness, so a state of the
+CIP profile holds of them only what an install wrote. `handle_epoch` no
+longer clears the three sets of the CIP profile, which it cannot reach. The
+engine logs the inputs it keeps (`epoch_prepared`), the prepared epochs an
+install skips (`epoch_inputs_dropped`, cause `superseded`) and the snapshot
+digest of the epoch it installs. The test of "no dialling when idle" starts
+from a state in no epoch that has members to dial, a link and a refusal
+(`idle_with_members`), and fails without the guard of the dial pass; the
+test of two prepared epochs holds that the earlier one is let go; the test
+of the randomness type that was repeated here is removed. Two tests are new
+in `cip_link.rs`: a node in no epoch reports a forwarded message and a bad
+signature (ADR 0052, "Phases", said it reports nothing), and what
+`into_cip` drops. 32 tests in `cip_epoch.rs`, 1437 in the library. All
+three gates pass at each commit of the round, the pin with its recorded
+digests.
+
 ---
 
 ## WP15 — Core epoch engine II: tip narrowing, chain status, degraded mode
@@ -1245,6 +1267,20 @@ acceptance point refuse already. Clearing the links of a stopped node is
 this package's. The fixtures `cip_snapshot`, `cip_inputs`, `cip_install`,
 `tick` and `prepared` are in `src/state/tests/mod.rs`; `state_under` in
 `cip_epoch.rs` builds a state with a given `EpochConfig`.
+
+**Note (from the review of WP14)**: "refuse already" has one exception to
+keep for `Stopped`. The link handler looks at the epoch at check 2, after
+the emitter (1a) and the signature (1c), so a node in no epoch still
+reports a forwarded message and a bad signature
+(`a_node_in_no_epoch_reports_a_forwarded_message_and_a_bad_signature`, on
+an idle node; ADR 0052, "Phases"). A stopped node, unlike an idle one an
+event can reach, has subscriptions, members and readiness: the test that
+it dials nobody can start from `idle_with_members` in `cip_epoch.rs`,
+which writes such a state by hand, and from the assertions of
+`an_idle_node_dials_nobody` (no effect, no pending entry, no pick
+remembered). The reasons for stopping belong in the log beside the
+records the engine writes now (`epoch_prepared`, `epoch_inputs_dropped`,
+`epoch_installed`).
 
 - [ ] T058 [US4] Tests first, failing for the right reason before T059:
       `Overrun` at the end slot when nothing is prepared; `Stopped` after

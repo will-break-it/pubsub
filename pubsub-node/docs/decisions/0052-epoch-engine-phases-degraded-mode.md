@@ -78,6 +78,21 @@ no effects and changes nothing. The prototype profile therefore runs the
 code it ran before: the engine of a `Streams` state does nothing, and the
 experiments pin (ADR 0064) passes with its digests unedited.
 
+`into_cip` carries nothing over that the streams feed. The topics, the
+members, the subscriptions (those `NodeState::new` was given among them),
+the links, the admission count and the readiness of the state are dropped
+as it enters the profile, so that "never by both" does not rest on the
+caller: a state of the CIP profile holds of these only what an install
+wrote. No peer is told of a dropped link; a caller enters the profile
+before it applies an event. The epoch nonce is left as it is: nothing
+reads it in a state that is in no epoch, and the first install replaces
+it.
+
+`Event::Epoch` is the prototype profile's alone. Its fold clears the
+prototype's admission count and nothing of the CIP profile: the admitted
+peers, the refused dials and the node's own selections are written in the
+CIP profile only, and cleared there by the install.
+
 The streams are not folded in the CIP profile at all, also not before the
 first install and not as a supplement to a snapshot. A stream event states
 the registries at the tip, which is what the CIP forbids as the source of
@@ -116,6 +131,16 @@ index (the reader sends an epoch again after it rebuilt it). At most four
 are kept (`MAX_PREPARED`); of more, the smallest indexes are let go. The
 bound is on what the reader can make the state hold: a snapshot is the
 size of the registries.
+
+What became of each prepared epoch can be read from the log. Inputs that
+are kept are logged as `epoch_prepared`, with the index, the first slot,
+the digest of the snapshot and whether they took the place of kept ones.
+Inputs that are not kept, or not kept any longer, are logged as
+`epoch_inputs_dropped` with the cause: one of the three checks above,
+`too_many_prepared`, or `superseded` for a prepared epoch that a later
+one's install skips. The install is logged as `epoch_installed` with the
+digest of its snapshot, so that after the reader rebuilt an epoch the log
+says which of the two snapshots the node is in. No test reads the log.
 
 ### `advance`, the only place an epoch changes
 
@@ -199,9 +224,22 @@ pub enum EpochPhase { Idle, Running, Overrun { since: Slot }, Stopped { since: S
 A node of the CIP profile is in an epoch in `Running` and `Overrun` only.
 `NodeState::epoch_context` is `None` otherwise, and every reader of the
 epoch goes through it (ADR 0062): a node in no epoch makes no dial pass,
-drops every link message without an answer and without a report, and the
-acceptance point refuses a message with `NotParticipating`. A node of the
-prototype profile is always in the epoch of its nonce.
+answers no link message, and the acceptance point refuses a message with
+`NotParticipating`. A node of the prototype profile is always in the
+epoch of its nonce.
+
+A link message is not always dropped unreported by a node in no epoch.
+The checks keep the order of DESIGN 7.2 in every phase, and the epoch is
+check 2. A message that another peer than its emitter delivered (check
+1a), or whose signature does not verify (check 1c), is reported with
+`Effect::Misbehaved` before the node looks at its epoch, also before its
+first install; the signature is verified there too. Only a message that
+passes checks 1a to 1c is dropped at check 2, without an answer and
+without a report. Tests:
+`a_node_in_no_epoch_reports_a_forwarded_message_and_a_bad_signature` and
+`a_request_before_the_first_epoch_is_installed_is_dropped_silently`. The
+package that adds `Stopped`, and the transport, which closes the session
+of a reported peer, build on this.
 
 ### Degraded mode
 
@@ -267,8 +305,10 @@ differences from what `DESIGN.md` lists, for WP14:
   inputs whose randomness is empty. `EpochRandomness` holds between 1 and
   64 bytes and has no empty value, so the case
   cannot reach the handler and a check for it could not be tested. The
-  check is made where the bytes become a value. Test:
-  `randomness_of_no_bytes_is_not_a_value`.
+  check is made where the bytes become a value, and its test is with the
+  type: `randomness_rejects_zero_and_sixty_five_bytes` in
+  `src/epoch/context.rs`. The tests of the engine have none: no change to
+  the engine could make one fail.
 - **The install clears the node's own selections too.** DESIGN 9.4 step 1
   lists the links, the admissions, their count and the refusals. The set
   `selected` came with ADR 0051 after the design was written and is of the
@@ -305,6 +345,20 @@ differences from what `DESIGN.md` lists, for WP14:
   guard needed no change; what changed is that `epoch_context` can now be
   `None`. It is always `Some`
   in `Streams` mode, which is what keeps the experiments as they were.
+  Test: `an_idle_node_dials_nobody`. A state in no epoch that an event
+  can reach has no subscription and no member, and its dial pass has
+  nobody to pick whatever guards it. The test therefore writes a state in
+  no epoch that is ready, subscribed and knows three members, holds a
+  link with one of them and was refused by another, and requires that a
+  heartbeat and a tick send nothing, begin no dial and remember no pick.
+  The link and the refusal are there because a request cannot be built
+  without an epoch in any case: a pass that ran would ask nobody, and
+  would still remember the held and the refused pick as selections of an
+  epoch the node is not in.
+- **`into_cip` drops what the state held.** DESIGN 6.4 says that it sets
+  the profile, the mode and the store. It also clears what the streams
+  and the constructor wrote (above, "Two registry modes"). Test:
+  `into_cip_drops_what_the_registry_streams_and_the_prototype_handshake_left`.
 - **A link Request has no readiness check of its own any more.** ADR 0051
   added one (appendix A has it, DESIGN 7.3 does not), against a state that
   answers from a partial view while the streams are still being folded,
@@ -383,7 +437,7 @@ differences from what `DESIGN.md` lists, for WP14:
 ### Tests
 
 In `src/state/tests/cip_epoch.rs`, through `apply`, on states with Ed25519
-keys built by `into_cip`: 33 tests. The install is tested on a snapshot
+keys built by `into_cip`: 32 tests. The install is tested on a snapshot
 with open, restricted, ended, ending and unlisted topics and with active,
 withdrawing and absent entries. Each cause for which inputs are dropped
 has a test in which only that cause differs from inputs that are
@@ -396,11 +450,10 @@ before the first, and each of the two new events to change nothing in a
 prototype state.
 
 The tests were run against handlers of the two events that do nothing:
-28 of the 33 fail. Of the five that pass, four hold that something does
-not happen (a state is in no epoch before an install, the streams bring a
+28 of the 32 fail. The four that pass hold that something does not happen
+(a state is in no epoch before an install, the streams bring a
 CIP-profile state into none, a prototype state is in its epoch and ignores
-the new events) and each fails under a change named below; the fifth is
-the test of the randomness type.
+the new events) and each fails under a change named below.
 
 Each of the following single changes to the code was shown to fail at
 least one test: any of the six clears of the install left out; the topics
@@ -425,17 +478,26 @@ prototype state in no epoch; `epoch_context` always `Some`; the status
 without the digest, with the slots exchanged or without the clock's slot;
 each of the four stream events handled in a CIP-profile state; the slot
 tick handled in a prototype state; `into_cip` leaving the state on the
-streams.
+streams, or keeping any one of the seven fields it clears; the dial pass
+without its guard for a node in no epoch; the epoch looked at before
+checks 1a and 1c of a link message, or a failure of check 1a not reported
+by a node in no epoch.
 
 Two single changes pass every test, and change nothing a test could see.
 `advance` asks whether the node is in an epoch before it makes a dial
-pass that is due; without the question the dial pass itself refuses, since
-a node that has installed nothing is not ready, and dials nothing. It is
-kept so that a node in no epoch does no work, and logs nothing, at each
-slot. And a
+pass that is due; without the question the dial pass itself refuses, by
+its own guard for a node in no epoch, and dials nothing. The question is
+kept so that a node in no epoch does no work at each slot. The guard of
+the dial pass is not such a change: without it, alone or together with
+the question of `advance`, `an_idle_node_dials_nobody` fails. And a
 prototype state that handled `EpochInputs` would drop them at the first
 check, because it has no deployment; the arm that ignores them says so
 without relying on it.
+
+The first form of this record named those two and no other, while the
+guard of the dial pass could be removed with every test passing: the
+test of an idle node ran on a state with nobody to dial (`analysis.md`,
+F127).
 
 ## Alternatives considered
 

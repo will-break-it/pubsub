@@ -2134,3 +2134,148 @@ code of the file chain changes.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1267 tests pass in the library (1266 before), and the
 six of the pin with their recorded digests.
+
+## Addendum 22 — 2026-12-06 (WP14 review findings F123–F130)
+
+The review of WP14 made nine findings, one of them major. Two say the same
+thing, and they are eight. Each was checked against the code, DESIGN 6.4,
+7.2 and 9, the constitution and the CIP ("Link establishment"). All eight
+are confirmed and all are resolved. One changes what a state does: F130,
+in `into_cip`, on a state no caller builds. The record of the decisions is
+ADR 0052, which is amended.
+
+Single changes were tried in a copy of the crate outside the checkout,
+with a target directory of its own; the copy is deleted.
+
+- **F123 (MINOR, docs and test coverage; reported twice)** — ADR 0052,
+  "Phases", said that a node in no epoch "drops every link message without
+  an answer and without a report". It does not. The checks of a link
+  message keep the order of DESIGN 7.2 and of the CIP, whose order "is
+  normative because it determines what a refusal reveals": the emitter
+  (1a) and the signature (1c) come before the epoch (2), and a failure of
+  either is reported with `Effect::Misbehaved` in every phase, also before
+  the first install. Only a message that passes both is dropped at check
+  2 unreported. The module documentation of `src/state/epoch.rs` and of
+  `src/state/link.rs` had it right, and no test held either behaviour for
+  a node in no epoch but the one of a valid Request. Checked: confirmed by
+  reading `link::handle`. **Resolution**: the sentence of the ADR is
+  corrected and says who builds on it (`Stopped`, and the transport, which
+  closes the session of a reported peer). Test:
+  `a_node_in_no_epoch_reports_a_forwarded_message_and_a_bad_signature`,
+  for each of the four actions, with the validly signed message as the
+  control. It fails with the epoch looked at before check 1a, and with a
+  failure of 1a not reported by a node in no epoch. No code changed.
+- **F124 (MINOR, dead code)** — `handle_epoch` cleared the admitted peers,
+  the refused dials and the node's own selections "of the CIP profile".
+  Since this package `Event::Epoch` reaches the function in `Streams` mode
+  only, which is the prototype profile, and the three sets are written in
+  the CIP profile only (`src/state/link.rs` and the dial pass under
+  `cip`). The statements were the interim of WP07 ("the epoch change that
+  clears the two sets is `Event::Epoch` until WP14") and did nothing.
+  Checked: confirmed; every write of the three sets was looked up.
+  **Resolution**: the three statements and their comment are removed, the
+  prototype's own counter is still cleared, and the function says where
+  the CIP profile's epoch changes. The pin passes with its recorded
+  digests.
+- **F125 (MINOR, docs)** — the documentation of the field `synced` and of
+  `is_synced` described the registry streams only, while a state of the
+  CIP profile ignores `Synced` and is made ready by its first install.
+  Checked: confirmed. **Resolution**: both say so.
+- **F126 (MINOR, constitution: transitions that can be read from the
+  log)** — three decisions of the engine left no record where their
+  neighbours do: inputs kept as a prepared epoch, inputs that take the
+  place of the ones kept for an index, and prepared epochs let go by the
+  install of a later one. `epoch_installed` had no digest, so after the
+  reader rebuilt an epoch the log did not say which of two snapshots for
+  an index the node was in. Checked: confirmed. **Resolution**:
+  `epoch_prepared` (index, first slot, snapshot digest, whether it
+  replaced kept inputs), `epoch_inputs_dropped` with the cause
+  `superseded` for each prepared epoch an install skips, and the snapshot
+  digest in `epoch_installed`. ADR 0052, "Prepared epochs", lists the
+  records. No test reads them.
+- **F127 (MAJOR, a test that cannot fail for what it names)** — the plan's
+  test "no dialling when idle", `an_idle_node_dials_nobody`, ran on a
+  state with no subscription and no member, where the dial strategy has
+  nobody to pick whatever guards the pass. The reviewer removed the guard
+  of `handle_heartbeat` for a node in no epoch, alone and together with
+  the question `advance` asks before a pass, and every test passed; with
+  `epoch_context` always present six tests failed and this one was not
+  among them. ADR 0052 and T054 named two single changes that pass every
+  test, and the guard of the dial pass was a third they did not name.
+  Checked: confirmed. A state in no epoch that an event can reach has
+  nobody to dial, so the test has to write one. And the guard is not
+  needed for what such a state sends: `control_message` builds no request
+  without an epoch. What the guard alone prevents is that a pass
+  remembers a pick it does not ask, a link held or a peer that refused,
+  as a selection of an epoch the node is not in. **Resolution**: the test
+  starts from a state in no epoch that is ready, subscribed and knows
+  three members, holds a link with one and was refused by another
+  (`idle_with_members`, written field by field as the message tests write
+  theirs), and first shows that the node's selection picks all three. A
+  heartbeat and a tick, sixty times each, send nothing, begin no dial and
+  remember no pick, and only the clock's slot changes (`with_clock_at` on
+  the fixtures' snapshot, in place of a second state that is ticked).
+  Under the change the reviewer named: without the guard of the dial pass
+  the test fails, alone and together with the question of `advance`; with
+  `epoch_context` always present it fails at the first heartbeat; without
+  the question of `advance` alone every test passes, which is the first of
+  the two changes the record named, and its reason there now names the
+  guard of the pass. Both guards are kept. ADR 0052, "Tests" and "Where the design documents differ", and
+  the note on WP15 in `tasks.md`: `Stopped` keeps subscriptions, members
+  and readiness, and its test of the dial pass can start from this one.
+- **F128 (MINOR, test coverage)** —
+  `of_two_prepared_epochs_that_have_started_the_later_is_installed` said
+  in its comment that the earlier epoch is let go and asserted nothing
+  between the install of the later one and the first slot of the next.
+  With the earlier prepared epochs kept, only the property failed.
+  Checked: confirmed. **Resolution**: one more tick in the installed
+  epoch, after which the node is still in it and the dial pass due at
+  that slot asks the members of that epoch. With the earlier epochs kept
+  the unit test now fails beside the property.
+- **F129 (MINOR, a test that restates another)** —
+  `randomness_of_no_bytes_is_not_a_value` stood for the plan's "empty η"
+  test, called `EpochRandomness::from_bytes` only, and repeated
+  `randomness_rejects_zero_and_sixty_five_bytes` in
+  `src/epoch/context.rs`; no change to the engine could fail it. The
+  deviation it stood for is sound: the two constructors of the type give
+  8 bytes or 1 to 64, so randomness of no bytes cannot reach the handler.
+  Checked: confirmed. **Resolution**: the test is removed; a comment in
+  its place, ADR 0052 and T054 name the test beside the type.
+  `cip_epoch.rs` has 32 tests.
+- **F130 (MINOR, a rule held by convention)** — "a state is never fed by
+  both" was stated in `src/state/epoch.rs`, in the documentation of
+  `apply` and in ADR 0052, and `into_cip` neither refused nor cleared a
+  state the registry streams had fed. Such a state was in the CIP profile
+  and in no epoch, and yet ready, subscribed and holding the prototype's
+  pending dials; subscriptions given to `NodeState::new` stayed as well.
+  No caller does this: the fixtures and the planned `Node::from_parts`
+  call `into_cip` on a state just built, and the first install replaces
+  all of it. Checked: confirmed by the reviewer's probe. **Resolution**:
+  `into_cip` drops the topics, the members, the subscriptions, the links
+  in both directions, the admission count and the readiness. Clearing was
+  chosen over a new `ProfileError`: the error would be one no operator can
+  cause and no caller can act on, and a function that cannot leave the
+  state mixed needs no rule beside it. No peer is told of a dropped link.
+  The epoch nonce, the recorded deliveries and the prototype's set of seen
+  hashes are left: the first is read by nothing in a state that is in no
+  epoch and replaced by the first install, and the other two are not what
+  the streams feed. This differs from DESIGN 6.4, which lists the three
+  things `into_cip` sets, and is recorded in ADR 0052. Test:
+  `into_cip_drops_what_the_registry_streams_and_the_prototype_handshake_left`:
+  a prototype state fed by the streams that dials one peer and admits
+  another enters the profile as the state a fresh one becomes. Each of
+  the seven statements left out fails it.
+
+Thirteen single changes and one of two together were run against the 258
+tests of `state::tests` built without the experiments feature: the seven
+of F130, the two of F123, the one of F128, `epoch_context` always present
+(eight tests fail) and the guard of the dial pass removed each fail a
+test, and so do the two guards removed together; the question of
+`advance` removed alone passes, as recorded. Against handlers of the two
+events that do nothing, 28 of the 32 tests of `cip_epoch.rs` fail, and the
+four that pass each hold that something does not happen.
+
+Gates after the changes, at each of the round's commits: formatting clean;
+clippy clean with all targets and all features; 1437 tests pass in the
+library (1436 before: one removed, two added), and the six of the pin
+with their recorded digests.
