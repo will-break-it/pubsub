@@ -1,5 +1,10 @@
-//! The digest of a registry snapshot, and the accumulation of an epoch's
-//! narrowings.
+//! The snapshot an epoch is derived from: how it is built from the
+//! registries, its digest, and the accumulation of an epoch's narrowings.
+//!
+//! [`build_snapshot`] turns the registries as the reader's rules see them at
+//! a registration cutoff ([`RegistryView`]) into the value the node's state
+//! is handed ([`RegistrySnapshot`]): identity keys and topic identifiers
+//! become the state's own types, and the snapshot gets its digest.
 //!
 //! Every node of an epoch has to derive it from the same snapshot. The
 //! digest is 32 bytes that two nodes, or two readers of the same chain, can
@@ -27,7 +32,7 @@
 //! says which it is, and all else has a fixed length, so two snapshots that
 //! differ anywhere differ in these bytes.
 //!
-//! The second half of the file is the [`NarrowingAccumulator`]: the fold of
+//! The last part of the file is the [`NarrowingAccumulator`]: the fold of
 //! the policy states the chain confirms after an epoch's registration
 //! cutoff into that epoch's [`Narrowings`].
 
@@ -35,11 +40,109 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
+use super::datum::{DatumPolicy, NodeEntryState, TopicEntryState};
+use super::index::RegistryView;
+use super::types::Slot;
 use crate::cip::lp::lp;
 use crate::cip::tags::SNAPSHOT_V1;
-use crate::epoch::inputs::{Narrowings, RegistrySnapshot};
+use crate::crypto::ed25519::parse_public_key;
+use crate::crypto::PublicKey;
+use crate::epoch::inputs::{Narrowings, NodeRecord, RegistrySnapshot, TopicRecord};
+use crate::epoch::{EpochSchedule, ScheduleError};
+use crate::profile::DeploymentId;
 use crate::topic::TopicId;
 use crate::topic_registry::PublicationPolicy;
+
+/// Why the registries at a cutoff do not make a snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SnapshotError {
+    /// The parameters state no epoch schedule.
+    #[error("the parameters state no epoch schedule: {0}")]
+    Schedule(#[from] ScheduleError),
+    /// The snapshot has no digest
+    /// ([`snapshot_digest`] answers `None` for it).
+    #[error("the snapshot has no digest")]
+    NoDigest,
+}
+
+/// The snapshot of the registries `view` shows, for the deployment
+/// `deployment`, read at the registration cutoff `cutoff`.
+///
+/// `view` is the registries after every confirmed transaction with a slot
+/// up to `cutoff`, as the reader's rules see them. The snapshot holds every
+/// entry of it, with these conversions:
+///
+/// - A node entry's identity becomes a key through [`parse_public_key`]. An
+///   entry whose 32 bytes are not a key the node accepts is left out: no
+///   signature verifies under it, so it could neither take part nor
+///   publish.
+/// - A node's topics are kept as it lists them, whether or not the topic
+///   has an entry or is live.
+/// - A restricted policy's keys are kept as the 32 bytes the datum lists.
+///   They are not held to be keys: a listed key under which nothing
+///   verifies authorises nobody.
+pub fn build_snapshot(
+    view: &RegistryView,
+    deployment: DeploymentId,
+    cutoff: Slot,
+) -> Result<RegistrySnapshot, SnapshotError> {
+    let schedule = EpochSchedule::from_parameters(&view.parameters)?;
+    let nodes = view
+        .nodes
+        .iter()
+        .filter_map(|(id, datum)| {
+            let key = parse_public_key(id).ok()?;
+            let record = NodeRecord {
+                active: datum.state == NodeEntryState::Active,
+                topics: datum.topics.iter().copied().map(TopicId::from_id).collect(),
+            };
+            Some((key, record))
+        })
+        .collect();
+    let topics = view
+        .topics
+        .iter()
+        .map(|(id, datum)| {
+            let record = TopicRecord {
+                policy: publication_policy(&datum.policy),
+                retention: datum.retention,
+                ends_at: match datum.state {
+                    TopicEntryState::Live => None,
+                    TopicEntryState::Ending { ends_at } => Some(ends_at),
+                },
+            };
+            (TopicId::from_id(*id), record)
+        })
+        .collect();
+    with_digest(RegistrySnapshot {
+        deployment,
+        cutoff,
+        schedule,
+        nodes,
+        topics,
+        digest: [0; 32],
+    })
+}
+
+/// The publication policy a topic's datum states, in the state's type.
+#[must_use]
+pub fn publication_policy(policy: &DatumPolicy) -> PublicationPolicy {
+    match policy {
+        DatumPolicy::Open => PublicationPolicy::Open,
+        DatumPolicy::Restricted(keys) => PublicationPolicy::Restricted(
+            keys.iter()
+                .map(|key| PublicKey::new(key.to_vec()))
+                .collect(),
+        ),
+    }
+}
+
+/// `snapshot` with its digest computed and written to its field, whatever
+/// the field held.
+fn with_digest(mut snapshot: RegistrySnapshot) -> Result<RegistrySnapshot, SnapshotError> {
+    snapshot.digest = snapshot_digest(&snapshot).ok_or(SnapshotError::NoDigest)?;
+    Ok(snapshot)
+}
 
 /// The byte that stands for the first of two alternatives: no pending
 /// change, an active entry, an open topic, a topic with no end.
@@ -188,12 +291,24 @@ mod tests {
     use proptest::prelude::*;
     use sha2::{Digest, Sha256};
 
-    use super::{count, snapshot_digest, write_layout, NarrowingAccumulator, Sink};
-    use crate::chain::{PendingChange, Slot};
+    use super::{
+        build_snapshot, count, publication_policy, snapshot_digest, with_digest, write_layout,
+        NarrowingAccumulator, Sink, SnapshotError,
+    };
+    use crate::chain::{
+        encode_node, encode_parameters, encode_topic, Authority, BeaconSource, ChainTx, CipRules,
+        Credential, DatumPolicy, DeploymentConfig, NodeDatum, NodeEntryState, ParametersDatum,
+        PendingChange, RegistryIndex, RegistryView, Slot, TopicDatum, TopicEntryState, TxOutput,
+        TxPosition,
+    };
+    use crate::cip::registration::sign_proof;
+    use crate::cip::topic_id;
+    use crate::crypto::ed25519::Ed25519Signer;
     use crate::crypto::PublicKey;
     use crate::epoch::inputs::{
         Narrowings, NodeRecord, RegistrySnapshot, TipNarrowing, TopicRecord,
     };
+    use crate::epoch::ScheduleError;
     use crate::epoch::{EpochIndex, EpochSchedule};
     use crate::profile::DeploymentId;
     use crate::topic::TopicId;
@@ -1375,6 +1490,423 @@ mod tests {
         }
         for (count, change) in made.iter().zip(CHANGES) {
             assert!(*count >= 64, "{change:?} was made {count} times in 512");
+        }
+    }
+
+    // ---- build_snapshot -----------------------------------------------------
+
+    const DEPLOYMENT: [u8; 28] = [0x50; 28];
+    const NODE_REGISTRY: [u8; 28] = [0x4e; 28];
+    const TOPIC_REGISTRY: [u8; 28] = [0x54; 28];
+    const OPERATOR: [u8; 28] = [0xa1; 28];
+
+    fn deployment() -> DeploymentId {
+        DeploymentId::from_script_hash(DEPLOYMENT)
+    }
+
+    fn parameters() -> ParametersDatum {
+        ParametersDatum {
+            node_registry: NODE_REGISTRY,
+            topic_registry: TOPIC_REGISTRY,
+            t_epoch: 600,
+            anchor_epoch: EpochIndex::new(2),
+            anchor_slot: Slot(1000),
+            pending: Some(PendingChange {
+                t_epoch: 900,
+                effective_from: EpochIndex::new(7),
+            }),
+            authority: Authority::Immutable,
+            cutoff_margin: 5,
+            min_notice: 20,
+            deposit: 100,
+            withdrawal_delay: 2,
+            beacon: BeaconSource::Deterministic {
+                seed: b"seed".to_vec(),
+                lead: 10,
+            },
+        }
+    }
+
+    fn signer(n: u8) -> Ed25519Signer {
+        Ed25519Signer::from_seed(&[n; 32])
+    }
+
+    /// The identity key of node `n`: 32 bytes that are an Ed25519 key.
+    fn node_id(n: u8) -> [u8; 32] {
+        signer(n).public_key_bytes()
+    }
+
+    /// A node datum under the identity `id`, which need not be a key.
+    fn node_datum(id: [u8; 32], state: NodeEntryState, topics: &[[u8; 32]]) -> NodeDatum {
+        NodeDatum {
+            node_id: id,
+            operator: Credential::Key(OPERATOR),
+            topics: topics.iter().copied().collect(),
+            endpoints: Vec::new(),
+            deposit: 100,
+            registered_epoch: EpochIndex::new(3),
+            state,
+            proof: [0; 64],
+        }
+    }
+
+    fn topic_datum(id: [u8; 32], policy: DatumPolicy, state: TopicEntryState) -> TopicDatum {
+        TopicDatum {
+            topic_id: id,
+            owner: Credential::Key([0x0e; 28]),
+            policy,
+            retention: 3,
+            state,
+        }
+    }
+
+    const WITHDRAWING: NodeEntryState = NodeEntryState::Withdrawing {
+        claimable_from: EpochIndex::new(9),
+    };
+
+    fn view_of(nodes: Vec<NodeDatum>, topics: Vec<TopicDatum>) -> RegistryView {
+        RegistryView {
+            parameters: parameters(),
+            nodes: nodes.into_iter().map(|node| (node.node_id, node)).collect(),
+            topics: topics
+                .into_iter()
+                .map(|topic| (topic.topic_id, topic))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_view_becomes_the_snapshot_of_its_entries() {
+        let (t1, t2, unknown) = ([0x71; 32], [0x72; 32], [0x7f; 32]);
+        let not_a_key = [0x02; 32];
+        let view = view_of(
+            vec![
+                node_datum(node_id(1), NodeEntryState::Active, &[t2, t1, unknown]),
+                node_datum(node_id(2), WITHDRAWING, &[t1]),
+            ],
+            vec![
+                topic_datum(t1, DatumPolicy::Open, TopicEntryState::Live),
+                topic_datum(
+                    t2,
+                    DatumPolicy::Restricted([node_id(1), not_a_key, [0x09; 32]].into()),
+                    TopicEntryState::Ending {
+                        ends_at: EpochIndex::new(12),
+                    },
+                ),
+            ],
+        );
+        let snapshot = build_snapshot(&view, deployment(), Slot(4321)).expect("a snapshot");
+
+        let mut expected = RegistrySnapshot {
+            deployment: deployment(),
+            cutoff: Slot(4321),
+            schedule: schedule(600, 2, 1000, Some((900, 7))),
+            nodes: BTreeMap::from([
+                (key(node_id(1)), node(true, &[t1, t2, unknown])),
+                (key(node_id(2)), node(false, &[t1])),
+            ]),
+            topics: BTreeMap::from([
+                (topic(t1), topic_record(PublicationPolicy::Open, 3, None)),
+                (
+                    topic(t2),
+                    topic_record(
+                        restricted(&[node_id(1), not_a_key, [0x09; 32]]),
+                        3,
+                        Some(12),
+                    ),
+                ),
+            ]),
+            digest: [0; 32],
+        };
+        expected.digest = snapshot_digest(&expected).expect("a snapshot of keys and identifiers");
+        assert_eq!(snapshot, expected);
+        assert_ne!(snapshot.digest, [0; 32]);
+    }
+
+    #[test]
+    fn the_deployment_and_the_cutoff_are_the_ones_given() {
+        let view = view_of(Vec::new(), Vec::new());
+        let one = build_snapshot(&view, deployment(), Slot(10)).expect("a snapshot");
+        let later = build_snapshot(&view, deployment(), Slot(11)).expect("a snapshot");
+        let elsewhere = build_snapshot(&view, DeploymentId::from_script_hash([0x51; 28]), Slot(10))
+            .expect("a snapshot");
+        assert_eq!((one.cutoff, later.cutoff), (Slot(10), Slot(11)));
+        assert_eq!(
+            elsewhere.deployment,
+            DeploymentId::from_script_hash([0x51; 28])
+        );
+        assert_ne!(one.digest, later.digest);
+        assert_ne!(one.digest, elsewhere.digest);
+        assert_eq!(
+            one.digest,
+            build_snapshot(&view, deployment(), Slot(10))
+                .expect("a snapshot")
+                .digest,
+        );
+    }
+
+    /// An identity that is not a key the node accepts: off the curve, of
+    /// small order, or not the canonical encoding of its point.
+    fn not_keys() -> Vec<[u8; 32]> {
+        [
+            "0200000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ]
+        .iter()
+        .map(|hex| unhex(hex).try_into().expect("32 bytes"))
+        .collect()
+    }
+
+    #[test]
+    fn an_entry_whose_identity_is_not_a_key_is_dropped() {
+        let t1 = [0x71; 32];
+        let topics = vec![topic_datum(t1, DatumPolicy::Open, TopicEntryState::Live)];
+        let good = node_datum(node_id(1), NodeEntryState::Active, &[t1]);
+        let without = build_snapshot(
+            &view_of(vec![good.clone()], topics.clone()),
+            deployment(),
+            Slot(50),
+        )
+        .expect("a snapshot");
+        assert_eq!(without.nodes.len(), 1);
+
+        for id in not_keys() {
+            let bad = node_datum(id, NodeEntryState::Active, &[t1]);
+            let view = view_of(vec![good.clone(), bad], topics.clone());
+            let snapshot = build_snapshot(&view, deployment(), Slot(50)).expect("a snapshot");
+            // Not a node key, not a member, and nothing of it in the digest.
+            assert!(!snapshot.nodes.contains_key(&key(id)), "{id:02x?}");
+            assert!(snapshot.node_keys().eq([&key(node_id(1))]), "{id:02x?}");
+            assert!(
+                snapshot.members(&topic(t1)).eq([&key(node_id(1))]),
+                "{id:02x?}"
+            );
+            assert_eq!(snapshot, without, "{id:02x?}");
+        }
+    }
+
+    #[test]
+    fn a_view_whose_parameters_state_no_schedule_makes_no_snapshot() {
+        let mut view = view_of(Vec::new(), Vec::new());
+        view.parameters.t_epoch = 0;
+        assert_eq!(
+            build_snapshot(&view, deployment(), Slot(50)),
+            Err(SnapshotError::Schedule(ScheduleError::ZeroLength)),
+        );
+
+        let mut view = view_of(Vec::new(), Vec::new());
+        view.parameters.pending = Some(PendingChange {
+            t_epoch: 900,
+            effective_from: EpochIndex::new(2),
+        });
+        assert_eq!(
+            build_snapshot(&view, deployment(), Slot(50)),
+            Err(SnapshotError::Schedule(
+                ScheduleError::PendingNotAfterAnchor
+            )),
+        );
+    }
+
+    /// No view brings `build_snapshot` to a snapshot without a digest short
+    /// of four thousand million entries, so the step that writes the digest
+    /// is given one directly: a snapshot with a key of 31 bytes.
+    #[test]
+    fn a_snapshot_with_no_digest_is_an_error_and_not_a_snapshot() {
+        let mut snapshot = empty_snapshot();
+        snapshot.nodes.insert(key(node_id(1)), node(true, &[]));
+        snapshot.digest = [0xdd; 32];
+        let written = with_digest(snapshot.clone()).expect("a snapshot of 32-byte keys");
+        assert_eq!(Some(written.digest), snapshot_digest(&snapshot));
+        assert_ne!(written.digest, [0xdd; 32]);
+        snapshot.digest = written.digest;
+        assert_eq!(written, snapshot);
+
+        snapshot
+            .nodes
+            .insert(PublicKey::new(vec![0xa1; 31]), node(true, &[]));
+        assert_eq!(with_digest(snapshot), Err(SnapshotError::NoDigest));
+    }
+
+    #[test]
+    fn a_datum_s_policy_is_the_state_s_policy_of_the_same_keys() {
+        assert_eq!(
+            publication_policy(&DatumPolicy::Open),
+            PublicationPolicy::Open
+        );
+        // A list of no keys stays a list: it authorises nobody.
+        assert_eq!(
+            publication_policy(&DatumPolicy::Restricted(BTreeSet::new())),
+            PublicationPolicy::Restricted(BTreeSet::new()),
+        );
+        assert_eq!(
+            publication_policy(&DatumPolicy::Restricted([[9; 32], [7; 32]].into())),
+            restricted(&[[7; 32], [9; 32]]),
+        );
+    }
+
+    // ---- from the chain's transactions to the snapshot ----------------------
+
+    /// A transaction that pays `outputs`, each to a script with a datum,
+    /// spends `inputs` and is signed by the operator.
+    fn chain_tx(
+        height: u64,
+        id: u8,
+        inputs: &[(u8, u32)],
+        outputs: Vec<([u8; 28], Vec<u8>)>,
+    ) -> ChainTx {
+        ChainTx {
+            position: TxPosition {
+                height,
+                tx_index: 0,
+            },
+            slot: Slot(height),
+            tx_hash: [id; 32],
+            inputs: inputs
+                .iter()
+                .map(|(tx, index)| topic_id::OutputRef {
+                    tx_id: [*tx; 32],
+                    index: *index,
+                })
+                .collect(),
+            outputs: outputs
+                .into_iter()
+                .zip(0_u32..)
+                .map(|((payment, datum), index)| TxOutput {
+                    index,
+                    payment,
+                    lovelace: 100,
+                    tokens: Vec::new(),
+                    inline_datum: Some(datum),
+                })
+                .collect(),
+            required_signers: vec![OPERATOR],
+        }
+    }
+
+    /// The registration of node `n`, with its proof, as a datum's bytes.
+    fn registered(n: u8, state: NodeEntryState, topics: &[[u8; 32]]) -> Vec<u8> {
+        let proof = sign_proof(&signer(n), &OPERATOR).expect("an Ed25519 signer");
+        encode_node(&NodeDatum {
+            proof,
+            ..node_datum(node_id(n), state, topics)
+        })
+    }
+
+    /// A node that has retired is still recorded in the registry until its
+    /// output is spent. Its key is a node key, so it may still publish on
+    /// an open topic, and it is a member of no topic.
+    #[test]
+    fn a_withdrawing_entry_is_a_node_key_and_not_a_member() {
+        let seed = topic_id::OutputRef {
+            tx_id: [9; 32],
+            index: 0,
+        };
+        let open = topic_id::derive(&seed);
+        let config = DeploymentConfig {
+            parameter_script: DEPLOYMENT,
+            parameter_token: None,
+        };
+        let mut index = RegistryIndex::new(config, Arc::new(CipRules));
+        let mut height = 0;
+        let mut apply = |index: &mut RegistryIndex, id, inputs: &[(u8, u32)], outputs| {
+            height += 1;
+            index
+                .apply(&chain_tx(height, id, inputs, outputs))
+                .expect("in order");
+        };
+        apply(
+            &mut index,
+            1,
+            &[(9, 0)],
+            vec![
+                (DEPLOYMENT, encode_parameters(&parameters())),
+                (
+                    TOPIC_REGISTRY,
+                    encode_topic(&topic_datum(open, DatumPolicy::Open, TopicEntryState::Live)),
+                ),
+                (
+                    NODE_REGISTRY,
+                    registered(1, NodeEntryState::Active, &[open]),
+                ),
+                (
+                    NODE_REGISTRY,
+                    registered(2, NodeEntryState::Active, &[open]),
+                ),
+            ],
+        );
+        let snapshot_now = |index: &RegistryIndex| {
+            build_snapshot(&index.view().expect("a view"), deployment(), Slot(50))
+                .expect("a snapshot")
+        };
+        let (one, two) = (key(node_id(1)), key(node_id(2)));
+        let before = snapshot_now(&index);
+        let mut both = [&one, &two];
+        both.sort();
+        assert!(before.members(&topic(open)).eq(both));
+
+        // Node 2 retires: its entry is spent and made again, withdrawing.
+        apply(
+            &mut index,
+            2,
+            &[(1, 3)],
+            vec![(NODE_REGISTRY, registered(2, WITHDRAWING, &[open]))],
+        );
+        let retired = snapshot_now(&index);
+        let node_keys: BTreeSet<PublicKey> = retired.node_keys().cloned().collect();
+        assert_eq!(node_keys, BTreeSet::from([one.clone(), two.clone()]));
+        assert!(retired.members(&topic(open)).eq([&one]));
+        assert!(!retired.nodes[&two].active);
+        assert!(retired.nodes[&one].active);
+        let policy = &retired.topics[&topic(open)].policy;
+        assert!(policy.authorises(&two, OpenRule::RegisteredNodes(&node_keys)));
+        assert_ne!(retired.digest, before.digest);
+
+        // The deposit is claimed: the output is spent and nothing takes its
+        // place. The key is no node key any more.
+        apply(&mut index, 3, &[(2, 0)], Vec::new());
+        let claimed = snapshot_now(&index);
+        let node_keys: BTreeSet<PublicKey> = claimed.node_keys().cloned().collect();
+        assert_eq!(node_keys, BTreeSet::from([one.clone()]));
+        let policy = &claimed.topics[&topic(open)].policy;
+        assert!(!policy.authorises(&two, OpenRule::RegisteredNodes(&node_keys)));
+        assert!(policy.authorises(&one, OpenRule::RegisteredNodes(&node_keys)));
+    }
+
+    proptest! {
+        /// Of any identities, those that are keys are the snapshot's nodes
+        /// and the others are not, and the digest is that of the snapshot
+        /// as built.
+        #[test]
+        fn the_nodes_of_a_snapshot_are_the_entries_whose_identity_is_a_key(
+            keys in proptest::collection::btree_set(1_u8..40, 0..6),
+            others in proptest::collection::btree_set(any::<[u8; 32]>(), 0..6),
+            withdrawing in any::<u8>(),
+        ) {
+            let state = |n: usize| {
+                if withdrawing >> (n % 8) & 1 == 1 { WITHDRAWING } else { NodeEntryState::Active }
+            };
+            let ids: Vec<[u8; 32]> = keys.iter().map(|n| node_id(*n)).chain(others).collect();
+            let datums = ids
+                .iter()
+                .enumerate()
+                .map(|(n, id)| node_datum(*id, state(n), &[[0x71; 32]]))
+                .collect();
+            let snapshot = build_snapshot(&view_of(datums, Vec::new()), deployment(), Slot(50))
+                .expect("a snapshot");
+
+            for (n, id) in ids.iter().enumerate() {
+                let is_key = crate::crypto::ed25519::parse_public_key(id).is_ok();
+                let record = snapshot.nodes.get(&key(*id));
+                prop_assert_eq!(record.is_some(), is_key);
+                if let Some(record) = record {
+                    prop_assert_eq!(record.active, state(n) == NodeEntryState::Active);
+                }
+            }
+            prop_assert!(snapshot.nodes.len() <= ids.len());
+            prop_assert!(keys.iter().all(|n| snapshot.nodes.contains_key(&key(node_id(*n)))));
+            prop_assert_eq!(Some(snapshot.digest), snapshot_digest(&snapshot));
         }
     }
 

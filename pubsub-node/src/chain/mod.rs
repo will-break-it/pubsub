@@ -16,8 +16,9 @@
 //! - [`memory`]: a chain held in memory, written by calls, with rollbacks.
 //! - [`index`]: the registries as the chain's transactions leave them, and
 //!   the rules by which an output at a registry counts as an entry.
-//! - [`snapshot`]: the digest of a registry snapshot, and the fold of the
-//!   policy states confirmed after an epoch's cutoff into its narrowings.
+//! - [`snapshot`]: the snapshot an epoch is derived from, built from the
+//!   registries at its cutoff; the snapshot's digest; and the fold of the
+//!   policy states confirmed after the cutoff into the epoch's narrowings.
 //!
 //! Nothing here performs I/O or knows the node's state.
 
@@ -40,7 +41,9 @@ pub use index::{
 };
 pub use memory::{MemoryChain, MemoryOutput, MemoryTx};
 pub use plutus_data::{CborFault, PlutusData};
-pub use snapshot::{snapshot_digest, NarrowingAccumulator};
+pub use snapshot::{
+    build_snapshot, publication_policy, snapshot_digest, NarrowingAccumulator, SnapshotError,
+};
 pub use source::{ChainError, ChainSource};
 pub use types::{
     BlockRef, ChainTx, ClockAnchor, Hash28, Hash32, NetworkKind, OutputRef, Slot, Token, TxOutput,
