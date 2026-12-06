@@ -1044,6 +1044,15 @@ impl DevnetChain {
     /// `genesis.toml` or a `chain.log`, or if the genesis has slots of no
     /// length or a number a TOML file cannot hold. A devnet that is there
     /// is left as it is.
+    ///
+    /// The genesis is written and flushed under another name, the log is
+    /// created, and only then is the genesis given its name: a directory
+    /// has a `genesis.toml` only whole and only with its log, and the
+    /// devnet is made by whichever call created the log. A call that
+    /// fails on the way removes what it created, so that a later one finds
+    /// the directory as this one did. A process that is stopped between
+    /// creating the log and naming the genesis leaves an empty `chain.log`
+    /// and a `genesis.toml.*.new`, which are removed by hand.
     pub fn init(dir: &Path, genesis: &DevnetGenesis) -> Result<(), ChainError> {
         if genesis.slot_length_ms == 0 {
             return Err(refused("a slot lasts at least one millisecond"));
@@ -1058,25 +1067,48 @@ impl DevnetChain {
 
         fs::create_dir_all(dir).map_err(|error| at(dir, &error))?;
         let log = dir.join(LOG_FILE);
-        if log.try_exists().map_err(|error| at(&log, &error))? {
-            return Err(at(&log, &io::Error::from(io::ErrorKind::AlreadyExists)));
-        }
         let path = dir.join(GENESIS_FILE);
+        // A log that is there is refused where the log is created.
+        if path.try_exists().map_err(|error| at(&path, &error))? {
+            return Err(at(&path, &io::Error::from(io::ErrorKind::AlreadyExists)));
+        }
+
+        let unnamed = dir.join(format!("{GENESIS_FILE}.{}.new", own_name()));
+        let made = Self::write_whole(&unnamed, text.as_bytes()).and_then(|()| {
+            // Of several calls at once, one creates the log, and only that
+            // one goes on to name its genesis.
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&log)
+                .map_err(|error| at(&log, &error))?;
+            fs::rename(&unnamed, &path).map_err(|error| {
+                // The log was created here and nothing has been written
+                // to it: no genesis says there is a devnet to write to.
+                let _ = fs::remove_file(&log);
+                at(&path, &error)
+            })
+        });
+        if made.is_err() {
+            // The name is this call's own: what is there was created
+            // here.
+            let _ = fs::remove_file(&unnamed);
+        }
+        made
+    }
+
+    /// Creates the file at `path` with `bytes` in it, flushed to the
+    /// disk. Fails if there is such a file.
+    fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), ChainError> {
         let mut created = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
-            .map_err(|error| at(&path, &error))?;
+            .open(path)
+            .map_err(|error| at(path, &error))?;
         created
-            .write_all(text.as_bytes())
+            .write_all(bytes)
             .and_then(|()| created.sync_all())
-            .map_err(|error| at(&path, &error))?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&log)
-            .map_err(|error| at(&log, &error))?;
-        Ok(())
+            .map_err(|error| at(path, &error))
     }
 
     /// Opens the devnet in `dir` and reads its log.
@@ -1402,6 +1434,19 @@ mod tests {
 
     fn has_lock(dir: &Path) -> bool {
         dir.join("chain.lock").exists()
+    }
+
+    /// The names of what is in `dir`, in order.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("the directory is read")
+            .map(|entry| {
+                let name = entry.expect("an entry").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
     }
 
     /// The rule for a block's hash, written here a second time.
@@ -2162,7 +2207,68 @@ mod tests {
             "format = 1\nsystem_start_unix_ms = 1796342400000\nslot_length_ms = 1000\n"
         );
         assert_eq!(fs::read(dir.join("chain.log")).expect("the log"), b"");
-        assert!(!has_lock(&dir));
+        // The two files and nothing else: the name the genesis was written
+        // under is gone.
+        assert_eq!(names_in(&dir), ["chain.log", "genesis.toml"]);
+    }
+
+    /// A call that fails after it began to write leaves the directory as
+    /// it found it, and a later call makes the devnet.
+    #[cfg(unix)]
+    #[test]
+    fn an_init_that_fails_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        // A log that is not there and cannot be created: a link to no
+        // file.
+        let log = dir.path().join("chain.log");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &log).expect("a link");
+        let failed = DevnetChain::init(dir.path(), &GENESIS);
+        assert!(is_io(&failed, io::ErrorKind::AlreadyExists), "{failed:?}");
+        assert_eq!(names_in(dir.path()), ["chain.log"]);
+
+        fs::remove_file(&log).expect("the link is removed");
+        DevnetChain::init(dir.path(), &GENESIS).expect("a new devnet");
+        assert_eq!(names_in(dir.path()), ["chain.log", "genesis.toml"]);
+        assert_eq!(open(dir.path()).submit(gift(1)).expect("a line"), 1);
+    }
+
+    /// Of several calls at once one makes the devnet, with its genesis
+    /// whole, and the others are refused and leave nothing.
+    #[test]
+    fn of_several_inits_at_once_one_makes_the_devnet() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let together = Arc::new(Barrier::new(4));
+            let calls: Vec<_> = (1..=4)
+                .map(|start| {
+                    let (dir, together) = (dir.path().to_path_buf(), together.clone());
+                    let genesis = DevnetGenesis {
+                        system_start_unix_ms: start,
+                        slot_length_ms: 20,
+                    };
+                    std::thread::spawn(move || {
+                        together.wait();
+                        DevnetChain::init(&dir, &genesis).map(|()| start)
+                    })
+                })
+                .collect();
+            let answers: Vec<_> = calls
+                .into_iter()
+                .map(|call| call.join().expect("the call ends"))
+                .collect();
+
+            let made: Vec<u64> = answers
+                .iter()
+                .filter_map(|answer| answer.as_ref().ok().copied())
+                .collect();
+            assert_eq!(made.len(), 1, "{answers:?}");
+            for refused in answers.iter().filter(|answer| answer.is_err()) {
+                assert!(is_io(refused, io::ErrorKind::AlreadyExists), "{refused:?}");
+            }
+            assert_eq!(names_in(dir.path()), ["chain.log", "genesis.toml"]);
+            let anchor = open(dir.path()).clock_anchor().expect("an anchor");
+            assert_eq!(anchor.unix_ms, made[0]);
+        }
     }
 
     #[test]
@@ -2205,7 +2311,8 @@ mod tests {
         fs::write(dir.path().join("chain.log"), "830101182a\n").expect("a log");
         let refused = DevnetChain::init(dir.path(), &GENESIS);
         assert!(is_io(&refused, io::ErrorKind::AlreadyExists), "{refused:?}");
-        assert!(!dir.path().join("genesis.toml").exists());
+        // No genesis, under its name or any other.
+        assert_eq!(names_in(dir.path()), ["chain.log"]);
         assert_eq!(log_of(dir.path()), "830101182a\n");
     }
 
