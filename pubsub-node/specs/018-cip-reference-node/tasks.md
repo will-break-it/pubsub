@@ -955,8 +955,21 @@ it.
       bodies. Afterwards 137 single changes to the three files, in a copy
       outside the checkout, were each run against the tests; the four that
       first passed, and three gaps found while listing the changes, each
-      got a test, and all 137 now fail one (ADR 0054, "How the tests were
-      shown to be able to fail").
+      got a test, and each of the 137 then failed one in the run that was
+      made of it (ADR 0054, "How the tests were shown to be able to fail").
+      After the review (`analysis.md`, Addendum 14, F77 to F89): that
+      record was of one run each, and the review made five single changes
+      that passed every test, one of them only in some runs of a generated
+      property; each has an example test now. The rollback property
+      compared two indexes built from nothing and so held nothing of the
+      index; it now also goes on from a copy kept at the fork. Three rules
+      changed, tests first (ADR 0054, differences 19 to 22): a
+      registration that says it is withdrawing is no entry, so "a
+      withdrawing entry stays a node key" holds for an entry that retired
+      by a continuation; of several spent node outputs with one key the
+      valid one is continued; a topic output that derives nothing is not
+      held; and `apply` reports a topic left without an entry. 105 unit
+      tests now (64, 33 and 8), seven of them properties.
 - [x] T051 [US4] Implement. Scope: DESIGN 11.1 (`ChainSource`), 11.3, 11.4
       (`build_snapshot`), 11.5 (`MemoryChain`); App B 2.5, 2.6. First version
       of `docs/contract-requirements.md`: the validator rules the reader
@@ -976,7 +989,12 @@ it.
       `MemoryChain` takes `MemoryTx` with the identifier given, has a block
       hash of its own, and refuses a range above its tip. No rule of DESIGN
       11.3 is changed. File beyond the plan's list: `src/chain/mod.rs`. No
-      dependency, `Cargo.lock` unchanged.
+      dependency, `Cargo.lock` unchanged. After the review, three rules of
+      DESIGN 11.3 are corrected and `Applied::policies` carries an
+      `Option` (ADR 0054, differences 19 to 22); `MemoryChain` keeps the
+      slots it was asked for a block after (`block_requests`, difference
+      17); `RegistryIndex::node_outputs` counts the node outputs held; the
+      parameter token is tested before the datum is decoded.
 - [x] T052 [US4] Write ADR 0054 (Chain access: source trait, reader rules,
       devnet file chain, indexer reader) in
       `docs/decisions/0054-chain-access-reader-rules-devnet-indexer.md`, in
@@ -993,7 +1011,9 @@ it.
       package's commits; 1173 tests in the library with all features (1080
       before), the six pin tests with their recorded digests. The
       corrections are in ADR 0054; `deviations.md` has no entry for this
-      package.
+      package. After the review: all three pass at each of its commits;
+      1185 tests in the library, the six pin tests with their recorded
+      digests.
 
 ---
 
@@ -1113,9 +1133,9 @@ many datums are decoded at once, are sized from that.
 **Note (from WP13)**: `MemoryChain::push_block(slot, Vec<MemoryTx>)` takes a
 transaction with its identifier given; `DevnetTx`, its identifier and the
 pinned vector are this package's. For the property, a record of the file is
-a block of one `MemoryTx` and a tick is an empty block. Three things differ
+a block of one `MemoryTx` and a tick is an empty block. Some things differ
 between the two chains, and the property is written with them in mind (ADR
-0054, differences 13 to 16). The block hash: `MemoryChain`'s is over the
+0054, differences 13 to 18). The block hash: `MemoryChain`'s is over the
 parent's hash and the block's content, the file's over the parent's hash and
 the line, so the property compares heights, slots, which transactions took
 effect and the views, not hashes. The identifier: `MemoryChain` gives no
@@ -1126,7 +1146,14 @@ repeated whole would take effect twice under the rules of DESIGN 11.5 and
 make one output reference twice (the index then holds the later output).
 Whether the file reader skips it, as the chain in memory does, is this
 package's to state. The range: `MemoryChain` answers `Unavailable` for a
-height or a range above its tip.
+height or a range above its tip. A block on request: the file chain's
+`ensure_block_after` appends a tick, `MemoryChain`'s makes no block and
+keeps the slot it was asked for (`block_requests()`), so the property does
+not call it on the chain in memory. The transaction index: 0 on the file
+chain, the place in the block as pushed on `MemoryChain`, which is 0 for a
+block of one. The views compared are those of the rules as corrected after
+the review of WP13 (ADR 0054, differences 19 to 21): the devnet tools that
+write registrations write them active.
 
 - [ ] T061 [US4] Tests first, failing for the right reason before T062: the
       block-hash vector; a `devnet_tx_hash` vector computed and pinned here; a
@@ -1177,13 +1204,28 @@ clone's `watched()` differs afterwards, the clone is dropped and the same
 range fetched again with the new set (ADR 0054, "What is watched, and
 when"). The registries of an index never change after that, so one rebuild
 fetches a range twice at most once. `Applied::policies` lists, for every
-topic the transaction touched, the policy of the topic's entry after it:
+topic the transaction touched, the policy of the topic's entry after it,
+or `None` if the topic has no entry after it:
 for each prepared epoch whose cutoff is before the transaction's slot these
 go to `NarrowingAccumulator::observe` through `TopicId::from_id` and
-`publication_policy`. `unread()` counts outputs read as nothing, for a
-status view. `CipRules` is the `RegistryRules` of a node. `MemoryChain` is
+`publication_policy`. What is observed for `None` is this package's to
+state. A topic's entry that goes away after the cutoff authorises nobody,
+and the reading that does not fail open is
+`PublicationPolicy::Restricted` with an empty list, after which the
+narrowing permits no key (ADR 0054, difference 22). The case arises when
+an entry is spent with nothing valid in its place, and also when an ended
+topic's entry is removed as the CIP allows; by then the topic's epochs
+are over. `unread()` counts outputs read as nothing and `node_outputs()`
+the node outputs the index holds, entries or not, for a status view: the
+second has no bound but what the ledger asks for an output (ADR 0054,
+difference 9), and the index is cloned for every fetched range.
+`CipRules` is the `RegistryRules` of a node. `MemoryChain` is
 both a `ChainSource` and a `LedgerNonceSource`; a test that gives one chain
 to the follower and to the beacon shares it behind a wrapper of its own.
+`MemoryChain::ensure_block_after` makes no block: it keeps the slot of
+every call (`block_requests()`), which is how the test of T064 sees that
+the follower asked, and the test pushes the block itself (ADR 0054,
+difference 17).
 
 **Note**: the tree has the file `src/network.rs`, not a directory. This
 package moves it to `src/network/mod.rs` unchanged before adding
@@ -1931,7 +1973,10 @@ required-signers field, not the keys that happened to witness it: a node
 registration counts only with its operator's key hash there. Only
 transactions the ledger applied in full are returned: one that failed its
 scripts spends its collateral and creates none of its outputs. The first
-step of T131 checks that the Koios responses give each of the three.
+step of T131 checks that the Koios responses give each of the three. A
+transaction's `tx_index` is the ledger's index of it in its block; the
+index asks only that positions increase along the chain (ADR 0054,
+difference 18).
 
 - [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
       loopback port serving fixtures), failing for the right reason before
@@ -2037,7 +2082,12 @@ registered, and that operator can present it again in another deployment,
 or in the same one after the node's holder withdrew, without the holder
 taking part. The feedback is that a later version of the proof bind the
 deployment's script hash and say whether a proof outlives a withdrawal.
-`docs/cip-feedback.md` carries it with the others.
+`docs/cip-feedback.md` carries it with the others. The review of WP13
+added what the reader's rules make of it (`analysis.md`, F89; ADR 0054,
+Consequences): the earliest registration of a key is the entry, so a
+registration by such an operator cannot be displaced by the key's holder
+while its output stands. The feedback names both remedies: the deployment
+in the proof, or a way for a key to revoke an operator.
 
 - [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
       behaviour. Doc tests pass; every test named in `correspondence.md`

@@ -1,6 +1,6 @@
 # ADR 0054: Chain access: source trait, reader rules, devnet file chain, indexer reader
 
-**Status**: Accepted
+**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 14): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below.
 **Date**: 2026-12-06
 **Feature**: 018-cip-reference-node (work package WP13; the devnet file chain is built by WP16, the follower by WP17, the indexer reader by WP37, which amends this record)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 11.1 to 11.5, 19 and 21; `design/epochs-chain.md` decisions D5 and D12 to D18, sections 2.5 to 2.7 and 7
@@ -47,11 +47,12 @@ Three things had to be decided.
 **All chain data comes through the blocking `ChainSource` trait. A registry
 index applies confirmed transactions in chain order and enforces the
 reader's rules: a single parameter output, the registration proof, the
-operator's signature, the deposit, the topic identifier's derivation, and
-that the earliest registration wins. The devnet is an append-only log file
-that every process reads identically. The reader for a Cardano network
-speaks to a Koios indexer, behind the opt-in `indexer` feature, which adds
-`ureq`. A chain held in memory stands in for both in tests.**
+operator's signature, the deposit, that a registration is active, the
+topic identifier's derivation, and that the earliest registration wins.
+The devnet is an append-only log file that every process reads
+identically. The reader for a Cardano network speaks to a Koios indexer,
+behind the opt-in `indexer` feature, which adds `ureq`. A chain held in
+memory stands in for both in tests.**
 
 ### The source
 
@@ -87,16 +88,23 @@ below is written by whoever submitted the transaction.
 
 `RegistryIndex::apply` takes one transaction at a time, in increasing
 position, and `view` gives the registries after the last one applied. The
-index holds every unspent output at the parameter script and at the two
-registries whose datum decodes, and for each registry output the place its
-lineage started.
+index holds every unspent parameter output, every unspent output at the
+node registry whose datum decodes, and every unspent output of a topic
+(rule T), and for each registry output the place its lineage started.
 
 **Lineage.** An output at a registry that carries the node key (or the
-topic identifier) of an output the same transaction spends *continues*
-it: it stands where the spent output stood. Any other output starts a
-lineage at its own place, the transaction's position and the output's
-index. Among outputs with one key or one identifier the order of
-precedence is by the place the lineage started, then by output reference.
+topic identifier) of an output the index holds and the same transaction
+spends *continues* it: it stands where the spent output stood. Any other
+output starts a lineage at its own place, the transaction's position and
+the output's index. Among outputs with one key or one identifier the
+order of precedence is by the place the lineage started, then by output
+reference.
+
+When a transaction spends several node outputs with one key, an output
+with that key continues the first in precedence among those that were
+valid, or among them all if none was. An output that is no entry can be
+paid to the registry by anyone, ahead of a registration; it takes nothing
+from an entry it is spent with.
 
 **Rule P, the parameter output.** A parameter output is an output at the
 parameter script whose inline datum decodes as parameters and, when the
@@ -117,20 +125,28 @@ of these hold:
   the lineage, or of the transaction that last changed the operator. While
   a continuation keeps the operator, the answer is the spent output's,
   whichever it was;
+- the lineage started active: the output that started it stated the
+  active state. A registration runs no script, so one that says it is
+  withdrawing states a `claimable_from` that nothing computed, and its
+  deposit could be claimed at once. It is no entry, and neither is what
+  continues it;
 - the output holds at least the parameters' deposit in lovelace, and the
   datum states at least that deposit;
 - the proof in the datum is a signature by the node identity key over the
   key and the operator's hash, as the CIP's registration proof.
 
 Of the valid outputs with one node key the first in precedence is the
-entry. The others are not entries, whatever they state. A withdrawing
-entry is an entry until its output is spent.
+entry. The others are not entries, whatever they state. An entry that
+retires is continued as a withdrawing one, which spends it and so runs the
+registry's script; it is an entry until its output is spent.
 
-**Rule T, topic entries.** An output at the topic registry counts if its
-identifier is the one the CIP derives from the smallest input of the
-transaction that started its lineage. A transaction with no inputs derives
-nothing. Of the outputs that count for one identifier the first in
-precedence is the entry.
+**Rule T, topic entries.** An output at the topic registry is an output
+of a topic if it continues one, or if its identifier is the one the CIP
+derives from the smallest input of the transaction that creates it. A
+transaction with no inputs derives nothing. Of the outputs of one topic
+the first in precedence is the entry. Any other output at the topic
+registry is read as nothing: it is counted, the index does not hold it,
+and a transaction that spends it spends nothing of the registry.
 
 What each rule shuts out is in "Consequences".
 
@@ -140,10 +156,12 @@ implementation a node uses, over `cip::registration::verify_proof` with
 strict Ed25519 verification and `cip::topic_id::derive`.
 
 `apply` returns, for every topic the transaction spent an output of or
-created an output for, the policy of the topic's entry after it, if it
-has one. That is
-what the follower feeds to an epoch's `NarrowingAccumulator` once the
-epoch's cutoff has passed (ADR 0053).
+created an output for, the policy of the topic's entry after it, or that
+the topic has no entry after it. That is what the follower feeds to an
+epoch's `NarrowingAccumulator` once the epoch's cutoff has passed (ADR
+0053). A topic with no entry is reported so that it can be narrowed to
+nobody: a topic whose entry went away after the cutoff would otherwise
+keep every publisher of the epoch's snapshot.
 
 ### What is watched, and when
 
@@ -181,6 +199,10 @@ that spends an output an earlier one spent, or that has the identifier of
 an earlier one, stays in its block and takes no effect, as on the devnet
 chain. It implements `ChainSource` and `epoch::LedgerNonceSource`. A tip
 beyond the confirmed prefix is a block pushed, rolled back and replaced.
+A transaction's index is its place in its block as pushed, counting
+those that took no effect. Asked for a block (`ensure_block_after`), the
+chain makes none and keeps the slot it was asked for
+(`block_requests`).
 
 ### The devnet file chain and the indexer reader
 
@@ -226,11 +248,13 @@ code differ, the code is as below, and this section is the record.
    DESIGN 11.4 has the accumulator fold "every winning topic entry created
    after an epoch's cutoff", and gives the follower no way to learn which
    those are. The report includes a topic whose entry changed because the
-   output before it in precedence was spent.
-3. **Outputs are read by index, and of two spent outputs with one key the
-   first in precedence is continued**, whatever order a source lists
-   outputs and inputs in. The design does not say; without it two sources
-   could make two views of one chain.
+   output before it in precedence was spent, and a topic that has no
+   entry after the transaction, with `None` for its policy (difference
+   22).
+3. **Outputs are read by index, and which of two spent outputs with one
+   key is continued does not depend on the order a source lists outputs
+   and inputs in.** The design does not say; without it two sources could
+   make two views of one chain. Which one it is: difference 19.
 4. **The parameter outputs of a transaction are read before its other
    outputs**, so that a devnet's genesis transaction can create the
    parameter output and the first entries together. DESIGN 11.3 numbers
@@ -248,11 +272,15 @@ code differ, the code is as below, and this section is the record.
 8. **`unread()`** counts the outputs at a watched credential that were
    read as nothing (step 5 of DESIGN 11.3 says "counted"; the accessor is
    named here). The count saturates.
-9. **The index keeps outputs that decode and are not valid.** They can be
-   spent and continued like any other, and what continues them stands
-   where they stood, so the index cannot forget them. Their number is
-   bounded by what the ledger asks of whoever creates an output: every
-   one of them locks at least the minimum output value.
+9. **The index keeps node outputs that decode and are not valid.** They
+   can be spent and continued like any other, and what continues them
+   stands where they stood and can be valid, so the index cannot forget
+   them. Their number is bounded only by what the ledger asks of whoever
+   creates an output: every one of them locks at least the minimum output
+   value, which its creator can take back by naming itself the operator.
+   `node_outputs()` gives the
+   number, for a status view. Topic outputs that are not valid are not
+   kept (difference 21).
 10. **`build_snapshot` returns `SnapshotError`**, not the `ScheduleError`
     of DESIGN 11.4 and appendix B 2.6. `snapshot_digest` answers `None`
     for a snapshot with no layout (`deviations.md`, W12-1; `analysis.md`,
@@ -285,6 +313,73 @@ code differ, the code is as below, and this section is the record.
 16. **A block's slot is never below its parent's.** A block pushed with an
     earlier slot gets the parent's, as on the devnet; its hash is over the
     slot as pushed.
+17. **`MemoryChain` makes no block when asked for one.** DESIGN 11.5 calls
+    it "the same model" as the devnet chain, whose `ensure_block_after`
+    appends a tick. The blocks of a chain in memory are pushed by the test
+    that holds it, so a tick of its own would come between the blocks a
+    test scripts. `MemoryChain` keeps the slot of every call instead
+    (`block_requests()`), which is what a test of the follower needs to
+    see that the call was made; the test pushes the block.
+18. **A transaction's index on `MemoryChain`** is its place in the block
+    as pushed, counting the transactions that took no effect. On the
+    devnet it is 0, one record being one block; a source over a ledger
+    gives the ledger's index. The index asks only that positions
+    increase.
+
+The next four were made after the review of WP13 (`analysis.md`,
+Addendum 14). Differences 19 to 21 are corrections to the rules of DESIGN
+11.3: each changes which outputs are entries, for every reader alike.
+
+19. **Of several spent node outputs with one key, the first in precedence
+    among the valid ones is continued**, and the first of all only if
+    none was valid. DESIGN 11.3, step 1, has "the smallest lineage root
+    among the spent entries, with that lineage's flags". With that, an
+    unsigned copy of a registration, which anyone can pay the registry
+    ahead of the registration it copies, was the smallest: an operator who
+    spent the copy and the entry in one transaction, to take back the
+    deposit in the copy, got a continuation that inherited the copy's
+    missing authorisation, and had no entry. The corrected rule gives no
+    earlier place than continuing the valid output alone would.
+20. **A node lineage has to start active** (rule N). DESIGN 11.3 does not
+    read a node entry's state. The CIP has the retirement validator
+    compute `claimable_from` "when the entry becomes withdrawing"
+    ("Lifecycle and the registration cutoff", step 4), and no validator
+    runs when an output is created. A registration written as withdrawing
+    with `claimable_from` 0 was an entry: its key was a registered
+    identity, and so a publisher on every open topic of the snapshot, for
+    a deposit that could be claimed in the next block, where the CIP has
+    the withdrawal delay limit "how quickly capital can be reused for new
+    identities" ("The node registry"). The state is read where a lineage
+    starts and the answer inherited, like the operator's authorisation:
+    retiring spends the entry, and the validator answers for that.
+21. **A topic output whose identifier was not derived is not held.**
+    DESIGN 11.3, step 4, tracks every output at the topic registry whose
+    datum decodes and records `derivation_ok`, which a continuation
+    inherits. An output with `derivation_ok` false can never be an entry
+    and neither can what continues it, so holding it bought nothing, and
+    anyone could add such outputs to every reader's index for the minimum
+    output value each, which they could take back; each also made `apply`
+    report the real topic's policy again. Such an output is read as
+    nothing and counted in `unread()`. Because it is not held, a
+    transaction that spends it and creates an output with its identifier
+    starts a lineage, which counts only if that transaction derives the
+    identifier. One case changes, for the better: a creating transaction
+    that also spends a planted copy creates the topic, where under the
+    design's rule its output continued the copy and the topic could never
+    exist. The views of the two rules agree in every other case, since an
+    identifier is derived from one output reference and that reference is
+    spent once.
+22. **`Applied` reports a touched topic that is left without an entry**,
+    with `None` in place of a policy. As first built it listed only the
+    topics that had an entry after the transaction. A topic's entry can
+    go away after an epoch's cutoff with nothing in its place: spent with
+    no continuation, or continued with a datum that does not decode or
+    with an output paid elsewhere, which a validator that enforces
+    `docs/contract-requirements.md` C1 does not allow before the topic
+    has ended. A report of entries only said nothing then, and the epoch
+    would have kept every publisher of its snapshot. What the follower
+    observes for `None` is WP17's to state; a restricted policy that
+    lists nobody is the reading that does not fail open.
 
 ### How the tests were shown to be able to fail
 
@@ -319,12 +414,57 @@ dropped), or a field left out of an answer or of the block hash.
   datum could go unmarked in the hash. A test of the first, a test that
   compares a block's hash with SHA-256 over the content as the test
   writes it out, and two changes of equal length in the existing example
-  were added. All four now fail, and so do six further changes to the
+  were added. All four then failed, and so did six further changes to the
   hash written afterwards (a count or a length left out, the marker left
   out, the counts little-endian).
 - At least twelve of the changes fail the batching property, among them the
   watched set short of a registry and outputs counted at a credential
   that is not watched.
+
+**What the list did not show.** "Each of the 137 fails a test" was true of
+one run of each. Some of them failed only a property over generated
+histories, which fails or passes with the cases a run happens to draw.
+The review of WP13 made five single changes that passed every test in its
+runs:
+
+- the output index left out of the place a node lineage starts. No
+  example failed; `the_view_is_what_the_rules_say` failed in some runs
+  and passed in others (it passed 7 of 14 in one reviewer's count and 3
+  of 10 in another's);
+- the parameter output kept when an entry is read under its reference;
+- `MemoryChain` counting an output as spent at a credential only if an
+  earlier block created it;
+- `MemoryChain` numbering only the transactions that took effect;
+- `build_snapshot` writing a fixed retention.
+
+This record names the kinds of change that were made and not the changes,
+so it cannot say which of the five were among the 137. Each now fails an
+example test that does not depend on what a run draws. The tests of
+`MemoryChain`, which were not written first, got three examples for what
+happens inside one block.
+
+The rollback property of the index was a finding of the same kind. Both
+of its sides were indexes built from nothing over a chain, so it held the
+source's rollback and nothing of the index. It now also goes on from a
+copy of the index kept at the fork, while the index it was copied from
+reads the blocks that are then replaced. It fails when the copies of an
+index share the count of unread outputs.
+
+The rules changed after the review (differences 19 to 22) were written
+tests first. Nineteen single changes were then run, in a copy outside the
+checkout, and each failed a test: the five above; three to the active
+start of a lineage; three to which spent node output is continued; five
+to which topic outputs are held, continued and reported as touched; and
+one each to the report of a topic without an entry, to the count of node
+outputs and to the note of a block request. Of the three to which spent
+node output is continued, the design's rule (the first in precedence,
+valid or not) failed the example and passed the generated property in
+that run: a valid and an invalid output of one key continued as one
+occurs in about 5 of 256 generated histories.
+
+A record of this kind is of the runs that were made. A change that fails
+only a generated property can pass another run; where the review found
+one, it now has an example.
 
 ## Consequences
 
@@ -341,7 +481,8 @@ transaction anyone could submit tries it.
   that read the earlier values never follow it.
 - *A key that is not the registrant's.* Without the node key's proof over
   the operator, no entry. A copy of someone's registration, proof and all,
-  needs that operator's key among the required signers.
+  needs that operator's key among the required signers. An unsigned copy
+  is no entry, and spent together with the entry it takes nothing from it.
 - *An operator that did not agree.* A registration naming an operator whose
   key did not sign the transaction is no entry, and stays none however it
   is continued, until a transaction changes the operator to one that
@@ -349,6 +490,11 @@ transaction anyone could submit tries it.
 - *An entry without the deposit.* An output holding less than the deposit,
   or stating less, is no entry, at registration and at every
   continuation. An identity costs the deposit for as long as it stands.
+- *An identity without the withdrawal delay.* A registration that says it
+  is withdrawing, with an epoch of its own choosing to claim from, is no
+  entry and stays none however it is continued. An entry becomes
+  withdrawing only by being spent, where the validator computes that
+  epoch.
 - *A second entry for a key.* The first in precedence is the entry. A
   later registration of the same key changes nothing, whatever it states,
   and an output that is no entry does not take the place of one.
@@ -356,11 +502,14 @@ transaction anyone could submit tries it.
   the output with *its* key stood. Spending an old entry lends its place
   to no other key or identifier.
 - *A topic identifier that was not derived.* An output with an identifier
-  its creating transaction does not derive never counts, and neither does
-  what continues it. A derived identifier cannot be made twice, because
-  the output reference it is derived from is spent once.
+  its creating transaction does not derive is read as nothing. What
+  spends it and makes it again is held to the derivation in its turn. A
+  derived identifier cannot be made twice, because the output reference
+  it is derived from is spent once.
 - *Junk.* An output with no datum, or one that does not decode, is counted
-  and has no other effect.
+  and has no other effect. Neither it nor an underived topic output is
+  held, so neither adds to what a reader keeps. Node outputs that decode
+  are held whether or not they are entries (difference 9).
 
 **What the reader does not check, and so relies on.** A continuation
 keeps the operator's authorisation and a topic's standing without a new
@@ -372,6 +521,29 @@ the output, the notice periods, and the withdrawal delay. Until contracts
 exist that do, a deployment on a Cardano network has these on trust. On a
 devnet there are no validators at all, and the tools that write the chain
 keep to the rules.
+
+**A registration proof does not expire and names no deployment.** The
+proof is over the node key and the operator's hash and nothing else (ADR
+0050, "Consequences"; `analysis.md`, F28), and the reader checks nothing
+else of it. So an operator a node key once signed a proof for can
+register that key again without the key's holder: after the entry was
+handed to another operator and that operator retired and claimed, or
+first in a second deployment on the same chain. That operator signs the
+transaction and pays the deposit, so the registration passes every rule.
+Because the earliest registration wins, a later registration of the key
+by its holder then stands behind it for as long as the first operator
+leaves the output unspent, and that operator sets the key's topics and
+endpoints meanwhile. The reader cannot close this: the bytes of the
+proof are the CIP's. It is CIP feedback (the note on WP39 in `tasks.md`
+carries it: bind the deployment into the proof, or let a key revoke an
+operator), and `docs/contract-requirements.md` tells an operator to
+replace a node key whose earlier operator is no longer trusted, not to
+register it again.
+
+**The chain in memory makes no block of its own.** A test of the follower
+sees that `ensure_block_after` was called through
+`MemoryChain::block_requests`, and pushes the block itself (difference
+17).
 
 **Script operators are not accepted.** A reader cannot see from indexer
 data whether a script's conditions were met. A registration whose

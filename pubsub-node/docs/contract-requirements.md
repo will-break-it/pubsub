@@ -113,7 +113,7 @@ does not have to enforce them for the reader's sake. A creation guard
 | An output is… | only if |
 | --- | --- |
 | the parameter output | it is at the parameter script, its datum decodes, and it holds exactly one of the deployment's token. There is exactly one such output. |
-| a node entry | it is at the node registry and its datum decodes; the operator is a verification key hash listed among the required signers of the transaction that registered it (or that last changed the operator); the output holds at least `Parameters.deposit` lovelace and its datum states at least that; `proof` is the node identity key's signature binding the key to the operator (CIP, "Identity and keys"); and no earlier valid registration of the same `node_id` is still unspent. |
+| a node entry | it is at the node registry and its datum decodes; the operator is a verification key hash listed among the required signers of the transaction that registered it (or that last changed the operator); the registration stated the active state; the output holds at least `Parameters.deposit` lovelace and its datum states at least that; `proof` is the node identity key's signature binding the key to the operator (CIP, "Identity and keys"); and no earlier valid registration of the same `node_id` is still unspent. |
 | a topic entry | it is at the topic registry and its datum decodes; `topic_id` is the identifier the CIP derives from the first ordinary spending input of the transaction that created it (CIP, "Topic identifier derivation"); and no earlier such output with the same `topic_id` is still unspent. |
 
 "Earlier" is by the position of the registering transaction in the
@@ -122,9 +122,21 @@ chain, then by output index. An output that continues an entry (section
 entry its place.
 
 The deposit and the proof are checked on every output, also on one that
-continues an entry. The operator's signature and the identifier's
-derivation are checked where a lineage starts; a continuation inherits
-the answer.
+continues an entry. The operator's signature, the active state and the
+identifier's derivation are checked where a lineage starts; a
+continuation inherits the answer.
+
+**A registration is active.** An entry becomes withdrawing by retirement,
+which spends it (N4). A registration runs no validator, so a datum that
+is written as withdrawing states a `claimable_from` that nothing
+computed. The reader takes such an output for no entry, and what
+continues it for none either.
+
+**A topic output that is not derived is nothing.** An output at the topic
+registry whose `topic_id` its transaction does not derive, and which
+continues no output of that topic, is read like an output with no datum.
+A transaction that spends it spends nothing of the registry as far as the
+reader is concerned.
 
 Two limits of this version:
 
@@ -146,16 +158,20 @@ either, the consequence is given.
 - **C1. A continuing output keeps to the layout.** Every output a
   transaction creates at the script it spends from carries an inline
   datum that satisfies section 2. *Otherwise the entry disappears for
-  every node.*
+  every node. A topic is then left with no entry and no policy.*
 - **C2. One continuing output for one spent output.** A transaction that
   spends an entry and continues it creates exactly one output at the
   registry with that `node_id` or `topic_id`, and does not spend two
   outputs with one identifier. *The reader stays deterministic without
   this: of several continuing outputs the one with the lowest output
-  reference is the entry, and an output that continues several stands
-  where the earliest of them stood, with that one's standing. But an
-  owner who merged a worthless copy of their topic with the entry would
-  lose the topic.*
+  reference is the entry. An output that continues several node outputs
+  with one key stands where the earliest registered of those that passed
+  every check of section 3 stood, with that one's standing; if none
+  passed, where the earliest of them all stood. A copy of a registration
+  that someone paid to the registry, and that is no entry, therefore
+  costs the entry nothing when the two are spent together. A topic has
+  several outputs only if a transaction created several, and an output
+  that continues them stands where the earliest stood.*
 
 ### The parameter script
 
@@ -215,7 +231,10 @@ a validator computing a cutoff.
   sets the state to withdrawing with `claimable_from` computed as the CIP
   states it, from `Parameters.withdrawal_delay` and, with `min_notice`,
   the last epoch whose snapshot may still include the node as active. A
-  withdrawing entry does not become active again.
+  withdrawing entry does not become active again. *The reader holds a
+  registration to the active state (section 3) and reads no
+  `claimable_from`. For an entry that retires, that the epoch is the
+  CIP's is the validator's alone.*
 - **N5. The claim.** The output of a withdrawing entry is spent without a
   continuation only by the operator and only in a transaction whose lower
   validity bound is at or after the start of epoch `claimable_from`. *The
@@ -238,10 +257,12 @@ a validator computing a cutoff.
 - **T2. An update preserves the topic.** `topic_id` and `retention` are
   unchanged. `owner` is unchanged or handed over by the owner. Removing
   the last publisher leaves the policy restricted, with an empty list.
-- **T3. The end is announced with notice** (CIP, step 3 "Ending the topic").
-  `ends_at` is set only while the start of that epoch lies at least
-  `min_notice` slots after the transaction's upper validity bound, and is
-  not changed afterwards.
+- **T3. The end is announced with notice** (CIP, step 3 "Ending the
+  topic", rules 2 and 5). `ends_at` is set, moved later or cleared only
+  with notice: the transaction's upper validity bound lies at least
+  `min_notice` slots before the start of the epoch the end takes effect
+  in (for a move, of both the old and the new epoch). `ends_at` is never
+  brought forward.
 - **T4. The owner is not a publisher** (CIP, step 2 "Changing the
   publication policy", rule 1). The owner credential is not the key hash of a listed
   publisher key. *The reader does not check this.*
@@ -259,6 +280,19 @@ For those who build transactions, by hand or in a tool.
   operator changed.
 - **A node registration locks the deposit**: at least `Parameters.deposit`
   lovelace in the output and at least that in `datum.deposit`.
+- **A node registration is active.** One written as withdrawing is no
+  entry, and stays none when updated.
+- **An output under your node key that is not your entry is spent on its
+  own**, not in the transaction that updates the entry (C2).
+- **A node key whose earlier operator is no longer trusted is replaced,
+  not registered again.** The proof in a registration is public, names no
+  deployment and does not expire. Whoever holds an operator key that a
+  node key once signed a proof for can register that node key again, with
+  that proof, their own signature and the deposit, whenever the key has
+  no entry: after its entry was claimed, or in another deployment. The
+  earliest registration is the entry, so the key's holder cannot displace
+  it. Handing an entry to a new operator does not withdraw the proofs
+  given to earlier ones.
 - **`proof`** is the Ed25519 signature by the node identity key over the
   CIP's registration preimage for `node_id` and the operator's 28-byte
   hash.
@@ -283,6 +317,9 @@ conditions met.
 ## 7. Open points
 
 - Script credentials as operators (section 3).
+- A registration proof that names the deployment, or a way for a node key
+  to revoke an operator (section 5, the last point). Either needs a
+  change to the CIP's registration preimage.
 - The parameter datum's fields beyond the CIP's schema (`anchor_epoch`,
   `anchor_slot`, `cutoff_margin`, `min_notice`, `deposit`,
   `withdrawal_delay`, `beacon`) are this implementation's proposal for
