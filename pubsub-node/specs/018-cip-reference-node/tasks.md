@@ -669,7 +669,7 @@ If the pin fails after this package, look at the
 guard `state.recovery.is_some()` and at the order and number of the effects
 `record_and_fanout` returns.
 
-- [ ] T037 [US3] Tests first (through `apply`), failing for the right reason
+- [x] T037 [US3] Tests first (through `apply`), failing for the right reason
       before T038: each check 0 to 6 yields its `DropCause` and no state
       change; an invalid signature severs the link on receive only; a
       byte-identical duplicate is not re-verified (counting verifier) while a
@@ -679,7 +679,20 @@ guard `state.recovery.is_some()` and at the order and number of the effects
       registered node keys only; `Restricted(∅)` accepts nobody;
       `Notify(Delivered)` precedes the `Send` effects; a prototype state never
       emits `Notify` (property over random event sequences).
-- [ ] T038 [US3] Implement. Scope: DESIGN 6.3 (`Effect::Notify`, the driver's
+      Done: every test of the list exists, in
+      `src/state/tests/cip_message.rs` (39 tests) and, for the causes of the
+      prototype's path, `src/state/tests/drop_causes.rs` (11). Before the
+      code of each of the three steps: the causes did not compile without
+      the enum; five of eight tests of the standing failed against a
+      predicate that authorises everybody; 18 of the 38 tests then in
+      `cip_message.rs` failed against an acceptance point that refuses
+      everything. After T038, 53 single changes to the code, one at a time
+      in a copy outside the checkout, each fail at least one test
+      (`deviations.md`, W09-11). Found: `apply` returns effects and a
+      dropped message has none, so a cause cannot be read through `apply`;
+      the two functions `apply` runs for a message return the cause beside
+      the effects and the tests that name a cause call those (W09-1).
+- [x] T038 [US3] Implement. Scope: DESIGN 6.3 (`Effect::Notify`, the driver's
       no-op arm), 6.5 (`publisher_standing` without the tip arm,
       `topic_retention`), 8.1, 8.2, 8.3, 14.3 (acceptance in its first form:
       store verdict and insert, `Delivered`, `Equivocation`; no tracker yet);
@@ -688,7 +701,23 @@ guard `state.recovery.is_some()` and at the order and number of the effects
       `src/state/drop_cause.rs`, `src/state.rs`, `src/state/recovery.rs`,
       `src/recovery/mod.rs`, `src/node.rs` (sink field, `Notify` arm),
       `src/experiments/driver.rs`, `src/state/tests/cip_message.rs`.
-- [ ] T039 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Done, in three commits: the causes as an enum; the standing; the
+      store in the CIP profile with the acceptance point, the notifications
+      and checks 4 to 7. Found: files outside the list change (`src/lib.rs`,
+      `src/state/link.rs`, `src/profile.rs`,
+      `src/topic_registry/topic_entry.rs`, a comment in
+      `src/strategies/acceptance/mod.rs`, and four test files; W09-10).
+      `into_cip` validates the recovery settings (W09-5). The acceptance
+      point refuses with `Duplicate`, `Excess` or `NotParticipating`; the
+      tracker's refusals come with the tracker (W09-6). The sink is the
+      event loop's and not a field of `Node` (W09-8). `RevokedAtTip` and
+      its cause exist and no state produces them (W09-3). Nothing installs
+      the registered nodes, a topic's retention or the epoch's index yet;
+      the tests write them (W09-4). The expectation on the store's module
+      stays, with a new reason: the acceptance point calls `verdict`,
+      `get` and `insert`, and the store's other functions wait for their
+      callers.
+- [x] T039 [US3] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: edits the two functions every
@@ -697,6 +726,16 @@ guard `state.recovery.is_some()` and at the order and number of the effects
       `DropCause::log_tag` strings are the places to look. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
       it has none; `git status` clean.
+      Done: the three gates pass at every commit of the package, 1,093 unit
+      tests at the last (1,031 before); the pin and
+      `tests/prototype_signed_bytes.rs` pass unedited, with the pin's
+      recorded digests, and so do the guards named in the first note above.
+      The prototype's tags were compared with the strings before the change
+      by reading the diff of the first commit, and a test writes each out a
+      second time. The corrections are in `deviations.md`, W09-1 to W09-11.
+      Found: the message of the third commit counts 18 of 41 tests of
+      `cip_message.rs` where the file had 38 (W09-11); it cannot be changed
+      without rewriting history.
 
 ---
 
@@ -920,6 +959,18 @@ is an open topic. The test that the four stream events are ignored in
 `Snapshots` mode therefore includes a `Registered` event with no publishers
 for a topic the snapshot has as `Restricted(∅)`, after which nobody is
 authorised.
+
+**Note (from WP09)**: the message path of the CIP profile reads three
+things that only a test writes so far: `NodeState.registered_nodes` (an
+open topic accepts these keys and no other, so a state with none accepts
+nothing on an open topic), a topic's retention
+(`TopicEntry::with_retention`, which carries a lint expectation until the
+install calls it) and the index of the epoch, from which a message's
+retention is counted. The install sets all three. When `epoch_context` can
+be `None`, the acceptance point refuses with `NotParticipating`
+(`deviations.md`, W09-4 and W09-6); the test of that refusal is then
+written against a CIP-profile state between epochs, where today it uses a
+state with no store.
 
 **Note (from WP07)**: `Event::Epoch` leaves a CIP-profile state at index
 zero, so until this package no event moves the index and a link message
@@ -1592,6 +1643,18 @@ wall-clock time (`analysis.md`, C1).
 ## WP31 — Stream tracker, chain checks, gap reporting
 
 **Story**: US7 · **Depends on**: WP15 · **Size**: M · **ADR**: none (0058)
+
+**Note (from WP09)**: the acceptance point (`src/state/recovery.rs`) decides
+from the store's slot alone, so a first content whose body the store does
+not hold is accepted again when it arrives again.
+`state::tests::cip_message::a_first_content_the_store_cannot_hold_is_accepted_and_accepted_again`
+asserts that, and is the test to turn round when the tracker knows an
+accepted position without its body. `AcceptRefusal` has `Duplicate`,
+`Excess` and `NotParticipating`; `Settled`, `StreamLimit` and `RateLimited`
+are added here with what refuses for them, and their drop causes and tags
+exist (`deviations.md`, W09-6). `Accepted::Delivered.late` is always
+`false` until a position can have been reported missing. Forwarding after
+`accept` does not ask the publisher's standing a second time (W09-7).
 
 - [ ] T111 [US7] Tests first, failing for the right reason before T112:
       property: tracker invariants under random sequences; the grace period;

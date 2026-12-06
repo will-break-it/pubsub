@@ -580,6 +580,268 @@ afterwards:
   the source reversed: the tests of the stream's reading fail, the
   property that an entry answers as the bare set did among them.
 
+## WP09 — CIP-profile message path, drop causes, notifications
+
+Starting commit `46be163`. The prototype profile keeps its bytes and its
+behaviour: the pin passes on its recorded digests, and
+`tests/prototype_signed_bytes.rs` and the guards named on the task group
+pass unedited. A state from `NodeState::new` has no store and no registered
+nodes; its messages pass the checks they passed, in the order they passed
+them, and its record point writes `seen` and `received` and returns the
+`Send` effects it returned. What changed for it: the bytes its publisher
+signed are built once where they were built twice, and the hash is taken
+from them before the signature is verified where it was taken after. The
+hash is the same value (`SHA-256` of `PlainMessage::signed_bytes`), and a
+message that fails verification still never enters `seen`.
+
+### W09-1 — the cause of a drop reaches a test beside the effects
+
+- **Design** (PLAN, WP09): the tests go "through `apply`", and "each check
+  0 to 6 yields its `DropCause`".
+- **Built**: `apply` returns the effects, as before. The two functions it
+  runs for a message, `publish_message` and `receive_message`, return
+  `(MessageOutcome, Vec<Effect>)`, with `MessageOutcome = Result<(),
+  DropCause>`; `handle_publish` and `handle_dissemination` take the second
+  half. A test that names a cause calls one of the two; a test of each file
+  shows that `apply` returns the same effects for the same event.
+- **Reason**: a dropped message has no effect, so through `apply` alone a
+  drop for one cause cannot be told from a drop for another, and the cause
+  is otherwise only logged; logs are not a test surface. The cause as a
+  returned value is also what local publication needs to answer its caller
+  (DESIGN 8.4, `Check(DropCause)`).
+
+### W09-2 — the tags of the causes that had none
+
+- **Design** (8.3): `log_tag` gives "the existing strings where one
+  exists". For the others the appendices have `publisher_revoked` and
+  `malformed_for_profile`, and for the third content of a slot
+  `equivocation_excess` (appendix A 3.7, appendix D 3) in one place and
+  `sequence_conflict` in another (the publish verdicts of appendix E).
+- **Built**: every cause that had a tag keeps it, a test writing each out a
+  second time. A cause that had none has its variant's name in lower case
+  with underscores: `publisher_revoked`, `malformed_for_profile`,
+  `sequence_conflict`, `settled`, `stream_limit`, `rate_limited`,
+  `not_participating`. `NotLinked` keeps the existing `not_connected`.
+- **Reason**: one rule for the new tags, and the tag of `SequenceConflict`
+  is then the string a publisher is answered with for the same refusal.
+- `DropCause` is exported from `src/lib.rs`, as the type a publish verdict
+  will carry. `Effect::Misbehaved.cause` stays a string filled from
+  `log_tag` (8.3); `Effect::is_handshake_violation` reads the enum, so the
+  two string constants of `src/state/link.rs` are gone (the note from
+  WP07).
+
+### W09-3 — the standing, the arm no state can reach, and who asks
+
+- **Design** (6.5): `publisher_standing(topic, key)` is the one predicate;
+  the plan has it here "without the tip arm".
+- **Built**: `Standing { Authorised, NotInSnapshot, RevokedAtTip }`,
+  crate-internal, with `refusal()` giving the cause of each. Nothing
+  produces `RevokedAtTip` until the view of the chain tip exists; the
+  variant and its cause `PublisherRevoked` are there so that the mapping is
+  written once, and are tested through `Standing::refusal`. The message
+  path asks through a private `standing_under(entry, key)`, because
+  `validate_dissemination` already holds the topic's entry and the
+  experiments pass through it once per message per node: asking by topic
+  would look the topic up a second time. `publisher_standing` is that
+  lookup followed by the same function; it has no caller outside the tests
+  yet and says so on its lint expectation.
+- In the CIP profile an open topic takes the identity keys of the
+  registered nodes (`OpenRule::RegisteredNodes`), read from a new field
+  `registered_nodes`. `TopicEntry::is_publisher_authorized`, the
+  prototype's reading, has no caller left outside its tests and is
+  compiled for them only.
+
+### W09-4 — what a snapshot will write is written by the tests
+
+- **Design** (6.5): `topic_retention` is the "retention in epochs of a
+  topic live in the current snapshot".
+- **Built**: `TopicEntry` gains an optional retention, `retention()` and
+  `with_retention(u64)`; `topic_retention` reads it. `registered_nodes`,
+  a topic's retention and the index of the epoch are installed with a
+  snapshot (WP14). Until then `NodeState::new` leaves the first empty and
+  no entry states a retention, and the tests of this package write all
+  three into the state, together with the links, which have their own
+  tests in WP07. A message reaches the state as the event that carries it.
+- **Consequence until WP14**: a CIP-profile state built otherwise than by
+  these tests accepts no message on an open topic, there being no
+  registered node; on a restricted topic it accepts the listed keys. No
+  such state can be built outside the tests (`into_cip` has no other
+  caller).
+- A stated retention is kept as stated, zero included; the node holds it to
+  `1..=max_retention_epochs` where it uses it
+  (`RecoveryConfig::retention_for`). `apply_publishers_diff` leaves it.
+
+### W09-5 — `into_cip` validates the recovery settings
+
+- **Design** (6.4): `CipParts` gains `recovery`; where the settings are
+  validated is not said.
+- **Built**: `into_cip` calls `RecoveryConfig::validate` and returns
+  `ProfileError::Recovery(RecoveryConfigError)`, a new variant, before it
+  changes the state.
+- **Reason**: the store takes its two byte bounds from the settings as they
+  are, and its accounting assumes what `validate` enforces (a stream's
+  bound no larger than the store's and no smaller than the largest message
+  twice). With the check at the one door to the CIP profile no state holds
+  a store built from settings that were never checked, whoever built the
+  parts.
+
+### W09-6 — the acceptance point in its first form
+
+- **Design** (14.3): `AcceptRefusal { Duplicate, Excess, Settled,
+  StreamLimit, RateLimited }`; `accept` emits `Persist` effects, the
+  delivery, chain-check notifications and the report of a conflict.
+- **Built**: `AcceptRefusal { Duplicate, Excess, NotParticipating }`.
+  `Settled`, `StreamLimit` and `RateLimited` are refusals of the stream
+  tracker and the acceptance allowance and come with them (WP31); their
+  drop causes exist. `NotParticipating` is added: `accept` needs an epoch
+  to count the retention from and a store, and a caller could have
+  neither. `epoch_context` cannot be `None` yet and `record_and_fanout`
+  only calls `accept` on a state with a store, so one test reaches the
+  refusal, on a prototype state; the other half becomes reachable with the
+  phases of WP14. It maps to the cause of the same name.
+- `accept` emits `Notify(Delivered)` and, for a second content,
+  `Notify(Equivocation)`, in that order, and nothing else: no `Persist`
+  (WP35), no chain check (WP31). `Recovery` holds the settings and the
+  store and nothing more: the tracks, the record of conflicting pairs,
+  the publishers' cursors and the rest of appendix D 2 come with the
+  packages that read them. `Accepted::Delivered.late` is always `false`.
+- The list of received deliveries is written when
+  `RecoveryConfig::delivery_record` is `Both` and left alone when it is
+  `NotificationsOnly` (appendix D 3.2, step D 3).
+- **Where the design documents differ**: appendix D 3.2 has `accept`
+  return the effects and do the fan-out itself as its step D 8. DESIGN
+  14.3 has the signature built here, a `Result` with the effects appended
+  to the caller's vector, and the forwarding done by `record_and_fanout`
+  after an `Ok`. DESIGN was followed.
+
+### W09-7 — check 5, and the question before forwarding
+
+- **Design** (8.1): check 5 is "the store holds `hash`", check 6 is
+  `accept`; appendix D 3.2 has the same question as step A of `accept`,
+  before the slot's verdict. 14.3: "Forwarding happens after `accept`
+  returns `Ok`, and only when `publisher_standing` is `Authorised`."
+- **Built**: check 5 is the first thing `accept` decides, from the store's
+  verdict for the slot (`SlotVerdict::Duplicate`), not a separate question
+  before it. The slot records a hash whether or not the body is held, so
+  this also finds a second content whose body the store could not keep
+  (ADR 0058), which "holds" would miss. A hash covers its topic, publisher
+  and sequence number, so a held body is always in the slot the verdict
+  reads.
+- The standing is not asked a second time before forwarding. The same
+  transition asked it at checks 2 and 3 and nothing between that answer and
+  the fan-out can change it; the second question is for forwarding out of
+  recovery, where time has passed, and belongs to the packages that
+  forward from there.
+
+### W09-8 — the sink is the event loop's
+
+- **Design** (PLAN, WP09): "`src/node.rs` (sink field, `Notify` arm)".
+- **Built**: `Node::new` makes a sink that keeps nothing and moves it into
+  the event loop, which hands it to the executor; `Node` has no field for
+  it.
+- **Reason**: nothing but the loop reads it, and a field nothing reads
+  needs a lint allowance. `Node::from_parts` (WP18) takes the
+  application's sink and passes it the same way. DESIGN 6.4 has the
+  behaviour: "executed by `Node` through a sink that is a no-op for
+  `Node::new`".
+
+### W09-9 — a body the store does not hold
+
+Not a deviation: ADR 0058 has it under what WP09 has to expect, and it is
+recorded here because a test of this package asserts it. The acceptance
+point knows what the store holds and nothing else. A first content whose
+body cannot be held (it is larger than its topic's share) is recorded
+nowhere, and a slot is forgotten when none of its bodies is held any more,
+so such a message is `First` again when it arrives again: accepted,
+delivered and forwarded a second time.
+`a_first_content_the_store_cannot_hold_is_accepted_and_accepted_again`
+shows it with a store of the smallest size `validate` permits, three
+topics and a body just above a third of it. With the default settings a
+topic's share is smaller than the largest message only beyond 8,160
+topics; a body evicted early to keep a byte bound is the likelier way to
+it. The stream tracker (WP31) closes it: an accepted position is then
+known without its body.
+
+### W09-10 — files changed beyond the plan's list
+
+The plan lists `src/state/drop_cause.rs`, `src/state.rs`,
+`src/state/recovery.rs`, `src/recovery/mod.rs`, `src/node.rs`,
+`src/experiments/driver.rs` and `src/state/tests/cip_message.rs`. Also
+changed:
+
+- `src/lib.rs`: `DropCause` exported and described.
+- `src/state/link.rs`: the handshake's drops take a `DropCause`; one
+  function logs a drop and reports the two causes that are violations.
+- `src/profile.rs`: `ProfileError::Recovery`.
+- `src/topic_registry/topic_entry.rs`: the retention (W09-4);
+  `is_publisher_authorized` for tests only (W09-3). The comment of
+  `src/strategies/acceptance/mod.rs` that named it now names the policy.
+- Tests: `src/state/tests/drop_causes.rs` (new: the causes of the
+  prototype's path), `src/state/tests/mod.rs` (the fixture takes recovery
+  settings; the helpers that read effects name the new variant),
+  `src/state/tests/connection.rs` and `src/state/tests/cip_link.rs` (the
+  same two adjustments).
+
+### W09-11 — tests first, tests beyond the plan's list, and what was shown to fail
+
+- **First**: the package is three commits of code, each with its tests
+  written before it. The causes: the enum's own tests and the eleven of
+  `drop_causes.rs` did not compile before the enum existed; they pin what
+  the path did. The standing: five of eight tests failed against a
+  predicate that authorised everybody. The message path: 18 of the 38
+  tests then in `cip_message.rs` failed against an acceptance point that
+  refuses everything and a retention that is never stated; of the 20 that
+  passed, eight were the standing's and twelve assert a refusal the path
+  already made, the construction, or what a prototype state does.
+- **Beyond the plan's list**: the publish path beside the receive path for
+  every check; a pending dial and a link on another topic at check 0; a
+  restricted topic whose listed key is not a registered node's; the payload
+  limit from both sides and a topic given by a name at check 4, with the
+  verifier's count; a known hash under another signature that verifies
+  (verified, then a duplicate, the held copy unchanged); a duplicate from
+  another peer and by publication; the node's own second and third
+  publication; the retention from the topic, from the default, clamped, and
+  counted from the node's epoch; `NotificationsOnly`; the store's two
+  bounds each in its role; a first and a second content the store cannot
+  hold; `into_cip` with settings out of bounds; `accept` on a state with no
+  store; the executor's arm, in `src/node.rs`, with the sink receiving each
+  notification in the batch's order between the sends. "No state change"
+  is asserted on every field of the state a message could touch and on
+  what the store says of the messages in the test.
+- **The property**: a prototype state is fed up to 60 steps drawn from
+  registry and membership events, readiness, heartbeat, epoch, shutdown,
+  the eight control messages of both handshakes, a link message, and
+  deliveries and publications, a fifth of them with a payload changed
+  after signing, over two topics and four nodes, under either handshake.
+  No effect is a notification and the state gains no store. A fixed script
+  of the same steps beside it records a publication and a delivery and
+  drops two duplicates, so the steps do reach the record point.
+- **Shown to fail**, one change at a time in a copy of the source outside
+  the checkout, each run against the tests of `state::`, `node::`,
+  `recovery::` and the topic entry: 53 changes. 26 to the message path
+  in `src/state.rs` (each check skipped, weakened or reported under
+  another cause; the fast path removed, deaf to the signature, or severing;
+  the signature read before the cheap checks; verification over the
+  prototype's bytes; the prototype's hash on the CIP path; a drop that
+  writes state; a drop that severs; the mirror half kept; forwards before
+  notifications; no split horizon; a prototype state with a store and a
+  CIP state without one), 22 to `src/state/recovery.rs` (each verdict
+  taken for another; each field of the delivery and of the report; the
+  list written always or never; the retention unclamped, ignored or one
+  more; the epoch; a refusal that writes state; a second content left out
+  of the store), three to the topic entry, one to `Recovery::new` and one
+  to the executor. Every one fails at least one test.
+- **What the round changed.** While the changes were being listed, before
+  any was run: the two byte bounds of the settings handed to the store in
+  each other's place would have passed every test, the fixtures having
+  equal bounds or messages far below both.
+  `the_store_is_bounded_per_stream_and_in_total_as_the_settings_say` was
+  added for it and the change then fails it. The message of the commit
+  that adds the acceptance point counts "18 of the 41 tests of
+  `cip_message.rs`"; the file had 38 tests then, 41 being what a filter on
+  the name matched across the crate. The count here is the right one, and
+  the message cannot be changed without rewriting history.
+
 ## WP10 — Chain value types, Plutus Data, datums
 
 Starting commit `b48bf56`. New module only (`src/chain/`); nothing the
