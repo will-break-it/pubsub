@@ -3,9 +3,9 @@
 //! A registered topic's node-facing facts are "who may publish to it": its
 //! [`PublicationPolicy`], open or restricted to a list of keys. The entry
 //! holds the policy and answers the message-accept path from it, through
-//! [`policy`](TopicEntry::policy) and
-//! [`is_publisher_authorized`](TopicEntry::is_publisher_authorized), so that
-//! path reads as `entry.is_publisher_authorized(key)` rather than an inline
+//! [`policy`](TopicEntry::policy): that path asks the policy whether it
+//! authorises a key under the open rule of the node's profile
+//! ([`PublicationPolicy::authorises`]), rather than an inline
 //! `set.is_empty() || set.contains(key)` idiom whose "empty ⇒ open" meaning
 //! is easy to misread. It is the home future per-topic governance fields
 //! (owners, admins, …) attach to without reshaping call sites (the 012
@@ -128,6 +128,9 @@ impl TopicEntry {
     /// Whether `key` may publish to this topic under the prototype profile's
     /// reading: true on an open topic, otherwise only when `key` is in the
     /// authorized set.
+    // The node asks the policy, with the open rule of its profile, so
+    // nothing but the tests asks this; it is compiled for them.
+    #[cfg(test)]
     pub(crate) fn is_publisher_authorized(&self, key: &PublicKey) -> bool {
         self.policy().authorises(key, OpenRule::AnyKey)
     }

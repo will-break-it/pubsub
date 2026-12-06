@@ -97,7 +97,7 @@ pub trait ConnectionAcceptanceStrategy: Send + Sync {
 ///
 /// This is a **subscription-registry** check (topic membership), distinct from
 /// **publisher authorization** — the topic-registry concern checked on the
-/// dissemination path (`topic_registry::TopicEntry::is_publisher_authorized`).
+/// dissemination path (`topic_registry::PublicationPolicy::authorises`).
 /// The emitter here is a topic member/subscriber, not a publisher.
 pub(crate) fn is_membership_valid(emitter: &PeerId, topic: &TopicId, view: &NodeView<'_>) -> bool {
     view.subscriptions.contains(topic) && view.is_candidate(topic, emitter)

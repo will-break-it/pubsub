@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
 use crate::crypto::ed25519::parse_public_key;
-use crate::crypto::{MessageHash, Signer, Verifier};
+use crate::crypto::{MessageHash, PublicKey, Signer, Verifier};
 use crate::epoch::EpochContext;
 use crate::event::Event;
 use crate::message::{
@@ -35,7 +35,7 @@ use crate::strategies::fanout::FanoutStrategy;
 use crate::strategies::view::NodeView;
 use crate::subscription_registry::MembershipEvent;
 use crate::topic::TopicId;
-use crate::topic_registry::{TopicEntry, TopicRegistryEvent};
+use crate::topic_registry::{OpenRule, TopicEntry, TopicRegistryEvent};
 
 /// The node's full mutable state as one explicit value.
 ///
@@ -183,6 +183,43 @@ pub(crate) struct NodeState {
     /// strategy; cleared when the epoch changes. Empty in the prototype
     /// profile.
     selected: BTreeSet<(TopicId, PeerId)>,
+    /// The identity keys of the nodes registered in the epoch's snapshot:
+    /// the keys an open topic of the CIP profile takes as publishers.
+    /// Installed with the snapshot; empty until one is, and never read in
+    /// the prototype profile, whose open topic takes any key.
+    registered_nodes: Arc<BTreeSet<PublicKey>>,
+}
+
+/// Whether a key may publish on a topic, as the node sees it now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// The topic's publication policy in the epoch's snapshot permits the
+    /// key, and nothing at the chain tip took that away.
+    Authorised,
+    /// The topic is not registered, or its publication policy in the
+    /// epoch's snapshot does not permit the key.
+    NotInSnapshot,
+    /// The snapshot permits the key and the chain tip revoked it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no state reads the chain tip until the tip's narrowing of the policies is installed"
+        )
+    )]
+    RevokedAtTip,
+}
+
+impl Standing {
+    /// The cause a message of a publisher with this standing is dropped
+    /// for; `None` for a publisher that may publish.
+    const fn refusal(self) -> Option<DropCause> {
+        match self {
+            Self::Authorised => None,
+            Self::NotInSnapshot => Some(DropCause::PublisherNotAuthorized),
+            Self::RevokedAtTip => Some(DropCause::PublisherRevoked),
+        }
+    }
 }
 
 /// What a state needs, beyond what [`NodeState::new`] takes, to be in the
@@ -236,6 +273,7 @@ impl NodeState {
             admitted: BTreeMap::new(),
             refused_dials: BTreeSet::new(),
             selected: BTreeSet::new(),
+            registered_nodes: Arc::default(),
         }
     }
 
@@ -282,6 +320,44 @@ impl NodeState {
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn epoch_context(&self) -> Option<&EpochContext> {
         Some(&self.epoch)
+    }
+
+    /// Whether `key` may publish on `topic`: the one authorisation
+    /// predicate. The message path asks it for every message, received or
+    /// published here.
+    ///
+    /// A topic that is not registered permits nobody. A restricted topic
+    /// permits the keys its policy lists and no other; an empty list
+    /// permits nobody. An open topic permits any key in the prototype
+    /// profile, and in the CIP profile the identity keys of the nodes
+    /// registered in the epoch's snapshot.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the message path holds the topic's entry already; the callers that hold none arrive with local publication and recovery"
+        )
+    )]
+    pub(crate) fn publisher_standing(&self, topic: &TopicId, key: &PublicKey) -> Standing {
+        self.registered_topics
+            .get(topic)
+            .map_or(Standing::NotInSnapshot, |entry| {
+                self.standing_under(entry, key)
+            })
+    }
+
+    /// [`publisher_standing`](Self::publisher_standing) for a caller that
+    /// holds the topic's registry entry.
+    fn standing_under(&self, entry: &TopicEntry, key: &PublicKey) -> Standing {
+        let open = match self.profile {
+            Profile::Prototype => OpenRule::AnyKey,
+            Profile::Cip(_) => OpenRule::RegisteredNodes(&self.registered_nodes),
+        };
+        if entry.policy().authorises(key, open) {
+            Standing::Authorised
+        } else {
+            Standing::NotInSnapshot
+        }
     }
 
     /// A signed control message for `to` carrying `action`, in the
@@ -1088,28 +1164,32 @@ fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message
 /// it; the cause is what the operator's log shows.
 pub(crate) type MessageOutcome = Result<(), DropCause>;
 
-/// The shared dissemination check chain: subscribed → registered → authorized.
+/// The checks of the message path that need no signature, shared by the
+/// receive and publish paths (R9): the topic is subscribed, the topic is
+/// registered, and the publisher may publish on it
+/// ([`NodeState::publisher_standing`]).
 ///
-/// Returns the drop cause if a check fails, or `None` if the message passes all
-/// three. This is the middle that the publish and signed-receive paths share
-/// (R9). The path-specific bits stay in the callers — the connection gate
-/// (receive-only), the signature-failure *action* (sever vs plain drop), the
-/// `Origin` value, and the fan-out `exclude` — as does drop *logging*: this
-/// returns the cause and the caller logs it with path-appropriate fields.
+/// Returns the drop cause if a check fails, or `None` if the message passes
+/// all of them. The path-specific bits stay in the callers — the connection
+/// gate (receive-only), the signature-failure *action* (sever vs plain
+/// drop), the `Origin` value, and the fan-out `exclude` — as does drop
+/// *logging*: this returns the cause and the caller logs it with
+/// path-appropriate fields.
 fn validate_dissemination(state: &NodeState, plain: &PlainMessage) -> Option<DropCause> {
     if !state.subscriptions.contains(&plain.topic) {
         return Some(DropCause::TopicNotSubscribed);
     }
-    // Topic-validity then authorized-publisher, in a single registry lookup:
+    // Topic-validity then the publisher's standing, in a single registry
+    // lookup:
     //  - absent ⇒ subscribed (checked above) but NOT registered, i.e. 014's
     //    cross-registry invariant `subscriptions ⊆ registered_topics` is breached.
     //    The strict-drop folds maintain that invariant, so this is unreachable in
     //    normal operation; it stays as a defensive guard (ADR 0016 as amended by
     //    0020) and warns so a breach is visible (the caller still emits the routine
     //    `message_dropped` info record with the returned cause).
-    //  - present ⇒ a non-open topic accepts only its authorized keys, an open
-    //    topic accepts any publisher (both encoded by the declarative `TopicEntry`
-    //    predicate). Checked before signature verification (a cheap lookup).
+    //  - present ⇒ the topic's publication policy decides, read under the
+    //    profile's rule for an open topic. Checked before signature
+    //    verification (a cheap lookup).
     match state.registered_topics.get(&plain.topic) {
         None => {
             tracing::warn!(
@@ -1121,10 +1201,9 @@ fn validate_dissemination(state: &NodeState, plain: &PlainMessage) -> Option<Dro
             );
             Some(DropCause::TopicNotRegistered)
         }
-        Some(entry) if !entry.is_publisher_authorized(plain.publisher_id.as_public_key()) => {
-            Some(DropCause::PublisherNotAuthorized)
-        }
-        Some(_) => None,
+        Some(entry) => state
+            .standing_under(entry, plain.publisher_id.as_public_key())
+            .refusal(),
     }
 }
 

@@ -9,6 +9,7 @@
 
 mod apply_basics;
 mod cip_link;
+mod cip_message;
 mod connection;
 mod drop_causes;
 mod epoch_context;
