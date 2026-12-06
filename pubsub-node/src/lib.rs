@@ -81,6 +81,8 @@
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
 //!   [`Node::received_messages`].
+//! - [`DropCause`] — why the node dropped a message: the check of the
+//!   message path or of the link handshake that refused it.
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
 
@@ -129,6 +131,7 @@ pub use recovery::{
     GapEntry, NotificationSink, PersistenceMode, RecoveryConfig, RecoveryConfigError,
     RecoveryStatus, SeqRange, StreamKey, UnrecoverableReason,
 };
+pub use state::DropCause;
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
     selection_seed_bytes, AcceptanceParams, CipStrategyParams, NodeStrategies, SelectionParams,

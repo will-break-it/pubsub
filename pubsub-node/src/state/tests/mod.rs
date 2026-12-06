@@ -10,6 +10,7 @@
 mod apply_basics;
 mod cip_link;
 mod connection;
+mod drop_causes;
 mod epoch_context;
 mod fanout;
 mod gated_receive;

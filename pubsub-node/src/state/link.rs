@@ -40,7 +40,7 @@ use super::handlers::{
     accepted_reply, drop_rejected_dial, gate_synced, log_unsolicited, reject_over_capacity,
     remove_terminated, silent_refusal, symmetric,
 };
-use super::{Effect, NodeState};
+use super::{DropCause, Effect, NodeState};
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
 use crate::message::{ConnectionAction, HandshakeKind, LinkMessage};
 use crate::peer::PeerId;
@@ -62,51 +62,37 @@ fn topic_of(action: &ConnectionAction) -> &TopicId {
     }
 }
 
-/// A link message dropped, with the cause for the operator's log.
-fn dropped(state: &NodeState, cause: &'static str, from: &PeerId) -> Vec<Effect> {
-    tracing::info!(
-        target: "pubsub_node::node",
-        event = "message_dropped",
-        cause,
-        self_id = %state.self_id,
-        from = %from,
-    );
-    Vec::new()
-}
-
-/// The cause a failure of check 1a is dropped and reported with.
-const EMITTER_NOT_SENDER: &str = "emitter_not_sender";
-
-/// The cause a failure of check 1c is dropped and reported with.
-const INVALID_LINK_SIGNATURE: &str = "invalid_link_signature";
-
-/// Whether `cause` is one a handshake violation is reported with
-/// ([`violation`]), and so not the cause of a severed link.
-pub(super) fn is_violation_cause(cause: &str) -> bool {
-    cause == EMITTER_NOT_SENDER || cause == INVALID_LINK_SIGNATURE
-}
-
-/// A link message dropped for a failure attributable to the peer that
-/// delivered it: the drop, and the report of that peer.
+/// A link message dropped for `cause`: the drop, logged for the operator,
+/// and for a cause attributable to the peer that delivered the message
+/// ([`DropCause::is_handshake_violation`]) the report of that peer.
 ///
-/// Nothing is severed: the message may concern a link the node does not
-/// hold. The topic of the report is the one the message names, and no check
-/// has passed that says anything about it: on a message that names its
-/// topic it is text of the sender's choosing. The drop is logged without
-/// it, and the report is marked so that its executor can leave it out too
+/// A report severs nothing: the message may concern a link the node does
+/// not hold. Its topic is the one the message names, and no check has
+/// passed that says anything about it: on a message that names its topic it
+/// is text of the sender's choosing. The drop is logged without it, and the
+/// report is marked so that its executor can leave it out too
 /// ([`Effect::is_handshake_violation`]).
-fn violation(
+fn dropped(
     state: &NodeState,
-    cause: &'static str,
+    cause: DropCause,
     from: &PeerId,
     action: &ConnectionAction,
 ) -> Vec<Effect> {
-    dropped(state, cause, from);
+    tracing::info!(
+        target: "pubsub_node::node",
+        event = "message_dropped",
+        cause = cause.log_tag(),
+        self_id = %state.self_id,
+        from = %from,
+    );
+    if !cause.is_handshake_violation() {
+        return Vec::new();
+    }
     vec![Effect::Misbehaved {
         peer: from.clone(),
         topic: topic_of(action).clone(),
         kind: LinkKind::Relay,
-        cause,
+        cause: cause.log_tag(),
     }]
 }
 
@@ -117,18 +103,23 @@ fn violation(
 /// profile's. A node in the CIP profile runs checks 1a, 1b, 1c and 2 of the
 /// module documentation; a message that fails one changes nothing.
 pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) -> Vec<Effect> {
-    let Some(deployment) = state.profile.deployment().copied() else {
-        return dropped(state, "link_vocabulary_disabled", from);
-    };
     let LinkMessage { plain, signature } = link;
+    let Some(deployment) = state.profile.deployment().copied() else {
+        return dropped(
+            state,
+            DropCause::LinkVocabularyDisabled,
+            from,
+            &plain.action,
+        );
+    };
 
     // 1a
     if plain.emitter != *from {
-        return violation(state, EMITTER_NOT_SENDER, from, &plain.action);
+        return dropped(state, DropCause::EmitterNotSender, from, &plain.action);
     }
     // 1b
     if plain.emitter == state.self_id {
-        return dropped(state, "self_emitter", from);
+        return dropped(state, DropCause::SelfEmitter, from, &plain.action);
     }
     // 1c. A message with no CIP form (a key that is not 32 bytes, a topic
     // that is a name) has no bytes a signature could cover.
@@ -141,14 +132,14 @@ pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) ->
                 .is_ok()
         });
     if !verified {
-        return violation(state, INVALID_LINK_SIGNATURE, from, &plain.action);
+        return dropped(state, DropCause::InvalidLinkSignature, from, &plain.action);
     }
     // 2
     let in_epoch = state
         .epoch_context()
         .is_some_and(|context| context.index == plain.epoch);
     if !in_epoch {
-        return dropped(state, "epoch_mismatch", from);
+        return dropped(state, DropCause::EpochMismatch, from, &plain.action);
     }
 
     let emitter = plain.emitter;

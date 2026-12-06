@@ -604,7 +604,7 @@ impl Effect {
     /// [`Effect::Misbehaved`] that severs nothing and whose topic is
     /// unverified. `false` for a severed link and for every other effect.
     pub(crate) fn is_handshake_violation(&self) -> bool {
-        matches!(self, Self::Misbehaved { cause, .. } if link::is_violation_cause(cause))
+        matches!(self, Self::Misbehaved { cause, .. } if DropCause::tags_handshake_violation(cause))
     }
 }
 
@@ -904,7 +904,7 @@ fn log_topic_not_registered(self_id: &PeerId, topic: &TopicId) {
     tracing::info!(
         target: "pubsub_node::node",
         event = "message_dropped",
-        cause = "topic_not_registered",
+        cause = DropCause::TopicNotRegistered.log_tag(),
         self_id = %self_id,
         topic = %topic,
     );
@@ -1071,7 +1071,7 @@ fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message
             tracing::info!(
                 target: "pubsub_node::node",
                 event = "message_dropped",
-                cause = "prototype_vocabulary_disabled",
+                cause = DropCause::PrototypeVocabularyDisabled.log_tag(),
                 self_id = %state.self_id,
                 from = %from,
             );
@@ -1083,6 +1083,11 @@ fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message
     }
 }
 
+/// What the message path made of one message: it was accepted, or it was
+/// dropped for this cause. The effects of the transition are returned beside
+/// it; the cause is what the operator's log shows.
+pub(crate) type MessageOutcome = Result<(), DropCause>;
+
 /// The shared dissemination check chain: subscribed → registered → authorized.
 ///
 /// Returns the drop cause if a check fails, or `None` if the message passes all
@@ -1091,9 +1096,9 @@ fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message
 /// (receive-only), the signature-failure *action* (sever vs plain drop), the
 /// `Origin` value, and the fan-out `exclude` — as does drop *logging*: this
 /// returns the cause and the caller logs it with path-appropriate fields.
-fn validate_dissemination(state: &NodeState, plain: &PlainMessage) -> Option<&'static str> {
+fn validate_dissemination(state: &NodeState, plain: &PlainMessage) -> Option<DropCause> {
     if !state.subscriptions.contains(&plain.topic) {
-        return Some("topic_not_subscribed");
+        return Some(DropCause::TopicNotSubscribed);
     }
     // Topic-validity then authorized-publisher, in a single registry lookup:
     //  - absent ⇒ subscribed (checked above) but NOT registered, i.e. 014's
@@ -1114,10 +1119,10 @@ fn validate_dissemination(state: &NodeState, plain: &PlainMessage) -> Option<&'s
                 self_id = %state.self_id,
                 topic = %plain.topic,
             );
-            Some("topic_not_registered")
+            Some(DropCause::TopicNotRegistered)
         }
         Some(entry) if !entry.is_publisher_authorized(plain.publisher_id.as_public_key()) => {
-            Some("publisher_not_authorized")
+            Some(DropCause::PublisherNotAuthorized)
         }
         Some(_) => None,
     }
@@ -1164,19 +1169,20 @@ fn record_and_fanout(
     signed: SignedMessage,
     origin: Origin,
     exclude: Option<&PeerId>,
-) -> Vec<Effect> {
+) -> (MessageOutcome, Vec<Effect>) {
     // `insert` returns false if the hash was already present: that is the
     // duplicate, dropped before any record or fan-out.
     if !state.seen.insert(MessageHash::of(&signed.plain)) {
+        let cause = DropCause::Duplicate;
         tracing::info!(
             target: "pubsub_node::node",
             event = "message_dropped",
-            cause = "duplicate",
+            cause = cause.log_tag(),
             self_id = %state.self_id,
             topic = %signed.plain.topic,
             publisher_id = %signed.plain.publisher_id,
         );
-        return Vec::new();
+        return (Err(cause), Vec::new());
     }
     let topic = signed.plain.topic.clone();
     let effects = fanout(state, &topic, &signed, &origin, exclude);
@@ -1184,7 +1190,7 @@ fn record_and_fanout(
         origin,
         message: Message::Dissemination(signed),
     });
-    effects
+    (Ok(()), effects)
 }
 
 /// Transition for a locally-originated publish (`Event::Publish`).
@@ -1198,16 +1204,21 @@ fn record_and_fanout(
 /// split-horizon exclusion).
 // FR-001..005,007,011,016; ADR 0021 §4; data-model §2.
 fn handle_publish(state: &mut NodeState, signed: SignedMessage) -> Vec<Effect> {
+    publish_message(state, signed).1
+}
+
+/// [`handle_publish`], with what became of the message beside the effects.
+fn publish_message(state: &mut NodeState, signed: SignedMessage) -> (MessageOutcome, Vec<Effect>) {
     if let Some(cause) = validate_dissemination(state, &signed.plain) {
         tracing::info!(
             target: "pubsub_node::node",
             event = "message_dropped",
-            cause,
+            cause = cause.log_tag(),
             self_id = %state.self_id,
             topic = %signed.plain.topic,
             publisher_id = %signed.plain.publisher_id,
         );
-        return Vec::new();
+        return (Err(cause), Vec::new());
     }
 
     if state
@@ -1221,15 +1232,16 @@ fn handle_publish(state: &mut NodeState, signed: SignedMessage) -> Vec<Effect> {
     {
         // A publish has no upstream to sever — an invalid signature here is a
         // plain drop, not misbehavior (FR-004).
+        let cause = DropCause::InvalidSignature;
         tracing::info!(
             target: "pubsub_node::node",
             event = "message_dropped",
-            cause = "invalid_signature",
+            cause = cause.log_tag(),
             self_id = %state.self_id,
             topic = %signed.plain.topic,
             publisher_id = %signed.plain.publisher_id,
         );
-        return Vec::new();
+        return (Err(cause), Vec::new());
     }
 
     record_and_fanout(state, signed, Origin::Local, None)
@@ -1252,6 +1264,16 @@ fn handle_publish(state: &mut NodeState, signed: SignedMessage) -> Vec<Effect> {
 // ADMITTING link (ADR 0032 §5); the fan-out happens only past the record
 // point.
 fn handle_dissemination(state: &mut NodeState, from: PeerId, signed: SignedMessage) -> Vec<Effect> {
+    receive_message(state, from, signed).1
+}
+
+/// [`handle_dissemination`], with what became of the message beside the
+/// effects.
+fn receive_message(
+    state: &mut NodeState,
+    from: PeerId,
+    signed: SignedMessage,
+) -> (MessageOutcome, Vec<Effect>) {
     // The link gate is kind-agnostic: any Active upstream entry held with the
     // delivering peer for the message's topic admits — the only restriction a
     // receiver can soundly enforce is checkable from the signed bytes alone,
@@ -1264,15 +1286,16 @@ fn handle_dissemination(state: &mut NodeState, from: PeerId, signed: SignedMessa
         .map(|kind| LinkKey::new(signed.plain.topic.clone(), from.clone(), kind))
         .find(|key| matches!(state.upstream.get(key), Some(LinkState::Active)));
     let Some(admitting_key) = admitting_key else {
+        let cause = DropCause::NotLinked;
         tracing::info!(
             target: "pubsub_node::node",
             event = "message_dropped",
-            cause = "not_connected",
+            cause = cause.log_tag(),
             self_id = %state.self_id,
             from = %from,
             topic = %signed.plain.topic,
         );
-        return Vec::new();
+        return (Err(cause), Vec::new());
     };
 
     // The shared subscribed → registered → authorized chain (R9); a failure is a
@@ -1282,13 +1305,13 @@ fn handle_dissemination(state: &mut NodeState, from: PeerId, signed: SignedMessa
         tracing::info!(
             target: "pubsub_node::node",
             event = "message_dropped",
-            cause,
+            cause = cause.log_tag(),
             self_id = %state.self_id,
             from = %from,
             topic = %signed.plain.topic,
             publisher_id = %signed.plain.publisher_id,
         );
-        return Vec::new();
+        return (Err(cause), Vec::new());
     }
 
     let verify_outcome = state.verifier.verify(
@@ -1297,10 +1320,11 @@ fn handle_dissemination(state: &mut NodeState, from: PeerId, signed: SignedMessa
         &signed.signature,
     );
     if verify_outcome.is_err() {
+        let cause = DropCause::InvalidSignature;
         tracing::info!(
             target: "pubsub_node::node",
             event = "message_dropped",
-            cause = "invalid_signature",
+            cause = cause.log_tag(),
             self_id = %state.self_id,
             from = %from,
             topic = %signed.plain.topic,
@@ -1320,12 +1344,13 @@ fn handle_dissemination(state: &mut NodeState, from: PeerId, signed: SignedMessa
         if state.symmetric_edges && kind == LinkKind::Relay {
             state.downstream.remove(&admitting_key);
         }
-        return vec![Effect::Misbehaved {
+        let report = Effect::Misbehaved {
             peer: from,
             topic,
             kind,
-            cause: "invalid_signature",
-        }];
+            cause: cause.log_tag(),
+        };
+        return (Err(cause), vec![report]);
     }
 
     // Record the delivery (origin = the delivering peer) and fan it out to the
@@ -1334,6 +1359,10 @@ fn handle_dissemination(state: &mut NodeState, from: PeerId, signed: SignedMessa
     // (R9); the publish path passes `Origin::Local` and no exclusion.
     record_and_fanout(state, signed, Origin::Peer(from.clone()), Some(&from))
 }
+
+// Why a message was dropped.
+mod drop_cause;
+pub use drop_cause::DropCause;
 
 // Per-handshake connection-control handlers (relay / publisher / symmetric),
 // dispatched by message vocabulary from `handle_message_received` (ADR 0034).
