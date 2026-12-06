@@ -1149,3 +1149,69 @@ were there before fail under it.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 735 tests pass in the library (727 before), and the six
 of the pin with their recorded digests.
+
+## Addendum 13 — 2026-12-06 (WP12 review findings F74–F76)
+
+The review of WP12 made three findings, all minor. Each was checked
+against the code, the design and the CIP. All three are confirmed and
+resolved. No function of the package answers differently than before: the
+changes are to one test, to one comment and to the record. The package has
+no ADR; the record of its decisions is `deviations.md`, W12-1 to W12-5.
+
+- **F74 (LOW, a decision left open for the next package)** —
+  `snapshot_digest` returns an `Option` (W12-1), and `build_snapshot`,
+  which is WP13's, has to answer `None` with something. DESIGN 11.4 and
+  appendix B 2.6 give it `Result<RegistrySnapshot, ScheduleError>`, and
+  none of the seven variants of `ScheduleError` can say that a snapshot
+  has no digest. W12-1 and the note on the WP13 group left the choice to
+  WP13, which could then only add a second correction to the design on its
+  own, reuse a schedule error for something that is not one, or panic.
+  Checked: what `build_snapshot` makes has 32-byte keys and identifiers by
+  construction, and the one cause of `None` that no type excludes is a
+  list of more than 2^32 − 1 elements. **Resolution**: settled in W12-1
+  and in the note. `build_snapshot` returns
+  `Result<RegistrySnapshot, SnapshotError>`, a new type of
+  `src/chain/snapshot.rs` with `Schedule(ScheduleError)` and `NoDigest`,
+  as `BeaconError` wraps a schedule error (ADR 0053). No panic, no variant
+  added to `ScheduleError`, no digest of zeroes. The arm has a test
+  through the step that writes the digest, given a snapshot with a key of
+  31 bytes, since `build_snapshot` itself cannot be brought to it. ADR
+  0054 records the signature as a correction to DESIGN 11.4. What the
+  follower emits when a build fails is WP17's, and the note on that group
+  says so: DESIGN 11.7, step 4.4, has no answer for it. Nothing of WP13
+  is built here.
+- **F75 (LOW, a test that cannot fail)** — the property
+  `insertion_order_does_not_change_the_digest` compared the digests of
+  two snapshots filled in different orders, and then the test's own
+  writing of the layout with itself. A snapshot's maps and sets keep no
+  insertion order, so the two snapshots are equal values and any function
+  gives them one digest; the second comparison did not reach the code
+  under test. Checked with eight single changes in a copy of the source
+  outside the checkout (a digest of zeroes; the node entries, a node's
+  topics, the topic entries and a topic's publishers each written
+  descending; the retention dropped; the node count written as the topic
+  count; the layout cut after the deployment): the property passed all
+  eight. Nothing was unprotected, since
+  `the_digest_is_sha256_over_the_layout` and the vectors fail under each.
+  **Resolution**: the property compares the digest of the snapshot filled
+  in the second order with SHA-256 over the layout as the tests write it
+  from the first order, and says in its comment why it does not compare
+  the two digests. It fails under each of the eight changes. W12-5 and
+  T047 say what the property was and is.
+- **F76 (LOW, a citation the CIP does not bear)** — the documentation of
+  `RegistrySnapshot::node_keys` gave "an entry that is withdrawing is
+  still a registered identity until its output is spent" as the CIP's,
+  under "The topic registry". That section says that on an open topic the
+  publisher key must match a node identity key recorded in the node
+  registry at the epoch's agreed snapshot, and nothing about a withdrawing
+  entry; the CIP speaks of withdrawing entries only where it excludes them
+  from topology derivation and where it sets the claim. That a
+  withdrawing entry's key still counts is the design's reading (DESIGN
+  10.1; its feedback item 20). **Resolution**: the comment cites the
+  section for what it says and gives the rest as this implementation's
+  reading. The file's other CIP citations were read against their
+  sections again and stand.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1080 tests pass in the library, as before (no test
+was added or removed), and the six of the pin with their recorded digests.

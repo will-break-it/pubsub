@@ -883,11 +883,41 @@ No byte of the digest's layout and no rule of the narrowing is changed.
   only hand-built values reach.
 - **For WP13**: `build_snapshot` makes its node keys through
   `parse_public_key`, its publisher keys from the datum's 32 bytes and its
-  topics through `TopicId::from_id`, so the digest of what it builds is
-  always `Some`. The other arm has to be written all the same, and without
-  a panic; which error of `build_snapshot` stands for it is that package's
-  to choose. **For WP14 and WP15**: the state shows `snapshot.digest` and
-  does not compute it.
+  topics through `TopicId::from_id`, so every key and every topic of what
+  it builds has its place in the layout. One cause of `None` is left that
+  no type excludes: a list of more than 2^32 − 1 elements, which the
+  view's maps could hold and no chain does. The arm has to be written, and
+  how is settled here (after the review; `analysis.md`, F74):
+  - **`build_snapshot` returns `Result<RegistrySnapshot, SnapshotError>`**,
+    not the `Result<RegistrySnapshot, ScheduleError>` of DESIGN 11.4 and
+    appendix B 2.6. `SnapshotError` is a new type in
+    `src/chain/snapshot.rs` with two variants: `Schedule(ScheduleError)`,
+    with a `From`, for parameters that state no schedule, and `NoDigest`
+    for a snapshot that `snapshot_digest` answers with `None`. It derives
+    what `ScheduleError` derives. `BeaconError::Schedule` (ADR 0053) is
+    the same shape for the same reason.
+  - **Not a variant of `ScheduleError`, and none of its seven**: none says
+    this, and the type is also the answer of `cutoff_slot`, of
+    `Beacon::fixing_slot` and of the schedule's own functions, whose
+    callers would each get an arm for something those functions cannot
+    answer.
+  - **Not `expect` or `unreachable!`**: the arm can be reached as far as
+    the types go, and what is counted comes from the chain. **Not a
+    snapshot with a digest of zeroes**, or of the part of the layout that
+    was written: two different snapshots would share it.
+  - **The arm has a test.** `build_snapshot` cannot be brought to it in a
+    test, which would take 2^32 entries. So the step that computes the
+    digest and writes it to the field is a function of its own over a
+    snapshot, and its test gives it a snapshot with a key of 31 bytes and
+    expects `NoDigest`, beside a control that has a digest.
+  - This is a second correction to DESIGN 11.4 that follows from the
+    first. ADR 0054, which is WP13's, records it with that package's
+    other decisions.
+  - What the reader does when a snapshot cannot be built is WP17's:
+    DESIGN 11.7, step 4.4, says nothing of a build that fails, with
+    either variant.
+- **For WP14 and WP15**: the state shows `snapshot.digest` and does not
+  compute it.
 
 ### W12-2 — where the design documents differ, and which was followed
 
@@ -1030,3 +1060,19 @@ crate root has no new alias, as after WP11.
   written added a function nothing calls and changed no behaviour, and
   one did not compile; each was replaced by the change it was meant to
   be, and both then failed tests.
+- **After the review** (`analysis.md`, Addendum 13, F75): the property
+  that insertion order does not change the digest compared the digests of
+  two snapshots filled in different orders. A snapshot's maps and sets
+  keep no insertion order, so the two are equal values and any function
+  gives them one digest: against bodies that answer nothing the property
+  failed only because it also asked for a digest to be there. It now
+  compares the digest of the snapshot filled in the second order with
+  SHA-256 over the layout as the tests write it from the first. Eight
+  single changes, in a copy of the source outside the checkout, were run
+  against the property as it was and as it is: a digest of zeroes; the
+  node entries, a node's topics, the topic entries and a topic's
+  publishers each written descending; the retention dropped; the node
+  count written as the topic count; the layout cut after the deployment.
+  As it was it passed all eight. As it is it fails all eight. The
+  ascending order was held before by `the_digest_is_sha256_over_the_layout`
+  and the vectors, so the 104 changes above each failed a test then too.

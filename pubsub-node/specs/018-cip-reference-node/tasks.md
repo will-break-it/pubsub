@@ -866,6 +866,10 @@ numbers through `t_epoch()`, `anchor_epoch()`, `anchor_slot()` and
       from raw bytes. Then 104 single changes to the two files, in a copy
       outside the checkout: every one fails a test. The round added the
       fourth vector and strengthened one example of the accumulator.
+      After the review (`analysis.md`, Addendum 13): the insertion-order
+      property compared two equal snapshots and could not fail on the
+      order; it now compares with the layout as the tests write it, and
+      fails under each of eight single changes it passed before (F75).
 - [x] T048 [US4] Implement. Scope: DESIGN 10.1, 9.6 (the `TipNarrowing` rule),
       11.4 (`snapshot_digest`, `NarrowingAccumulator`); App B 2.3. Files:
       `src/epoch/inputs.rs`, `src/chain/snapshot.rs`. Found, each with its
@@ -909,12 +913,24 @@ implements `epoch::LedgerNonceSource` for its ledger nonces.
 `snapshot_digest` and `NarrowingAccumulator`; this package adds
 `build_snapshot` beside them. `snapshot_digest` returns an `Option`: `None`
 for a snapshot with a key that is not 32 bytes or a topic identified by a
-name (`deviations.md`, W12-1). What `build_snapshot` makes (node keys through
-`parse_public_key`, publisher keys from the datum's 32 bytes, topics through
-`TopicId::from_id`) always has a digest; the other arm is written without a
-panic, and which error stands for it is this package's to choose. The
-digest does not read the snapshot's `digest` field, so it is computed on the
-snapshot with the field at any value and then written to it.
+name (`deviations.md`, W12-1). In what `build_snapshot` makes (node keys
+through `parse_public_key`, publisher keys from the datum's 32 bytes, topics
+through `TopicId::from_id`) every key and every topic has its place in the
+layout, and the one cause of `None` no type excludes is a list of more than
+2^32 − 1 elements. The arm is settled (W12-1; `analysis.md`, F74):
+`build_snapshot` returns `Result<RegistrySnapshot, SnapshotError>`, not the
+`ScheduleError` of DESIGN 11.4 and appendix B 2.6. `SnapshotError` is new in
+`src/chain/snapshot.rs`: `Schedule(ScheduleError)`, with a `From`, and
+`NoDigest` for a snapshot `snapshot_digest` answers with `None`; it derives
+what `ScheduleError` derives. No `expect`, no `unreachable!`, no variant
+added to `ScheduleError`, no digest of zeroes. The arm has a test: the step
+that computes the digest and writes it to the field is a function of its
+own over a snapshot, tested with a snapshot that has a key of 31 bytes
+(`NoDigest`) beside a control, since no test brings `build_snapshot` itself
+to it. ADR 0054 records the changed signature as a correction to DESIGN
+11.4. The digest does not read the snapshot's `digest` field, so it is
+computed on the snapshot with the field at any value and then written to
+it.
 
 - [ ] T050 [US4] Tests first, failing for the right reason before T051: rule
       P: absent, ambiguous, token required, each immutable field changed
@@ -1093,7 +1109,10 @@ observation changes a copy, so a map already sent in a `TipView` or in
 `EpochInputs` is never changed afterwards and a poll that observes nothing
 copies nothing. The narrowings depend only on which policy states were
 observed for which topic, not on their order nor on the poll they came in
-(`deviations.md`, W12-3).
+(`deviations.md`, W12-3). `build_snapshot` answers a failure with
+`SnapshotError`, which is a `ScheduleError` or `NoDigest` (W12-1; WP13
+builds it). DESIGN 11.7, step 4.4, says nothing of a build that fails, so
+what the follower emits for either is this package's to state.
 
 **Note**: the tree has the file `src/network.rs`, not a directory. This
 package moves it to `src/network/mod.rs` unchanged before adding
