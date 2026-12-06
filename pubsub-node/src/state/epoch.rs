@@ -33,7 +33,9 @@
 //! streams and the epoch from `Event::Epoch`, as they always did, and the
 //! events of this module are ignored. In the CIP profile the mode is
 //! *snapshots*: everything comes from installs, and the four events of the
-//! streams are ignored. A state is never fed by both.
+//! streams are ignored. A state is never fed by both: what the streams wrote
+//! into a state before it entered the CIP profile is dropped as it enters
+//! ([`NodeState::into_cip`]).
 //!
 //! A node in snapshots mode is in an epoch only while its phase says so
 //! ([`EpochState::in_epoch`]). Before its first install it is in none: it

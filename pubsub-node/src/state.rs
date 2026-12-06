@@ -322,6 +322,14 @@ impl NodeState {
     /// epoch from the snapshots of the epochs it installs, and no longer
     /// from the registry streams. It is in no epoch until the first is
     /// installed.
+    ///
+    /// Nothing the state held of these before is carried over. Its topics,
+    /// its members, its subscriptions (those the constructor was given
+    /// among them), its links, the admissions it counted and its readiness
+    /// are dropped here, so that a state of the CIP profile holds of them
+    /// only what an install wrote. No peer is told of a dropped link: a
+    /// caller builds the state and enters the profile before it applies an
+    /// event.
     // Called by the tests only until the node's CIP constructor exists.
     #[allow(dead_code)]
     // The parts are the state's to keep: those to come are not `Copy`.
@@ -344,6 +352,16 @@ impl NodeState {
             recovery,
         } = parts;
         recovery.validate()?;
+        // What the registry streams, the constructor and the prototype's
+        // handshakes wrote: in the CIP profile each is an install's to
+        // write.
+        self.subscriptions.clear();
+        self.candidates.clear();
+        self.registered_topics.clear();
+        self.upstream.clear();
+        self.downstream.clear();
+        self.admitted_counts.clear();
+        self.synced = false;
         self.profile = Profile::Cip(profile);
         self.epoch_state = EpochState::snapshots(epoch);
         self.recovery = Some(Recovery::new(recovery));

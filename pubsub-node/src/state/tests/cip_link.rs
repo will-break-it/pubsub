@@ -686,6 +686,57 @@ fn into_cip_refuses_an_identity_that_is_not_an_ed25519_key() {
     }
 }
 
+// A state enters the CIP profile with nothing of what it held before. The
+// topics, the members and the subscriptions the registry streams fed it,
+// the links and the admission the prototype's handshake left, and its
+// readiness are dropped: it is the state a fresh one becomes. In the CIP
+// profile each of these is written by an install and by nothing else.
+#[test]
+fn into_cip_drops_what_the_registry_streams_and_the_prototype_handshake_left() {
+    // The node dials node 1 and admits node 2: a pending dial, a link held
+    // in both directions and one admission counted.
+    let mut fed = on_topic_in_the_prototype_profile(picking([1], None), 3);
+    apply(
+        &mut fed,
+        prototype_control(2, HandshakeKind::Symmetric, Act::Request),
+    );
+    assert!(fed.is_synced());
+    assert_eq!(fed.subscriptions, BTreeSet::from([topic_t()]));
+    assert!(fed.candidates.contains_key(&topic_t()));
+    assert!(fed.is_registered(&topic_t()));
+    assert_eq!(
+        fed.upstream.get(&link_key(1)),
+        Some(&LinkState::AwaitingAccept)
+    );
+    assert!(is_linked(&fed, 2));
+    assert_eq!(admitted_count(&fed), 1);
+
+    let fed = fed.into_cip(cip_parts()).expect("fits the profile");
+    let fresh = prototype_state(id(NODE), node_signer(), picking([1], None))
+        .into_cip(cip_parts())
+        .expect("fits the profile");
+    assert_eq!(snapshot(&fed), snapshot(&fresh));
+    assert!(!fed.is_synced());
+    assert!(fed.subscriptions.is_empty() && fed.candidates.is_empty());
+    assert!(!fed.is_registered(&topic_t()));
+    assert!(fed.upstream.is_empty() && fed.downstream.is_empty());
+    assert_eq!(admitted_count(&fed), 0);
+
+    // The subscriptions the constructor was given go the same way.
+    let subscribed = NodeState::new(
+        id(NODE),
+        BTreeSet::from([topic_t()]),
+        0,
+        Arc::new(Ed25519Verifier),
+        node_signer(),
+        strategies(None, None, None),
+        Arc::new(ForwardToAll),
+    );
+    assert_eq!(subscribed.subscriptions, BTreeSet::from([topic_t()]));
+    let subscribed = subscribed.into_cip(cip_parts()).expect("fits the profile");
+    assert!(subscribed.subscriptions.is_empty());
+}
+
 // ---- building ---------------------------------------------------------------
 
 // The first dial pass of an epoch speaks the link vocabulary: one Request
