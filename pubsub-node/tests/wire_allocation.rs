@@ -9,6 +9,13 @@
 //! with a counter in front that records what the measuring thread asks
 //! for.
 //!
+//! What it finds, and holds: no request is larger than the input and a
+//! fixed reserve of 18 bytes, or than the 32 bytes of the text of an error
+//! where that is more; no input costs more than four requests; a message
+//! that is accepted costs exactly what its length and its payload's length
+//! say; and what the envelope or the body of a link message refuses costs
+//! nothing.
+//!
 //! The counter is the one place in the crate's tests where `unsafe`
 //! appears: an allocator cannot be written without it. Every method hands
 //! its arguments to the system allocator unchanged.
@@ -19,7 +26,7 @@ use std::cell::Cell;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use pubsub_node::cip::link::Action;
-use pubsub_node::cip::message::DecodedMessage;
+use pubsub_node::cip::message::{DecodedMessage, MAX_ENCODED_LEN, MAX_PAYLOAD_LEN};
 use pubsub_node::wire::{
     decode, encode, Decoded, LinkControl, WireError, WireMessage, MAX_MESSAGE_LEN,
     MAX_MESSAGE_PAYLOAD,
@@ -168,11 +175,32 @@ fn message(payload_len: usize) -> DecodedMessage {
     }
 }
 
-/// The bytes the encoder of the CIP's message reserves beyond the input a
-/// message came in: room for both integers and the payload's length at
-/// their widest (9, 9 and 5 bytes), where the shortest message of the same
-/// payload has 1, 1 and 1, less the two bytes of the envelope.
-const RESERVE: usize = 17;
+/// A published message with both integers and the payload's length in
+/// their shortest heads, of one byte each.
+fn shortest(payload_len: usize) -> DecodedMessage {
+    DecodedMessage {
+        sequence: 0,
+        timestamp_ms: 0,
+        ..message(payload_len)
+    }
+}
+
+/// The bytes of a published message around its payload at their widest:
+/// both integers in nine bytes and the payload's length in five. The
+/// encoder of the CIP's message reserves as many beside the payload for
+/// every message it writes, whatever that message needs.
+const WIDEST_AROUND_PAYLOAD: usize = MAX_ENCODED_LEN - MAX_PAYLOAD_LEN;
+
+/// The shortest protocol message that carries a published message: the two
+/// bytes of the envelope, and the CIP's array with both integers and the
+/// length of an empty payload in one byte each.
+const SHORTEST_PUBLISHED: usize = 174;
+
+/// The most one request exceeds the input by, which is what the encoder
+/// reserves and the shortest message does not use: eight bytes for each
+/// integer and four for the payload's length, less the two bytes of the
+/// envelope, which are input and are not encoded again.
+const RESERVE: usize = WIDEST_AROUND_PAYLOAD - SHORTEST_PUBLISHED;
 
 /// Reading a message that is accepted makes at most this many requests:
 /// the CIP's decoder encodes what it read to compare and copies the
@@ -183,8 +211,33 @@ const MOST_REQUESTS: usize = 4;
 /// A published message that is refused for its structure may cost one
 /// request of this many bytes at most, whatever its length: the CBOR
 /// library that reads it puts a short fixed text into the error it
-/// returns for an item of the wrong type.
+/// returns for an item of the wrong type. For an input of a few bytes that
+/// is more than the input and the reserve.
 const ERROR_TEXT: usize = 32;
+
+/// What reading an accepted published message of `input_len` bytes with a
+/// payload of `payload_len` asks for, exactly: the CIP's decoder encodes
+/// what it read into the widest buffer and copies the payload, once, into
+/// its own length; the envelope encodes the body again, through the same
+/// encoder, into a buffer of the body's length.
+fn usage_of_published(input_len: usize, payload_len: usize) -> Usage {
+    let encoded = WIDEST_AROUND_PAYLOAD + payload_len;
+    let body = input_len - 2;
+    Usage {
+        // An empty payload is copied into nothing.
+        requests: 3 + usize::from(payload_len > 0),
+        largest: encoded,
+        total: 2 * encoded + payload_len + body,
+    }
+}
+
+#[test]
+fn the_reserve_is_what_the_shortest_message_leaves_of_the_widest() {
+    assert_eq!(WIDEST_AROUND_PAYLOAD, 192);
+    let bytes = encode(&WireMessage::Dissemination(shortest(0)));
+    assert_eq!(bytes.len(), SHORTEST_PUBLISHED);
+    assert_eq!(RESERVE, 18);
+}
 
 // ---- a length the input announces ----
 
@@ -244,21 +297,40 @@ fn a_length_the_input_announces_is_not_allocated() {
 
 #[test]
 fn a_payload_over_the_limit_is_not_copied() {
-    let bytes = encode(&WireMessage::Dissemination(DecodedMessage {
-        sequence: 0,
-        timestamp_ms: 0,
-        ..message(MAX_MESSAGE_PAYLOAD + 1)
-    }));
-    let (result, usage) = measured(|| decode(&bytes));
-    assert_eq!(
-        result,
-        Err(WireError::TooLarge {
-            field: "payload",
-            limit: MAX_MESSAGE_PAYLOAD,
-            got: MAX_MESSAGE_PAYLOAD + 1,
-        }),
-    );
-    assert_eq!(usage, Usage::NONE);
+    let widest = |payload_len| DecodedMessage {
+        sequence: u64::MAX,
+        timestamp_ms: u64::MAX,
+        ..message(payload_len)
+    };
+    let cases = [
+        // Within the longest message there is, where the CIP's decoder
+        // meets the payload: by one byte, and by all that fits.
+        (shortest(MAX_MESSAGE_PAYLOAD + 1), "payload"),
+        (shortest(MAX_MESSAGE_PAYLOAD + 16), "payload"),
+        // Longer than the longest message, where nothing is read.
+        (shortest(MAX_MESSAGE_PAYLOAD + 17), "message"),
+        (widest(MAX_MESSAGE_PAYLOAD + 1), "message"),
+        (message(70_000), "message"),
+    ];
+    for (over, field) in cases {
+        let payload_len = over.payload.len();
+        let bytes = encode(&WireMessage::Dissemination(over));
+        let (result, usage) = measured(|| decode(&bytes));
+        let expected = match field {
+            "payload" => WireError::TooLarge {
+                field,
+                limit: MAX_MESSAGE_PAYLOAD,
+                got: payload_len,
+            },
+            _ => WireError::TooLarge {
+                field,
+                limit: MAX_ENCODED_LEN,
+                got: bytes.len() - 2,
+            },
+        };
+        assert_eq!(result, Err(expected), "a payload of {payload_len} bytes");
+        assert_eq!(usage, Usage::NONE, "a payload of {payload_len} bytes");
+    }
 }
 
 #[test]
@@ -281,7 +353,7 @@ fn a_message_of_an_unknown_kind_is_skipped_without_allocating() {
 }
 
 #[test]
-fn an_accepted_message_costs_no_more_than_its_own_bytes() {
+fn an_accepted_link_message_costs_its_body_once() {
     let bytes = encode(&WireMessage::Link(link()));
     let (result, usage) = measured(|| decode(&bytes));
     assert_eq!(result, Ok(Decoded::Message(WireMessage::Link(link()))));
@@ -294,30 +366,136 @@ fn an_accepted_message_costs_no_more_than_its_own_bytes() {
             total: 137,
         },
     );
+}
 
-    for len in [0, 5, 1000, MAX_MESSAGE_PAYLOAD] {
-        let bytes = encode(&WireMessage::Dissemination(message(len)));
-        let (result, usage) = measured(|| decode(&bytes));
-        assert_eq!(
-            result,
-            Ok(Decoded::Message(WireMessage::Dissemination(message(len)))),
-        );
+/// Decodes the encoding of `message`, which must be accepted, and says how
+/// long the encoding is and what reading it asked for.
+fn accepted(message: &DecodedMessage) -> (usize, Usage) {
+    let bytes = encode(&WireMessage::Dissemination(message.clone()));
+    let (result, usage) = measured(|| decode(&bytes));
+    assert_eq!(
+        result,
+        Ok(Decoded::Message(WireMessage::Dissemination(
+            message.clone()
+        ))),
+    );
+    (bytes.len(), usage)
+}
+
+#[test]
+fn an_accepted_message_costs_its_bytes_three_times_and_its_payload_once() {
+    let widest = |payload_len| DecodedMessage {
+        sequence: u64::MAX,
+        timestamp_ms: u64::MAX,
+        ..message(payload_len)
+    };
+    let mut messages = Vec::new();
+    for len in [0, 1, 5, 23, 24, 255, 256, 1000, 65_535, MAX_MESSAGE_PAYLOAD] {
+        messages.extend([shortest(len), message(len), widest(len)]);
+    }
+    for message in messages {
+        let len = message.payload.len();
+        let (input, usage) = accepted(&message);
+        // Exactly: a second copy of the payload would be one request and
+        // `len` bytes more.
+        assert_eq!(usage, usage_of_published(input, len), "{len} of {input}");
         assert!(usage.requests <= MOST_REQUESTS, "{usage:?}");
-        assert!(usage.largest <= bytes.len() + RESERVE, "{usage:?}");
-        // The payload itself is copied once, into exactly its length.
-        assert!(usage.total >= len);
-        assert!(usage.total <= MOST_REQUESTS * (bytes.len() + RESERVE));
+        assert!(usage.largest <= input + RESERVE, "{len} of {input}");
+        assert!(usage.total <= MOST_REQUESTS * (input + RESERVE));
+    }
+}
+
+#[test]
+fn the_shortest_message_is_where_a_request_exceeds_the_input_most() {
+    // Both integers and the payload's length in one byte each: the whole
+    // reserve is beyond the input.
+    for len in [0, 5, 23] {
+        let (input, usage) = accepted(&shortest(len));
+        assert_eq!(input, SHORTEST_PUBLISHED + len);
+        assert_eq!(usage.largest, input + RESERVE, "a payload of {len}");
+    }
+    let (input, usage) = accepted(&DecodedMessage {
+        sequence: 23,
+        timestamp_ms: 23,
+        ..message(23)
+    });
+    assert_eq!(usage.largest, input + RESERVE);
+
+    // Each head that grows takes its bytes out of the reserve.
+    let (input, usage) = accepted(&shortest(24));
+    assert_eq!(usage.largest, input + RESERVE - 1);
+    let (input, usage) = accepted(&DecodedMessage {
+        sequence: 24,
+        ..shortest(0)
+    });
+    assert_eq!(usage.largest, input + RESERVE - 1);
+    let (input, usage) = accepted(&shortest(1000));
+    assert_eq!(usage.largest, input + RESERVE - 2);
+
+    // With every head at its widest the reserve is used up, and the
+    // largest request is two bytes short of the input: the envelope.
+    let (input, usage) = accepted(&DecodedMessage {
+        sequence: u64::MAX,
+        timestamp_ms: u64::MAX,
+        ..message(MAX_MESSAGE_PAYLOAD)
+    });
+    assert_eq!(usage.largest, input - 2);
+}
+
+#[test]
+fn a_refusal_by_the_cip_decoder_costs_at_most_the_text_of_an_error() {
+    // An item of the wrong type where the first byte string belongs, and
+    // an indefinite-length string there: four bytes of input, and one
+    // request for a text longer than the input and the reserve.
+    for bytes in [[0x82, 0x00, 0x87, 0x00], [0x82, 0x00, 0x87, 0x5f]] {
+        let (result, usage) = measured(|| decode(&bytes));
+        assert_eq!(result, Err(WireError::BadType { field: "message" }));
+        assert_eq!(usage.requests, 1, "{bytes:02x?}");
+        assert!(usage.largest <= ERROR_TEXT, "{usage:?}");
+        assert!(usage.largest > bytes.len() + RESERVE, "{usage:?}");
+    }
+    // The same at the end of a message that is otherwise whole: the text
+    // does not grow with the input.
+    let valid = encode(&WireMessage::Dissemination(message(1000)));
+    let signature_head = valid.len() - 66;
+    let mut bytes = valid.clone();
+    bytes[signature_head] = 0x00;
+    let (result, usage) = measured(|| decode(&bytes));
+    assert_eq!(result, Err(WireError::BadType { field: "message" }));
+    assert_eq!(usage.requests, 1);
+    assert!(usage.largest <= ERROR_TEXT, "{usage:?}");
+
+    // Not every refusal carries a text: an input that ends inside an item
+    // costs nothing.
+    for len in [2, 3, 4, 40, valid.len() - 1] {
+        let (result, usage) = measured(|| decode(&valid[..len]));
+        assert_eq!(result, Err(WireError::BadType { field: "message" }));
+        assert_eq!(usage, Usage::NONE, "the first {len} bytes");
     }
 }
 
 // ---- any bytes ----
+
+/// Integers spread over the five widths of a CBOR head. Drawn uniformly, an
+/// integer is in nine bytes all but always, and the messages in which a
+/// request exceeds the input most, with every head in one byte, do not
+/// occur.
+fn any_integer() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        0_u64..24,
+        24_u64..=0xff,
+        0x100_u64..=0xffff,
+        0x1_0000_u64..=0xffff_ffff,
+        0x1_0000_0000_u64..=u64::MAX,
+    ]
+}
 
 fn any_message() -> impl Strategy<Value = WireMessage> {
     let any_link = (
         any::<[u8; 32]>(),
         0_u8..4,
         any::<[u8; 32]>(),
-        any::<u64>(),
+        any_integer(),
         any::<[u8; 32]>(),
     )
         .prop_map(|(emitter, action, topic, epoch, half)| {
@@ -333,13 +511,15 @@ fn any_message() -> impl Strategy<Value = WireMessage> {
         });
     let any_published = (
         any::<[u8; 32]>(),
-        any::<u64>(),
-        any::<u64>(),
-        // Short payloads mostly, and now and then one at the limit and
-        // beyond it.
+        any_integer(),
+        any_integer(),
+        // Payloads whose length is in one byte, in two and in three, and
+        // now and then one at the limit and beyond it.
         prop_oneof![
-            8 => 0_usize..600,
-            1 => MAX_MESSAGE_PAYLOAD - 2..MAX_MESSAGE_PAYLOAD + 3,
+            3 => 0_usize..24,
+            3 => 24_usize..256,
+            2 => 256_usize..600,
+            1 => MAX_MESSAGE_PAYLOAD - 2..MAX_MESSAGE_PAYLOAD + 20,
         ],
         any::<u8>(),
     )
@@ -355,16 +535,23 @@ fn any_message() -> impl Strategy<Value = WireMessage> {
     prop_oneof![any_link, any_published]
 }
 
-/// Bytes as a peer might send them: anything; a header and anything; a
-/// message as it is, with one byte changed, cut short, with bytes behind
-/// it, and with eight bytes in the place of one, which is where a head
-/// that announces a great length comes from.
+/// Bytes as a peer might send them: anything; a header and anything; the
+/// first bytes of a published message and a few of any kind, which is
+/// where an item of the wrong type is met in a short input; a message as
+/// it is, with one byte changed, cut short, with bytes behind it, and with
+/// eight bytes in the place of one, which is where a head that announces a
+/// great length comes from.
 fn peer_bytes() -> impl Strategy<Value = Vec<u8>> {
     let anything = || proptest::collection::vec(any::<u8>(), 0..400);
     let valid = || any_message().prop_map(|message| encode(&message));
     prop_oneof![
         anything(),
         (0_u8..24, anything()).prop_map(|(kind, rest)| [vec![0x82, kind], rest].concat()),
+        proptest::collection::vec(any::<u8>(), 0..16).prop_map(|rest| [
+            vec![0x82, 0x00, 0x87],
+            rest
+        ]
+        .concat()),
         valid(),
         (valid(), any::<Index>(), 1_u8..=255).prop_map(|(mut bytes, at, change)| {
             let at = at.index(bytes.len());
@@ -390,24 +577,40 @@ fn peer_bytes() -> impl Strategy<Value = Vec<u8>> {
 }
 
 proptest! {
-    /// No input makes the decoder panic, and none makes it ask for more
-    /// than the input's own length and a fixed reserve at a time, four
-    /// times at most. What is refused before a body was read in full costs
-    /// nothing, or the fixed text of an error.
+    /// No input makes the decoder panic, and none makes it ask for more at
+    /// a time than the input's own length and a fixed reserve, or the
+    /// fixed text of an error where that is more; four times at most. A
+    /// message that is accepted costs exactly what its length and its
+    /// payload's say. What is refused before a body was read in full
+    /// costs nothing, or that text.
     #[test]
-    fn reading_any_bytes_allocates_no_more_than_the_bytes_at_a_time(bytes in peer_bytes()) {
+    fn reading_any_bytes_allocates_no_more_than_the_bytes_and_a_reserve_at_a_time(
+        bytes in peer_bytes(),
+    ) {
         let (result, usage) = measured(|| decode(&bytes));
         prop_assert!(usage.requests <= MOST_REQUESTS, "{:?}", usage);
-        prop_assert!(usage.largest <= bytes.len() + RESERVE, "{:?}", usage);
-        prop_assert!(usage.total <= MOST_REQUESTS * (bytes.len() + RESERVE), "{:?}", usage);
+        prop_assert!(
+            usage.largest <= (bytes.len() + RESERVE).max(ERROR_TEXT),
+            "{:?}",
+            usage
+        );
         match result {
             Ok(Decoded::Message(WireMessage::Dissemination(message))) => {
+                prop_assert_eq!(usage, usage_of_published(bytes.len(), message.payload.len()));
+                prop_assert!(usage.largest <= bytes.len() + RESERVE, "{:?}", usage);
                 prop_assert!(message.payload.capacity() <= bytes.len());
             }
-            Ok(Decoded::Message(_)) => prop_assert_eq!(usage.requests, 1),
-            // The one refusal that comes after a body was read in full is
-            // of a body in another form than its encoding.
-            Err(WireError::NonCanonical) => {}
+            // A link message: its body, encoded again to be compared.
+            Ok(Decoded::Message(_)) => {
+                let body = bytes.len() - 2;
+                prop_assert_eq!(usage, Usage { requests: 1, largest: body, total: body });
+            }
+            // A body in another form than its encoding is found by
+            // encoding it, once.
+            Err(WireError::NonCanonical) => {
+                prop_assert!(usage.requests <= 1, "{:?}", usage);
+                prop_assert!(usage.largest <= bytes.len() + RESERVE, "{:?}", usage);
+            }
             // The body of a published message that the CIP's decoder
             // refused.
             Err(WireError::BadType { field: "message" }) => {
