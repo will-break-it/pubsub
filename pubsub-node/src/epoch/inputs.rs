@@ -111,9 +111,13 @@ impl RegistrySnapshot {
     }
 
     /// The identity key of every entry, active or withdrawing, in ascending
-    /// order. These are the keys that may publish on an open topic: an
-    /// entry that is withdrawing is still a registered identity until its
-    /// output is spent (CIP, "The topic registry").
+    /// order. These are the keys that may publish on an open topic: the
+    /// publisher's key has to match a node identity key recorded in the
+    /// node registry at the epoch's snapshot (CIP, "The topic registry").
+    ///
+    /// The CIP does not say whether a withdrawing entry's key is one of
+    /// these. This implementation reads it as one: the entry is recorded
+    /// in the registry until its output is spent, so its key counts.
     pub fn node_keys(&self) -> impl Iterator<Item = &PublicKey> {
         self.nodes.keys()
     }
