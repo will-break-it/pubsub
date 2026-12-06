@@ -3,22 +3,33 @@
 //! Only values of the CIP profile have an encoding: a message on a topic
 //! that is a 32-byte identifier, published under a 32-byte key, with an
 //! opaque payload and a 64-byte signature; and the link handshake message
-//! of that profile. Everything the prototype profile alone can hold (a
-//! named topic, a mock key, a ping payload, its three connection messages)
-//! is refused with [`WireError::NotEncodable`], so no byte of the prototype
-//! profile reaches a socket.
+//! of that profile, whose emitter is a valid Ed25519 key. What the
+//! prototype profile alone can hold (a named topic, a ping payload, a mock
+//! signature, a mock identity, its three connection messages) is refused
+//! with [`WireError::NotEncodable`].
 //!
 //! In the other direction the bytes came from a peer. An identity or a
 //! publisher key becomes a value of the core only through the parser of
 //! public keys, and a message whose key that parser refuses is refused
 //! here.
+//!
+//! On the way out the two keys are treated differently. The emitter of a
+//! link message goes through the same parser, so that a link message this
+//! node sends is one its peer's conversion accepts; link messages are few.
+//! The publisher key of a published message is looked at for its length
+//! only. The core hands a message to a network after it verified the
+//! signature, its own publications included, and verification parses the
+//! key; parsing it once more for every copy sent would cost about a sixth
+//! of a verification each time. So 32 bytes that are not a key, and a mock
+//! key that happens to be 32 bytes long, are written if they are handed
+//! over, and the peer that reads them refuses the message.
 
 use std::sync::Arc;
 
 use super::{LinkControl, WireError, WireMessage, MAX_MESSAGE_PAYLOAD};
 use crate::cip::link::Action;
 use crate::cip::message::{DecodedMessage, ZERO_PARENT};
-use crate::crypto::ed25519::parse_public_key;
+use crate::crypto::ed25519::{parse_public_key, parse_public_key_bytes};
 use crate::crypto::{MessageHash, Signature, Timestamp};
 use crate::epoch::EpochIndex;
 use crate::message::{
@@ -33,10 +44,12 @@ const SIGNATURE_LEN: WireError = WireError::NotEncodable("the signature is not 6
 
 /// The wire value of a message of the core.
 ///
-/// [`WireError::NotEncodable`] for a value of the prototype profile, and
+/// [`WireError::NotEncodable`] for a value of the prototype profile and for
+/// a link message whose emitter is not a valid Ed25519 key, and
 /// [`WireError::TooLarge`] for a payload above
-/// [`MAX_MESSAGE_PAYLOAD`](super::MAX_MESSAGE_PAYLOAD), which no peer would
-/// accept.
+/// [`MAX_MESSAGE_PAYLOAD`](super::MAX_MESSAGE_PAYLOAD): neither would a
+/// peer accept. The publisher key of a published message is checked for
+/// its length only.
 pub(crate) fn to_wire(message: &Message) -> Result<WireMessage, WireError> {
     match message {
         Message::Dissemination(signed) => published_to_wire(signed).map(WireMessage::Dissemination),
@@ -78,11 +91,10 @@ fn published_to_wire(signed: &SignedMessage) -> Result<DecodedMessage, WireError
 }
 
 fn link_to_wire(link: &LinkMessage) -> Result<LinkControl, WireError> {
-    let emitter = *link
-        .plain
-        .emitter
-        .ed25519_bytes()
-        .ok_or(WireError::NotEncodable("the emitter key is not 32 bytes"))?;
+    // The check `from_wire` makes of the emitter, so that what is sent is
+    // accepted: the length alone would let a mock key of 32 bytes through.
+    let emitter = parse_public_key_bytes(link.plain.emitter.as_public_key().as_bytes())
+        .map_err(|_| WireError::NotEncodable("the emitter is not a valid Ed25519 key"))?;
     let (action, topic) = match &link.plain.action {
         ConnectionAction::Request { topic } => (Action::Request, topic),
         ConnectionAction::Accepted { topic } => (Action::Accepted, topic),
@@ -415,6 +427,18 @@ mod tests {
         PeerId::from_str(alias).expect("a valid alias")
     }
 
+    /// An alias of the prototype whose mock key, the alias and `_public`,
+    /// has the length of an Ed25519 key.
+    const ALIAS_OF_32_BYTES: &str = "aaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn a_mock_key_can_have_the_length_of_an_ed25519_key() {
+        let key = mock_peer(ALIAS_OF_32_BYTES);
+        assert_eq!(key.as_public_key().as_bytes().len(), 32);
+        assert!(key.ed25519_bytes().is_some());
+        assert!(PeerId::from_ed25519(key.as_public_key().as_bytes()).is_err());
+    }
+
     fn not_encodable(message: &Message) -> &'static str {
         match to_wire(message) {
             Err(WireError::NotEncodable(what)) => what,
@@ -507,7 +531,16 @@ mod tests {
         let cases = [
             (
                 with(|m| m.plain.emitter = mock_peer("alice")),
-                "the emitter key is not 32 bytes",
+                "the emitter is not a valid Ed25519 key",
+            ),
+            (
+                // An alias whose mock key is 32 bytes long.
+                with(|m| m.plain.emitter = mock_peer(ALIAS_OF_32_BYTES)),
+                "the emitter is not a valid Ed25519 key",
+            ),
+            (
+                with(|m| m.plain.emitter = PeerId::new(PublicKey::new(vec![0x5a; 33]))),
+                "the emitter is not a valid Ed25519 key",
             ),
             (
                 with(|m| m.plain.action = ConnectionAction::Request { topic: named("t1") }),
@@ -610,6 +643,54 @@ mod tests {
                 from_wire(wire),
                 Err(WireError::BadValue { field: "publisher" }),
                 "{not_a_key}",
+            );
+        }
+    }
+
+    // ---- keys on the way out ----
+
+    /// What `from_wire` would refuse is not built: a link message under
+    /// 32 bytes that are not a key has no encoding, so a node never sends
+    /// what its peer would close the session for.
+    #[test]
+    fn a_link_message_whose_emitter_is_not_a_valid_key_has_no_encoding() {
+        for not_a_key in NOT_KEYS {
+            let mut message = core_link_vector();
+            message.plain.emitter = PeerId::new(PublicKey::new(unhex(not_a_key)));
+            assert_eq!(
+                not_encodable(&Message::Link(message)),
+                "the emitter is not a valid Ed25519 key",
+                "{not_a_key}",
+            );
+        }
+    }
+
+    /// The publisher key is looked at for its length only on the way out.
+    /// A message the core hands to a network was verified first, and
+    /// verification refuses these bytes, so the case does not arise from
+    /// the core; if it did, the peer's conversion would refuse the
+    /// message.
+    #[test]
+    fn a_publisher_key_is_checked_for_its_length_only_on_the_way_out() {
+        let mut keys: Vec<Vec<u8>> = NOT_KEYS.iter().map(|key| unhex(key)).collect();
+        keys.push(
+            mock_peer(ALIAS_OF_32_BYTES)
+                .as_public_key()
+                .as_bytes()
+                .to_vec(),
+        );
+        for key in keys {
+            let mut message = core_message_vector();
+            message.plain.publisher_id = PublisherId::new(PublicKey::new(key.clone()));
+            let wire = to_wire(&Message::Dissemination(message));
+            let expected = DecodedMessage {
+                publisher: key.try_into().expect("32 bytes"),
+                ..message_vector()
+            };
+            assert_eq!(wire, Ok(WireMessage::Dissemination(expected.clone())));
+            assert_eq!(
+                from_wire(WireMessage::Dissemination(expected)),
+                Err(WireError::BadValue { field: "publisher" }),
             );
         }
     }
@@ -769,7 +850,8 @@ mod tests {
         }
 
         /// A message of the core has an encoding exactly when it has the
-        /// form the CIP profile gives a message, and is not a ping.
+        /// form the CIP profile gives a message, and is not a ping. Of the
+        /// publisher key the form is the length: 32 bytes.
         #[test]
         fn a_message_is_encodable_exactly_when_it_is_a_cip_value(signed in any_core_message()) {
             let plain = &signed.plain;
@@ -792,6 +874,46 @@ mod tests {
                     );
                     prop_assert_eq!(wire.signature.as_slice(), signed.signature.as_bytes());
                 }
+                other => prop_assert!(matches!(other, Err(WireError::NotEncodable(_)))),
+            }
+        }
+
+        /// A link message of the core has an encoding exactly when its
+        /// emitter is a valid key, its topic an identifier and its
+        /// signature 64 bytes; and what has one is accepted back.
+        #[test]
+        fn a_link_message_is_encodable_exactly_when_a_peer_would_accept_it(
+            emitter in prop_oneof![
+                any_key_bytes(),
+                any_key().prop_map(|key| key.to_vec()),
+                proptest::sample::select(&NOT_KEYS[..]).prop_map(unhex),
+            ],
+            topic in any_topic(),
+            action in any_action(),
+            epoch in any_integer(),
+            signature in any_signature_bytes(),
+        ) {
+            let action = match action {
+                Action::Request => ConnectionAction::Request { topic: topic.clone() },
+                Action::Accepted => ConnectionAction::Accepted { topic: topic.clone() },
+                Action::Terminated => ConnectionAction::Terminated { topic: topic.clone() },
+                Action::Rejected => ConnectionAction::Rejected { topic: topic.clone() },
+            };
+            let cip_value = PeerId::from_ed25519(&emitter).is_ok()
+                && topic.id().is_some()
+                && signature.len() == 64;
+            let message = Message::Link(LinkMessage {
+                plain: PlainLink {
+                    emitter: PeerId::new(PublicKey::new(emitter)),
+                    action,
+                    epoch: EpochIndex::new(epoch),
+                },
+                signature: Signature::new(signature),
+            });
+            let wire = to_wire(&message);
+            prop_assert_eq!(wire.is_ok(), cip_value, "{:?}", wire);
+            match wire {
+                Ok(wire) => prop_assert_eq!(from_wire(wire), Ok(message)),
                 other => prop_assert!(matches!(other, Err(WireError::NotEncodable(_)))),
             }
         }
