@@ -25,6 +25,10 @@
 //! - A transaction spends an output at a credential if an earlier
 //!   transaction that took effect created the output there, in an earlier
 //!   block or earlier in the same one.
+//! - The chain makes no block of its own. Asked to bring one about
+//!   ([`ChainSource::ensure_block_after`]), it notes the slot it was asked
+//!   for and answers with success; whoever holds the chain pushes the
+//!   block.
 //! - Nothing else is checked. A transaction may spend an output that no
 //!   transaction created, its identifier is whatever it was given, and
 //!   whoever it names as a required signer is taken to have signed. No
@@ -108,6 +112,8 @@ pub struct MemoryChain {
     /// height of its block.
     applied: BTreeMap<Hash32, u64>,
     nonces: BTreeMap<u64, [u8; 32]>,
+    /// The slots a block was asked for after, in the order of the calls.
+    block_requests: Vec<Slot>,
 }
 
 impl MemoryChain {
@@ -123,6 +129,7 @@ impl MemoryChain {
             created: BTreeMap::new(),
             applied: BTreeMap::new(),
             nonces: BTreeMap::new(),
+            block_requests: Vec::new(),
         }
     }
 
@@ -175,6 +182,15 @@ impl MemoryChain {
     /// chain answers that the ledger epoch has not begun.
     pub fn set_ledger_nonce(&mut self, ledger_epoch: u64, nonce: [u8; 32]) {
         self.nonces.insert(ledger_epoch, nonce);
+    }
+
+    /// Every slot the chain was asked to bring a block about after
+    /// ([`ChainSource::ensure_block_after`]), in the order of the calls.
+    /// The chain made no block for any of them, and a rollback leaves the
+    /// list as it is.
+    #[must_use]
+    pub fn block_requests(&self) -> &[Slot] {
+        &self.block_requests
     }
 
     /// The tip: the last block, or the chain before any block.
@@ -325,6 +341,13 @@ impl ChainSource for MemoryChain {
             }
         }
         Ok(found)
+    }
+
+    /// Notes the request and makes no block: the blocks of a chain in
+    /// memory are pushed by whoever holds it.
+    fn ensure_block_after(&mut self, slot: Slot) -> Result<(), ChainError> {
+        self.block_requests.push(slot);
+        Ok(())
     }
 }
 
@@ -494,6 +517,25 @@ mod tests {
         let mut source: Box<dyn ChainSource> = Box::new(chain());
         assert!(source.ensure_block_after(Slot(5)).is_ok());
         assert_eq!(source.tip().expect("a tip").height, 0);
+    }
+
+    /// Asked to bring a block about, the chain makes none: it keeps what
+    /// it was asked, call by call, for whoever pushes its blocks.
+    #[test]
+    fn a_request_for_a_block_is_noted_and_makes_no_block() {
+        let mut chain = chain();
+        let tip = chain.push_block(Slot(3), Vec::new());
+        assert_eq!(chain.block_requests(), []);
+
+        chain.ensure_block_after(Slot(5)).expect("noted");
+        chain.ensure_block_after(Slot(4)).expect("noted");
+        chain.ensure_block_after(Slot(5)).expect("noted");
+        assert_eq!(chain.block_requests(), [Slot(5), Slot(4), Slot(5)]);
+        assert_eq!(chain.tip().expect("a tip"), tip);
+
+        // The list is of the calls, not of the chain.
+        chain.rollback_to(0);
+        assert_eq!(chain.block_requests(), [Slot(5), Slot(4), Slot(5)]);
     }
 
     // ---- blocks ----
