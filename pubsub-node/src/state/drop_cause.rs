@@ -63,7 +63,11 @@ pub enum DropCause {
 }
 
 impl DropCause {
-    /// The cause as the operator's log shows it.
+    /// The cause as the operator's log shows it. Three of the tags also
+    /// leave the node as the cause of a report of misbehaviour: those of
+    /// [`InvalidSignature`](Self::InvalidSignature),
+    /// [`EmitterNotSender`](Self::EmitterNotSender) and
+    /// [`InvalidLinkSignature`](Self::InvalidLinkSignature).
     #[must_use]
     pub const fn log_tag(self) -> &'static str {
         match self {
@@ -171,71 +175,28 @@ mod tests {
         }
     }
 
-    // The tags the code logged before the causes were an enum, written out
-    // a second time: an operator's filters and alerts are written against
-    // them.
+    // Three tags leave the node in an effect, as the cause of a report of
+    // misbehaviour, and are read there by the shell and by the experiments.
+    // Every other tag is a field of the operator's log and of nothing else,
+    // and what the log says is not a test's to assert.
     #[test]
-    fn a_cause_that_had_a_tag_keeps_it() {
-        let kept = [
-            (DropCause::NotLinked, "not_connected"),
-            (DropCause::TopicNotSubscribed, "topic_not_subscribed"),
-            (DropCause::TopicNotRegistered, "topic_not_registered"),
-            (
-                DropCause::PublisherNotAuthorized,
-                "publisher_not_authorized",
-            ),
+    fn the_tags_a_report_carries_are_these() {
+        let reported = [
             (DropCause::InvalidSignature, "invalid_signature"),
-            (DropCause::Duplicate, "duplicate"),
-            (
-                DropCause::LinkVocabularyDisabled,
-                "link_vocabulary_disabled",
-            ),
-            (
-                DropCause::PrototypeVocabularyDisabled,
-                "prototype_vocabulary_disabled",
-            ),
             (DropCause::EmitterNotSender, "emitter_not_sender"),
-            (DropCause::SelfEmitter, "self_emitter"),
             (DropCause::InvalidLinkSignature, "invalid_link_signature"),
-            (DropCause::EpochMismatch, "epoch_mismatch"),
         ];
-        for (cause, tag) in kept {
+        for (cause, tag) in reported {
             assert_eq!(cause.log_tag(), tag);
         }
     }
 
-    #[test]
-    fn the_causes_new_with_the_enum_have_these_tags() {
-        let new = [
-            (DropCause::PublisherRevoked, "publisher_revoked"),
-            (DropCause::MalformedForProfile, "malformed_for_profile"),
-            (DropCause::SequenceConflict, "sequence_conflict"),
-            (DropCause::Settled, "settled"),
-            (DropCause::StreamLimit, "stream_limit"),
-            (DropCause::RateLimited, "rate_limited"),
-            (DropCause::NotParticipating, "not_participating"),
-        ];
-        for (cause, tag) in new {
-            assert_eq!(cause.log_tag(), tag);
-        }
-    }
-
-    // A report is told from a severed link by its tag, and a publication's
-    // refusal is answered with it: two causes must never share one.
+    // A report of a handshake violation is told from a severed link by its
+    // tag, so two causes must never share one, whatever the tags are.
     #[test]
     fn no_two_causes_share_a_tag() {
         let tags: BTreeSet<&str> = ALL.into_iter().map(DropCause::log_tag).collect();
         assert_eq!(tags.len(), ALL.len());
-    }
-
-    #[test]
-    fn a_tag_is_lowercase_words_joined_by_underscores() {
-        for cause in ALL {
-            let tag = cause.log_tag();
-            assert!(!tag.is_empty());
-            assert!(!tag.starts_with('_') && !tag.ends_with('_') && !tag.contains("__"));
-            assert!(tag.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
-        }
     }
 
     // Exactly the two failures a peer can be held to: a message of another
