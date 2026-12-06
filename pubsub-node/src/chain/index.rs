@@ -1819,6 +1819,53 @@ mod tests {
         assert_eq!(applied.policies, [(id, DatumPolicy::Open)]);
     }
 
+    /// A topic's creating transaction made two outputs for it. The one that
+    /// is the entry is spent and made again: it keeps its place ahead of
+    /// the other.
+    #[test]
+    fn a_continued_topic_keeps_the_place_of_its_creation() {
+        let id = derived(r(9, 0));
+        let mut reader = Reader::deployed();
+        reader.apply(
+            tx(1)
+                .spends(9, 0)
+                .topic(&topic(id, DatumPolicy::Open))
+                .topic(&topic(id, restricted(&[7]))),
+        );
+        let changed = topic(id, restricted(&[8]));
+        let applied = reader.apply(tx(2).spends(1, 0).topic(&changed));
+        assert_eq!(reader.topic(id), Some(changed));
+        assert_eq!(applied.policies, [(id, restricted(&[8]))]);
+    }
+
+    /// When a transaction spends two outputs with one topic identifier, an
+    /// output that continues them stands where the earlier of the two stood
+    /// and is as derived as that one was, in whatever order the transaction
+    /// lists its inputs.
+    #[test]
+    fn a_continuation_of_two_topic_outputs_continues_the_earlier() {
+        let id = derived(r(9, 0));
+        let open = topic(id, DatumPolicy::Open);
+        for inputs in [[r(1, 0), r(2, 0)], [r(2, 0), r(1, 0)]] {
+            // The earlier is a copy that derives nothing, the later the
+            // topic.
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).spends(9, 1).topic(&open));
+            reader.apply(tx(2).spends(9, 0).topic(&open));
+            let merged = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
+            reader.apply(merged.topic(&open));
+            assert_eq!(reader.topic(id), None, "{inputs:?}");
+
+            // The earlier is the topic, the later a copy.
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).spends(9, 0).topic(&open));
+            reader.apply(tx(2).spends(9, 1).topic(&open));
+            let merged = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
+            reader.apply(merged.topic(&open));
+            assert_eq!(reader.topic(id), Some(open.clone()), "{inputs:?}");
+        }
+    }
+
     /// An output that was no entry does not become one by being spent and
     /// made again.
     #[test]
@@ -2013,6 +2060,31 @@ mod tests {
         assert_eq!(reader.index.unread(), 1);
     }
 
+    /// A transaction creates two parameter outputs, and a source lists its
+    /// outputs in either order. The first read is the one with the lower
+    /// index in both, so the fixed values are the same to every reader.
+    #[test]
+    fn outputs_are_read_by_index_in_whatever_order_a_source_lists_them() {
+        let mut second = parameters();
+        second.deposit = DEPOSIT + 1;
+        for reversed in [false, true] {
+            let mut reader = Reader::new();
+            let mut both = tx(1).parameters(&parameters()).parameters(&second);
+            if reversed {
+                both.outputs.reverse();
+            }
+            reader.apply(both);
+            assert_eq!(reader.index.view(), Err(ViewError::ParameterAmbiguous));
+
+            reader.apply(tx(2).spends(1, 1));
+            assert_eq!(
+                reader.view().parameters,
+                parameters(),
+                "reversed: {reversed}"
+            );
+        }
+    }
+
     #[test]
     fn a_transaction_that_does_not_follow_the_last_is_refused_and_changes_nothing() {
         let mut index = index_of(untokened());
@@ -2122,9 +2194,10 @@ mod tests {
             stated: bool,
             withdrawing: bool,
         },
-        /// A topic registration: with the identifier of a topic output the
-        /// transaction spends, with the one its first input derives, or
-        /// with a fixed one.
+        /// A topic registration: with a fixed identifier, with the one its
+        /// first input derives, with the identifier of the last topic output
+        /// made before it, or with that of a topic output the transaction
+        /// spends.
         Topic {
             identifier: u8,
             policy: u8,
@@ -2166,7 +2239,7 @@ mod tests {
                 },
             );
         let topic =
-            (0_u8..4, 0_u8..3).prop_map(|(identifier, policy)| Out::Topic { identifier, policy });
+            (0_u8..6, 0_u8..3).prop_map(|(identifier, policy)| Out::Topic { identifier, policy });
         prop_oneof![
             1 => (0_u8..4).prop_map(Out::Parameters),
             8 => node,
@@ -2268,10 +2341,14 @@ mod tests {
                 inputs.push(OutputRef { tx_id, index: 0 });
             }
             let first = inputs.iter().min().copied();
+            let known = self.made.iter().rev().find_map(|(_, made)| match made {
+                Made::Topic(id) => Some(*id),
+                _ => None,
+            });
 
             let mut outputs = Vec::new();
             for (out, index) in step.outputs.iter().zip(0_u32..) {
-                let (output, made) = Self::output(out, &spent, first);
+                let (output, made) = Self::output(out, &spent, first, known);
                 self.made.push((
                     OutputRef {
                         tx_id: tx_hash,
@@ -2295,7 +2372,36 @@ mod tests {
             }
         }
 
-        fn output(out: &Out, spent: &[Made], first: Option<OutputRef>) -> (MemoryOutput, Made) {
+        /// The identifier of a generated topic output: a fixed one, the one
+        /// the transaction's first input derives, that of the last topic
+        /// output made before, or that of a topic output the transaction
+        /// spends.
+        fn topic_identifier(
+            choice: u8,
+            spent: &[Made],
+            first: Option<OutputRef>,
+            known: Option<[u8; 32]>,
+        ) -> [u8; 32] {
+            let fixed = [0x7b; 32];
+            let derives = first.map_or(fixed, derived);
+            let continued = spent.iter().find_map(|made| match made {
+                Made::Topic(id) => Some(*id),
+                _ => None,
+            });
+            match choice {
+                0 => fixed,
+                1 | 2 => derives,
+                3 => known.unwrap_or(derives),
+                _ => continued.unwrap_or(derives),
+            }
+        }
+
+        fn output(
+            out: &Out,
+            spent: &[Made],
+            first: Option<OutputRef>,
+            known: Option<[u8; 32]>,
+        ) -> (MemoryOutput, Made) {
             let pays = |payment: Hash28, lovelace: u64, datum: Vec<u8>| MemoryOutput {
                 payment,
                 lovelace,
@@ -2369,17 +2475,7 @@ mod tests {
                     )
                 }
                 Out::Topic { identifier, policy } => {
-                    let fixed = [0x7b; 32];
-                    let derives = first.map_or(fixed, derived);
-                    let continued = spent.iter().find_map(|made| match made {
-                        Made::Topic(id) => Some(*id),
-                        _ => None,
-                    });
-                    let id = match identifier {
-                        0 => fixed,
-                        1 => derives,
-                        _ => continued.unwrap_or(derives),
-                    };
+                    let id = Self::topic_identifier(identifier, spent, first, known);
                     let policy = match policy {
                         0 => DatumPolicy::Open,
                         1 => restricted(&[7]),
