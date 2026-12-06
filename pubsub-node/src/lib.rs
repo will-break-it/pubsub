@@ -77,6 +77,11 @@
 //!   ([`StreamKey`]), a range of sequence numbers ([`SeqRange`]), what the
 //!   application is told ([`AppNotification`], through a
 //!   [`NotificationSink`]) and the settings ([`RecoveryConfig`]).
+//! - [`wire`] — the bytes of one protocol message as a session between two
+//!   nodes carries it: a deterministic CBOR array of a kind and a body, with
+//!   a strict decoder for bytes that come from a peer. A published message
+//!   is the CIP's message array; a link handshake message has a body of its
+//!   own; a kind the code does not know is skipped.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
@@ -107,6 +112,7 @@ mod strategies;
 mod subscription_registry;
 mod topic;
 mod topic_registry;
+pub mod wire;
 
 pub use connection_state::{LinkKey, LinkKind, LinkState};
 pub use crypto::ed25519::{parse_public_key, Ed25519KeyError, Ed25519Signer, Ed25519Verifier};
