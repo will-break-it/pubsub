@@ -65,6 +65,9 @@
 //!   and the one part that reads and writes files: the chain of a devnet
 //!   ([`chain::DevnetChain`]), a log that every process of the devnet reads
 //!   by the same rules and any of them may append to.
+//! - [`PeerDirectory`] — the two questions the transport has about a peer
+//!   before it spends anything on it: where the registry says the peer can
+//!   be reached, and whether it is registered at all.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
@@ -135,7 +138,7 @@ pub use message::{
     ConnectionAction, ConnectionMessage, HandshakeKind, LinkMessage, Message, MessagePayload,
     PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,
 };
-pub use network::{InMemoryNetwork, Network, NetworkHandle};
+pub use network::{InMemoryNetwork, Network, NetworkHandle, PeerDirectory};
 pub use node::Node;
 pub use peer::{PeerId, PeerIdError};
 pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};
