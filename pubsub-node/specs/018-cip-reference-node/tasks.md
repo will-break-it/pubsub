@@ -1216,7 +1216,7 @@ each an entry in that list.
 
 **Story**: US5 · **Depends on**: WP09 · **Size**: M · **ADR**: 0055
 
-- [ ] T070 [US5] Tests first, failing for the right reason before T071: exact
+- [x] T070 [US5] Tests first, failing for the right reason before T071: exact
       bytes of a link control message (139 bytes for a small epoch); the
       188-byte dissemination message of the CIP vector; property round trips;
       every non-shortest integer form, trailing bytes and each truncation
@@ -1224,22 +1224,53 @@ each an entry in that list.
       `UnknownKind`; action 4 is rejected; prototype values are
       `NotEncodable`; `from_wire` rejects an emitter that is not a valid key;
       arbitrary bytes never panic and never allocate more than the input
-      length.
-- [ ] T071 [US5] Implement. Scope: DESIGN 12 (envelope, kinds 0 and 1,
+      length. Done: the tests were run against bodies that return a
+      constant. In `src/wire/`: 53 of 59 failed; the six that passed compare
+      the two pinned vectors with the encoder held in the tests, read the
+      constants, map the CIP decoder's errors, or hold when nothing decodes.
+      In `tests/wire_allocation.rs`: 6 of 7 failed; the one that passed
+      tests the instrument. The last line of the list is held as a bound
+      that can be measured and not as written: reading any bytes makes at
+      most four requests to the allocator, each of at most the length of
+      the input plus 17 bytes, and a refusal by the CIP decoder may carry a
+      text of at most 32 bytes (ADR 0055). After T071, single changes were
+      made to the code, one at a time in a copy outside the checkout: 57 of
+      them, 32 to the envelope, 9 to the link body and 16 to the
+      conversion; every one fails a test. The three vectors, the lengths by
+      the width of the epoch and the length of the largest message were
+      also computed a second time outside the crate, with another library
+      and an encoder written for it, and agree.
+- [x] T071 [US5] Implement. Scope: DESIGN 12 (envelope, kinds 0 and 1,
       `UnknownKind`, `convert`); App C 2.3. Files:
       `src/wire/{mod,link,convert}.rs`, `src/lib.rs`, `src/error.rs`,
-      `docs/decisions/0055-wire-codec-envelope-and-kinds.md`.
-- [ ] T072 [US5] Write ADR 0055 (Wire codec: deterministic CBOR envelope and
+      `docs/decisions/0055-wire-codec-envelope-and-kinds.md`. Also changed:
+      `tests/wire_allocation.rs`, a test binary of its own because it
+      counts what the allocator is asked for, and
+      `docs/decisions/README.md`. `Cargo.toml` and `Cargo.lock` are
+      unchanged. The module is public and has no caller yet;
+      `wire::convert` is crate-internal and carries, outside the test
+      build, one `expect(dead_code)` that has to go when a network sends
+      and receives over sessions (WP21, WP22). Pure: no socket, clock or
+      random number generator is read. Kinds 2 to 5 are unknown kinds until
+      WP32 adds them. Where the code differs from DESIGN 12 and App C 2.3
+      is listed in ADR 0055.
+- [x] T072 [US5] Write ADR 0055 (Wire codec: deterministic CBOR envelope and
       message kinds) in
       `docs/decisions/0055-wire-codec-envelope-and-kinds.md`, in the existing
       ADR format, with the decision summarised in DESIGN 19, and add it to
-      `docs/decisions/README.md`.
-- [ ] T073 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `docs/decisions/README.md`. Done: the record also says what a peer's
+      bytes can make a node spend, and which refusals of a dissemination
+      message carry the CIP decoder's answer and not this module's.
+- [x] T073 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: 1164 unit tests pass, 59 of
+      them new (the envelope 31, the link body 11, the conversion 17), and
+      the 7 of `tests/wire_allocation.rs`; the pin passes with its recorded
+      digests; the corrections are in ADR 0055 under "Where the design
+      documents differ, and what was built".
 
 ---
 

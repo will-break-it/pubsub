@@ -60,6 +60,7 @@ its package.
 | [0050](0050-node-keys-key-files-text-forms.md) | Node keys, key files and text forms (amends ADR 0017: the string form of a 32-byte key) | Accepted |
 | [0051](0051-link-preimage-v3-and-admission-set.md) | Link handshake preimage v3 and the admission set | Accepted |
 | [0053](0053-epoch-randomness-beacons.md) | Epoch randomness: deterministic test beacon and ledger epoch nonce | Accepted |
+| [0055](0055-wire-codec-envelope-and-kinds.md) | Wire codec: deterministic CBOR envelope and message kinds | Accepted |
 | [0057](0057-session-authentication-and-frame-integrity.md) | Session authentication and frame integrity | Accepted |
 | [0058](0058-message-store-stream-tracking-equivocation-ceiling.md) | Message store, stream tracking and the equivocation ceiling | Accepted |
 | [0062](0062-cip-profile-construction-and-core-accessors.md) | CIP-profile construction and core accessors | Accepted |
