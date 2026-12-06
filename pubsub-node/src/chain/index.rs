@@ -3241,11 +3241,19 @@ mod tests {
             prop_assert_eq!(in_ranges.watched(), at_once.watched());
         }
 
-        /// A reader that has read blocks which the chain then replaces
-        /// builds its index again from the start. What it gets is the
-        /// index of a reader that never saw the replaced blocks.
+        /// A reader has read blocks which the chain then replaces. It goes
+        /// back to the index it kept from before them and reads the
+        /// replacing blocks into that, or it builds an index again from
+        /// the start. Either way it has the index of a reader that never
+        /// saw the replaced blocks.
+        ///
+        /// The index built again holds the source to its rollback: it is
+        /// a new index over what the chain returns. The index kept holds
+        /// the index: a copy taken at the fork is not changed by what the
+        /// index it was taken from read afterwards, and an index that was
+        /// given the replaced blocks is not the one to go on with.
         #[test]
-        fn an_index_rebuilt_after_a_rollback_is_a_fresh_one(
+        fn an_index_after_a_rollback_is_a_fresh_one(
             (deployed, kept) in any_history(12),
             (_, dropped) in any_history(12),
             (_, then) in any_history(12),
@@ -3265,12 +3273,18 @@ mod tests {
             let mut chain = memory_chain();
             push(&mut chain, &common, &sizes);
             let fork = chain.tip().expect("a tip").height;
+            let mut reader = read_whole(&mut chain);
+            let mut kept_at_fork = reader.clone();
+
+            // The reader goes on into the blocks that are then replaced.
             push(&mut chain, &replaced, &sizes);
-            // A reader reads the blocks that are then replaced. Its index
-            // is of no further use: an index has no way back.
-            read_whole(&mut chain);
+            let tip = chain.tip().expect("a tip").height;
+            ingest(&mut chain, &mut reader, fork, tip);
             chain.rollback_to(fork);
             push(&mut chain, &replacing, &sizes);
+            let tip = chain.tip().expect("a tip").height;
+
+            ingest(&mut chain, &mut kept_at_fork, fork, tip);
             let rebuilt = read_whole(&mut chain);
 
             let mut never = memory_chain();
@@ -3278,9 +3292,12 @@ mod tests {
             push(&mut never, &replacing, &sizes);
             let fresh = read_whole(&mut never);
 
-            prop_assert_eq!(rebuilt.view(), fresh.view());
-            prop_assert_eq!(rebuilt.unread(), fresh.unread());
-            prop_assert_eq!(rebuilt.watched(), fresh.watched());
+            for after_rollback in [&kept_at_fork, &rebuilt] {
+                prop_assert_eq!(after_rollback.view(), fresh.view());
+                prop_assert_eq!(after_rollback.unread(), fresh.unread());
+                prop_assert_eq!(after_rollback.watched(), fresh.watched());
+                prop_assert_eq!(after_rollback.node_outputs(), fresh.node_outputs());
+            }
         }
     }
 
