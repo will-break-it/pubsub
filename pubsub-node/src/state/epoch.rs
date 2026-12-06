@@ -315,7 +315,18 @@ pub(super) fn handle_epoch_inputs(state: &mut NodeState, inputs: Box<EpochInputs
         return Vec::new();
     }
     let engine = &mut state.epoch_state;
-    engine.prepared.insert(inputs.index, inputs);
+    let (index, start_slot) = (inputs.index, inputs.start_slot);
+    let digest = hex::encode(inputs.snapshot.digest);
+    let replaced = engine.prepared.insert(index, inputs).is_some();
+    tracing::info!(
+        target: "pubsub_node::node",
+        event = "epoch_prepared",
+        self_id = %state.self_id,
+        epoch = %index,
+        start_slot = start_slot.0,
+        snapshot_digest = %digest,
+        replaced,
+    );
     while engine.prepared.len() > MAX_PREPARED {
         if let Some((index, _)) = engine.prepared.pop_first() {
             tracing::warn!(
@@ -367,7 +378,19 @@ fn advance(state: &mut NodeState) -> Vec<Effect> {
     if let Some(index) = due {
         let mut from_due = engine.prepared.split_off(&index);
         if let Some((_, inputs)) = from_due.pop_first() {
-            engine.prepared = from_due;
+            // What is left behind the split are the epochs before the one
+            // installed, which the node skips.
+            let skipped = std::mem::replace(&mut engine.prepared, from_due);
+            for earlier in skipped.keys() {
+                tracing::info!(
+                    target: "pubsub_node::node",
+                    event = "epoch_inputs_dropped",
+                    cause = "superseded",
+                    self_id = %state.self_id,
+                    epoch = %earlier,
+                    installed = %index,
+                );
+            }
             return install_epoch(state, *inputs);
         }
     }
@@ -467,6 +490,7 @@ fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
         epoch = %index,
         start_slot = start_slot.0,
         end_slot = end_slot.0,
+        snapshot_digest = %hex::encode(snapshot.digest),
         topics = state.registered_topics.len(),
         subscriptions = state.subscriptions.len(),
     );
