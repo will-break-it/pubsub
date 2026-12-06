@@ -415,6 +415,35 @@ this one (ADR 0060).
   bodies a further pair is accepted and forwarded.
   `specs/018-cip-reference-node/deviations.md`, W09-9, has the cases and
   the tests that assert each limit.
+- **After the check of those fixes** (the same ledger, addendum 14):
+  forwarding only what the store records ends the loop, and until WP31 it
+  makes forwarding depend on the store's byte bounds in two ways that the
+  bullet above does not state. Both follow from the rules of this record
+  as they stand, and neither rule is changed.
+  - A message the store let go of is forwarded again when the store can
+    record it again. The share takes the body that expires first in the
+    largest stream, so a replayed body, which is given the expiry of the
+    epoch it arrives in, stays in place of an older body of its stream
+    once the epoch has changed, and stays within an epoch once another
+    stream of the topic is the largest. Every node that let go of the
+    message then delivers and forwards it: one replayed copy, from any
+    linked peer, crosses the mesh once more.
+  - A new message is not forwarded where the store cannot record it. "The
+    body just inserted is treated like any other", and "within a topic it
+    is the largest stream that pays": a message that is alone in its
+    stream is the body a full topic loses when no other stream of the
+    topic is larger, the lowest publisher key among equals. It is below
+    both bounds and at the head of its stream, and it stops at every node
+    whose store is in that state, the publisher's own included. On an
+    open topic, enough registered identities with streams no smaller than
+    a publisher's messages stop that publisher's dissemination there.
+  The ceiling ends with the last body of a slot whichever bound took it:
+  where the topic's share does, the bytes that empty the slot are other
+  publishers', and a further pair costs its publisher two signatures.
+  The tracker closes all of it only if the node then forwards what the
+  tracker has accepted whether or not the store records it, and refuses
+  the copy that returns. W09-9 of `deviations.md` states these as its
+  limits 4 and 5, and limit 3, with their tests.
 - **The store's caller names the subscribed topics** at every epoch
   install, after `evict_expired`. A caller that never does gets shares that
   only ever shrink as topics appear, which is safe and wasteful.

@@ -747,6 +747,16 @@ its scripts get. The test that wrote every tag out a second time is gone:
 one test writes out the three tags an effect carries, and the others are
 log fields. `cip_message.rs` has 47 tests.
 
+**After the check of the fixes** (`analysis.md`, addendum 14;
+`deviations.md`, W09-9 and W09-13): the condition on forwarding ends the
+loop and, until WP31, makes forwarding depend on what the store can keep.
+Two limits are added to the three, each with its tests: a message the
+store let go of crosses the mesh again once a store can record it, and a
+new message its topic's share evicts on arrival is not forwarded, a node's
+own publications included. Limit 3 names either byte bound. The operator's
+log has an event for a message that is accepted and not forwarded. The
+notes on WP26 and WP31 are corrected. `cip_message.rs` has 53 tests.
+
 ---
 
 ## WP10 — Chain value types, Plutus Data, datums
@@ -1508,10 +1518,20 @@ resolve again.
 **Note (from WP09)**: a publication the store does not record is delivered
 to the node's application and sent on no link (`deviations.md`, W09-9).
 Step 10 of DESIGN 8.4 then answers `Accepted` with `forwarded_to: 0`, the
-batch holding `Notify(Delivered)` for the hash and no `Send`. With
-sequence numbers taken from the cursor this needs a body larger than the
-stream bound or the topic's share; `publish_signed` reaches it with any
-sequence number below a stream at its bound.
+batch holding `Notify(Delivered)` for the hash and no `Send`. Until WP31
+this is reached with sequence numbers taken from the cursor and a body
+below both byte bounds: a publication that is alone in its stream, on a
+topic at its share where no other stream is larger, is the body the share
+evicts, and so is every publication after it while that lasts (W09-9,
+limit 5; corrected after the check of the WP09 fixes, `analysis.md`, F83:
+this note said it needed a body larger than a bound). A body larger than
+the stream bound or the topic's share reaches it too, and `publish_signed`
+reaches it with any sequence number below a stream at its bound.
+`forwarded_to: 0` with links up is therefore an answer a publisher can get
+for an ordinary publication, and the only thing that tells the caller the
+message went nowhere: the documentation of `PublishOutcome` has to say
+what it means, and T095 has a test of it as an addition. The operator's
+log has `publication_not_sent` for it today.
 
 - [ ] T095 [US6] Tests first (through `apply`), failing for the right reason
       before T096: each rejection in its order, with no state change;
@@ -1523,6 +1543,11 @@ sequence number below a stream at its bound.
       status of a known state (links, members, bucket count, admissions,
       revoked keys capped at 16, `population_in_range`); `watch_status`
       changes only when the status does.
+      Added after the check of the WP09 fixes (`analysis.md`, F83): a
+      local publication at the cursor's sequence number that the store
+      does not record answers `Accepted` with `forwarded_to: 0` while the
+      node has links on the topic, or, once WP31 forwards what the tracker
+      has accepted, with the number of links.
 - [ ] T096 [US6] Implement. Scope: DESIGN 6.2 (`PublishLocal`,
       `PublishSigned`), 6.3 (`PublishOutcome`), 8.4, 15.5 (`CoreStatus`,
       `watch_status`), `CipParts.local_signers`; App E 2.4, 2.7.
@@ -1687,10 +1712,13 @@ wall-clock time (`analysis.md`, C1).
 **Note (from WP09)**: the acceptance point (`src/state/recovery.rs`) decides
 from the store's slot alone, and the store forgets a slot with its last
 body. A message is forwarded only if the store records it once accepted
-(`Accepted::Delivered.recorded`), so nothing the store forgets circulates.
-Three limits remain for this package to close, each asserted by a test of
-`state::tests::cip_message` that is to be turned round (`deviations.md`,
-W09-9; `analysis.md`, F74 and F75):
+(`Accepted::Delivered.recorded`), so no message circulates without end.
+What the store forgot can still cross the mesh again, and what it cannot
+record is not forwarded at all (limits 4 and 5 below; this note said
+"nothing the store forgets circulates" before the check of the WP09
+fixes). Five limits remain for this package to close, each asserted by
+tests of `state::tests::cip_message` that are to be turned round
+(`deviations.md`, W09-9; `analysis.md`, F74, F75 and F81 to F85):
 
 1. a message the store does not record (below a stream at its bound, which
    255 messages of the largest payload reach under the default settings; or
@@ -1700,17 +1728,42 @@ W09-9; `analysis.md`, F74 and F75):
 2. contents for one sequence number that the store does not record are each
    a first content, with no `conflicts_with` and no `Equivocation`:
    `until_positions_are_tracked_contents_below_a_full_stream_are_each_the_first`;
-3. after the stream bound has evicted both bodies of a slot, a third and a
+3. after a byte bound has evicted both bodies of a slot, a third and a
    fourth content for it are accepted and forwarded as a new pair, against
-   the ceiling of two (CIP, "Duplicate suppression"):
-   `until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot`.
+   the ceiling of two (CIP, "Duplicate suppression"). By the stream bound:
+   `until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot`;
+   by the topic's share, with other publishers' bytes:
+   `until_positions_are_tracked_the_ceiling_ends_when_other_publishers_fill_the_topic`;
+4. a message the store recorded and let go of is delivered and forwarded
+   again by every node whose store can record it again, so one replayed
+   copy from any linked peer crosses the mesh once more: after a change
+   of epoch,
+   `until_positions_are_tracked_a_forgotten_message_crosses_the_mesh_again_in_a_later_epoch`;
+   within an epoch,
+   `until_positions_are_tracked_a_forgotten_message_is_forwarded_again_once_another_stream_is_larger`;
+5. a new message at the head of its stream, below both byte bounds, is
+   delivered and not forwarded when it is the body its topic's share
+   evicts (alone in its stream, no other stream of the topic larger, the
+   lowest publisher key among equals), a node's own publications
+   included:
+   `until_positions_are_tracked_a_new_message_the_topics_share_evicts_is_not_forwarded`,
+   `until_positions_are_tracked_among_equal_streams_the_lowest_key_is_not_forwarded`,
+   `until_positions_are_tracked_a_new_message_can_stop_at_the_first_node`.
 
 T111 carries the tests that close them as an addition to the plan's text.
-Whether a message the tracker knows and the store does not record is
-forwarded is decided here; the condition on forwarding may stay as it is,
-since what the tracker refuses never reaches it.
+The condition on forwarding cannot stay as it is: limit 5 closes only if a
+message the tracker has accepted is forwarded whether or not the store
+records it, as step 8 of appendix D 3.2 does, the returning copy being
+refused by the tracker (`Settled`, appendix D 3.2 step B). The tracker's
+own memory is bounded (a track is removed for the limit on streams per
+topic, the record of given-up ranges forgets its lowest), so what a node
+forwards without a record in the store must still be refused when it
+returns after the tracker forgot it, or not be forwarded then:
 `a_message_no_node_records_does_not_circulate` (four nodes, every pair
-linked) must keep passing whatever is decided. `AcceptRefusal` has
+linked) must keep passing whatever is decided, and T111 has the same mesh
+with a track removed. The events `publication_not_sent` and
+`message_not_forwarded` of `record_and_fanout` go with the condition if
+nothing is left that reaches them. `AcceptRefusal` has
 `Duplicate`, `Excess` and `NotParticipating`; `Settled`, `StreamLimit` and
 `RateLimited` are added here with what refuses for them, and their drop
 causes and tags exist (`deviations.md`, W09-6). `Accepted::Delivered.late`
@@ -1737,6 +1790,18 @@ time (W09-7).
       store that overflows (the property above, run with streams at their
       bound and bodies larger than a share); between four nodes that are
       all linked, a message none of them records stops.
+      Added after the check of the WP09 fixes (`analysis.md`, F81 to F85),
+      by turning round the tests of limits 3 to 5 in the note above: a
+      message every node accepted and whose body the topic's share took
+      is dropped at the node it is replayed to, in the epoch it left in
+      and in a later one, and crosses no link; a third content for a slot
+      the topic's share emptied is refused; a new message that the share
+      evicts in its own insertion is forwarded once by each of four nodes
+      that are all linked (copies per round 1, 3, 6, four deliveries) and
+      its returning copies are dropped, for a peer's delivery and for a
+      publication of the node's own, whichever publisher key is the
+      lowest; the same mesh after the track of that stream was removed
+      for the limit on streams per topic: the message does not circulate.
 - [ ] T112 [US7] Implement. Scope: DESIGN 14.1 (rate bucket, evidence
       pruning), 14.2, 14.3 (acceptance in full, `ChainCheck`, `on_tick`),
       14.4; App D 2.5, 2.6 and the `accept`, `on_tick`, `on_epoch_installed`

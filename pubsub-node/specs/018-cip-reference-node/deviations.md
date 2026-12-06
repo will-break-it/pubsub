@@ -763,7 +763,11 @@ message that fails verification still never enters `seen`.
   have). A message the store does not record is accepted and delivered to
   the node's application, and is sent on no link. This holds for the
   node's own publications too: `publish_message` answers `Ok` and the
-  effects carry no `Send`.
+  effects carry no `Send`. The operator's log has an event for each such
+  message, a warning for a publication made at the node
+  (`publication_not_sent`) and an informational one for a peer's delivery
+  (`message_not_forwarded`); nothing else tells a caller until the answer
+  to a publication exists (WP26, `forwarded_to`).
 - **Reason**: the acceptance point in this form knows what the store holds
   and nothing else, and the store forgets a slot with its last body (ADR
   0058). A message it does not record is therefore the first content of an
@@ -786,18 +790,30 @@ message that fails verification still never enters `seen`.
     is at its bound with 255 messages of the largest payload
     (16,776,960 of 16,777,216 bytes), and any linked peer can then send a
     validly signed message of that publisher with a lower sequence number.
-    This is the case that matters, and it needs no unusual settings;
-  - any content, first or second, evicted with the rest of its slot in the
-    insertion that brought it.
+    This is the case a linked peer reaches without unusual settings;
+  - a new message, at the head of its stream and below both bounds, that
+    is the body its topic's share evicts. A topic over its share loses the
+    body that expires first in its largest stream, the lowest publisher
+    key among streams of one size. A message that is alone in its stream
+    is that body when no other stream of the topic is larger. Limit 5 has
+    what this takes;
+  - any other content, first or second, evicted with the rest of its slot
+    in the insertion that brought it: a message that expires before the
+    other bodies of its stream, or with them at a lower sequence number,
+    when that stream is the largest of a topic over its share.
   A second content whose body cannot be held is recorded in its slot (ADR
   0058) and is forwarded as before.
 - **Limits that remain until the stream tracker (WP31)**, each asserted by
-  a test so that WP31 has to turn it round:
+  a test so that WP31 has to turn it round. The first three are of what a
+  node delivers and reports; the last two are of forwarding, which until
+  then depends on what the store can keep:
   1. A message the store does not record is delivered again every time it
      arrives again: the application is told more than once, and under
      `DeliveryRecord::Both` the list of received deliveries grows by one
-     entry each time (W09-12, on that list). It costs the sender one
-     message per delivery and reaches the nodes it sends to itself.
+     entry each time (W09-12, on that list). On an arrival the store does
+     not record, it costs the sender one message per delivery and reaches
+     only the nodes the sender sends it to. Limit 4 is the arrival the
+     store does record.
      `a_first_content_the_store_cannot_hold_is_delivered_and_never_forwarded`,
      `a_message_below_a_full_stream_is_delivered_and_never_forwarded`.
   2. Contents for one sequence number that the store does not record are
@@ -808,24 +824,89 @@ message that fails verification still never enters `seen`.
   3. The ceiling of two contents per topic, publisher and sequence number
      (CIP, "Duplicate suppression": a node MUST NOT forward more than two)
      and the report hold while the store holds a body of the slot, as ADR
-     0058 says of the store. After the stream bound has evicted both
-     bodies, a third and a fourth content for that sequence number are
-     accepted and forwarded as a new pair, and reported as one. It takes
-     the publisher's signature on each further content and on the
-     messages that push its stream past the bound again, about the
-     stream bound in accepted bytes for each further pair.
+     0058 says of the store. After a byte bound has evicted both bodies, a
+     third and a fourth content for that sequence number are accepted and
+     forwarded as a new pair, and reported as one. Either bound does it,
+     and each further pair takes the publisher's signature on its two
+     contents. Where the stream bound empties the slot it also takes the
+     messages that push the publisher's stream past the bound again,
+     about the stream bound in accepted bytes for each further pair:
      `until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot`.
+     Where the topic's share empties it, the bytes are other publishers':
+     the pair's stream has to be the largest of a topic at its share, and
+     the further pair then costs its publisher nothing but the two
+     signatures:
+     `until_positions_are_tracked_the_ceiling_ends_when_other_publishers_fill_the_topic`.
+  4. A message the store recorded and has since let go of is a first
+     content again, and if the store can record it on a later arrival it
+     is delivered and forwarded again, by every node that had let go of
+     it: one copy crosses the whole mesh once more and is delivered at
+     every node. It ends like any dissemination, each node recording the
+     message, so it is one crossing for each replay the stores can record
+     and not a loop. Any linked peer can send the copy; it needs no key,
+     the message being the publisher's own. The store can record the
+     replay when the replayed body is no longer the one a byte bound
+     evicts: after a change of epoch it expires later than the other
+     bodies of its stream, so the share takes one of those in its place
+     (and that one can be replayed in its turn: in the test, two crossings
+     in every epoch from two messages, and none from a second replay in
+     the same epoch); and within an epoch once another stream of the topic
+     has outgrown its own. Both need a topic at its share, which under the
+     default settings is 512 MiB divided by the subscribed topics. Nothing
+     expires a body yet (the store is told of an epoch's install with the
+     tracker, WP31), so a replay after expiry is not reachable before the
+     tracker is there to refuse it.
+     `until_positions_are_tracked_a_forgotten_message_crosses_the_mesh_again_in_a_later_epoch`
+     (four nodes, every pair linked: the copies per round are 1 in the
+     epoch the message was forgotten in and 1, 3, 6 in each later epoch,
+     with four deliveries),
+     `until_positions_are_tracked_a_forgotten_message_is_forwarded_again_once_another_stream_is_larger`.
+  5. A new message is not forwarded when the store cannot record it, and
+     the store cannot record a message that is alone in its stream when
+     its topic is at its share and no other stream of the topic is larger
+     (the third case above). Such a message is below both byte bounds and
+     carries the highest sequence number of its stream. It is delivered
+     and sent on no link at every node whose store is in that state, the
+     node it was published at included: where all are, it never leaves the
+     first node, and a publisher's new publications go nowhere while
+     `publish_message` answers `Ok`. Among streams of one size the lowest
+     publisher key is the one stopped, every time. Under the default
+     settings and one subscribed topic a share holds 8,160 messages of the
+     largest payload, so it takes at least 8,160 other streams of one
+     such message each to stop a publisher's largest message, and more
+     streams of smaller bodies to stop a smaller one; fewer as the share
+     shrinks with every subscribed topic or with a smaller store. That is
+     unlikely on a devnet and reachable with small stores, many topics or
+     many small publishers. On an open topic, whoever holds enough
+     registered identities to fill the share with streams no smaller than
+     a chosen publisher's messages stops that publisher's dissemination
+     at the nodes whose stores they fill. Before the condition on
+     forwarding these messages were forwarded, and circulated without end
+     like any message no node records; in the design's final form (14.3)
+     they are forwarded and a returning copy is dropped as settled.
+     `until_positions_are_tracked_a_new_message_the_topics_share_evicts_is_not_forwarded`
+     (a peer's deliveries and the node's own publications),
+     `until_positions_are_tracked_among_equal_streams_the_lowest_key_is_not_forwarded`,
+     `until_positions_are_tracked_a_new_message_can_stop_at_the_first_node`
+     (four nodes, every pair linked: one copy and one delivery for each of
+     three new messages).
   DESIGN 17 has "Equivocation flooding: two contents per (topic,
   publisher, sequence); evidence bounded". Until WP31 that row holds
-  subject to limits 2 and 3.
+  subject to limits 2 and 3. Its row "Store exhaustion by one publisher or
+  one topic" bounds the store's bytes as designed; until WP31 a full topic
+  share also decides what is forwarded (limits 4 and 5), which the design
+  does not intend.
 - **What the tracker changes**: an accepted position is then known without
-  its body, so the second arrival of 1 is `Settled` and dropped, and the
+  its body, so the second arrival of 1 is `Settled` and dropped, the
   further contents of 2 and 3 arrive at positions the tracker knows to be
-  accepted. The condition on forwarding stays correct with the tracker and
-  can stay: what the tracker refuses never reaches it. Whether a message
-  that is accepted, not recorded by the store and known to the tracker
-  should then be forwarded is WP31's to decide, with the tests named
-  above.
+  accepted, and the replay of 4 is `Settled` at every node that accepted
+  the message, whatever its store holds now. Limit 5 closes only if WP31
+  also forwards a message the tracker has accepted and the store does not
+  record, as appendix D 3.2 does (its step 8 follows every acceptance):
+  the condition on forwarding built here cannot stay as it is. What makes
+  that safe is that a returning copy is refused by the tracker;
+  `a_message_no_node_records_does_not_circulate` has to keep passing,
+  also for a stream whose track the limit on streams per topic removed.
 - **Not built here**: keeping the two hashes of a slot after a byte bound
   evicted its bodies, which would close limit 3 in the store. The store's
   metadata is bounded by its bodies today (ADR 0058); slots without bodies
@@ -993,6 +1074,66 @@ which fails at least one test.
   where a delivery fails a check before the signature; where a
   publication fails a check; at the record point for a duplicate; at the
   record point for a new message.
+
+### W09-13 — after the check of the fixes
+
+The check of the fixes of W09-12 made five findings (`analysis.md`,
+addendum 14). All five are confirmed against the code, each by a test. One
+changes code, an event in the operator's log. The others are of what
+W09-9, the ledger, ADR 0058 and two notes in `tasks.md` said: the
+condition on forwarding closed the loop and left two consequences that
+those texts did not state, and three of their sentences denied the first.
+
+- **Stated now, as limits 4 and 5 of W09-9**, with the tests that assert
+  them for WP31 to turn round: a message the store let go of crosses the
+  mesh again once a store can record it (two tests), and a new message the
+  store cannot record is not forwarded, a node's own publications among
+  them (three tests). Limit 3 names either byte bound, with a test of the
+  topic's share emptying a slot at no cost to the publisher of the pair.
+- **Corrected**: limit 1 said such a message "reaches the nodes it sends
+  to itself", which holds for an arrival the store does not record and not
+  for a later one it does; the note on WP31 said "nothing the store
+  forgets circulates"; the ledger's F74 said what remained was "one
+  delivery for each copy the sender itself sends". W09-9 called the
+  replay below a full stream "the case that matters". The note on WP26
+  said that with sequence numbers taken from the cursor an unforwarded
+  publication "needs a body larger than the stream bound or the topic's
+  share": a publication at the next sequence number, below both, is
+  unforwarded under limit 5, and WP26 has to answer for it.
+- **Not changed**: the condition on forwarding, and the store's rule for
+  what a topic over its share loses. Without the condition a message no
+  node records never stops (the tests of limit 5 then fail on the copies
+  per round, as `a_message_no_node_records_does_not_circulate` does).
+  Exempting the body just inserted from the share would let one publisher
+  with a new stream push out every other publisher's bodies of the topic,
+  where the rule has the largest stream pay; ADR 0058 lists the exemption
+  among the alternatives it did not take.
+  Sending a node's own unrecorded publication on its links, and nobody
+  else's, would end too, and reach the node's neighbours and no further
+  where the stores are alike; it was not taken, being a third rule for
+  what WP31 replaces. What closes both limits is a node that knows an
+  accepted position without its body, which is the tracker.
+- **The log**: `record_and_fanout` returned `Ok` for a message it did not
+  forward and logged nothing, so neither the operator nor a caller could
+  tell. It logs `publication_not_sent` as a warning for a publication made
+  at the node and `message_not_forwarded` at the level of a drop for a
+  peer's delivery, each with the topic, the publisher and the sequence
+  number. No test reads them. `Node::publish` returns nothing for any
+  publication, dropped or accepted; the answer to a caller is WP26's.
+
+Shown to fail, one change at a time in a copy of the source outside the
+checkout, against the tests of `state::tests::cip_message`: nine changes.
+Each of the six new tests fails under at least two of them.
+
+- The condition on forwarding removed (eleven tests fail, five of the six
+  new ones among them); never true (eighteen); true for every first
+  content (ten); not applied to the node's own publications (three, one
+  of them new); read as "the body is held" (one, as before).
+- The store told a fixed epoch in place of the node's (three, among them
+  the replay in a later epoch).
+- The share taking the body that expires last (three, all new), a body of
+  the smallest stream (the six new ones), or nothing on an insertion (the
+  six new ones).
 
 ## WP10 — Chain value types, Plutus Data, datums
 

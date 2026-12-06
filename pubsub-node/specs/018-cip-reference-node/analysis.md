@@ -1194,9 +1194,11 @@ recorded and left to the packages that build a node. The record is
   alternative, refusing such a message before it is delivered, was not
   taken: the node cannot tell a message it accepted and forgot from one it
   never saw, and the CIP has every new verified message delivered. What
-  remains is that such a message is delivered on every arrival, one
-  delivery for each copy the sender itself sends, until WP31 knows an
-  accepted position without its body.
+  remains, until WP31 knows an accepted position without its body, is
+  that such a message is delivered on every arrival the store does not
+  record, one delivery for each copy the sender itself sends; and that it
+  is delivered and forwarded again on an arrival the store does record
+  (F81, which corrected this sentence: it said the first half only).
 - **F75 (HIGH, inconsistency with the CIP)** — the ceiling of two contents
   per topic, publisher and sequence number, and the report of a conflict,
   do not outlive a forgotten slot, and the publisher can make the slot
@@ -1217,8 +1219,10 @@ recorded and left to the packages that build a node. The record is
   needs slots without bodies and a bound on them, which is the bounded
   record of DESIGN 14.1 and 14.2 and is WP31's; the tracker then refuses
   both cases as positions it knows to be accepted. Each further pair takes
-  the publisher's signature on its contents and on about the stream bound
-  of accepted messages. Both are stated as limits 2 and 3 of W09-9 and
+  the publisher's signature on its contents and, where the stream bound
+  emptied the slot, on about the stream bound of accepted messages; where
+  the topic's share emptied it, other publishers' bytes did (F85, which
+  corrected this sentence). Both are stated as limits 2 and 3 of W09-9 and
   asserted by
   `until_positions_are_tracked_contents_below_a_full_stream_are_each_the_first`
   and
@@ -1283,3 +1287,136 @@ The gates pass at each of the four commits of code and tests; 1,099 tests
 pass in the library at the last (1,093 before: eight more in
 `cip_message.rs`, two fewer in `drop_cause.rs`), and the six of the pin
 with their recorded digests.
+
+## Addendum 14 — 2026-12-06 (the check of the WP09 fixes: F81–F85)
+
+Numbered in the lane that built WP09, like addendum 13.
+
+The check of the fixes for F74–F80 made five findings: the blocker and the
+first major of the review, which are one finding (F74), only partly
+resolved; one new major, introduced by the fix; and three lesser ones.
+Each was checked against the code, DESIGN 14.1 and 14.3, appendix D 3.2
+and ADR 0058, and reproduced by a test before anything was changed. All
+five are confirmed. None is closed in the code of the message path: F81
+and F82 are what forwarding by the store's record means until WP31, and
+are now stated as limits with their tests; F83 and F85 are corrections of
+text; F84 adds an event to the operator's log. The record is
+`deviations.md`, W09-9 (limits 3 to 5) and W09-13, and ADR 0058.
+
+- **F81 (CRITICAL, inconsistency with the CIP; residue of F74)** — the
+  loop is closed, and a bounded form of the same defect is left that the
+  texts of the fix denied. A message the store recorded and has since let
+  go of is a first content again; whenever the store can record it on
+  arrival it is accepted, delivered and forwarded, and so at every node
+  that let go of it: one copy sent by a linked peer that holds no key is
+  delivered at every node and crosses every link again. The cause the
+  check gave is confirmed: a replayed body gets the expiry of the epoch it
+  arrives in, so after a change of epoch the topic's share (the body that
+  expires first in the largest stream) takes an older body of its stream
+  in its place. Reproduced as the check ran it: four nodes with every
+  pair linked, store and stream bound at the smallest value, bodies of
+  40,000 bytes, publisher 5's sequence numbers 0 and 1 and one body each
+  of publishers 1 and 2, so that the share takes sequence number 0
+  everywhere. Replayed in the same epoch: copies per round 1, one
+  delivery. In each of three later epochs: sequence number 0 gives 1, 3, 6
+  with four deliveries, sequence number 1, which it displaced, gives the
+  same, and a second replay of sequence number 0 gives 1. **Also found**:
+  a change of epoch is not needed. Within an epoch the replay is recorded
+  once another stream of the topic has outgrown its own, at the cost of a
+  body of that stream. Both need a topic at its share, 512 MiB divided by
+  the subscribed topics under the default settings. Three sentences said
+  otherwise: W09-9, limit 1 ("reaches the nodes it sends to itself"); the
+  note on WP31 ("so nothing the store forgets circulates"); F74 above
+  ("one delivery for each copy the sender itself sends"). **Resolution**:
+  not closed, stated. The acceptance point in this form cannot tell a
+  message it accepted and forgot from one it never saw, and a message the
+  store can record is one the CIP has delivered and forwarded; refusing
+  it needs a record of accepted positions that outlives the body, which
+  is the tracker. It is limit 4 of W09-9, in the note on WP31, in ADR
+  0058 and in the module's documentation; the three sentences are
+  corrected, F74's in place;
+  `until_positions_are_tracked_a_forgotten_message_crosses_the_mesh_again_in_a_later_epoch`
+  and
+  `until_positions_are_tracked_a_forgotten_message_is_forwarded_again_once_another_stream_is_larger`
+  assert it, and T111 carries the tests that turn them round.
+- **F82 (HIGH, inconsistency with the design; introduced by the fix of
+  F74)** — the condition on forwarding makes the dissemination of new
+  messages depend on the store's capacity. A topic over its share loses a
+  body of its largest stream, so a new message that is alone in its
+  stream is evicted in its own insertion when no other stream of the topic
+  is larger, the lowest publisher key losing among equals; it is then
+  delivered and sent on no link, at every node in the same state, the
+  publisher's own included. Reproduced as the check ran it: store and
+  stream bound at 131,584 bytes, one topic, publishers 1 and 2 holding one
+  body of 60,000 bytes each. Publisher 4's sequence numbers 0 to 3 at
+  60,001 bytes, and the node's own publications at 0 to 2, are answered
+  `Ok` with a delivery and no send; among equal sizes the publisher with
+  the lowest key of the three is the one not forwarded (the check's "3 and
+  5 never, 0 and 4 forwarded" agrees with the order of the test keys, 1 <
+  5 < 3 < 2 < 4 < 0, over a store that changes as it goes; the test takes
+  two holders from the middle of that order and a newcomer from either
+  side);
+  between four nodes that are all linked, publisher 5's sequence numbers 0
+  to 2 give one copy and one delivery each. These messages are below both
+  byte bounds and at the head of their stream. Before the fix they were
+  forwarded, and circulated like any message no node records: with the
+  condition removed these tests fail on the copies per round. In the
+  design's final form they are forwarded (appendix D 3.2, step 8) and the
+  returning copy is refused by the tracker. Under the default settings and
+  one topic it takes at least 8,160 other streams of one largest message
+  each to stop a largest message, more for a smaller one, fewer as the
+  share shrinks; on an open topic, enough registered identities stop a
+  chosen publisher at the nodes whose stores they fill. W09-9 listed the
+  case as "evicted with the rest of its slot" and called the replay below
+  a full stream "the case that matters". **Resolution**: not closed,
+  stated. The three ways to close it here were weighed and none taken
+  (W09-13): forwarding what the store does not record is the loop of F74;
+  exempting the body just inserted from the share is an alternative ADR
+  0058 rejected, and lets one new stream push out a topic's other
+  publishers; sending only the node's own unrecorded publications ends,
+  and reaches the neighbours and no further where the stores are alike. It
+  is limit 5 of W09-9, with three tests, in the notes on WP31 and WP26 and
+  in ADR 0058. The note on WP31 said the condition on forwarding "may stay
+  as it is" with the tracker; it cannot, and the note says what has to
+  replace it and what has to keep holding when the tracker forgets.
+- **F83 (MEDIUM, docs)** — the note on WP26 added with the fixes said
+  that, with sequence numbers taken from the cursor, an unforwarded
+  publication "needs a body larger than the stream bound or the topic's
+  share". F82 is such a publication with a body below both. WP26 would
+  have built the meaning of `forwarded_to: 0` on that. **Resolution**: the
+  note is corrected and says that `forwarded_to: 0` with links up is an
+  answer an ordinary publication can get until WP31; T095 has a test of
+  it as an addition.
+- **F84 (MEDIUM, underspecification)** — a message that is accepted and
+  not forwarded left no trace: `record_and_fanout` returned `Ok` and
+  logged nothing on that branch, and `publish_message` answered `Ok`.
+  **Resolution**: the operator's half. The branch logs
+  `publication_not_sent` (a warning) for a publication made at the node
+  and `message_not_forwarded` (at the level of a drop) for a peer's
+  delivery, with the topic, the publisher and the sequence number; no
+  test reads a log. The caller's half is not built: `Node::publish`
+  returns nothing for any publication, dropped or accepted, and the
+  answer that carries `forwarded_to` is WP26's (DESIGN 8.4).
+- **F85 (LOW, docs)** — W09-9, limit 3, and F75 above named the stream
+  bound as what empties a slot and priced each further pair at about the
+  stream bound in the publisher's own accepted bytes. The check read in
+  the code, and did not run, that the topic's share empties a slot too,
+  with other publishers' traffic. Confirmed by a test: the pair's stream
+  being the largest of a topic at its share, five other publishers'
+  bodies take both of its bodies, and a third and a fourth content are
+  then accepted, forwarded and reported as a new pair, for two signatures.
+  **Resolution**: limit 3 names either bound and both costs, F75's
+  sentence is corrected in place, and
+  `until_positions_are_tracked_the_ceiling_ends_when_other_publishers_fill_the_topic`
+  asserts it for WP31 to turn round.
+
+Shown to fail, one change at a time in a copy of the source outside the
+checkout, against the tests of `state::tests::cip_message`: nine changes,
+five to the condition on forwarding, three to what a topic over its share
+loses, one to the epoch the store is given.
+Each of the six new tests fails under at least two of them
+(`deviations.md`, W09-13).
+
+The gates pass at each of the two commits of tests and code; 1,105 tests
+pass in the library (1,099 before: six more in `cip_message.rs`), and the
+six of the pin with their recorded digests.
