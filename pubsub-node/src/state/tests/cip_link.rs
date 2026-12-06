@@ -1,9 +1,11 @@
 //! The link handshake of the CIP profile, through `apply`.
 //!
-//! The states are built by [`cip_state`]: real Ed25519 keys, a topic given
-//! by its identifier, the node's membership fed by the registry events, the
-//! epoch by `Event::Epoch`. A message is delivered as the network would
-//! deliver it, with the sender it authenticated beside it.
+//! The states are built by [`cip_state`]: real Ed25519 keys and a topic
+//! given by its identifier. The node's membership and its epoch come from
+//! the epochs it installs, each from a snapshot of the registries
+//! ([`on_topic`], [`enters`]); the fixtures' first epoch has index zero. A
+//! message is delivered as the network would deliver it, with the sender
+//! it authenticated beside it.
 //!
 //! What a test reads back is the state and the effects. A reply is only
 //! counted as one if it is a link message from the node, at the index of its
@@ -18,8 +20,8 @@ use super::super::*;
 use super::*;
 use crate::cip;
 use crate::crypto::{Signature, VerifyError};
-use crate::epoch::EpochIndex;
 use crate::strategies::config::CipStrategyParams;
+use crate::strategies::view::NodeView;
 
 /// The node under test is node 0; its peers are numbered from 1.
 const NODE: u16 = 0;
@@ -33,7 +35,7 @@ const CAST: u16 = 48;
 /// remembered signature is the signature. The tests sign the same few
 /// messages many times over, and without optimisation each signature costs
 /// milliseconds.
-struct RememberingSigner {
+pub(super) struct RememberingSigner {
     inner: Ed25519Signer,
     signed: Mutex<HashMap<Vec<u8>, Signature>>,
 }
@@ -90,9 +92,9 @@ fn remembering_verifier() -> Arc<RememberingVerifier> {
 }
 
 /// One numbered node: its signer and its identity.
-struct Member {
-    signer: Arc<RememberingSigner>,
-    id: PeerId,
+pub(super) struct Member {
+    pub(super) signer: Arc<RememberingSigner>,
+    pub(super) id: PeerId,
 }
 
 /// The numbered nodes, made once: deriving a key from its seed is the
@@ -112,12 +114,12 @@ fn cast() -> &'static [Member] {
     })
 }
 
-fn member(n: u16) -> &'static Member {
+pub(super) fn member(n: u16) -> &'static Member {
     &cast()[usize::from(n)]
 }
 
 /// The identity of node `n`.
-fn id(n: u16) -> PeerId {
+pub(super) fn id(n: u16) -> PeerId {
     member(n).id.clone()
 }
 
@@ -129,11 +131,11 @@ fn key(n: u16) -> [u8; 32] {
 /// The topic every test here is on.
 const TOPIC_ID: [u8; 32] = [0x77; 32];
 
-fn topic_t() -> TopicId {
+pub(super) fn topic_t() -> TopicId {
     TopicId::from_id(TOPIC_ID)
 }
 
-fn link_key(n: u16) -> LinkKey {
+pub(super) fn link_key(n: u16) -> LinkKey {
     LinkKey::new(topic_t(), id(n), LinkKind::Relay)
 }
 
@@ -142,7 +144,7 @@ fn link_key(n: u16) -> LinkKey {
 /// (`None`: all of them, `Some(0)`: nobody), the bucket count of the gate on
 /// both seams (`None`: no gate), and the admission budget (`None`: no
 /// bound).
-fn strategies(
+pub(super) fn strategies(
     pick: Option<usize>,
     buckets: Option<usize>,
     budget: Option<usize>,
@@ -158,9 +160,74 @@ fn strategies(
     NodeStrategies::relay_only(Arc::new(dial), Arc::new(accept)).with_symmetric_edges(true)
 }
 
-/// The registry events that put `node` on the topic with the peers
-/// `1..=peers`, and then the readiness signal.
-fn registry_events(peers: u16) -> Vec<Event> {
+/// The picks of a [`Picking`] selection, which a test may change at any
+/// time.
+type Picks = Arc<Mutex<BTreeSet<PeerId>>>;
+
+/// A selection that picks, on every topic the node subscribes to, the
+/// members among the peers it was told and no other. It lets a test say
+/// which peers of a topic the node selects itself and which it does not,
+/// by their numbers, where [`Selection`] draws them.
+struct Picking(Picks);
+
+impl ConnectionStrategy for Picking {
+    fn expected_links(&self, view: &NodeView<'_>) -> BTreeSet<(PeerId, TopicId)> {
+        let picks = self.0.lock().expect("not poisoned");
+        view.subscriptions
+            .iter()
+            .flat_map(|topic| {
+                view.candidates_for(topic)
+                    .filter(|peer| picks.contains(*peer))
+                    .map(move |peer| (peer.clone(), topic.clone()))
+            })
+            .collect()
+    }
+}
+
+/// Symmetric relay strategies for a node that picks the peers numbered
+/// `picks` where they are members, with no gate and the admission budget
+/// given; and the handle by which a test changes the picks.
+fn picking_with_handle(
+    picks: impl IntoIterator<Item = u16>,
+    budget: Option<usize>,
+) -> (NodeStrategies, Picks) {
+    let picks: Picks = Arc::new(Mutex::new(ids(picks)));
+    let accept = UnifiedAcceptance::new(id(NODE))
+        .with_symmetric(true)
+        .with_accept_cap(budget);
+    let set = NodeStrategies::relay_only(Arc::new(Picking(Arc::clone(&picks))), Arc::new(accept))
+        .with_symmetric_edges(true);
+    (set, picks)
+}
+
+/// [`picking_with_handle`] for a test that leaves the picks as they are.
+pub(super) fn picking(
+    picks: impl IntoIterator<Item = u16>,
+    budget: Option<usize>,
+) -> NodeStrategies {
+    picking_with_handle(picks, budget).0
+}
+
+/// The snapshot in which the topic is open and the nodes `0..=peers`, the
+/// node under test among them, are active on it.
+pub(super) fn topic_snapshot(peers: u16) -> RegistrySnapshot {
+    snapshot_of(0..=peers)
+}
+
+/// The snapshot in which the topic is open and the nodes numbered
+/// `members` are active on it.
+pub(super) fn snapshot_of(members: impl IntoIterator<Item = u16>) -> RegistrySnapshot {
+    cip_snapshot(
+        members
+            .into_iter()
+            .map(|n| (id(n), cip_active([topic_t()]))),
+        [(topic_t(), cip_open_topic())],
+    )
+}
+
+/// The registry-stream events that put a prototype-profile node on the
+/// topic with the peers `1..=peers`, and then the readiness signal.
+fn stream_events(peers: u16) -> Vec<Event> {
     let mut events = vec![Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
         topic: topic_t(),
         publishers: BTreeSet::new(),
@@ -175,10 +242,28 @@ fn registry_events(peers: u16) -> Vec<Event> {
     events
 }
 
-/// The node's state in the CIP profile on the topic with the peers
-/// `1..=peers`, synced. The effects are those of the readiness dial.
-fn on_topic(strategies: NodeStrategies, peers: u16) -> (NodeState, Vec<Effect>) {
-    synced_on_topic(cip_state(NODE, strategies), peers)
+/// The node's state in the CIP profile, in epoch zero on the topic with
+/// the peers `1..=peers`. The effects are those of the install: the
+/// requests of the epoch's first dial pass.
+pub(super) fn on_topic(strategies: NodeStrategies, peers: u16) -> (NodeState, Vec<Effect>) {
+    on_topic_at(0, strategies, peers)
+}
+
+/// [`on_topic`] with `epoch` as the first epoch the node installs.
+pub(super) fn on_topic_at(
+    epoch: u64,
+    strategies: NodeStrategies,
+    peers: u16,
+) -> (NodeState, Vec<Effect>) {
+    let mut state = cip_state(NODE, strategies);
+    let effects = enters(&mut state, epoch, peers);
+    (state, effects)
+}
+
+/// The node installs `epoch` on the topic with the peers `1..=peers`.
+/// The effects are those of the install.
+pub(super) fn enters(state: &mut NodeState, epoch: u64, peers: u16) -> Vec<Effect> {
+    cip_install(state, epoch, topic_snapshot(peers))
 }
 
 /// [`on_topic`] for a state that verifies with the remembering verifier
@@ -186,30 +271,23 @@ fn on_topic(strategies: NodeStrategies, peers: u16) -> (NodeState, Vec<Effect>) 
 /// put the same messages to a state thousands of times.
 fn on_topic_remembering(strategies: NodeStrategies, peers: u16) -> (NodeState, Vec<Effect>) {
     let signer: Arc<dyn Signer> = Arc::clone(&member(NODE).signer) as Arc<dyn Signer>;
-    let state = cip_state_with(remembering_verifier(), signer, strategies);
-    synced_on_topic(state, peers)
-}
-
-fn synced_on_topic(mut state: NodeState, peers: u16) -> (NodeState, Vec<Effect>) {
-    let mut effects = Vec::new();
-    for event in registry_events(peers) {
-        effects = apply(&mut state, event);
-    }
+    let mut state = cip_state_with(remembering_verifier(), signer, strategies);
+    let effects = enters(&mut state, 0, peers);
     (state, effects)
 }
 
 /// What a link message is signed for, beside what it carries.
 #[derive(Clone)]
-struct Binding {
-    deployment: DeploymentId,
-    recipient: PeerId,
-    epoch: u64,
+pub(super) struct Binding {
+    pub(super) deployment: DeploymentId,
+    pub(super) recipient: PeerId,
+    pub(super) epoch: u64,
 }
 
 impl Binding {
-    /// The binding the node accepts in the epoch `Event::Epoch` puts it in:
-    /// its own deployment, itself, index zero.
-    fn valid() -> Self {
+    /// The binding the node accepts in the fixtures' first epoch: its own
+    /// deployment, itself, index zero.
+    pub(super) fn valid() -> Self {
         Self {
             deployment: cip_deployment(),
             recipient: id(NODE),
@@ -217,7 +295,7 @@ impl Binding {
         }
     }
 
-    fn at_epoch(epoch: u64) -> Self {
+    pub(super) fn at_epoch(epoch: u64) -> Self {
         Self {
             epoch,
             ..Self::valid()
@@ -227,7 +305,11 @@ impl Binding {
 
 /// A link message from node `emitter` carrying `action` at the epoch of
 /// `binding`, signed by the emitter for that binding.
-fn link_message(emitter: u16, action: ConnectionAction, binding: &Binding) -> LinkMessage {
+pub(super) fn link_message(
+    emitter: u16,
+    action: ConnectionAction,
+    binding: &Binding,
+) -> LinkMessage {
     let plain = PlainLink {
         emitter: id(emitter),
         action,
@@ -241,7 +323,7 @@ fn link_message(emitter: u16, action: ConnectionAction, binding: &Binding) -> Li
 }
 
 /// `message` as delivered by node `from`.
-fn delivered(from: u16, message: LinkMessage) -> Event {
+pub(super) fn delivered(from: u16, message: LinkMessage) -> Event {
     Event::MessageReceived {
         from: id(from),
         message: Message::Link(message),
@@ -250,17 +332,17 @@ fn delivered(from: u16, message: LinkMessage) -> Event {
 
 /// The four actions of the handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Act {
+pub(super) enum Act {
     Request,
     Accepted,
     Terminated,
     Rejected,
 }
 
-const ACTS: [Act; 4] = [Act::Request, Act::Accepted, Act::Terminated, Act::Rejected];
+pub(super) const ACTS: [Act; 4] = [Act::Request, Act::Accepted, Act::Terminated, Act::Rejected];
 
 impl Act {
-    fn action(self) -> ConnectionAction {
+    pub(super) fn action(self) -> ConnectionAction {
         let topic = topic_t();
         match self {
             Self::Request => ConnectionAction::Request { topic },
@@ -271,27 +353,34 @@ impl Act {
     }
 }
 
-/// A valid message of `act` from node `emitter`, delivered by the emitter.
-fn valid(emitter: u16, act: Act) -> Event {
+/// A valid message of `act` from node `emitter` in the fixtures' first
+/// epoch, delivered by the emitter.
+pub(super) fn valid(emitter: u16, act: Act) -> Event {
+    valid_at(0, emitter, act)
+}
+
+/// A valid message of `act` from node `emitter` at the index `epoch`,
+/// delivered by the emitter.
+pub(super) fn valid_at(epoch: u64, emitter: u16, act: Act) -> Event {
     delivered(
         emitter,
-        link_message(emitter, act.action(), &Binding::valid()),
+        link_message(emitter, act.action(), &Binding::at_epoch(epoch)),
     )
 }
 
-fn request(emitter: u16) -> Event {
+pub(super) fn request(emitter: u16) -> Event {
     valid(emitter, Act::Request)
 }
 
-fn accepted(emitter: u16) -> Event {
+pub(super) fn accepted(emitter: u16) -> Event {
     valid(emitter, Act::Accepted)
 }
 
-fn terminated(emitter: u16) -> Event {
+pub(super) fn terminated(emitter: u16) -> Event {
     valid(emitter, Act::Terminated)
 }
 
-fn rejected(emitter: u16) -> Event {
+pub(super) fn rejected(emitter: u16) -> Event {
     valid(emitter, Act::Rejected)
 }
 
@@ -301,7 +390,7 @@ fn rejected(emitter: u16) -> Event {
 /// epoch, whose signature verifies for the peer it is sent to in the node's
 /// deployment: the message that peer would accept. Anything else fails the
 /// test.
-fn link_sends(state: &NodeState, effects: &[Effect]) -> Vec<(PeerId, ConnectionAction)> {
+pub(super) fn link_sends(state: &NodeState, effects: &[Effect]) -> Vec<(PeerId, ConnectionAction)> {
     effects
         .iter()
         .map(|effect| {
@@ -331,7 +420,7 @@ fn link_sends(state: &NodeState, effects: &[Effect]) -> Vec<(PeerId, ConnectionA
 
 /// The peers a batch of effects sends a `Request` on the topic to, and
 /// nothing else.
-fn dialled(state: &NodeState, effects: &[Effect]) -> BTreeSet<PeerId> {
+pub(super) fn dialled(state: &NodeState, effects: &[Effect]) -> BTreeSet<PeerId> {
     link_sends(state, effects)
         .into_iter()
         .map(|(to, action)| {
@@ -341,7 +430,7 @@ fn dialled(state: &NodeState, effects: &[Effect]) -> BTreeSet<PeerId> {
         .collect()
 }
 
-fn is_reply(state: &NodeState, effects: &[Effect], to: u16, act: Act) -> bool {
+pub(super) fn is_reply(state: &NodeState, effects: &[Effect], to: u16, act: Act) -> bool {
     link_sends(state, effects) == vec![(id(to), act.action())]
 }
 
@@ -358,7 +447,7 @@ fn is_violation_by(effects: &[Effect], peer: u16) -> bool {
 
 /// Everything of a state a transition can change, for "nothing changed".
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Snapshot {
+pub(super) struct Snapshot {
     upstream: BTreeMap<LinkKey, LinkState>,
     downstream: BTreeMap<LinkKey, LinkState>,
     admitted: BTreeMap<TopicId, BTreeSet<PeerId>>,
@@ -366,15 +455,18 @@ struct Snapshot {
     refused_dials: BTreeSet<(TopicId, PeerId)>,
     selected: BTreeSet<(TopicId, PeerId)>,
     epoch: EpochContext,
+    epoch_status: EpochStatus,
     profile: Profile,
     subscriptions: BTreeSet<TopicId>,
     candidates: BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
+    registered_topics: BTreeMap<TopicId, TopicEntry>,
+    registered_nodes: Arc<BTreeSet<PublicKey>>,
     synced: bool,
     received: usize,
     seen: usize,
 }
 
-fn snapshot(state: &NodeState) -> Snapshot {
+pub(super) fn snapshot(state: &NodeState) -> Snapshot {
     Snapshot {
         upstream: state.upstream.clone(),
         downstream: state.downstream.clone(),
@@ -383,9 +475,16 @@ fn snapshot(state: &NodeState) -> Snapshot {
         refused_dials: state.refused_dials.clone(),
         selected: state.selected.clone(),
         epoch: state.epoch,
+        epoch_status: state.epoch_status(),
         profile: state.profile,
         subscriptions: state.subscriptions.clone(),
         candidates: state.candidates.clone(),
+        registered_topics: state
+            .registered_topics
+            .iter()
+            .map(|(topic, entry)| (topic.clone(), entry.clone()))
+            .collect(),
+        registered_nodes: Arc::clone(&state.registered_nodes),
         synced: state.synced,
         received: state.received.len(),
         seen: state.seen.len(),
@@ -393,32 +492,32 @@ fn snapshot(state: &NodeState) -> Snapshot {
 }
 
 /// The peers admitted on the topic in this epoch.
-fn admitted(state: &NodeState) -> BTreeSet<PeerId> {
+pub(super) fn admitted(state: &NodeState) -> BTreeSet<PeerId> {
     state.admitted.get(&topic_t()).cloned().unwrap_or_default()
 }
 
 /// The count the acceptance strategy reads for the topic.
-fn admitted_count(state: &NodeState) -> usize {
+pub(super) fn admitted_count(state: &NodeState) -> usize {
     state.view().admitted_count(LinkKind::Relay, &topic_t())
 }
 
 /// Whether the node holds the link with node `n` in both directions.
-fn is_linked(state: &NodeState, n: u16) -> bool {
+pub(super) fn is_linked(state: &NodeState, n: u16) -> bool {
     state.upstream.get(&link_key(n)) == Some(&LinkState::Active)
         && state.downstream.get(&link_key(n)) == Some(&LinkState::Active)
 }
 
 /// Whether the node holds nothing for node `n`, in either direction.
-fn holds_nothing_for(state: &NodeState, n: u16) -> bool {
+pub(super) fn holds_nothing_for(state: &NodeState, n: u16) -> bool {
     !state.upstream.contains_key(&link_key(n)) && !state.downstream.contains_key(&link_key(n))
 }
 
-fn ids(numbers: impl IntoIterator<Item = u16>) -> BTreeSet<PeerId> {
+pub(super) fn ids(numbers: impl IntoIterator<Item = u16>) -> BTreeSet<PeerId> {
     numbers.into_iter().map(id).collect()
 }
 
 /// The peers the node selected on the topic in this epoch.
-fn selected(state: &NodeState) -> BTreeSet<PeerId> {
+pub(super) fn selected(state: &NodeState) -> BTreeSet<PeerId> {
     state
         .selected
         .iter()
@@ -427,14 +526,6 @@ fn selected(state: &NodeState) -> BTreeSet<PeerId> {
             peer.clone()
         })
         .collect()
-}
-
-/// Node `n` joins the topic after the node's readiness dial.
-fn joins(n: u16) -> Event {
-    Event::MembershipUpdate(MembershipEvent::Joined {
-        node: id(n),
-        topics: BTreeSet::from([topic_t()]),
-    })
 }
 
 // ---- entering the CIP profile ----------------------------------------------
@@ -466,6 +557,7 @@ fn cip_parts() -> CipParts {
         profile: CipProfile {
             deployment: cip_deployment(),
         },
+        epoch: EpochConfig::default(),
         recovery: RecoveryConfig::default(),
     }
 }
@@ -481,7 +573,8 @@ fn into_cip_puts_a_symmetric_ed25519_state_in_the_cip_profile() {
     });
     assert_eq!(state.profile, expected);
     assert_eq!(state.view().profile, expected);
-    assert_eq!(state.epoch_context(), Some(&EpochContext::prototype(0)));
+    // It is in no epoch until it installs one.
+    assert_eq!(state.epoch_context(), None);
 }
 
 #[test]
@@ -586,9 +679,9 @@ fn into_cip_refuses_an_identity_that_is_not_an_ed25519_key() {
 
 // ---- building ---------------------------------------------------------------
 
-// The readiness dial of a CIP-profile state speaks the link vocabulary: one
-// Request per selected peer, signed for that peer at the index of the
-// node's epoch (`dialled` checks each), and a pending entry for each.
+// The first dial pass of an epoch speaks the link vocabulary: one Request
+// per selected peer, signed for that peer at the index of the node's epoch
+// (`dialled` checks each), and a pending entry for each.
 #[test]
 fn the_dial_pass_sends_link_requests_signed_for_each_peer() {
     let (state, effects) = on_topic(strategies(None, None, None), 3);
@@ -605,29 +698,30 @@ fn the_dial_pass_sends_link_requests_signed_for_each_peer() {
 // A member whose identity is not a 32-byte key has no link message in the
 // CIP profile: there are no bytes to sign for it. The dial pass asks the
 // peers that have one and leaves nothing behind for the one that has not:
-// no request, no pending dial, no selection, at the readiness dial and at
-// every pass after it.
+// no request, no pending dial, no selection, at the install's dial pass and
+// at every pass after it.
 #[test]
 fn a_dial_with_no_cip_form_sends_nothing_and_leaves_no_pending_entry() {
     let alias = peer("node-a");
+    let members = (0..=2)
+        .map(id)
+        .chain([alias.clone()])
+        .map(|node| (node, cip_active([topic_t()])));
+    let with_alias = cip_snapshot(members, [(topic_t(), cip_open_topic())]);
     let mut state = cip_state(NODE, strategies(None, None, None));
-    let mut events = registry_events(2);
-    let synced = events.pop().expect("the readiness signal is last");
-    events.push(Event::MembershipUpdate(MembershipEvent::Joined {
-        node: alias.clone(),
-        topics: BTreeSet::from([topic_t()]),
-    }));
-    for event in events {
-        assert!(apply(&mut state, event).is_empty());
-    }
+    let install = cip_install(&mut state, 0, with_alias);
     assert!(
         state.candidates_snapshot(&topic_t()).contains(&alias),
         "the strategy is shown the member"
     );
 
     let alias_key = LinkKey::new(topic_t(), alias, LinkKind::Relay);
-    for event in [synced, Event::Heartbeat, Event::Heartbeat] {
-        let effects = apply(&mut state, event);
+    let passes = [
+        install,
+        apply(&mut state, Event::Heartbeat),
+        apply(&mut state, Event::Heartbeat),
+    ];
+    for effects in passes {
         assert_eq!(dialled(&state, &effects), ids(1..=2));
         assert!(!state.upstream.contains_key(&alias_key));
         assert!(!state.downstream.contains_key(&alias_key));
@@ -641,20 +735,12 @@ fn a_dial_with_no_cip_form_sends_nothing_and_leaves_no_pending_entry() {
 #[test]
 fn a_dial_on_a_named_topic_sends_nothing_and_leaves_no_pending_entry() {
     let named = topic("t1");
+    let on_a_name = cip_snapshot(
+        (0..=2).map(|n| (id(n), cip_active([named.clone()]))),
+        [(named.clone(), cip_open_topic())],
+    );
     let mut state = cip_state(NODE, strategies(None, None, None));
-    let mut events = vec![Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
-        topic: named.clone(),
-        publishers: BTreeSet::new(),
-    })];
-    for n in 0..=2 {
-        events.push(Event::MembershipUpdate(MembershipEvent::Joined {
-            node: id(n),
-            topics: BTreeSet::from([named.clone()]),
-        }));
-    }
-    for event in events {
-        assert!(apply(&mut state, event).is_empty());
-    }
+    let install = cip_install(&mut state, 0, on_a_name);
     assert_eq!(state.subscriptions, BTreeSet::from([named.clone()]));
     assert_eq!(
         state
@@ -665,8 +751,9 @@ fn a_dial_on_a_named_topic_sends_nothing_and_leaves_no_pending_entry() {
         "the strategy is shown the members"
     );
 
-    for event in [Event::Synced, Event::Heartbeat, Event::Heartbeat] {
-        assert!(apply(&mut state, event).is_empty());
+    assert!(install.is_empty());
+    for _ in 0..2 {
+        assert!(apply(&mut state, Event::Heartbeat).is_empty());
         assert!(state.upstream.is_empty() && state.downstream.is_empty());
         assert!(state.selected.is_empty());
     }
@@ -675,27 +762,26 @@ fn a_dial_on_a_named_topic_sends_nothing_and_leaves_no_pending_entry() {
 // The messages a node builds carry the index of the epoch it is in.
 #[test]
 fn built_messages_carry_the_index_of_the_nodes_epoch() {
-    let (mut state, _) = on_topic(strategies(None, None, None), 2);
-    state.epoch.index = EpochIndex::new(5);
-
-    let effects = apply(&mut state, Event::Heartbeat);
-    assert_eq!(dialled(&state, &effects), ids(1..=2));
-    for effect in &effects {
-        let Effect::Send {
-            message: Message::Link(link),
-            ..
-        } = effect
-        else {
-            panic!("not a link message");
-        };
-        assert_eq!(link.plain.epoch, EpochIndex::new(5));
+    let (mut state, install) = on_topic_at(5, strategies(None, None, None), 2);
+    let passes = [install, apply(&mut state, Event::Heartbeat)];
+    for effects in passes {
+        assert_eq!(dialled(&state, &effects), ids(1..=2));
+        for effect in &effects {
+            let Effect::Send {
+                message: Message::Link(link),
+                ..
+            } = effect
+            else {
+                panic!("not a link message");
+            };
+            assert_eq!(link.plain.epoch, EpochIndex::new(5));
+        }
     }
 
     // A request at that index is answered at that index (`is_reply` checks
-    // it); one at the index the node was in before is not answered.
+    // it); one at another index is not answered.
     let earlier = delivered(3, link_message(3, Act::Request.action(), &Binding::valid()));
-    let (mut state, _) = on_topic(strategies(Some(0), None, None), 3);
-    state.epoch.index = EpochIndex::new(5);
+    let (mut state, _) = on_topic_at(5, strategies(Some(0), None, None), 3);
     assert!(apply(&mut state, earlier).is_empty());
     let current = delivered(
         3,
@@ -738,13 +824,20 @@ fn shutdown_sends_a_link_terminated_for_each_link() {
 /// something: a Request is granted, an Accepted completes a pending dial, a
 /// Terminated removes a held link, a Rejected removes a pending dial and is
 /// remembered.
-fn primed(act: Act) -> NodeState {
+pub(super) fn primed(act: Act) -> NodeState {
+    primed_at(0, act)
+}
+
+/// [`primed`] for a node whose first epoch has the index `epoch`: the
+/// state in which a valid message of `act` at that index changes
+/// something.
+pub(super) fn primed_at(epoch: u64, act: Act) -> NodeState {
     match act {
-        Act::Request => on_topic(strategies(Some(0), None, None), 3).0,
-        Act::Accepted | Act::Rejected => on_topic(strategies(None, None, None), 3).0,
+        Act::Request => on_topic_at(epoch, strategies(Some(0), None, None), 3).0,
+        Act::Accepted | Act::Rejected => on_topic_at(epoch, strategies(None, None, None), 3).0,
         Act::Terminated => {
-            let mut state = on_topic(strategies(Some(0), None, None), 3).0;
-            apply(&mut state, request(1));
+            let mut state = on_topic_at(epoch, strategies(Some(0), None, None), 3).0;
+            apply(&mut state, valid_at(epoch, 1, Act::Request));
             state
         }
     }
@@ -985,18 +1078,15 @@ fn a_message_of_another_epoch_is_dropped() {
     // it started in are all refused, and its own is taken.
     for act in ACTS {
         for epoch in [0, 2, 4] {
-            let mut state = primed(act);
-            state.epoch.index = EpochIndex::new(3);
+            let mut state = primed_at(3, act);
             let before = snapshot(&state);
             let other = delivered(1, link_message(1, act.action(), &Binding::at_epoch(epoch)));
             assert!(apply(&mut state, other).is_empty(), "{act:?} at {epoch}");
             assert_eq!(snapshot(&state), before, "{act:?} at {epoch}");
         }
-        let mut state = primed(act);
-        state.epoch.index = EpochIndex::new(3);
+        let mut state = primed_at(3, act);
         let before = snapshot(&state);
-        let own = delivered(1, link_message(1, act.action(), &Binding::at_epoch(3)));
-        apply(&mut state, own);
+        apply(&mut state, valid_at(3, 1, act));
         assert_ne!(snapshot(&state), before, "{act:?} at the node's epoch");
     }
 }
@@ -1081,11 +1171,10 @@ fn a_crossing_request_is_accepted_without_spending() {
 
     // With a budget of one, three crossings leave it whole for the peer the
     // node did not select.
-    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 3);
+    let (mut state, _) = on_topic(picking(1..=3, Some(1)), 4);
     for n in 1..=3 {
         apply(&mut state, request(n));
     }
-    apply(&mut state, joins(4));
     let effects = apply(&mut state, request(4));
     assert!(is_reply(&state, &effects, 4, Act::Accepted));
     assert_eq!(admitted(&state), ids([4]));
@@ -1104,12 +1193,17 @@ fn the_peers_the_node_dials_are_its_selections_of_the_epoch() {
     apply(&mut state, terminated(3));
     assert_eq!(selected(&state), ids(1..=3));
 
-    // A peer that joins is selected when the node asks it, not before.
-    apply(&mut state, joins(4));
-    assert_eq!(selected(&state), ids(1..=3));
+    // A member the node does not pick is not a selection, at the install
+    // or at a later pass, which asks the one pick that is neither held nor
+    // refused.
+    let (mut state, dial) = on_topic(picking(1..=3, None), 4);
+    assert_eq!(dialled(&state, &dial), ids(1..=3));
+    apply(&mut state, accepted(1));
+    apply(&mut state, rejected(2));
+    apply(&mut state, terminated(3));
     let effects = apply(&mut state, Event::Heartbeat);
-    assert_eq!(dialled(&state, &effects), ids([3, 4]));
-    assert_eq!(selected(&state), ids(1..=4));
+    assert_eq!(dialled(&state, &effects), ids([3]));
+    assert_eq!(selected(&state), ids(1..=3));
 
     // A node that dials nobody selects nobody, and a peer it admits is not
     // a selection.
@@ -1124,7 +1218,7 @@ fn the_peers_the_node_dials_are_its_selections_of_the_epoch() {
 // peer would be charged, and the node never asks it again in the epoch.
 #[test]
 fn a_selected_peer_that_refused_the_dial_is_not_charged() {
-    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
+    let (mut state, _) = on_topic(picking(1..=2, Some(1)), 3);
     apply(&mut state, rejected(2));
     for _ in 0..3 {
         apply(&mut state, Event::Heartbeat);
@@ -1137,7 +1231,6 @@ fn a_selected_peer_that_refused_the_dial_is_not_charged() {
     assert!(admitted(&state).is_empty(), "the node's own selection");
     assert_eq!(admitted_count(&state), 0);
 
-    apply(&mut state, joins(3));
     let effects = apply(&mut state, request(3));
     assert!(is_reply(&state, &effects, 3, Act::Accepted));
     assert_eq!(admitted(&state), ids([3]));
@@ -1148,8 +1241,7 @@ fn a_selected_peer_that_refused_the_dial_is_not_charged() {
 // refused the dial, or closed it, is still completed.
 #[test]
 fn a_spent_budget_does_not_refuse_a_peer_the_node_selected() {
-    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 3);
-    apply(&mut state, joins(4));
+    let (mut state, _) = on_topic(picking(1..=3, Some(1)), 5);
     let effects = apply(&mut state, request(4));
     assert!(is_reply(&state, &effects, 4, Act::Accepted));
     assert_eq!(admitted(&state), ids([4]), "the budget is spent");
@@ -1170,153 +1262,100 @@ fn a_spent_budget_does_not_refuse_a_peer_the_node_selected() {
     assert_eq!(admitted_count(&state), 1);
 
     // The control: a peer the node did not select is refused.
-    apply(&mut state, joins(5));
     let effects = apply(&mut state, request(5));
     assert!(is_reply(&state, &effects, 5, Act::Rejected));
 }
 
-// A selection is of its epoch. After the epoch changes, and before the
-// node's next dial pass selects again, a peer selected in the epoch before
-// that holds nothing is an admission like any other.
+// A selection is of its epoch. A peer the node selected in the epoch
+// before, and that the dial pass of the new epoch's install does not pick,
+// is an admission like any other in the new epoch; the peers that pass
+// picks are selections from the install on.
 #[test]
 fn a_new_epoch_forgets_the_nodes_selections() {
-    let (mut state, _) = on_topic(strategies(None, None, Some(0)), 2);
-    apply(&mut state, terminated(1));
+    let (set, picks) = picking_with_handle(1..=2, Some(0));
+    let (mut state, _) = on_topic(set, 2);
     assert_eq!(selected(&state), ids(1..=2));
 
-    apply(&mut state, Event::Epoch { nonce: 9 });
-    assert!(state.selected.is_empty());
-    let effects = apply(&mut state, request(1));
+    *picks.lock().expect("not poisoned") = ids([2]);
+    let dial = enters(&mut state, 1, 2);
+    assert_eq!(dialled(&state, &dial), ids([2]));
+    assert_eq!(selected(&state), ids([2]));
+
+    let effects = apply(&mut state, valid_at(1, 1, Act::Request));
     assert!(is_reply(&state, &effects, 1, Act::Rejected));
-
-    let effects = apply(&mut state, Event::Heartbeat);
-    assert_eq!(dialled(&state, &effects), ids(1..=2));
-    assert_eq!(selected(&state), ids(1..=2));
-    let effects = apply(&mut state, request(1));
-    assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    let effects = apply(&mut state, valid_at(1, 2, Act::Request));
+    assert!(is_reply(&state, &effects, 2, Act::Accepted));
     assert!(admitted(&state).is_empty());
 }
 
-// A dial that is still pending when the epoch changes is still the node's
-// pending selection: the Request that answers it is a crossing, completed
-// whatever the budget, although the selections of the epoch were forgotten.
+// A link is of its epoch. A dial that was pending and a link that was held
+// when the epoch changed are gone after the install, whose dial pass asks
+// every pick again; a Request for a link of the epoch before, from a peer
+// the new pass does not pick, is an admission of the new epoch.
 #[test]
-fn a_dial_pending_across_an_epoch_change_is_still_a_crossing() {
-    let (mut state, _) = on_topic(strategies(None, None, Some(0)), 2);
-    apply(&mut state, Event::Epoch { nonce: 9 });
-    assert!(state.selected.is_empty());
-
-    let effects = apply(&mut state, request(1));
-    assert!(is_reply(&state, &effects, 1, Act::Accepted));
-    assert!(is_linked(&state, 1));
-    assert!(admitted(&state).is_empty());
-}
-
-// A link held when the epoch changes is still held: a Request for it is
-// answered Accepted again and spends nothing, although neither the
-// selections nor the admissions of the epoch before are remembered.
-#[test]
-fn a_link_held_across_an_epoch_change_is_reaffirmed_without_spending() {
-    // Held through the node's own dial.
-    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
+fn a_link_of_the_epoch_before_is_not_held_in_the_new_epoch() {
+    let (set, picks) = picking_with_handle(1..=2, Some(1));
+    let (mut state, _) = on_topic(set, 3);
+    // Held through the node's own dial, held through an admission, and a
+    // dial still pending.
     apply(&mut state, accepted(1));
-    // Held through an admission.
-    apply(&mut state, joins(3));
     apply(&mut state, request(3));
+    assert!(is_linked(&state, 1) && is_linked(&state, 3));
     assert_eq!(admitted(&state), ids([3]));
+    assert_eq!(
+        state.upstream.get(&link_key(2)),
+        Some(&LinkState::AwaitingAccept)
+    );
 
-    apply(&mut state, Event::Epoch { nonce: 9 });
-    for n in [1, 3] {
-        let effects = apply(&mut state, request(n));
-        assert!(is_reply(&state, &effects, n, Act::Accepted), "{n}");
-        assert!(is_linked(&state, n), "{n}");
-    }
+    *picks.lock().expect("not poisoned") = ids([2]);
+    let dial = enters(&mut state, 1, 3);
+    assert_eq!(dialled(&state, &dial), ids([2]));
+    assert!(holds_nothing_for(&state, 1) && holds_nothing_for(&state, 3));
+    assert_eq!(state.downstream.len(), 0);
     assert!(admitted(&state).is_empty());
     assert_eq!(admitted_count(&state), 0);
+
+    // The budget of one is whole again, and is spent by the first of the
+    // two peers the node no longer selects.
+    let effects = apply(&mut state, valid_at(1, 1, Act::Request));
+    assert!(is_reply(&state, &effects, 1, Act::Accepted));
+    assert_eq!(admitted(&state), ids([1]));
+    let effects = apply(&mut state, valid_at(1, 3, Act::Request));
+    assert!(is_reply(&state, &effects, 3, Act::Rejected));
 }
 
 // A dial pass selects every peer it picks, also one it does not ask because
-// it holds the link already. A link carried over an epoch change is with a
-// selection of the new epoch from the first pass that picks its peer: when
-// the peer closes it and asks again, the Request is completed whatever the
-// budget and spends nothing, and the budget is whole for a peer the node
-// did not select.
-#[test]
-fn a_held_link_the_dial_pass_picks_again_is_a_selection_of_the_new_epoch() {
-    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
-    apply(&mut state, accepted(1));
-    apply(&mut state, Event::Epoch { nonce: 9 });
-    assert!(state.selected.is_empty());
-
-    // The pass asks peer 2, whose dial is still pending, and not peer 1.
-    let effects = apply(&mut state, Event::Heartbeat);
-    assert_eq!(dialled(&state, &effects), ids([2]));
-    assert_eq!(selected(&state), ids(1..=2));
-
-    apply(&mut state, terminated(1));
-    assert!(holds_nothing_for(&state, 1));
-    let effects = apply(&mut state, request(1));
-    assert!(is_reply(&state, &effects, 1, Act::Accepted));
-    assert!(is_linked(&state, 1));
-    assert!(admitted(&state).is_empty(), "the node's own selection");
-    assert_eq!(admitted_count(&state), 0);
-
-    apply(&mut state, joins(3));
-    let effects = apply(&mut state, request(3));
-    assert!(is_reply(&state, &effects, 3, Act::Accepted));
-    assert_eq!(admitted(&state), ids([3]));
-
-    // With no budget at all the selection is still completed, and stays one
-    // through the passes that find the link held.
-    let (mut state, _) = on_topic(strategies(None, None, Some(0)), 2);
-    apply(&mut state, accepted(1));
-    apply(&mut state, Event::Epoch { nonce: 9 });
-    for _ in 0..3 {
-        apply(&mut state, Event::Heartbeat);
-        apply(&mut state, terminated(1));
-        let effects = apply(&mut state, request(1));
-        assert!(is_reply(&state, &effects, 1, Act::Accepted));
-        assert!(admitted(&state).is_empty());
-    }
-}
-
-// A link held through an admission is with a peer the next pass may pick.
-// The pass then selects it and asks nothing; the admission that was spent
-// is not given back.
+// it holds the link already. A link held through an admission is with a
+// peer a later pass may pick. The pass then selects it and asks nothing,
+// and the admission that was spent is not given back. From then on the
+// peer is the node's own selection: when it closes the link and asks
+// again, the Request is completed whatever the budget.
 #[test]
 fn an_admitted_peer_the_dial_pass_picks_is_selected_and_stays_charged() {
-    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
-    apply(&mut state, joins(3));
+    let (set, picks) = picking_with_handle(1..=2, Some(1));
+    let (mut state, _) = on_topic(set, 4);
     apply(&mut state, request(3));
     assert_eq!(admitted(&state), ids([3]));
     assert_eq!(selected(&state), ids(1..=2));
 
+    *picks.lock().expect("not poisoned") = ids(1..=3);
     let effects = apply(&mut state, Event::Heartbeat);
     assert_eq!(dialled(&state, &effects), ids(1..=2));
     assert_eq!(selected(&state), ids(1..=3));
     assert_eq!(admitted(&state), ids([3]));
     assert_eq!(admitted_count(&state), 1);
-}
 
-// A dial pending across an epoch change that the peer then refuses is not
-// asked again, and its peer is still a pick of the pass that skips it: a
-// selection of the new epoch, completed whatever the budget.
-#[test]
-fn a_refused_peer_the_dial_pass_picks_is_a_selection_of_the_new_epoch() {
-    let (mut state, _) = on_topic(strategies(None, None, Some(0)), 2);
-    apply(&mut state, Event::Epoch { nonce: 9 });
-    apply(&mut state, rejected(1));
-    assert!(holds_nothing_for(&state, 1));
-    assert!(state.selected.is_empty());
+    apply(&mut state, terminated(3));
+    assert!(holds_nothing_for(&state, 3));
+    let effects = apply(&mut state, request(3));
+    assert!(is_reply(&state, &effects, 3, Act::Accepted));
+    assert!(is_linked(&state, 3));
+    assert_eq!(admitted_count(&state), 1);
 
-    let effects = apply(&mut state, Event::Heartbeat);
-    assert_eq!(dialled(&state, &effects), ids([2]), "not asked again");
-    assert_eq!(selected(&state), ids(1..=2));
-
-    let effects = apply(&mut state, request(1));
-    assert!(is_reply(&state, &effects, 1, Act::Accepted));
-    assert!(is_linked(&state, 1));
-    assert!(admitted(&state).is_empty());
+    // The control: the budget is spent, and a peer the node does not
+    // select is refused.
+    let effects = apply(&mut state, request(4));
+    assert!(is_reply(&state, &effects, 4, Act::Rejected));
 }
 
 // The link the node selected itself and the peer accepted is held. A
@@ -1404,35 +1443,31 @@ fn a_request_on_another_topic_is_dropped_silently() {
     assert_eq!(snapshot(&state), before);
 }
 
-// A request that arrives before the node has folded its registry snapshots
-// is dropped without a reply. Until then the node's view of the topic is
-// partial, and a gate or a budget read from a partial view grants what the
-// full view refuses. The same request after the readiness signal is granted.
+// A request that arrives before the node has installed its first epoch is
+// dropped without a reply and without a report. Until then the node knows
+// no topic and no member, and is in no epoch a request could be for. The
+// same request after the install is granted.
 #[test]
-fn a_request_before_the_node_is_synced_is_dropped_silently() {
+fn a_request_before_the_first_epoch_is_installed_is_dropped_silently() {
     let mut state = cip_state(NODE, strategies(Some(0), None, None));
-    for event in registry_events(2) {
-        if !matches!(event, Event::Synced) {
-            let _ = apply(&mut state, event);
-        }
-    }
     let before = snapshot(&state);
     assert!(!before.synced, "the fixture stops short of readiness");
 
     assert!(apply(&mut state, request(1)).is_empty());
     assert_eq!(snapshot(&state), before);
 
-    let _ = apply(&mut state, Event::Synced);
+    assert!(enters(&mut state, 0, 2).is_empty());
+    assert!(state.synced);
     let effects = apply(&mut state, request(1));
     assert!(is_reply(&state, &effects, 1, Act::Accepted));
     assert!(is_linked(&state, 1));
 }
 
 /// Whether the pair (node, `n`) passes the CIP's gate at `buckets` under
-/// the randomness of the prototype epoch of `nonce`.
-fn gate_holds(nonce: u64, n: u16, buckets: u64) -> bool {
+/// the randomness of the fixtures' epoch `epoch`.
+fn gate_holds(epoch: u64, n: u16, buckets: u64) -> bool {
     cip::gate::holds(
-        &nonce.to_le_bytes(),
+        cip_eta(epoch).as_bytes(),
         &TOPIC_ID,
         &key(NODE),
         &key(n),
@@ -1568,23 +1603,25 @@ fn an_unsolicited_rejected_is_not_remembered() {
 // likewise: both are forgotten when the epoch changes.
 #[test]
 fn a_new_epoch_forgets_refusals_and_refunds_the_budget() {
-    let (mut state, _) = on_topic(strategies(None, None, Some(1)), 2);
+    // The node picks peers 1 and 2; peer 3 is on the topic and not picked.
+    let (mut state, _) = on_topic(picking(1..=2, Some(1)), 3);
     apply(&mut state, rejected(2));
-    // Peer 3 joins after the dial pass: the node did not select it.
-    apply(&mut state, joins(3));
     apply(&mut state, request(3));
     assert_eq!(admitted(&state), ids([3]));
     assert_eq!(state.refused_dials.len(), 1);
 
-    assert!(apply(&mut state, Event::Epoch { nonce: 9 }).is_empty());
+    // The dial pass of the install asks every pick: peer 1, whose dial was
+    // pending, and peer 2, whose refusal is forgotten.
+    let effects = enters(&mut state, 1, 3);
+    assert_eq!(dialled(&state, &effects), ids([1, 2]), "dialled again");
     assert!(admitted(&state).is_empty());
     assert_eq!(admitted_count(&state), 0);
     assert!(state.refused_dials.is_empty());
 
-    // Peer 1 is still pending and is asked again; peer 2 is asked again
-    // because its refusal is forgotten; peer 3 is held.
-    let effects = apply(&mut state, Event::Heartbeat);
-    assert_eq!(dialled(&state, &effects), ids([1, 2]), "dialled again");
+    // The budget is whole again for the peer the node did not select.
+    let effects = apply(&mut state, valid_at(1, 3, Act::Request));
+    assert!(is_reply(&state, &effects, 3, Act::Accepted));
+    assert_eq!(admitted(&state), ids([3]));
 }
 
 // ---- the two vocabularies -----------------------------------------------------
@@ -1608,7 +1645,7 @@ fn prototype_control(emitter: u16, kind: HandshakeKind, act: Act) -> Event {
 /// keys, strategies and membership as [`on_topic`], without `into_cip`.
 fn on_topic_in_the_prototype_profile(strategies: NodeStrategies, peers: u16) -> NodeState {
     let mut state = prototype_state(id(NODE), node_signer(), strategies);
-    for event in registry_events(peers) {
+    for event in stream_events(peers) {
         apply(&mut state, event);
     }
     state
@@ -1795,13 +1832,13 @@ enum Op {
     Rejected(u16),
     /// A dial pass of the node.
     Heartbeat,
-    /// The epoch changes: new randomness, the budget refunded.
-    Epoch(u64),
-    /// The peer leaves the topic.
-    Leaves(u16),
-    /// The peer is on the topic (again).
-    Joins(u16),
-    /// A Request signed at, and carrying, another epoch index.
+    /// The node installs the next epoch: new randomness, the links ended,
+    /// the budget refunded. The topic's members are the peers whose bit is
+    /// set in the mask, and the node itself unless `absent` says its entry
+    /// is not in the snapshot.
+    NextEpoch { members: u8, absent: bool },
+    /// A Request signed at, and carrying, another epoch index: the node's
+    /// plus this, or less this where that is an index.
     OtherEpoch(u16, u64),
     /// A valid Request of `emitter` delivered by the peer `via`.
     Relayed { emitter: u16, via: u16 },
@@ -1818,8 +1855,10 @@ struct Model {
     members: u16,
     budget: Option<usize>,
     buckets: Option<usize>,
-    nonce: u64,
-    /// Peers that are on the topic.
+    /// The index of the epoch the node is in.
+    epoch: u64,
+    /// Peers that are on the topic in the epoch, as the node sees it: none
+    /// when the node is not on the topic itself.
     present: BTreeSet<u16>,
     /// Peers the node has dialled and not heard from.
     pending: BTreeSet<u16>,
@@ -1847,7 +1886,7 @@ enum Answer {
 impl Model {
     fn gate(&self, n: u16) -> bool {
         self.buckets
-            .is_none_or(|buckets| gate_holds(self.nonce, n, u64::try_from(buckets).expect("fits")))
+            .is_none_or(|buckets| gate_holds(self.epoch, n, u64::try_from(buckets).expect("fits")))
     }
 
     fn has_room(&self) -> bool {
@@ -1915,8 +1954,13 @@ impl Model {
         asked
     }
 
-    fn epoch(&mut self, nonce: u64) {
-        self.nonce = nonce;
+    /// The node installs the next epoch, on the topic with `present`:
+    /// nothing of the epoch before is left.
+    fn next_epoch(&mut self, present: BTreeSet<u16>) {
+        self.epoch += 1;
+        self.present = present;
+        self.pending.clear();
+        self.active.clear();
         self.admitted.clear();
         self.refused.clear();
         self.selected.clear();
@@ -1966,9 +2010,8 @@ fn op() -> impl Strategy<Value = Op> {
         2 => peer.clone().prop_map(Op::Accepted),
         2 => peer.clone().prop_map(Op::Rejected),
         2 => Just(Op::Heartbeat),
-        1 => any::<u64>().prop_map(Op::Epoch),
-        1 => peer.clone().prop_map(Op::Leaves),
-        1 => peer.clone().prop_map(Op::Joins),
+        2 => (any::<u8>(), proptest::bool::weighted(0.1))
+            .prop_map(|(members, absent)| Op::NextEpoch { members, absent }),
         1 => (peer.clone(), 1..4u64).prop_map(|(n, epoch)| Op::OtherEpoch(n, epoch)),
         1 => (peer.clone(), peer.clone()).prop_map(|(emitter, via)| Op::Relayed { emitter, via }),
         1 => peer.prop_map(Op::Misdirected),
@@ -2035,8 +2078,9 @@ proptest! {
     }
 
     // Any interleaving of requests, terminations, the node's own dials and
-    // their answers, epoch changes, and messages that are not valid here,
-    // from `m` peers: the handler does what the model says at every step.
+    // their answers, installs of a next epoch with other members, and
+    // messages that are not valid here, from `m` peers: the handler does
+    // what the model says at every step.
     // In particular the peers admitted on the topic are never more than
     // those that asked, than `m`, than the budget; a peer already admitted,
     // or one a dial pass of the epoch picked, asked or found held, is never
@@ -2055,7 +2099,7 @@ proptest! {
             members,
             budget,
             buckets,
-            nonce: 0,
+            epoch: 0,
             present: (1..=members).collect(),
             pending: BTreeSet::new(),
             active: BTreeSet::new(),
@@ -2079,7 +2123,7 @@ proptest! {
                 })
                 .collect::<BTreeSet<u16>>()
         };
-        // The readiness dial is the first dial pass.
+        // The install made the first dial pass of the epoch.
         let picked = picks(&state);
         prop_assert_eq!(numbers(dialled(&state, &dial)), model.pass(&picked));
         model.check(&state)?;
@@ -2089,6 +2133,12 @@ proptest! {
         for op in ops {
             // A drawn peer is one of the `members`.
             let of = |n: u16| 1 + n % members;
+            // A valid message of the peer at the index of the node's epoch.
+            let now = model.epoch;
+            let request = |n: u16| valid_at(now, n, Act::Request);
+            let terminated = |n: u16| valid_at(now, n, Act::Terminated);
+            let accepted = |n: u16| valid_at(now, n, Act::Accepted);
+            let rejected = |n: u16| valid_at(now, n, Act::Rejected);
             match op {
                 Op::Request(n) => {
                     let n = of(n);
@@ -2142,34 +2192,28 @@ proptest! {
                     // Exactly the picks not held and not refused are asked.
                     prop_assert_eq!(numbers(dialled(&state, &effects)), model.pass(&picked));
                 }
-                Op::Epoch(nonce) => {
-                    model.epoch(nonce);
-                    let effects = apply(&mut state, Event::Epoch { nonce });
-                    prop_assert!(effects.is_empty());
+                Op::NextEpoch { members: mask, absent } => {
+                    let listed: BTreeSet<u16> =
+                        (1..=members).filter(|n| mask & (1 << (n - 1)) != 0).collect();
+                    let own = (!absent).then_some(NODE);
+                    let registries = snapshot_of(own.into_iter().chain(listed.iter().copied()));
+                    // A node that is not on the topic sees nobody on it.
+                    model.next_epoch(if absent { BTreeSet::new() } else { listed });
+                    let effects = cip_install(&mut state, model.epoch, registries);
+                    // The install makes the first dial pass of the epoch,
+                    // which asks every pick: nothing is held or refused.
+                    let picked = picks(&state);
+                    for n in &picked {
+                        prop_assert!(model.present.contains(n), "a pick that is no member");
+                        prop_assert!(model.gate(*n), "a pick that fails the gate");
+                    }
+                    prop_assert_eq!(numbers(dialled(&state, &effects)), picked.clone());
+                    prop_assert_eq!(model.pass(&picked), picked);
                 }
-                Op::Leaves(n) => {
-                    let n = of(n);
-                    model.present.remove(&n);
-                    let left = Event::MembershipUpdate(MembershipEvent::TopicsChanged {
-                        node: id(n),
-                        added: BTreeSet::new(),
-                        removed: BTreeSet::from([topic_t()]),
-                    });
-                    prop_assert!(apply(&mut state, left).is_empty());
-                }
-                Op::Joins(n) => {
-                    let n = of(n);
-                    model.present.insert(n);
-                    let joined = Event::MembershipUpdate(MembershipEvent::TopicsChanged {
-                        node: id(n),
-                        added: BTreeSet::from([topic_t()]),
-                        removed: BTreeSet::new(),
-                    });
-                    prop_assert!(apply(&mut state, joined).is_empty());
-                }
-                Op::OtherEpoch(n, epoch) => {
+                Op::OtherEpoch(n, offset) => {
                     let n = of(n);
                     let before = snapshot(&state);
+                    let epoch = now.checked_sub(offset).unwrap_or(now + offset);
                     let message = link_message(n, Act::Request.action(), &Binding::at_epoch(epoch));
                     prop_assert!(apply(&mut state, delivered(n, message)).is_empty());
                     prop_assert_eq!(snapshot(&state), before);
@@ -2179,7 +2223,8 @@ proptest! {
                     // Delivered by its own emitter it is a plain Request.
                     let via = if via == emitter { outsider } else { via };
                     let before = snapshot(&state);
-                    let message = link_message(emitter, Act::Request.action(), &Binding::valid());
+                    let message =
+                        link_message(emitter, Act::Request.action(), &Binding::at_epoch(now));
                     let effects = apply(&mut state, delivered(via, message));
                     prop_assert!(is_violation_by(&effects, via));
                     prop_assert_eq!(snapshot(&state), before);
@@ -2187,7 +2232,7 @@ proptest! {
                 Op::Misdirected(n) => {
                     let n = of(n);
                     let before = snapshot(&state);
-                    let elsewhere = Binding { recipient: id(outsider), ..Binding::valid() };
+                    let elsewhere = Binding { recipient: id(outsider), ..Binding::at_epoch(now) };
                     let message = link_message(n, Act::Request.action(), &elsewhere);
                     let effects = apply(&mut state, delivered(n, message));
                     prop_assert!(is_violation_by(&effects, n));

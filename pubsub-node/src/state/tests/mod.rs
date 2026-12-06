@@ -8,6 +8,7 @@
 //! re-exported `pub(crate)` so each submodule picks them up via `use super::*`.
 
 mod apply_basics;
+mod cip_epoch;
 mod cip_link;
 mod cip_message;
 mod connection;
@@ -24,6 +25,7 @@ mod symmetric_links;
 
 use super::*;
 
+pub(crate) use crate::chain::Slot;
 pub(crate) use crate::connection_state::test_support::{
     accepted_from, membership_joined, misattributed_request, payload_from, payload_via,
     publisher_accepted_from, publisher_rejected_from, publisher_request_from,
@@ -35,6 +37,10 @@ pub(crate) use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
 pub(crate) use crate::crypto::mock::{MockCryptoScheme, TestSigner, TestVerifier};
 pub(crate) use crate::crypto::PublicKey;
 pub(crate) use crate::crypto::{Signer, Timestamp};
+pub(crate) use crate::epoch::{
+    EpochIndex, EpochInputs, EpochRandomness, EpochSchedule, Narrowings, NodeRecord,
+    RegistrySnapshot, TopicRecord,
+};
 pub(crate) use crate::message::HandshakeKind;
 pub(crate) use crate::message::{MessagePayload, PlainMessage, SignedMessage};
 pub(crate) use crate::profile::DeploymentId;
@@ -42,6 +48,7 @@ pub(crate) use crate::strategies::acceptance::UnifiedAcceptance;
 pub(crate) use crate::strategies::connection::Selection;
 pub(crate) use crate::strategies::fanout::{ForwardToAll, ForwardToRelays};
 pub(crate) use crate::subscription_registry::MembershipScript;
+pub(crate) use crate::topic_registry::PublicationPolicy;
 pub(crate) use crate::topic_registry::TopicRegistryScript;
 pub(crate) use std::collections::BTreeSet;
 pub(crate) use std::str::FromStr;
@@ -107,7 +114,10 @@ fn node_state(self_id: &str, subscriptions: HashSet<TopicId>) -> NodeState {
 //
 // Until the node has a constructor for the CIP profile, a state in that
 // profile is built here and nowhere else. Its nodes are numbered and hold
-// real Ed25519 keys; its topics are 32-byte identifiers.
+// real Ed25519 keys; its topics are 32-byte identifiers. Such a state takes
+// its membership, its topics and its epoch from the snapshots of the epochs
+// it installs: a test hands it an epoch's inputs as the chain reader would
+// (`cip_install`).
 
 /// The deployment every CIP-profile test state is bound to.
 fn cip_deployment() -> DeploymentId {
@@ -133,9 +143,9 @@ fn cip_topic(fill: u8) -> TopicId {
 }
 
 /// A state in the CIP profile for the numbered test node, with its own
-/// Ed25519 signer, the Ed25519 verifier and the strategies given. It
-/// subscribes to nothing, knows no topic and is not synced: a test feeds it
-/// the registry events it needs.
+/// Ed25519 signer, the Ed25519 verifier and the strategies given. It is in
+/// no epoch: it subscribes to nothing, knows no topic and is not ready
+/// until a test has it install an epoch ([`cip_install`]).
 ///
 /// # Panics
 ///
@@ -181,9 +191,125 @@ fn cip_state_recovering(
         profile: CipProfile {
             deployment: cip_deployment(),
         },
+        epoch: EpochConfig::default(),
         recovery,
     })
     .expect("the fixture's identity, strategies and settings fit the CIP profile")
+}
+
+/// How many slots an epoch of the fixtures has: the epoch with index `e`
+/// covers the slots from `e × CIP_EPOCH_SLOTS` up to the first slot of the
+/// epoch after it.
+const CIP_EPOCH_SLOTS: u64 = 100;
+
+/// The first slot of the fixtures' epoch `index`.
+fn cip_epoch_start(index: u64) -> Slot {
+    Slot(index * CIP_EPOCH_SLOTS)
+}
+
+/// The randomness the fixtures give the epoch `index`: 32 bytes that spell
+/// the index, so that two epochs never share it.
+fn cip_eta(index: u64) -> EpochRandomness {
+    let mut bytes = [0xe7; 32];
+    bytes[..8].copy_from_slice(&index.to_be_bytes());
+    EpochRandomness::from_bytes(&bytes).expect("32 bytes")
+}
+
+/// An active node entry that lists `topics`.
+fn cip_active(topics: impl IntoIterator<Item = TopicId>) -> NodeRecord {
+    NodeRecord {
+        active: true,
+        topics: topics.into_iter().collect(),
+    }
+}
+
+/// A node entry that lists `topics` and is withdrawing.
+fn cip_withdrawing(topics: impl IntoIterator<Item = TopicId>) -> NodeRecord {
+    NodeRecord {
+        active: false,
+        topics: topics.into_iter().collect(),
+    }
+}
+
+/// An open topic with a retention of one epoch and no end announced.
+fn cip_open_topic() -> TopicRecord {
+    TopicRecord {
+        policy: PublicationPolicy::Open,
+        retention: 1,
+        ends_at: None,
+    }
+}
+
+/// A registry snapshot of the fixtures' deployment with these node entries
+/// and these topics, carrying its digest. A snapshot that has none (a key
+/// that is not 32 bytes, a topic given by a name) carries zeroes.
+fn cip_snapshot(
+    nodes: impl IntoIterator<Item = (PeerId, NodeRecord)>,
+    topics: impl IntoIterator<Item = (TopicId, TopicRecord)>,
+) -> RegistrySnapshot {
+    let mut snapshot = RegistrySnapshot {
+        deployment: cip_deployment(),
+        cutoff: Slot(0),
+        schedule: EpochSchedule::new(EpochIndex::ZERO, Slot(0), CIP_EPOCH_SLOTS, None)
+            .expect("a schedule with epochs of some slots"),
+        nodes: nodes
+            .into_iter()
+            .map(|(node, record)| (node.as_public_key().clone(), record))
+            .collect(),
+        topics: topics.into_iter().collect(),
+        digest: [0; 32],
+    };
+    snapshot.digest = crate::chain::snapshot_digest(&snapshot).unwrap_or([0; 32]);
+    snapshot
+}
+
+/// The inputs of the fixtures' epoch `index` over `snapshot`: its slots
+/// ([`CIP_EPOCH_SLOTS`]), its randomness ([`cip_eta`]) and no narrowing.
+fn cip_inputs(index: u64, snapshot: RegistrySnapshot) -> EpochInputs {
+    EpochInputs {
+        index: EpochIndex::new(index),
+        start_slot: cip_epoch_start(index),
+        end_slot: cip_epoch_start(index + 1),
+        eta: cip_eta(index),
+        snapshot: Arc::new(snapshot),
+        narrowings: Arc::new(Narrowings::new()),
+    }
+}
+
+/// `inputs` as the chain reader hands them to the state.
+fn prepared(inputs: EpochInputs) -> Event {
+    Event::EpochInputs(Box::new(inputs))
+}
+
+/// The slot clock's tick for `slot`.
+fn tick(slot: u64) -> Event {
+    Event::SlotTick { slot: Slot(slot) }
+}
+
+/// Have a CIP-profile state install the fixtures' epoch `index` over
+/// `snapshot`, through `apply`: the clock is told the epoch's first slot
+/// and the state is handed the inputs. Returns the effects of the install,
+/// which are the requests of the epoch's first dial pass.
+///
+/// # Panics
+///
+/// If the state did not install the epoch: its index is not above the one
+/// the state is in.
+fn cip_install(state: &mut NodeState, index: u64, snapshot: RegistrySnapshot) -> Vec<Effect> {
+    let inputs = cip_inputs(index, snapshot);
+    let _ = apply(
+        state,
+        Event::SlotTick {
+            slot: inputs.start_slot,
+        },
+    );
+    let effects = apply(state, prepared(inputs));
+    assert_eq!(
+        state.epoch_status().index,
+        Some(EpochIndex::new(index)),
+        "the fixture's epoch was not installed"
+    );
+    effects
 }
 
 fn sorted(mut v: Vec<TopicId>) -> Vec<TopicId> {

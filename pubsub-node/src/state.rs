@@ -92,7 +92,17 @@ pub(crate) struct NodeState {
     /// event-derived state, not a strategy field. Deliberately decoupled from
     /// the `Heartbeat` dial tick: heartbeats within one epoch re-dial the same
     /// expected set.
+    ///
+    /// In the CIP profile it is written by the install of an epoch, and it
+    /// is the node's epoch only while the engine says the node is in one
+    /// ([`NodeState::epoch_context`]).
     epoch: EpochContext,
+    /// The epoch engine: where the state's membership, topics and epoch
+    /// come from, and in the CIP profile which epoch is installed, which
+    /// are prepared, and when the next dial pass is due. A state built by
+    /// [`NodeState::new`] is fed by the registry streams and its engine
+    /// does nothing.
+    epoch_state: EpochState,
     /// The protocol profile: which byte constructions the node speaks. A
     /// state built by [`NodeState::new`] is in the prototype profile, and
     /// [`NodeState::into_cip`] is the only way out of it. The strategy seams
@@ -236,6 +246,8 @@ impl Standing {
 pub(crate) struct CipParts {
     /// What the profile is bound to: the deployment.
     pub(crate) profile: CipProfile,
+    /// The settings of the epoch engine.
+    pub(crate) epoch: EpochConfig,
     /// The settings of recovery: the bounds of the message store among
     /// them.
     pub(crate) recovery: RecoveryConfig,
@@ -268,6 +280,7 @@ impl NodeState {
             upstream: BTreeMap::new(),
             downstream: BTreeMap::new(),
             epoch: EpochContext::prototype(genesis),
+            epoch_state: EpochState::streams(),
             profile: Profile::Prototype,
             signer,
             connection_strategy: strategies.relay_connection,
@@ -304,6 +317,11 @@ impl NodeState {
     /// profile keeps a message store, bounded by the recovery settings:
     /// [`ProfileError::Recovery`] if a setting is out of bounds
     /// ([`RecoveryConfig::validate`]).
+    ///
+    /// A state in the CIP profile takes its membership, its topics and its
+    /// epoch from the snapshots of the epochs it installs, and no longer
+    /// from the registry streams. It is in no epoch until the first is
+    /// installed.
     // Called by the tests only until the node's CIP constructor exists.
     #[allow(dead_code)]
     // The parts are the state's to keep: those to come are not `Copy`.
@@ -320,21 +338,44 @@ impl NodeState {
         }
         // Taken apart by name, so that a part added later cannot be left
         // out of the state.
-        let CipParts { profile, recovery } = parts;
+        let CipParts {
+            profile,
+            epoch,
+            recovery,
+        } = parts;
         recovery.validate()?;
         self.profile = Profile::Cip(profile);
+        self.epoch_state = EpochState::snapshots(epoch);
         self.recovery = Some(Recovery::new(recovery));
         Ok(self)
     }
 
     /// The dissemination epoch the node is in, if it is in one. The link
     /// handshake of the CIP profile builds and accepts messages at this
-    /// epoch's index only, and does neither without one.
-    // Always `Some` so far: `None` is for a CIP-profile node between epochs,
-    // which no state can be until epochs are installed from snapshots.
-    #[allow(clippy::unnecessary_wraps)]
+    /// epoch's index only, and does neither without one; the acceptance
+    /// point counts a message's retention from it.
+    ///
+    /// A node of the prototype profile is always in the epoch of its epoch
+    /// nonce. A node of the CIP profile is in an epoch from its first
+    /// install, while the installed epoch runs or its topology is kept;
+    /// before that, and while the node takes no part, it is in none.
     pub(crate) fn epoch_context(&self) -> Option<&EpochContext> {
-        Some(&self.epoch)
+        self.epoch_state.in_epoch().then_some(&self.epoch)
+    }
+
+    /// What the node reports of its epoch: the phase, the installed
+    /// epoch's index, slots and snapshot digest, and the slot the clock
+    /// last told. A node of the prototype profile reports the idle phase
+    /// and no epoch: its epoch is a nonce, not an installed one.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the node's status view, which does not exist yet; the tests read it until then"
+        )
+    )]
+    pub(crate) fn epoch_status(&self) -> EpochStatus {
+        self.epoch_state.status()
     }
 
     /// Whether `key` may publish on `topic`: the one authorisation
@@ -717,19 +758,54 @@ impl Effect {
 ///
 /// Dispatches each event to its named handler and returns the effects the
 /// shell must execute. Pre-connection every path returns an empty list.
+///
+/// Which events feed a state's membership, topics and epoch depends on its
+/// registry mode, and a state is never fed by both sets. A state fed by the
+/// registry streams (the prototype profile) ignores the slot tick and the
+/// prepared epochs. A state fed by snapshots (the CIP profile) ignores the
+/// two registry streams, the readiness signal and the epoch nonce: what
+/// they carry would otherwise replace, between two installs, what the
+/// epoch's snapshot fixed.
 // FR-008 purity (ambient tracing permitted per spec Assumptions / ADR 0011);
-// one dispatch arm per Event variant — new variants add a handler, not edits
-// to existing arms (FR-012).
+// one dispatch arm per Event variant and registry mode — new variants add a
+// handler, not edits to existing arms (FR-012).
 pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
-    match event {
-        Event::MessageReceived { from, message } => handle_message_received(state, from, message),
-        Event::Publish(signed) => handle_publish(state, signed),
-        Event::MembershipUpdate(update) => handle_membership_update(state, update),
-        Event::TopicRegistryUpdate(update) => handle_topic_registry_update(state, update),
-        Event::Synced => handle_synced(state),
-        Event::Heartbeat => handle_heartbeat(state),
-        Event::Epoch { nonce } => handle_epoch(state, nonce),
-        Event::Shutdown => handle_shutdown(state),
+    let mode = state.epoch_state.mode();
+    match (event, mode) {
+        (Event::MessageReceived { from, message }, _) => {
+            handle_message_received(state, from, message)
+        }
+        (Event::Publish(signed), _) => handle_publish(state, signed),
+        (Event::Heartbeat, _) => handle_heartbeat(state),
+        (Event::Shutdown, _) => handle_shutdown(state),
+        (Event::MembershipUpdate(update), RegistryMode::Streams) => {
+            handle_membership_update(state, update)
+        }
+        (Event::TopicRegistryUpdate(update), RegistryMode::Streams) => {
+            handle_topic_registry_update(state, update)
+        }
+        (Event::Synced, RegistryMode::Streams) => handle_synced(state),
+        (Event::Epoch { nonce }, RegistryMode::Streams) => handle_epoch(state, nonce),
+        (Event::SlotTick { slot }, RegistryMode::Snapshots) => epoch::handle_slot_tick(state, slot),
+        (Event::EpochInputs(inputs), RegistryMode::Snapshots) => {
+            epoch::handle_epoch_inputs(state, inputs)
+        }
+        (
+            Event::MembershipUpdate(_)
+            | Event::TopicRegistryUpdate(_)
+            | Event::Synced
+            | Event::Epoch { .. },
+            RegistryMode::Snapshots,
+        )
+        | (Event::SlotTick { .. } | Event::EpochInputs(_), RegistryMode::Streams) => {
+            tracing::debug!(
+                target: "pubsub_node::node",
+                event = "event_ignored",
+                cause = "registry_mode",
+                self_id = %state.self_id,
+            );
+            Vec::new()
+        }
     }
 }
 
@@ -756,12 +832,16 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
 ///
 /// The requests are built by [`NodeState::control_message`], in the
 /// vocabulary of the node's profile. In the CIP profile the pass dials
-/// inside an epoch only, and skips a peer that answered `Rejected` on the
+/// inside an epoch only: a node that has installed no epoch, or takes no
+/// part, dials nobody. It skips a peer that answered `Rejected` on the
 /// topic in this epoch: a rejected dialler does not retry that peer within
 /// the epoch. Every peer the pass picks is remembered as one of the node's
 /// own selections of the epoch: the peers it asks, and the peers it does
 /// not ask because it holds their link or they refused it. A pick that has
 /// no message in the node's profile is not remembered.
+///
+/// In the CIP profile the pass is made by the install of an epoch and then
+/// by the slot clock, at the retries the epoch engine schedules.
 fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
     if !state.synced {
         tracing::info!(
@@ -806,8 +886,8 @@ fn handle_heartbeat(state: &mut NodeState) -> Vec<Effect> {
             .is_some_and(|pair| state.refused_dials.contains(pair));
         if held == Some(LinkState::Active) || refused {
             // Not asked, and picked all the same: the peer is a selection
-            // of the epoch, also when the link or the refused dial is older
-            // than the epoch and the selection was forgotten with it.
+            // of the epoch, also when no earlier pass of the epoch picked
+            // it and the link is held through an admission.
             if let Some(pair) = pair {
                 state.selected.insert(pair);
             }
@@ -1579,6 +1659,11 @@ pub use drop_cause::DropCause;
 // Per-handshake connection-control handlers (relay / publisher / symmetric),
 // dispatched by message vocabulary from `handle_message_received` (ADR 0034).
 mod handlers;
+
+// The epoch engine of the CIP profile.
+mod epoch;
+pub use epoch::{EpochConfig, EpochPhase, EpochStatus};
+use epoch::{EpochState, RegistryMode};
 
 // The link handshake of the CIP profile.
 mod link;

@@ -96,6 +96,10 @@
 //!   [`Node::received_messages`].
 //! - [`DropCause`] — why the node dropped a message: the check of the
 //!   message path or of the link handshake that refused it.
+//! - [`EpochConfig`], [`EpochPhase`], [`EpochStatus`] — the epoch engine of
+//!   the CIP profile: its settings, where a node stands with respect to its
+//!   epochs, and what it reports of the epoch it installed. The engine is
+//!   fed by [`Event::SlotTick`] and [`Event::EpochInputs`].
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
 
@@ -145,7 +149,7 @@ pub use recovery::{
     GapEntry, NotificationSink, PersistenceMode, RecoveryConfig, RecoveryConfigError,
     RecoveryStatus, SeqRange, StreamKey, UnrecoverableReason,
 };
-pub use state::DropCause;
+pub use state::{DropCause, EpochConfig, EpochPhase, EpochStatus};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
     selection_seed_bytes, AcceptanceParams, CipStrategyParams, NodeStrategies, SelectionParams,

@@ -10,6 +10,8 @@
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::chain::Slot;
+use crate::epoch::EpochInputs;
 use crate::message::{Message, SignedMessage};
 use crate::peer::PeerId;
 use crate::subscription_registry::MembershipEvent;
@@ -75,6 +77,21 @@ pub enum Event {
         /// The epoch nonce the edge predicate hashes.
         nonce: u64,
     },
+    /// The slot the wall clock is in, pushed once per slot by the node's
+    /// slot clock. A node of the CIP profile enters a prepared epoch when
+    /// its first slot comes and repeats its dial passes by the slot; a node
+    /// of the prototype profile ignores the event.
+    SlotTick {
+        /// The slot.
+        slot: Slot,
+    },
+    /// A prepared dissemination epoch, pushed by the chain reader once the
+    /// epoch's registration cutoff is final and its randomness is known:
+    /// the epoch's index, its slots, its randomness and the registries as
+    /// they stood at the cutoff. A node of the CIP profile keeps it until
+    /// the epoch's first slot and then installs it; a node of the prototype
+    /// profile ignores the event.
+    EpochInputs(Box<EpochInputs>),
     /// The graceful-teardown trigger, pushed by
     /// [`Node::shutdown`](crate::Node::shutdown). The node notifies every
     /// connection counterpart, and this event doubles as the event loop's

@@ -11,7 +11,6 @@ use super::*;
 use crate::cip;
 use crate::epoch::{EpochContext, EpochIndex};
 use crate::strategies::prototype_reference::{alias_peers, reference_selection, Gate, NONCES};
-use crate::strategies::test_support::cip_epoch;
 
 const TOPIC: &str = "t";
 
@@ -62,8 +61,9 @@ fn a_new_state_is_in_the_prototype_profile_and_its_view_says_so() {
 
 // The profile the strategies are shown is the one the state holds, whichever
 // it is, and not the prototype's by default. A state is put in the CIP
-// profile by `into_cip`, which the fixture `cip_state` goes through. An
-// `Epoch` event does not change the profile.
+// profile by `into_cip`, which the fixture `cip_state` goes through.
+// Neither an `Epoch` event, which such a state ignores, nor the install of
+// an epoch changes the profile.
 #[test]
 fn the_view_carries_the_profile_the_state_holds() {
     let me = cip_node(0);
@@ -84,13 +84,18 @@ fn the_view_carries_the_profile_the_state_holds() {
     apply(&mut state, Event::Epoch { nonce: 9 });
     assert_eq!(state.profile, held);
     assert_eq!(state.view().profile, held);
+
+    cip_install(&mut state, 3, cip_snapshot([], []));
+    assert_eq!(state.profile, held);
+    assert_eq!(state.view().profile, held);
 }
 
 /// The identifier of the one topic of a state on Ed25519 keys.
 const ID_TOPIC: [u8; 32] = [0x70; 32];
 
-/// The randomness of the epoch such a state is in.
-const ETA: [u8; 32] = [0x5e; 32];
+/// The index of the epoch such a state is in. Its randomness is the
+/// fixtures' for that index ([`cip_eta`]).
+const EPOCH: u64 = 3;
 
 /// How many nodes are on that topic, the node under test among them.
 const MEMBERS: u16 = 64;
@@ -130,31 +135,45 @@ fn on_keys(dial: Selection, accept: UnifiedAcceptance) -> NodeStrategies {
 }
 
 /// Node 0 of the [`cast`] on the one identifier topic with every other
-/// member, in epoch 3 with the randomness [`ETA`], not yet synced.
+/// member, in epoch [`EPOCH`] with the fixtures' randomness for it, and
+/// the effects of its first dial pass.
 ///
 /// In the CIP profile it is the fixture's state (`cip_state`, through
-/// `into_cip`); in the prototype profile it is the same construction
-/// without that step. Only the epoch is written into the state: until
-/// epochs are installed from snapshots, no event gives a state an index
-/// other than zero or 32 bytes of randomness.
-fn state_on_keys(cip: bool, strategies: NodeStrategies) -> NodeState {
+/// `into_cip`), which installs the epoch from a snapshot of the topic and
+/// its members; the effects are the install's. In the prototype profile it
+/// is the same construction without that step, fed the same topic and
+/// members by the registry streams, with the same epoch written into the
+/// state: no event gives a prototype state an index other than zero or 32
+/// bytes of randomness. The effects are those of the readiness signal.
+fn state_on_keys(cip: bool, strategies: NodeStrategies) -> (NodeState, Vec<Effect>) {
     let id_topic = TopicId::from_id(ID_TOPIC);
-    let mut state = if cip {
-        cip_state(0, strategies)
-    } else {
-        NodeState::new(
-            cast()[0].id.clone(),
-            BTreeSet::new(),
-            0,
-            Arc::new(Ed25519Verifier),
-            Arc::new(cip_signer(0)),
-            strategies,
-            Arc::new(ForwardToAll),
-        )
+    if cip {
+        let mut state = cip_state(0, strategies);
+        assert_eq!(state.self_id, cast()[0].id);
+        assert_ne!(state.profile, Profile::Prototype);
+        let registries = cip_snapshot(
+            cast()
+                .iter()
+                .map(|member| (member.id.clone(), cip_active([id_topic.clone()]))),
+            [(id_topic.clone(), cip_open_topic())],
+        );
+        let effects = cip_install(&mut state, EPOCH, registries);
+        return (state, effects);
+    }
+    let mut state = NodeState::new(
+        cast()[0].id.clone(),
+        BTreeSet::new(),
+        0,
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(0)),
+        strategies,
+        Arc::new(ForwardToAll),
+    );
+    assert_eq!(state.profile, Profile::Prototype);
+    state.epoch = EpochContext {
+        index: EpochIndex::new(EPOCH),
+        randomness: cip_eta(EPOCH),
     };
-    assert_eq!(state.self_id, cast()[0].id);
-    assert_eq!(cip, state.profile != Profile::Prototype);
-    state.epoch = cip_epoch(3, &ETA);
     apply(
         &mut state,
         Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
@@ -171,7 +190,8 @@ fn state_on_keys(cip: bool, strategies: NodeStrategies) -> NodeState {
             }),
         );
     }
-    state
+    let effects = apply(&mut state, Event::Synced);
+    (state, effects)
 }
 
 /// The other members whose pair with node 0 passes the CIP's gate at
@@ -181,7 +201,15 @@ fn cip_gate_survivors() -> BTreeSet<PeerId> {
     let me = key(&cast()[0]);
     cast()[1..]
         .iter()
-        .filter(|member| cip::gate::holds(&ETA, &ID_TOPIC, &me, &key(member), BUCKETS as u64))
+        .filter(|member| {
+            cip::gate::holds(
+                cip_eta(EPOCH).as_bytes(),
+                &ID_TOPIC,
+                &me,
+                &key(member),
+                BUCKETS as u64,
+            )
+        })
         .map(|member| member.id.clone())
         .collect()
 }
@@ -213,8 +241,8 @@ fn requested_in_either_vocabulary(effects: &[Effect]) -> (BTreeSet<PeerId>, bool
     (requested, all_links)
 }
 
-// Through `apply`: the readiness dial of a state in the CIP profile goes to
-// the survivors of the CIP's gate, in the link vocabulary. The same node
+// Through `apply`: the first dial pass of a state in the CIP profile goes
+// to the survivors of the CIP's gate, in the link vocabulary. The same node
 // left in the prototype profile, in the same epoch, dials by the
 // prototype's pair gate instead and in the prototype's vocabulary, so it is
 // the state's profile that the selection was shown.
@@ -228,8 +256,7 @@ fn a_state_in_the_cip_profile_dials_the_survivors_of_the_cip_gate() {
         )
     };
     let dialled = |cip: bool| -> BTreeSet<PeerId> {
-        let mut state = state_on_keys(cip, strategies());
-        let effects = apply(&mut state, Event::Synced);
+        let (_, effects) = state_on_keys(cip, strategies());
         let (requested, all_links) = requested_in_either_vocabulary(&effects);
         assert_eq!(all_links, cip);
         requested
@@ -270,7 +297,7 @@ fn a_state_in_the_cip_profile_admits_by_the_cip_gate() {
             let plain = PlainLink {
                 emitter: member.id.clone(),
                 action,
-                epoch: EpochIndex::new(3),
+                epoch: EpochIndex::new(EPOCH),
             };
             let preimage = plain
                 .signed_bytes(&cip_deployment(), &me)
@@ -296,8 +323,8 @@ fn a_state_in_the_cip_profile_admits_by_the_cip_gate() {
         }
     };
     let admitted = |cip: bool| -> BTreeSet<PeerId> {
-        let mut state = state_on_keys(cip, strategies());
-        assert!(apply(&mut state, Event::Synced).is_empty());
+        let (mut state, dial) = state_on_keys(cip, strategies());
+        assert!(dial.is_empty());
         let mut admitted = BTreeSet::new();
         for member in &cast()[1..] {
             let effects = apply(&mut state, request_from(cip, member));

@@ -99,8 +99,6 @@ impl TopicEntry {
     /// empty list is kept as it is and authorises nobody, and
     /// [`apply_publishers_diff`](Self::apply_publishers_diff) leaves the
     /// entry as it is.
-    // Its first caller outside the tests is the install of an epoch's topics.
-    #[allow(dead_code)]
     pub(crate) fn from_policy(policy: PublicationPolicy) -> Self {
         Self {
             policy,
@@ -112,13 +110,6 @@ impl TopicEntry {
     /// This entry, stating that the topic's messages are kept for
     /// `retention` complete epochs. The value is the topic's own and is
     /// kept as stated; what a node honours of it is the node's to decide.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the install of an epoch's topics states a topic's retention; the tests state one until then"
-        )
-    )]
     #[must_use]
     pub(crate) fn with_retention(mut self, retention: u64) -> Self {
         self.retention = Some(retention);

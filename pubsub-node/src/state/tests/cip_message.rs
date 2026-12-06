@@ -1,11 +1,14 @@
 //! The message path of the CIP profile.
 //!
 //! The states are built by [`cip_state`] and its variants: real Ed25519
-//! keys and a topic given by its identifier. What a snapshot will install
-//! (the registered nodes, a topic's policy and retention, the epoch's
-//! index) and the links are written into the state, there being no
-//! snapshot yet and the handshake having its own tests; a message reaches
-//! the state as the event that carries it.
+//! keys and a topic given by its identifier. A state enters its epoch as
+//! every CIP-profile state does, by installing one, here from a snapshot
+//! that holds no node and no topic ([`in_epoch`]). What the test is about
+//! (the registered nodes, a topic's policy and retention, a later epoch's
+//! index) and the links are then written into the state: the install and
+//! the handshake have their own tests, and a test here states one such
+//! value at a time, some of which no snapshot can state (a topic with no
+//! retention). A message reaches the state as the event that carries it.
 //!
 //! `apply` returns the effects. The cause of a drop is what the handler
 //! logs, and a log is not read here: where a test names a cause it calls
@@ -25,12 +28,10 @@ use super::super::recovery::{accept, AcceptRefusal};
 use super::super::*;
 use super::*;
 use crate::crypto::{Signature, VerifyError};
-use crate::epoch::EpochIndex;
 use crate::recovery::config::MIN_STREAM_MAX_BYTES;
 use crate::recovery::{
     Delivery, DeliveryRecord, RecoveryConfigError, StreamKey, STORED_OVERHEAD_BYTES,
 };
-use crate::topic_registry::PublicationPolicy;
 
 /// The node under test is node 0; the others are peers and publishers.
 const NODE: u16 = 0;
@@ -96,10 +97,20 @@ fn registered(nodes: &[u16]) -> Arc<BTreeSet<PublicKey>> {
     Arc::new(nodes.iter().map(|n| key(*n)).collect())
 }
 
-/// A state in the CIP profile that subscribes to the topic, with the topic
-/// registered under `policy` and the nodes numbered `nodes` registered.
+/// Put `state` in the epoch with this index: it installs the epoch from a
+/// snapshot that holds no node and no topic, which leaves it in the epoch
+/// and ready, with nothing registered and nobody to dial.
+fn in_epoch(mut state: NodeState, index: u64) -> NodeState {
+    let dial = cip_install(&mut state, index, cip_snapshot([], []));
+    assert!(dial.is_empty());
+    state
+}
+
+/// A state in the CIP profile, in epoch zero, that subscribes to the
+/// topic, with the topic registered under `policy` and the nodes numbered
+/// `nodes` registered.
 fn cip_on_topic(policy: PublicationPolicy, nodes: &[u16]) -> NodeState {
-    let mut state = cip_state(NODE, strategies());
+    let mut state = in_epoch(cip_state(NODE, strategies()), 0);
     state
         .registered_topics
         .insert(topic_t(), TopicEntry::from_policy(policy));
@@ -403,13 +414,13 @@ fn ready_node(
         asked: AtomicUsize::new(0),
         also_valid: Mutex::new(Vec::new()),
     });
-    let mut state = cip_state_recovering(
+    let fresh = cip_state_recovering(
         Arc::clone(&verifier) as Arc<dyn Verifier>,
         Arc::new(cip_signer(n)),
         strategies_of(n),
         recovery,
     );
-    state.epoch.index = EpochIndex::new(EPOCH);
+    let mut state = in_epoch(fresh, EPOCH);
     state
         .registered_topics
         .insert(topic_t(), TopicEntry::from_policy(PublicationPolicy::Open));
@@ -642,6 +653,7 @@ fn into_cip_refuses_recovery_settings_that_are_out_of_bounds() {
         profile: CipProfile {
             deployment: cip_deployment(),
         },
+        epoch: EpochConfig::default(),
         recovery,
     };
 

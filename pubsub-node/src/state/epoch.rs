@@ -1,0 +1,484 @@
+//! The epoch engine of the CIP profile: which dissemination epoch the node
+//! is in, and the one place where it changes.
+//!
+//! A node of the CIP profile derives an epoch from the registries as they
+//! stood at the epoch's registration cutoff, and from the epoch's
+//! randomness (CIP, "The snapshot and the registration cutoff"). The chain
+//! reader prepares both and hands them to the state as one value, an
+//! [`EpochInputs`], some time before the epoch starts. The shell's slot
+//! clock tells the state the slot, once per slot. From these two events the
+//! engine decides, inside [`apply`](super::apply):
+//!
+//! - **Which epoch.** The inputs the reader sent are kept as *prepared*
+//!   epochs. On either event the engine installs the prepared epoch with
+//!   the greatest index whose first slot has come ([`advance`]). The slot
+//!   is the wall clock's, so an epoch whose inputs are fixed begins on
+//!   time whatever the chain does meanwhile.
+//! - **What an epoch is.** Installing an epoch replaces, in one transition,
+//!   everything the topology is a function of: the topics that are live in
+//!   the epoch with their policies and retentions, the registered node
+//!   keys, the node's own subscriptions and each subscribed topic's
+//!   members ([`install_epoch`]). The links, the admissions, the refusals
+//!   and the node's own selections are of the epoch that ended and go with
+//!   it. Nothing is carried over and nothing is told to the peers: both
+//!   ends of a link reach the boundary by the same schedule.
+//! - **When to dial.** The install runs the first dial pass of the epoch.
+//!   A peer whose clock is a slot behind has not installed the epoch yet
+//!   and answers nothing to a request that names it, so the pass is
+//!   repeated: 1, 2, 4, 8 and 16 slots apart, and then at a fixed
+//!   interval.
+//!
+//! A state is in one of two **registry modes**. In the prototype profile
+//! the mode is *streams*: membership and topics come from the two registry
+//! streams and the epoch from `Event::Epoch`, as they always did, and the
+//! events of this module are ignored. In the CIP profile the mode is
+//! *snapshots*: everything comes from installs, and the four events of the
+//! streams are ignored. A state is never fed by both.
+//!
+//! A node in snapshots mode is in an epoch only while its phase says so
+//! ([`EpochState::in_epoch`]). Before its first install it is in none: it
+//! dials nobody, answers no link message and accepts no message.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use super::{handle_heartbeat, Effect, NodeState};
+use crate::chain::Slot;
+use crate::epoch::{
+    ChainStatus, DegradedPolicy, EpochContext, EpochIndex, EpochInputs, RegistrySnapshot,
+};
+use crate::peer::PeerId;
+use crate::topic_registry::TopicEntry;
+
+/// How many prepared epochs a state keeps. Beyond it the ones with the
+/// smallest indexes are let go: the reader prepares the epochs ahead of the
+/// node, and of more than it should hold the furthest ahead are the ones no
+/// earlier value replaces.
+pub(crate) const MAX_PREPARED: usize = 4;
+
+/// The slots between one dial pass of an epoch and the next, for the first
+/// retries after the install. From then on the interval is the configured
+/// one ([`EpochConfig::redial_interval_slots`]).
+const DIAL_RETRY_GAPS: [u64; 5] = [1, 2, 4, 8, 16];
+
+/// Where a state's membership, topics and epoch come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistryMode {
+    /// From the registry streams and `Event::Epoch`: the prototype profile.
+    Streams,
+    /// From the snapshot of each installed epoch: the CIP profile.
+    Snapshots,
+}
+
+/// Where a node of the CIP profile stands with respect to its epochs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochPhase {
+    /// No epoch was installed yet. The node takes no part.
+    Idle,
+    /// The node is in an epoch.
+    Running,
+    /// The node's epoch has ended and the next could not be prepared: the
+    /// node keeps the topology of the epoch that ended.
+    Overrun {
+        /// The slot the epoch ended at.
+        since: Slot,
+    },
+    /// The node takes no part until it can install an epoch.
+    Stopped {
+        /// The slot at which it stopped.
+        since: Slot,
+    },
+}
+
+/// The settings of the epoch engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochConfig {
+    /// What the node does when its epoch has ended and the next cannot be
+    /// prepared.
+    pub degraded_policy: DegradedPolicy,
+    /// The slots between two dial passes of an epoch, once the first
+    /// retries after the install are done. Zero is read as one.
+    pub redial_interval_slots: u64,
+    /// For how many epoch lengths at most a node keeps the topology of an
+    /// epoch that ended.
+    pub max_hold_epochs: u64,
+}
+
+impl Default for EpochConfig {
+    /// Hold the topology of an ended epoch, for one epoch length at most,
+    /// and dial again every 30 slots.
+    fn default() -> Self {
+        Self {
+            degraded_policy: DegradedPolicy::Hold,
+            redial_interval_slots: 30,
+            max_hold_epochs: 1,
+        }
+    }
+}
+
+/// The epoch a node is in, as the engine installed it.
+///
+/// The epoch's randomness is the state's epoch context, the identity keys
+/// of its snapshot are the state's registered nodes: neither is repeated
+/// here.
+#[derive(Clone, Debug)]
+pub(crate) struct CurrentEpoch {
+    /// Which epoch this is.
+    pub(crate) index: EpochIndex,
+    /// The epoch's first slot.
+    pub(crate) start_slot: Slot,
+    /// The slot after the epoch's last.
+    pub(crate) end_slot: Slot,
+    /// The registries the epoch was derived from.
+    pub(crate) snapshot: Arc<RegistrySnapshot>,
+}
+
+/// The engine's own state, beside what an install writes into the fields
+/// of [`NodeState`].
+pub(crate) struct EpochState {
+    mode: RegistryMode,
+    /// The engine's settings: `Some` exactly in snapshots mode.
+    config: Option<EpochConfig>,
+    /// The greatest slot the slot clock has told.
+    now: Slot,
+    phase: EpochPhase,
+    current: Option<CurrentEpoch>,
+    /// The epochs the reader prepared and the node has not reached, by
+    /// index: every index is above the current one, and there are at most
+    /// [`MAX_PREPARED`].
+    prepared: BTreeMap<EpochIndex, Box<EpochInputs>>,
+    /// The slot from which the next dial pass of the epoch is due.
+    next_dial: Slot,
+    /// How many dial passes of the epoch were scheduled: the place in
+    /// [`DIAL_RETRY_GAPS`] of the gap that follows the next one.
+    dial_passes: usize,
+}
+
+/// What the node reports of its epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochStatus {
+    /// Where the node stands.
+    pub phase: EpochPhase,
+    /// The index of the epoch the node installed last, if any.
+    pub index: Option<EpochIndex>,
+    /// That epoch's first slot.
+    pub start_slot: Option<Slot>,
+    /// The slot after that epoch's last.
+    pub end_slot: Option<Slot>,
+    /// The digest of the snapshot that epoch was derived from, as the
+    /// snapshot states it. Two nodes in the same epoch hold the same.
+    pub snapshot_digest: Option<[u8; 32]>,
+    /// The greatest slot the slot clock has told.
+    pub now: Slot,
+    /// For how many slots the node has kept the topology of an epoch that
+    /// ended; `None` in every phase but [`EpochPhase::Overrun`].
+    pub overrun_slots: Option<u64>,
+    /// How the chain reader is doing, as it last said; `None` until it
+    /// has.
+    pub chain: Option<ChainStatus>,
+}
+
+/// Why a prepared epoch was not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputsRefusal {
+    /// The snapshot is of another deployment than the node's.
+    WrongDeployment,
+    /// The epoch has no slot: it does not start before it ends.
+    EmptyInterval,
+    /// The node is in this epoch already, or in a later one.
+    NotAhead,
+}
+
+impl InputsRefusal {
+    /// The cause the operator's log shows.
+    const fn log_tag(self) -> &'static str {
+        match self {
+            Self::WrongDeployment => "wrong_deployment",
+            Self::EmptyInterval => "empty_slot_interval",
+            Self::NotAhead => "epoch_not_ahead",
+        }
+    }
+}
+
+impl EpochState {
+    /// The engine of a state fed by the registry streams: it does nothing,
+    /// and the state is in the epoch its epoch context says.
+    pub(super) fn streams() -> Self {
+        Self::new(RegistryMode::Streams, None)
+    }
+
+    /// The engine of a state fed by snapshots, with its settings: no epoch
+    /// installed, the clock at slot zero.
+    pub(super) fn snapshots(config: EpochConfig) -> Self {
+        Self::new(RegistryMode::Snapshots, Some(config))
+    }
+
+    fn new(mode: RegistryMode, config: Option<EpochConfig>) -> Self {
+        Self {
+            mode,
+            config,
+            now: Slot(0),
+            phase: EpochPhase::Idle,
+            current: None,
+            prepared: BTreeMap::new(),
+            next_dial: Slot(0),
+            dial_passes: 0,
+        }
+    }
+
+    /// Where the state's membership, topics and epoch come from.
+    pub(super) fn mode(&self) -> RegistryMode {
+        self.mode
+    }
+
+    /// Whether the node is in an epoch. Always so in streams mode, where
+    /// the state's epoch context is the epoch. In snapshots mode only
+    /// while an installed epoch runs or its topology is being kept.
+    pub(super) fn in_epoch(&self) -> bool {
+        match self.mode {
+            RegistryMode::Streams => true,
+            RegistryMode::Snapshots => {
+                matches!(self.phase, EpochPhase::Running | EpochPhase::Overrun { .. })
+            }
+        }
+    }
+
+    /// What the node reports of its epoch.
+    pub(super) fn status(&self) -> EpochStatus {
+        let current = self.current.as_ref();
+        EpochStatus {
+            phase: self.phase,
+            index: current.map(|epoch| epoch.index),
+            start_slot: current.map(|epoch| epoch.start_slot),
+            end_slot: current.map(|epoch| epoch.end_slot),
+            snapshot_digest: current.map(|epoch| epoch.snapshot.digest),
+            now: self.now,
+            overrun_slots: None,
+            chain: None,
+        }
+    }
+
+    /// The slots from the dial pass being scheduled to the one after it.
+    fn next_dial_gap(&self) -> u64 {
+        DIAL_RETRY_GAPS
+            .get(self.dial_passes)
+            .copied()
+            .unwrap_or_else(|| {
+                self.config
+                    .as_ref()
+                    .map_or(1, |config| config.redial_interval_slots.max(1))
+            })
+    }
+
+    /// Schedule the dial pass that follows the one made at the current
+    /// slot.
+    fn schedule_next_dial(&mut self) {
+        self.next_dial = Slot(self.now.0.saturating_add(self.next_dial_gap()));
+        self.dial_passes = self.dial_passes.saturating_add(1);
+    }
+}
+
+/// Transition for the slot clock's tick: the clock never goes back, and
+/// whatever the new slot makes due is done ([`advance`]).
+pub(super) fn handle_slot_tick(state: &mut NodeState, slot: Slot) -> Vec<Effect> {
+    let engine = &mut state.epoch_state;
+    engine.now = engine.now.max(slot);
+    advance(state)
+}
+
+/// Transition for a prepared epoch.
+///
+/// The value comes from the chain reader and is checked before it is kept.
+/// It is dropped, and changes nothing, if its snapshot is of another
+/// deployment than the node's, if the epoch has no slot (it does not start
+/// before it ends), or if its index is not above that of the epoch the
+/// node installed last: an epoch is installed once, and the node never
+/// goes back to one. Randomness of no bytes, which is refused as well, is
+/// not a value the type of the field can hold.
+///
+/// A value that passes is kept as a prepared epoch, in place of an earlier
+/// one for the same index: the reader sends an epoch again when it has
+/// rebuilt it. Of more than [`MAX_PREPARED`] the smallest indexes are let
+/// go. Then whatever is due is done ([`advance`]): an epoch whose first
+/// slot has come is installed at once.
+pub(super) fn handle_epoch_inputs(state: &mut NodeState, inputs: Box<EpochInputs>) -> Vec<Effect> {
+    if let Some(refusal) = refuse_inputs(state, &inputs) {
+        tracing::warn!(
+            target: "pubsub_node::node",
+            event = "epoch_inputs_dropped",
+            cause = refusal.log_tag(),
+            self_id = %state.self_id,
+            epoch = %inputs.index,
+        );
+        return Vec::new();
+    }
+    let engine = &mut state.epoch_state;
+    engine.prepared.insert(inputs.index, inputs);
+    while engine.prepared.len() > MAX_PREPARED {
+        if let Some((index, _)) = engine.prepared.pop_first() {
+            tracing::warn!(
+                target: "pubsub_node::node",
+                event = "epoch_inputs_dropped",
+                cause = "too_many_prepared",
+                self_id = %state.self_id,
+                epoch = %index,
+            );
+        }
+    }
+    advance(state)
+}
+
+/// Why `inputs` cannot be kept, if they cannot.
+fn refuse_inputs(state: &NodeState, inputs: &EpochInputs) -> Option<InputsRefusal> {
+    if state.profile.deployment() != Some(&inputs.snapshot.deployment) {
+        return Some(InputsRefusal::WrongDeployment);
+    }
+    if inputs.start_slot >= inputs.end_slot {
+        return Some(InputsRefusal::EmptyInterval);
+    }
+    let behind = state
+        .epoch_state
+        .current
+        .as_ref()
+        .is_some_and(|current| inputs.index <= current.index);
+    behind.then_some(InputsRefusal::NotAhead)
+}
+
+/// Do what is due at the current slot. The only place an epoch changes.
+///
+/// 1. If the first slot of a prepared epoch has come, the one of them
+///    with the greatest index is installed ([`install_epoch`]), and every
+///    prepared epoch before it is let go: a node that was held up enters
+///    the epoch the clock says, not each one it missed.
+/// 2. Otherwise, in an epoch whose next dial pass is due, the pass is made
+///    and the one after it scheduled.
+/// 3. Otherwise nothing.
+fn advance(state: &mut NodeState) -> Vec<Effect> {
+    let engine = &mut state.epoch_state;
+    let now = engine.now;
+    let due = engine
+        .prepared
+        .iter()
+        .rev()
+        .find(|(_, inputs)| inputs.start_slot <= now)
+        .map(|(index, _)| *index);
+    if let Some(index) = due {
+        let mut from_due = engine.prepared.split_off(&index);
+        if let Some((_, inputs)) = from_due.pop_first() {
+            engine.prepared = from_due;
+            return install_epoch(state, *inputs);
+        }
+    }
+    if engine.in_epoch() && now >= engine.next_dial {
+        engine.schedule_next_dial();
+        return handle_heartbeat(state);
+    }
+    Vec::new()
+}
+
+/// Put the node in the epoch of `inputs`. In this order:
+///
+/// 1. The links, the admissions granted, the refusals received and the
+///    node's own selections are of the epoch that ended, and are dropped.
+///    No peer is told: links are derived afresh for each epoch, and both
+///    ends reach the boundary by the same schedule. From here on no link
+///    of an ended epoch carries a message in either direction.
+/// 2. The registered topics are the snapshot's topics that are live in
+///    the epoch, each with the policy and the retention the snapshot
+///    states.
+/// 3. The registered nodes are the identity keys of every entry of the
+///    snapshot, active or withdrawing.
+/// 4. The node subscribes to the topics its own entry lists, if it has an
+///    entry and the entry is active, and of those to the live ones only. A
+///    node with no entry, or one that is withdrawing, subscribes to
+///    nothing.
+/// 5. The members of each subscribed topic are the active entries that
+///    list it, the node's own among them.
+/// 6. The epoch context is the epoch's index and randomness, and the node
+///    is in the epoch and ready.
+/// 7. The dial retries are scheduled from the current slot.
+/// 8. The first dial pass of the epoch is made; its requests are the
+///    effects.
+fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
+    // Taken apart by name, so that a part added later cannot be left out.
+    // The narrowings of the policies at the chain tip are not read here.
+    let EpochInputs {
+        index,
+        start_slot,
+        end_slot,
+        eta,
+        snapshot,
+        narrowings: _,
+    } = inputs;
+
+    state.upstream.clear();
+    state.downstream.clear();
+    state.admitted.clear();
+    state.admitted_counts.clear();
+    state.refused_dials.clear();
+    state.selected.clear();
+
+    state.registered_topics = snapshot
+        .topics
+        .iter()
+        .filter(|(topic, _)| snapshot.topic_live(topic, index))
+        .map(|(topic, record)| {
+            let entry =
+                TopicEntry::from_policy(record.policy.clone()).with_retention(record.retention);
+            (topic.clone(), entry)
+        })
+        .collect();
+
+    state.registered_nodes = Arc::new(snapshot.node_keys().cloned().collect());
+
+    let subscriptions: BTreeSet<_> = snapshot
+        .nodes
+        .get(state.self_id.as_public_key())
+        .filter(|own| own.active)
+        .map(|own| {
+            own.topics
+                .iter()
+                .filter(|topic| state.registered_topics.contains_key(*topic))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    state.candidates = subscriptions
+        .iter()
+        .map(|topic| {
+            let members: BTreeSet<PeerId> =
+                snapshot.members(topic).cloned().map(PeerId::new).collect();
+            (topic.clone(), Arc::new(members))
+        })
+        .collect();
+    state.subscriptions = subscriptions;
+
+    state.epoch = EpochContext {
+        index,
+        randomness: eta,
+    };
+    state.synced = true;
+    tracing::info!(
+        target: "pubsub_node::node",
+        event = "epoch_installed",
+        self_id = %state.self_id,
+        epoch = %index,
+        start_slot = start_slot.0,
+        end_slot = end_slot.0,
+        topics = state.registered_topics.len(),
+        subscriptions = state.subscriptions.len(),
+    );
+
+    let engine = &mut state.epoch_state;
+    engine.current = Some(CurrentEpoch {
+        index,
+        start_slot,
+        end_slot,
+        snapshot,
+    });
+    engine.phase = EpochPhase::Running;
+    engine.dial_passes = 0;
+    engine.schedule_next_dial();
+
+    handle_heartbeat(state)
+}

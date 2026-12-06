@@ -1,0 +1,1327 @@
+//! The epoch engine of the CIP profile, through `apply`.
+//!
+//! A state is handed what the shell hands it: the slot clock's ticks and
+//! the epochs the chain reader prepared. What a test reads back is the
+//! state, the effects, and what the node reports of its epoch
+//! ([`NodeState::epoch_status`]). The node under test is node 0 of the
+//! link handshake's fixtures (`cip_link`), whose peers, topic, messages and
+//! "nothing changed" snapshot are used here as they are there.
+
+use proptest::prelude::*;
+
+use super::super::recovery::{accept, AcceptRefusal};
+use super::super::*;
+use super::cip_link::{
+    accepted, admitted, admitted_count, delivered, dialled, enters, holds_nothing_for, id, ids,
+    is_linked, is_reply, link_key, link_message, link_sends, member, on_topic, picking, primed,
+    rejected, request, selected, snapshot, snapshot_of, strategies, topic_snapshot, topic_t,
+    valid_at, Act, Binding, ACTS,
+};
+use super::*;
+use crate::epoch::DegradedPolicy;
+
+/// The node under test.
+const NODE: u16 = 0;
+
+/// A second topic, a third, and so on, by the byte that fills the
+/// identifier.
+fn other_topic(fill: u8) -> TopicId {
+    cip_topic(fill)
+}
+
+/// The key of node `n`, as a publisher's and as a snapshot holds it.
+fn key(n: u16) -> PublicKey {
+    id(n).as_public_key().clone()
+}
+
+/// A topic record with this policy and retention, live in every epoch
+/// before `ends_at`.
+fn topic_record(policy: PublicationPolicy, retention: u64, ends_at: Option<u64>) -> TopicRecord {
+    TopicRecord {
+        policy,
+        retention,
+        ends_at: ends_at.map(EpochIndex::new),
+    }
+}
+
+/// A CIP-profile state for the node under test with the engine settings
+/// given, in no epoch.
+fn state_under(config: EpochConfig, strategies: NodeStrategies) -> NodeState {
+    NodeState::new(
+        id(NODE),
+        BTreeSet::new(),
+        0,
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(NODE)),
+        strategies,
+        Arc::new(ForwardToAll),
+    )
+    .into_cip(CipParts {
+        profile: CipProfile {
+            deployment: cip_deployment(),
+        },
+        epoch: config,
+        recovery: RecoveryConfig::default(),
+    })
+    .expect("the fixture's identity, strategies and settings fit the CIP profile")
+}
+
+/// A CIP-profile state for the node under test that dials every member, in
+/// no epoch.
+fn idle() -> NodeState {
+    cip_state(NODE, strategies(None, None, None))
+}
+
+/// A CIP-profile state for the node under test that dials nobody, in no
+/// epoch.
+fn idle_and_quiet() -> NodeState {
+    cip_state(NODE, strategies(Some(0), None, None))
+}
+
+/// The index of the epoch the node reports.
+fn index_of(state: &NodeState) -> Option<u64> {
+    state.epoch_status().index.map(EpochIndex::get)
+}
+
+/// A message of node `publisher` on `topic`, signed with its key over the
+/// CIP's bytes.
+fn published(publisher: u16, topic: TopicId, sequence: u64) -> SignedMessage {
+    let plain = PlainMessage {
+        topic,
+        publisher_id: key(publisher).into(),
+        parent_hash: None,
+        sequence,
+        timestamp: Timestamp::from_millis(1_700_000_000_000),
+        payload: MessagePayload::Opaque(Arc::from(&b"epoch"[..])),
+    };
+    Profile::Cip(CipProfile {
+        deployment: cip_deployment(),
+    })
+    .sign_message(member(publisher).signer.as_ref(), plain)
+    .expect("the fixture's messages have a CIP form")
+}
+
+// ---- before the first epoch ------------------------------------------------
+
+// A state that has just entered the CIP profile is in no epoch: it reports
+// the idle phase and nothing else, and has no epoch context, although its
+// epoch field holds a value.
+#[test]
+fn a_state_is_in_no_epoch_until_it_installs_one() {
+    let state = idle();
+    assert_eq!(state.epoch_context(), None);
+    assert_eq!(
+        state.epoch_status(),
+        EpochStatus {
+            phase: EpochPhase::Idle,
+            index: None,
+            start_slot: None,
+            end_slot: None,
+            snapshot_digest: None,
+            now: Slot(0),
+            overrun_slots: None,
+            chain: None,
+        }
+    );
+    assert!(!state.is_synced());
+}
+
+// A state of the prototype profile is always in the epoch of its nonce.
+#[test]
+fn a_prototype_state_is_always_in_its_epoch() {
+    let mut state = node_state("self", HashSet::from([topic("t1")]));
+    assert_eq!(state.epoch_context(), Some(&EpochContext::prototype(0)));
+    apply(&mut state, Event::Epoch { nonce: 9 });
+    assert_eq!(state.epoch_context(), Some(&EpochContext::prototype(9)));
+    assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
+    assert_eq!(state.epoch_status().index, None);
+}
+
+// No dialling when idle: neither the slot clock nor a heartbeat makes a
+// node that has installed no epoch send anything, and only the clock's
+// slot changes.
+#[test]
+fn an_idle_node_dials_nobody() {
+    let mut state = idle();
+    let before = snapshot(&state);
+    for slot in 0..60 {
+        assert!(apply(&mut state, tick(slot)).is_empty(), "slot {slot}");
+        assert!(
+            apply(&mut state, Event::Heartbeat).is_empty(),
+            "slot {slot}"
+        );
+    }
+    assert_eq!(state.epoch_status().now, Slot(59));
+    assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
+
+    // Apart from the slot, nothing changed.
+    let mut fresh = idle();
+    apply(&mut fresh, tick(59));
+    assert_eq!(snapshot(&state), snapshot(&fresh));
+    assert_ne!(snapshot(&state), before, "the clock's slot is the state's");
+}
+
+// The clock never goes back: the state keeps the greatest slot it was
+// told.
+#[test]
+fn the_clock_keeps_the_greatest_slot() {
+    let mut state = idle();
+    for (slot, greatest) in [(7, 7), (3, 7), (7, 7), (8, 8), (0, 8), (u64::MAX, u64::MAX)] {
+        apply(&mut state, tick(slot));
+        assert_eq!(state.epoch_status().now, Slot(greatest));
+    }
+}
+
+// ---- the install -----------------------------------------------------------
+
+/// The snapshot of the install test, read in epoch 4.
+///
+/// Topics: `0x77` open, retention 3; `0x78` restricted to node 5, retention
+/// 9; `0x79` ended at epoch 4; `0x7a` ending at epoch 5; `0x7b` open, which
+/// the node does not list. Nodes: the node under test lists the first four
+/// and a topic the snapshot does not hold; node 3 is withdrawing.
+fn busy_snapshot() -> RegistrySnapshot {
+    let [t, u, ended, ending, unlisted, unknown] =
+        [0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c].map(other_topic);
+    cip_snapshot(
+        [
+            (
+                id(0),
+                cip_active([t.clone(), u.clone(), ended.clone(), ending.clone(), unknown]),
+            ),
+            (id(1), cip_active([t.clone(), ended.clone()])),
+            (id(2), cip_active([t.clone(), u.clone()])),
+            (id(3), cip_withdrawing([t.clone(), u.clone()])),
+            (id(4), cip_active([u.clone(), unlisted.clone()])),
+            (id(5), cip_active([unlisted.clone()])),
+        ],
+        [
+            (t, topic_record(PublicationPolicy::Open, 3, None)),
+            (
+                u,
+                topic_record(
+                    PublicationPolicy::Restricted(BTreeSet::from([key(5)])),
+                    9,
+                    None,
+                ),
+            ),
+            (ended, topic_record(PublicationPolicy::Open, 1, Some(4))),
+            (ending, topic_record(PublicationPolicy::Open, 2, Some(5))),
+            (unlisted, topic_record(PublicationPolicy::Open, 7, None)),
+        ],
+    )
+}
+
+// An install sets the topics, the registered nodes, the subscriptions and
+// the candidates from the snapshot, and puts the node in the epoch.
+#[test]
+fn an_install_sets_what_the_snapshot_fixes() {
+    let [t, u, ended, ending, unlisted, unknown] =
+        [0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c].map(other_topic);
+    let registries = busy_snapshot();
+    let digest = registries.digest;
+    assert_ne!(digest, [0; 32], "the fixture's snapshot has a digest");
+    let mut state = idle();
+
+    cip_install(&mut state, 4, registries);
+
+    // The topics live in epoch 4, each with its policy and its retention.
+    let registered: BTreeSet<TopicId> = state.registered_topics.keys().cloned().collect();
+    assert_eq!(
+        registered,
+        BTreeSet::from([t.clone(), u.clone(), ending.clone(), unlisted.clone()])
+    );
+    assert!(!state.is_registered(&ended), "ended at this epoch");
+    assert!(!state.is_registered(&unknown), "not in the snapshot");
+    assert_eq!(state.topic_retention(&t), Some(3));
+    assert_eq!(state.topic_retention(&u), Some(9));
+    assert_eq!(state.topic_retention(&ending), Some(2));
+    assert_eq!(state.topic_retention(&unlisted), Some(7));
+    assert_eq!(state.topic_retention(&ended), None);
+    assert_eq!(
+        state.registered_topics.get(&u).map(TopicEntry::policy),
+        Some(&PublicationPolicy::Restricted(BTreeSet::from([key(5)])))
+    );
+    assert_eq!(
+        state.registered_topics.get(&t).map(TopicEntry::policy),
+        Some(&PublicationPolicy::Open)
+    );
+
+    // The registered nodes: every entry, the withdrawing one among them.
+    assert_eq!(
+        *state.registered_nodes,
+        (0..=5).map(key).collect::<BTreeSet<_>>()
+    );
+    assert_eq!(state.publisher_standing(&t, &key(3)), Standing::Authorised);
+    assert_eq!(
+        state.publisher_standing(&t, &key(6)),
+        Standing::NotInSnapshot
+    );
+    assert_eq!(state.publisher_standing(&u, &key(5)), Standing::Authorised);
+    assert_eq!(
+        state.publisher_standing(&u, &key(1)),
+        Standing::NotInSnapshot
+    );
+
+    // The subscriptions: what the node's own entry lists, of the live
+    // topics.
+    assert_eq!(
+        state.subscriptions,
+        BTreeSet::from([t.clone(), u.clone(), ending.clone()])
+    );
+
+    // The candidates: per subscribed topic the active entries that list
+    // it, the node's own among them and the withdrawing one not.
+    let members = |topic: &TopicId| state.candidates.get(topic).map(|peers| (**peers).clone());
+    assert_eq!(members(&t), Some(ids([0, 1, 2])));
+    assert_eq!(members(&u), Some(ids([0, 2, 4])));
+    assert_eq!(members(&ending), Some(ids([0])));
+    assert_eq!(members(&unlisted), None, "not subscribed");
+    assert_eq!(state.candidates.len(), 3);
+
+    // The node is in the epoch, ready, and says so.
+    assert_eq!(
+        state.epoch_context(),
+        Some(&EpochContext {
+            index: EpochIndex::new(4),
+            randomness: cip_eta(4),
+        })
+    );
+    assert!(state.is_synced());
+    assert_eq!(
+        state.epoch_status(),
+        EpochStatus {
+            phase: EpochPhase::Running,
+            index: Some(EpochIndex::new(4)),
+            start_slot: Some(cip_epoch_start(4)),
+            end_slot: Some(cip_epoch_start(5)),
+            snapshot_digest: Some(digest),
+            now: cip_epoch_start(4),
+            overrun_slots: None,
+            chain: None,
+        }
+    );
+}
+
+// An install makes the epoch's first dial pass: one request per member of
+// each subscribed topic, signed at the epoch's index (`link_sends` checks
+// each), and a pending dial for each.
+#[test]
+fn an_install_dials_the_members_of_the_subscribed_topics() {
+    let [t, u] = [0x77, 0x78].map(other_topic);
+    let mut state = idle();
+
+    let effects = cip_install(&mut state, 4, busy_snapshot());
+
+    let request = |topic: &TopicId| ConnectionAction::Request {
+        topic: topic.clone(),
+    };
+    let sent: BTreeSet<(PeerId, TopicId)> = link_sends(&state, &effects)
+        .into_iter()
+        .map(|(to, action)| {
+            let ConnectionAction::Request { topic } = action else {
+                panic!("a dial pass sends requests");
+            };
+            (to, topic)
+        })
+        .collect();
+    let expected = BTreeSet::from([
+        (id(1), t.clone()),
+        (id(2), t.clone()),
+        (id(2), u.clone()),
+        (id(4), u.clone()),
+    ]);
+    assert_eq!(sent, expected);
+    assert_eq!(effects.len(), 4);
+    assert!(link_sends(&state, &effects)
+        .iter()
+        .all(|(_, action)| *action == request(&t) || *action == request(&u)));
+    let pending: BTreeSet<(PeerId, TopicId)> = state
+        .upstream
+        .iter()
+        .map(|(link, held)| {
+            assert_eq!(*held, LinkState::AwaitingAccept);
+            (link.peer.clone(), link.topic.clone())
+        })
+        .collect();
+    assert_eq!(pending, expected);
+    assert!(state.downstream.is_empty());
+}
+
+// The links, the admissions, the refusals and the node's own selections
+// are of their epoch: an install leaves none of them, and its dial pass
+// asks every pick again, the peer whose link was held and the peer that
+// had refused among them.
+#[test]
+fn an_install_clears_links_admissions_refusals_and_selections() {
+    let (mut state, _) = on_topic(picking(1..=3, Some(2)), 5);
+    apply(&mut state, accepted(1));
+    apply(&mut state, rejected(3));
+    apply(&mut state, request(4));
+    assert!(is_linked(&state, 1) && is_linked(&state, 4));
+    assert_eq!(
+        state.upstream.get(&link_key(2)),
+        Some(&LinkState::AwaitingAccept)
+    );
+    assert_eq!(admitted(&state), ids([4]));
+    assert_eq!(admitted_count(&state), 1);
+    assert_eq!(state.refused_dials, BTreeSet::from([(topic_t(), id(3))]));
+    assert_eq!(selected(&state), ids(1..=3));
+
+    let effects = enters(&mut state, 1, 5);
+
+    assert_eq!(dialled(&state, &effects), ids(1..=3), "every pick is asked");
+    assert_eq!(effects.len(), 3);
+    for n in 1..=3 {
+        assert_eq!(
+            state.upstream.get(&link_key(n)),
+            Some(&LinkState::AwaitingAccept),
+            "{n}"
+        );
+    }
+    assert_eq!(state.upstream.len(), 3);
+    assert!(state.downstream.is_empty());
+    assert!(holds_nothing_for(&state, 4));
+    assert!(state.admitted.is_empty());
+    assert!(state.admitted_counts.is_empty());
+    assert!(state.refused_dials.is_empty());
+    assert_eq!(selected(&state), ids(1..=3), "the picks of the new pass");
+
+    // A node that picks nobody in the new epoch holds nothing at all.
+    let (mut state, _) = on_topic(strategies(None, None, None), 3);
+    apply(&mut state, accepted(1));
+    apply(&mut state, rejected(3));
+    let alone = cip_install(&mut state, 1, snapshot_of([NODE]));
+    assert!(alone.is_empty());
+    assert!(state.upstream.is_empty() && state.downstream.is_empty());
+    assert!(state.refused_dials.is_empty());
+    assert!(state.selected.is_empty());
+}
+
+// A topic that has ended is excluded from the epoch it ends at: the node
+// drops its subscription and its links for it at that boundary, and keeps
+// those of the topics that go on.
+#[test]
+fn a_topic_that_ends_is_dropped_at_its_last_boundary() {
+    let ending = other_topic(0x7a);
+    let registries = |ends_at: Option<u64>| {
+        cip_snapshot(
+            (0..=2).map(|n| (id(n), cip_active([topic_t(), ending.clone()]))),
+            [
+                (topic_t(), cip_open_topic()),
+                (
+                    ending.clone(),
+                    topic_record(PublicationPolicy::Open, 1, ends_at),
+                ),
+            ],
+        )
+    };
+    let both = BTreeSet::from([topic_t(), ending.clone()]);
+    let mut state = idle();
+
+    // The end is announced for epoch 6: in epoch 5 the topic is live.
+    let effects = cip_install(&mut state, 5, registries(Some(6)));
+    assert_eq!(state.subscriptions, both);
+    assert_eq!(effects.len(), 4);
+    assert_eq!(state.upstream.len(), 4);
+
+    let effects = cip_install(&mut state, 6, registries(Some(6)));
+    assert_eq!(state.subscriptions, BTreeSet::from([topic_t()]));
+    assert!(!state.is_registered(&ending));
+    assert!(!state.candidates.contains_key(&ending));
+    assert_eq!(dialled(&state, &effects), ids(1..=2));
+    assert!(state.upstream.keys().all(|link| link.topic == topic_t()));
+    assert_eq!(state.upstream.len(), 2);
+}
+
+// A node that has no entry in the snapshot, or whose entry is withdrawing,
+// subscribes to nothing and dials nobody. It is in the epoch all the same:
+// it knows the topics and the registered nodes.
+#[test]
+fn a_node_absent_from_the_snapshot_or_withdrawing_has_no_subscriptions() {
+    let absent = snapshot_of(1..=3);
+    let withdrawing = cip_snapshot(
+        [(id(NODE), cip_withdrawing([topic_t()]))]
+            .into_iter()
+            .chain((1..=3).map(|n| (id(n), cip_active([topic_t()])))),
+        [(topic_t(), cip_open_topic())],
+    );
+    for (registries, registered) in [(absent, false), (withdrawing, true)] {
+        let mut state = idle();
+        let effects = cip_install(&mut state, 2, registries);
+        assert!(effects.is_empty(), "registered: {registered}");
+        assert!(state.subscriptions.is_empty());
+        assert!(state.candidates.is_empty());
+        assert!(state.upstream.is_empty() && state.downstream.is_empty());
+        assert!(apply(&mut state, Event::Heartbeat).is_empty());
+
+        assert_eq!(state.epoch_status().phase, EpochPhase::Running);
+        assert!(state.is_registered(&topic_t()));
+        assert_eq!(state.registered_nodes.contains(&key(NODE)), registered);
+        assert_eq!(state.registered_nodes.len(), 3 + usize::from(registered));
+
+        // It is on no topic, so a member's request finds no member in it.
+        let before = snapshot(&state);
+        assert!(apply(&mut state, valid_at(2, 1, Act::Request)).is_empty());
+        assert_eq!(snapshot(&state), before);
+    }
+
+    // The control: with an active entry the same node subscribes and
+    // dials.
+    let mut state = idle();
+    let effects = cip_install(&mut state, 2, topic_snapshot(3));
+    assert_eq!(state.subscriptions, BTreeSet::from([topic_t()]));
+    assert_eq!(dialled(&state, &effects), ids(1..=3));
+}
+
+// The first install is the node's readiness; a later one leaves it ready.
+#[test]
+fn the_first_install_makes_the_node_ready() {
+    let mut state = idle_and_quiet();
+    assert!(!state.is_synced());
+    enters(&mut state, 0, 2);
+    assert!(state.is_synced());
+    enters(&mut state, 1, 2);
+    assert!(state.is_synced());
+}
+
+// ---- what an install gives the message path --------------------------------
+
+// On an open topic the keys of the snapshot's node entries may publish,
+// the withdrawing entry's among them, and no other key: the registered
+// nodes are installed with the snapshot.
+#[test]
+fn after_an_install_an_open_topic_takes_the_snapshots_node_keys() {
+    let registries = cip_snapshot(
+        [
+            (id(0), cip_active([topic_t()])),
+            (id(1), cip_active([topic_t()])),
+            (id(2), cip_withdrawing([topic_t()])),
+        ],
+        [(topic_t(), cip_open_topic())],
+    );
+    let mut state = idle_and_quiet();
+    cip_install(&mut state, 3, registries);
+
+    for (publisher, outcome) in [
+        (0, Ok(())),
+        (1, Ok(())),
+        (2, Ok(())),
+        (3, Err(DropCause::PublisherNotAuthorized)),
+    ] {
+        let message = published(publisher, topic_t(), 0);
+        assert_eq!(
+            publish_message(&mut state, message).0,
+            outcome,
+            "{publisher}"
+        );
+    }
+}
+
+// A message is kept for the retention the snapshot states for its topic,
+// counted from the index of the installed epoch.
+#[test]
+fn after_an_install_a_message_is_kept_for_the_snapshots_retention_from_the_epochs_index() {
+    let registries = |retention: u64| {
+        cip_snapshot(
+            [(id(0), cip_active([topic_t()]))],
+            [(
+                topic_t(),
+                topic_record(PublicationPolicy::Open, retention, None),
+            )],
+        )
+    };
+    let expiry = |state: &NodeState, message: &SignedMessage| {
+        let hash = state
+            .profile
+            .message_hash(&message.plain)
+            .expect("a CIP form");
+        let store = &state.recovery.as_ref().expect("a store").store;
+        store.expires_at(&hash).map(EpochIndex::get)
+    };
+    let mut state = idle_and_quiet();
+
+    cip_install(&mut state, 7, registries(3));
+    assert_eq!(state.topic_retention(&topic_t()), Some(3));
+    let first = published(0, topic_t(), 0);
+    assert_eq!(publish_message(&mut state, first.clone()).0, Ok(()));
+    assert_eq!(expiry(&state, &first), Some(7 + 3 + 1));
+
+    // The next epoch's snapshot states another retention.
+    cip_install(&mut state, 9, registries(5));
+    assert_eq!(state.topic_retention(&topic_t()), Some(5));
+    let second = published(0, topic_t(), 1);
+    assert_eq!(publish_message(&mut state, second.clone()).0, Ok(()));
+    assert_eq!(expiry(&state, &second), Some(9 + 5 + 1));
+    assert_eq!(expiry(&state, &first), Some(7 + 3 + 1), "kept as it was");
+}
+
+// A state of the CIP profile that is in no epoch has no acceptance point:
+// there is no epoch to count a retention from. Asked all the same, it
+// refuses and touches nothing.
+#[test]
+fn the_acceptance_point_refuses_a_state_that_is_in_no_epoch() {
+    let mut state = idle_and_quiet();
+    let message = published(1, topic_t(), 0);
+    let hash = state
+        .profile
+        .message_hash(&message.plain)
+        .expect("a CIP form");
+    let before = snapshot(&state);
+    let mut effects = Vec::new();
+    let refused = accept(
+        &mut state,
+        &message,
+        hash.clone(),
+        Origin::Local,
+        DeliverySource::Publish,
+        &mut effects,
+    );
+    assert_eq!(refused, Err(AcceptRefusal::NotParticipating));
+    assert!(effects.is_empty());
+    assert_eq!(snapshot(&state), before);
+    assert!(state.received.is_empty());
+
+    // The control: in an epoch the same call accepts.
+    enters(&mut state, 0, 2);
+    let accepted = accept(
+        &mut state,
+        &message,
+        hash,
+        Origin::Local,
+        DeliverySource::Publish,
+        &mut effects,
+    );
+    assert!(accepted.is_ok());
+    assert_eq!(effects.len(), 1);
+}
+
+// ---- prepared epochs that are not kept -------------------------------------
+
+/// Hand `inputs` to a state in epoch 3 at the first slot of epoch 6, which
+/// would install any epoch of the fixtures up to 6 it kept, and require
+/// that it is dropped: nothing changes, then or when the clock moves on.
+fn is_dropped(inputs: EpochInputs, what: &str) {
+    let mut state = idle();
+    enters(&mut state, 3, 2);
+    apply(&mut state, tick(cip_epoch_start(6).0));
+    let before = snapshot(&state);
+
+    assert!(apply(&mut state, prepared(inputs)).is_empty(), "{what}");
+    assert_eq!(snapshot(&state), before, "{what}");
+
+    // Not kept for later either: when the clock has moved on, the node is
+    // still in the epoch it was in.
+    let later = cip_epoch_start(7).0 + 1;
+    apply(&mut state, tick(later));
+    assert_eq!(index_of(&state), Some(3), "{what}");
+    assert_eq!(state.epoch_context().map(|c| c.index.get()), Some(3));
+}
+
+// The control of the tests below: inputs with none of the faults are
+// installed by the same state at the same slot.
+#[test]
+fn prepared_inputs_of_a_later_epoch_whose_slot_has_come_are_installed() {
+    let mut state = idle();
+    enters(&mut state, 3, 2);
+    apply(&mut state, tick(cip_epoch_start(6).0));
+
+    let effects = apply(&mut state, prepared(cip_inputs(5, topic_snapshot(2))));
+    assert_eq!(index_of(&state), Some(5));
+    assert_eq!(dialled(&state, &effects), ids(1..=2));
+}
+
+// Inputs whose snapshot is of another deployment than the node's are
+// dropped.
+#[test]
+fn inputs_of_another_deployment_are_dropped() {
+    let mut hash = *cip_deployment().as_bytes();
+    hash[0] ^= 0x80;
+    let mut registries = topic_snapshot(2);
+    registries.deployment = DeploymentId::from_script_hash(hash);
+    is_dropped(cip_inputs(5, registries), "another deployment");
+}
+
+// Inputs of an epoch that has no slot are dropped: the epoch must start
+// before it ends.
+#[test]
+fn inputs_whose_start_is_not_before_their_end_are_dropped() {
+    let start = cip_epoch_start(5);
+    for end in [start, Slot(start.0 - 1), Slot(0)] {
+        let mut inputs = cip_inputs(5, topic_snapshot(2));
+        inputs.end_slot = end;
+        is_dropped(inputs, "no slot");
+    }
+}
+
+// Inputs for the epoch the node is in, or for an earlier one, are dropped:
+// an epoch is installed once and the node never goes back.
+#[test]
+fn inputs_whose_index_is_not_above_the_current_one_are_dropped() {
+    for index in [3, 2, 0] {
+        // Another snapshot than the one the node is in, so that keeping it
+        // would show.
+        is_dropped(cip_inputs(index, topic_snapshot(1)), "not ahead");
+    }
+}
+
+// Randomness of no bytes is refused as well. The inputs cannot carry it:
+// the type of the field has no such value.
+#[test]
+fn randomness_of_no_bytes_is_not_a_value() {
+    assert_eq!(EpochRandomness::from_bytes(&[]), None);
+    assert!(EpochRandomness::from_bytes(&[0]).is_some());
+}
+
+// ---- which prepared epoch is installed, and when ---------------------------
+
+// A prepared epoch waits for its first slot: it is installed by the tick
+// that tells it, not before, and inputs that arrive after their first slot
+// are installed on arrival.
+#[test]
+fn a_prepared_epoch_is_installed_when_its_first_slot_comes() {
+    let mut state = idle();
+    let start = cip_epoch_start(2).0;
+    assert!(apply(&mut state, prepared(cip_inputs(2, topic_snapshot(2)))).is_empty());
+    for slot in [0, 1, start - 1] {
+        assert!(apply(&mut state, tick(slot)).is_empty());
+        assert_eq!(index_of(&state), None, "slot {slot}");
+        assert_eq!(state.epoch_context(), None);
+    }
+    let effects = apply(&mut state, tick(start));
+    assert_eq!(index_of(&state), Some(2));
+    assert_eq!(dialled(&state, &effects), ids(1..=2));
+
+    // Late inputs: the clock is past their first slot.
+    let effects = apply(&mut state, prepared(cip_inputs(1, topic_snapshot(2))));
+    assert!(effects.is_empty(), "behind the node");
+    apply(&mut state, tick(cip_epoch_start(4).0 + 7));
+    let effects = apply(&mut state, prepared(cip_inputs(4, topic_snapshot(2))));
+    assert_eq!(index_of(&state), Some(4));
+    assert_eq!(dialled(&state, &effects), ids(1..=2));
+}
+
+// With two prepared epochs already started the later one is installed, and
+// the earlier one is let go: the node never installs it afterwards.
+#[test]
+fn of_two_prepared_epochs_that_have_started_the_later_is_installed() {
+    let mut state = idle();
+    assert!(apply(&mut state, prepared(cip_inputs(1, topic_snapshot(1)))).is_empty());
+    assert!(apply(&mut state, prepared(cip_inputs(2, topic_snapshot(2)))).is_empty());
+    assert!(apply(&mut state, prepared(cip_inputs(3, topic_snapshot(3)))).is_empty());
+
+    // A slot in epoch 2: epochs 1 and 2 have started, 3 has not.
+    let effects = apply(&mut state, tick(cip_epoch_start(2).0 + 40));
+    assert_eq!(index_of(&state), Some(2));
+    assert_eq!(
+        dialled(&state, &effects),
+        ids(1..=2),
+        "the members of epoch 2"
+    );
+    assert_eq!(state.epoch_status().start_slot, Some(cip_epoch_start(2)));
+
+    // Epoch 3 is still prepared, and is installed in its turn.
+    let effects = apply(&mut state, tick(cip_epoch_start(3).0));
+    assert_eq!(index_of(&state), Some(3));
+    assert_eq!(dialled(&state, &effects), ids(1..=3));
+}
+
+// Inputs for an epoch that is already prepared take the place of the ones
+// kept: the reader sends an epoch again when it has rebuilt it.
+#[test]
+fn inputs_for_a_prepared_index_replace_the_ones_kept() {
+    let mut state = idle();
+    apply(&mut state, prepared(cip_inputs(2, topic_snapshot(1))));
+    apply(&mut state, prepared(cip_inputs(2, topic_snapshot(3))));
+    let effects = apply(&mut state, tick(cip_epoch_start(2).0));
+    assert_eq!(dialled(&state, &effects), ids(1..=3));
+}
+
+// A state keeps four prepared epochs, the ones with the greatest indexes:
+// a fifth lets go of the smallest, whatever the order of arrival.
+#[test]
+fn beyond_four_prepared_epochs_the_smallest_index_is_let_go() {
+    for order in [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1], [3, 1, 5, 2, 4]] {
+        let mut state = idle();
+        for index in order {
+            let inputs = cip_inputs(index, topic_snapshot(1));
+            assert!(apply(&mut state, prepared(inputs)).is_empty());
+        }
+        // Epoch 1 was let go: its first slot installs nothing.
+        assert!(apply(&mut state, tick(cip_epoch_start(1).0)).is_empty());
+        assert_eq!(index_of(&state), None, "{order:?}");
+        // The four others are kept, and installed each in its turn.
+        for index in 2..=5 {
+            apply(&mut state, tick(cip_epoch_start(index).0));
+            assert_eq!(index_of(&state), Some(index), "{order:?}");
+        }
+    }
+
+    // The control: four are all kept, and sending one of them again lets
+    // go of none.
+    let mut state = idle();
+    for index in [1, 2, 3, 4, 3] {
+        let inputs = cip_inputs(index, topic_snapshot(1));
+        assert!(apply(&mut state, prepared(inputs)).is_empty());
+    }
+    for index in 1..=4 {
+        apply(&mut state, tick(cip_epoch_start(index).0));
+        assert_eq!(index_of(&state), Some(index));
+    }
+}
+
+/// One step of an interleaving of the two events the engine is fed.
+#[derive(Clone, Debug)]
+enum Fed {
+    /// The slot clock tells this slot.
+    Tick(u64),
+    /// The reader hands over the epoch `index`, covering `len` slots from
+    /// `start`, for the node's deployment or for another.
+    Inputs {
+        index: u64,
+        start: u64,
+        len: u64,
+        own_deployment: bool,
+    },
+}
+
+fn fed() -> impl Strategy<Value = Fed> {
+    prop_oneof![
+        2 => (0..90u64).prop_map(Fed::Tick),
+        3 => (0..9u64, 0..80u64, 0..4u64, proptest::bool::weighted(0.9)).prop_map(
+            |(index, start, len, own_deployment)| Fed::Inputs {
+                index,
+                start,
+                len,
+                own_deployment,
+            }
+        ),
+    ]
+}
+
+/// What the engine must hold after each event, written apart from it: the
+/// slot, the index of the installed epoch, and the prepared epochs with
+/// their first slots.
+#[derive(Debug, Default)]
+struct Engine {
+    now: u64,
+    current: Option<u64>,
+    prepared: Vec<(u64, u64)>,
+}
+
+impl Engine {
+    fn feed(&mut self, step: &Fed) {
+        match *step {
+            Fed::Tick(slot) => self.now = self.now.max(slot),
+            Fed::Inputs {
+                index,
+                start,
+                len,
+                own_deployment,
+            } => {
+                let ahead = self.current.is_none_or(|current| index > current);
+                if own_deployment && len > 0 && ahead {
+                    self.prepared.retain(|(kept, _)| *kept != index);
+                    self.prepared.push((index, start));
+                    self.prepared.sort_unstable();
+                    while self.prepared.len() > 4 {
+                        self.prepared.remove(0);
+                    }
+                }
+            }
+        }
+        // The greatest prepared index whose first slot has passed.
+        let due = self
+            .prepared
+            .iter()
+            .filter(|(_, start)| *start <= self.now)
+            .map(|(index, _)| *index)
+            .max();
+        if let Some(index) = due {
+            self.current = Some(index);
+            self.prepared.retain(|(kept, _)| *kept > index);
+        }
+    }
+}
+
+proptest! {
+    // For any interleaving of ticks and inputs, valid or not, the index of
+    // the node's epoch never decreases, and is at every step the greatest
+    // prepared index whose first slot has passed.
+    #[test]
+    fn the_index_never_decreases_and_is_the_greatest_prepared_one_that_has_started(
+        steps in proptest::collection::vec(fed(), 1..80),
+    ) {
+        let mut state = idle_and_quiet();
+        let mut model = Engine::default();
+        let mut last = None;
+        for step in &steps {
+            let event = match *step {
+                Fed::Tick(slot) => tick(slot),
+                Fed::Inputs { index, start, len, own_deployment } => {
+                    let mut registries = cip_snapshot([], []);
+                    if !own_deployment {
+                        registries.deployment = DeploymentId::from_script_hash([0x0d; 28]);
+                    }
+                    let mut inputs = cip_inputs(index, registries);
+                    inputs.start_slot = Slot(start);
+                    inputs.end_slot = Slot(start + len);
+                    prepared(inputs)
+                }
+            };
+            prop_assert!(apply(&mut state, event).is_empty(), "nobody to dial");
+            model.feed(step);
+
+            let status = state.epoch_status();
+            let index = status.index.map(EpochIndex::get);
+            prop_assert_eq!(index, model.current, "after {:?}", step);
+            prop_assert!(index >= last, "the index went back after {:?}", step);
+            last = index;
+            prop_assert_eq!(status.now, Slot(model.now));
+            prop_assert_eq!(
+                state.epoch_context().map(|context| context.index.get()),
+                model.current
+            );
+            let phase = if model.current.is_some() { EpochPhase::Running } else { EpochPhase::Idle };
+            prop_assert_eq!(status.phase, phase);
+        }
+    }
+}
+
+// ---- the dial retries ------------------------------------------------------
+
+/// The slots, counted from the install, at which the clock's tick made the
+/// node dial, over `slots` slots after the install. A pass asks both peers,
+/// neither of which ever answers.
+fn retry_slots(state: &mut NodeState, installed_at: u64, slots: u64) -> Vec<u64> {
+    let mut passes = Vec::new();
+    for offset in 1..=slots {
+        let effects = apply(state, tick(installed_at + offset));
+        if !effects.is_empty() {
+            assert_eq!(dialled(state, &effects), ids(1..=2), "offset {offset}");
+            passes.push(offset);
+        }
+    }
+    passes
+}
+
+// After the install's own pass the node dials again 1, 2, 4, 8 and 16
+// slots apart, and then every 30 slots, for as long as the epoch lasts.
+#[test]
+fn the_dial_pass_is_repeated_at_1_2_4_8_16_and_then_every_30_slots() {
+    let mut state = idle();
+    let install = enters(&mut state, 1, 2);
+    assert_eq!(dialled(&state, &install), ids(1..=2));
+
+    let start = cip_epoch_start(1).0;
+    assert_eq!(
+        retry_slots(&mut state, start, 160),
+        [1, 3, 7, 15, 31, 61, 91, 121, 151]
+    );
+
+    // The next install starts over.
+    let install = enters(&mut state, 3, 2);
+    assert_eq!(dialled(&state, &install), ids(1..=2));
+    let start = cip_epoch_start(3).0;
+    assert_eq!(retry_slots(&mut state, start, 40), [1, 3, 7, 15, 31]);
+}
+
+// The interval after the first retries is the configured one; an interval
+// of zero is read as one slot.
+#[test]
+fn the_interval_of_the_later_dial_passes_is_the_configured_one() {
+    let with_interval = |redial_interval_slots: u64| EpochConfig {
+        degraded_policy: DegradedPolicy::Hold,
+        redial_interval_slots,
+        max_hold_epochs: 1,
+    };
+    let start = cip_epoch_start(1).0;
+
+    let mut state = state_under(with_interval(5), strategies(None, None, None));
+    enters(&mut state, 1, 2);
+    assert_eq!(
+        retry_slots(&mut state, start, 50),
+        [1, 3, 7, 15, 31, 36, 41, 46]
+    );
+
+    let mut state = state_under(with_interval(0), strategies(None, None, None));
+    enters(&mut state, 1, 2);
+    assert_eq!(
+        retry_slots(&mut state, start, 35),
+        [1, 3, 7, 15, 31, 32, 33, 34, 35]
+    );
+    // One slot and not none: the pass of a slot is made once, also when
+    // the slot is told again or a prepared epoch arrives in it.
+    assert!(apply(&mut state, tick(start + 35)).is_empty());
+    let ahead = cip_inputs(2, topic_snapshot(2));
+    assert!(apply(&mut state, prepared(ahead)).is_empty());
+
+    assert_eq!(EpochConfig::default(), with_interval(30));
+}
+
+// A pass is due from its slot on and is made once: a tick that repeats a
+// slot dials nothing more, and a clock that jumps makes one pass and
+// counts the next gap from the slot it jumped to.
+#[test]
+fn a_dial_pass_is_made_once_and_the_next_is_counted_from_it() {
+    let mut state = idle();
+    enters(&mut state, 1, 2);
+    let start = cip_epoch_start(1).0;
+
+    // The pass due at +1, made at +1; told again, nothing.
+    assert_eq!(apply(&mut state, tick(start + 1)).len(), 2);
+    assert!(apply(&mut state, tick(start + 1)).is_empty());
+    assert!(apply(&mut state, tick(start)).is_empty(), "an earlier slot");
+
+    // The pass due at +3 is made when the clock jumps to +10; the gap of
+    // four that follows is counted from there.
+    assert_eq!(apply(&mut state, tick(start + 10)).len(), 2);
+    for offset in 11..14 {
+        assert!(
+            apply(&mut state, tick(start + offset)).is_empty(),
+            "{offset}"
+        );
+    }
+    assert_eq!(apply(&mut state, tick(start + 14)).len(), 2);
+}
+
+// A repeated pass asks the peers whose dial is still pending and leaves a
+// held link and a refused peer alone.
+#[test]
+fn a_repeated_pass_asks_only_the_peers_that_have_not_answered() {
+    let (mut state, _) = on_topic(strategies(None, None, None), 3);
+    apply(&mut state, accepted(1));
+    apply(&mut state, rejected(2));
+
+    let effects = apply(&mut state, tick(1));
+    assert_eq!(dialled(&state, &effects), ids([3]));
+    assert!(is_linked(&state, 1));
+    assert!(holds_nothing_for(&state, 2));
+}
+
+// ---- two nodes whose clocks differ -----------------------------------------
+
+/// Symmetric relay strategies for node `n`, which dials nobody and admits
+/// every member.
+fn quiet_strategies_of(n: u16) -> NodeStrategies {
+    let dial = Selection::new(id(n), [0x33; 32])
+        .with_symmetric(true)
+        .with_pick_count(Some(0));
+    let accept = UnifiedAcceptance::new(id(n)).with_symmetric(true);
+    NodeStrategies::relay_only(Arc::new(dial), Arc::new(accept)).with_symmetric_edges(true)
+}
+
+/// Deliver to `state` every message `effects` send, as sent by node
+/// `from`, and return what the state answers.
+fn deliver(state: &mut NodeState, from: u16, effects: Vec<Effect>) -> Vec<Effect> {
+    let mut answers = Vec::new();
+    for effect in effects {
+        let Effect::Send { to, message } = effect else {
+            panic!("not a send");
+        };
+        assert_eq!(to, state.self_id, "sent to the other node");
+        answers.extend(apply(
+            state,
+            Event::MessageReceived {
+                from: id(from),
+                message,
+            },
+        ));
+    }
+    answers
+}
+
+// A Request for an epoch its recipient has not installed yet is ignored,
+// and the dialler's retry succeeds once the recipient has installed the
+// epoch. The recipient is behind in two ways: it has installed no epoch at
+// all, or it is still in the epoch before.
+#[test]
+fn a_request_for_an_epoch_not_yet_installed_is_ignored_and_succeeds_after_the_install() {
+    for acceptor_in_the_epoch_before in [false, true] {
+        let mut dialler = idle();
+        let mut acceptor = cip_state(1, quiet_strategies_of(1));
+        if acceptor_in_the_epoch_before {
+            assert!(cip_install(&mut acceptor, 0, topic_snapshot(1)).is_empty());
+        }
+
+        // The dialler's clock is ahead: it installs epoch 1 and asks.
+        let asked = cip_install(&mut dialler, 1, topic_snapshot(1));
+        assert_eq!(dialled(&dialler, &asked), ids([1]));
+        let before = snapshot(&acceptor);
+        assert!(deliver(&mut acceptor, NODE, asked).is_empty());
+        assert_eq!(snapshot(&acceptor), before, "ignored, and nothing kept");
+        assert_eq!(
+            dialler.upstream.get(&link_key(1)),
+            Some(&LinkState::AwaitingAccept)
+        );
+
+        // The acceptor reaches the boundary a slot later.
+        assert!(cip_install(&mut acceptor, 1, topic_snapshot(1)).is_empty());
+
+        // The dialler's first retry, one slot after its install.
+        let retried = apply(&mut dialler, tick(cip_epoch_start(1).0 + 1));
+        assert_eq!(dialled(&dialler, &retried), ids([1]));
+        let answer = deliver(&mut acceptor, NODE, retried);
+        assert_eq!(
+            link_sends(&acceptor, &answer),
+            vec![(id(NODE), Act::Accepted.action())]
+        );
+        assert!(deliver(&mut dialler, 1, answer).is_empty());
+
+        assert!(is_linked(&dialler, 1));
+        let held = LinkKey::new(topic_t(), id(NODE), LinkKind::Relay);
+        assert_eq!(acceptor.upstream.get(&held), Some(&LinkState::Active));
+        assert_eq!(acceptor.downstream.get(&held), Some(&LinkState::Active));
+    }
+}
+
+// A link message signed in the epoch before an install changes nothing
+// after it and is not reported, whatever its action: the index it carries
+// is no longer the node's. In the same state the message of the node's
+// epoch does change something.
+#[test]
+fn a_link_message_of_the_epoch_before_an_install_changes_nothing_after_it() {
+    for act in ACTS {
+        // The state in which a message of `act` from node 1 changes
+        // something, taken into epoch 1.
+        let mut state = primed(act);
+        enters(&mut state, 1, 3);
+        if act == Act::Terminated {
+            apply(&mut state, valid_at(1, 1, Act::Request));
+            assert!(is_linked(&state, 1));
+        }
+        let before = snapshot(&state);
+
+        let earlier = delivered(1, link_message(1, act.action(), &Binding::valid()));
+        assert!(apply(&mut state, earlier).is_empty(), "{act:?}");
+        assert_eq!(snapshot(&state), before, "{act:?}");
+
+        let effects = apply(&mut state, valid_at(1, 1, act));
+        assert_ne!(snapshot(&state), before, "{act:?}");
+        if act == Act::Request {
+            assert!(is_reply(&state, &effects, 1, Act::Accepted));
+        }
+    }
+}
+
+// ---- the two registry modes ------------------------------------------------
+
+/// The four kinds of event a state fed by snapshots ignores, in the forms
+/// that would change a state fed by the streams.
+fn stream_events() -> Vec<(&'static str, Event)> {
+    let registry = |event| Event::TopicRegistryUpdate(event);
+    let membership = |event| Event::MembershipUpdate(event);
+    let topics =
+        |fills: &[u8]| -> BTreeSet<TopicId> { fills.iter().copied().map(other_topic).collect() };
+    vec![
+        // The stream reads no publishers as an open topic.
+        (
+            "the topic registered again with no publishers",
+            registry(TopicRegistryEvent::Registered {
+                topic: topic_t(),
+                publishers: BTreeSet::new(),
+            }),
+        ),
+        (
+            "the topic registered again for one key",
+            registry(TopicRegistryEvent::Registered {
+                topic: topic_t(),
+                publishers: BTreeSet::from([key(1)]),
+            }),
+        ),
+        (
+            "another topic registered",
+            registry(TopicRegistryEvent::Registered {
+                topic: other_topic(0x78),
+                publishers: BTreeSet::new(),
+            }),
+        ),
+        (
+            "a publisher added",
+            registry(TopicRegistryEvent::PublishersChanged {
+                topic: topic_t(),
+                added: BTreeSet::from([key(1)]),
+                removed: BTreeSet::new(),
+            }),
+        ),
+        (
+            "the topic removed",
+            registry(TopicRegistryEvent::Removed { topic: topic_t() }),
+        ),
+        (
+            "a node joins the topic",
+            membership(MembershipEvent::Joined {
+                node: id(9),
+                topics: topics(&[0x77]),
+            }),
+        ),
+        (
+            "the node's own entry lists other topics",
+            membership(MembershipEvent::Joined {
+                node: id(NODE),
+                topics: topics(&[0x78]),
+            }),
+        ),
+        (
+            "a member leaves the topic",
+            membership(MembershipEvent::TopicsChanged {
+                node: id(1),
+                added: BTreeSet::new(),
+                removed: topics(&[0x77]),
+            }),
+        ),
+        (
+            "the node leaves the topic",
+            membership(MembershipEvent::TopicsChanged {
+                node: id(NODE),
+                added: BTreeSet::new(),
+                removed: topics(&[0x77]),
+            }),
+        ),
+        (
+            "a member's entry is gone",
+            membership(MembershipEvent::Left { node: id(2) }),
+        ),
+        (
+            "the node's own entry is gone",
+            membership(MembershipEvent::Left { node: id(NODE) }),
+        ),
+        ("the readiness signal", Event::Synced),
+        ("an epoch nonce", Event::Epoch { nonce: 9 }),
+    ]
+}
+
+/// The snapshot in which the topic is restricted to nobody and the nodes
+/// `0..=3` are active on it.
+fn closed_topic_snapshot() -> RegistrySnapshot {
+    cip_snapshot(
+        (0..=3).map(|n| (id(n), cip_active([topic_t()]))),
+        [(
+            topic_t(),
+            topic_record(PublicationPolicy::Restricted(BTreeSet::new()), 1, None),
+        )],
+    )
+}
+
+// A state fed by snapshots ignores the four events of the registry
+// streams: none changes it or has an effect, in an epoch with links, an
+// admission, a refusal and selections that the prototype's folds would
+// touch.
+#[test]
+fn a_cip_state_ignores_the_events_of_the_registry_streams() {
+    for (what, event) in stream_events() {
+        let mut state = cip_state(NODE, picking(1..=2, Some(1)));
+        cip_install(&mut state, 0, closed_topic_snapshot());
+        apply(&mut state, accepted(1));
+        apply(&mut state, rejected(2));
+        apply(&mut state, request(3));
+        assert_eq!(admitted(&state), ids([3]), "fixture");
+        assert_eq!(state.refused_dials.len(), 1, "fixture");
+        let before = snapshot(&state);
+
+        assert!(apply(&mut state, event).is_empty(), "{what}");
+        assert_eq!(snapshot(&state), before, "{what}");
+    }
+}
+
+// The topic a snapshot states as restricted to nobody stays so whatever
+// the registry stream says of it: after a `Registered` event with no
+// publishers, which the stream reads as an open topic, still nobody may
+// publish on it.
+#[test]
+fn a_registered_event_does_not_open_a_topic_the_snapshot_restricts_to_nobody() {
+    let mut state = idle_and_quiet();
+    cip_install(&mut state, 0, closed_topic_snapshot());
+    let nobody = |state: &mut NodeState| {
+        for n in 0..=3 {
+            assert_eq!(
+                state.publisher_standing(&topic_t(), &key(n)),
+                Standing::NotInSnapshot,
+                "{n}"
+            );
+        }
+        let message = published(1, topic_t(), 0);
+        assert_eq!(
+            publish_message(state, message).0,
+            Err(DropCause::PublisherNotAuthorized)
+        );
+    };
+    nobody(&mut state);
+
+    let opened = Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
+        topic: topic_t(),
+        publishers: BTreeSet::new(),
+    });
+    assert!(apply(&mut state, opened).is_empty());
+    nobody(&mut state);
+    assert_eq!(
+        state
+            .registered_topics
+            .get(&topic_t())
+            .map(TopicEntry::policy),
+        Some(&PublicationPolicy::Restricted(BTreeSet::new()))
+    );
+
+    // The control: the same event opens the topic of a prototype state.
+    let mut prototype = node_state("self", HashSet::new());
+    prototype.registered_topics.insert(
+        topic("t1"),
+        TopicEntry::from_policy(PublicationPolicy::Restricted(BTreeSet::new())),
+    );
+    apply(&mut prototype, reg_open("t1"));
+    assert_eq!(
+        prototype.publisher_standing(&topic("t1"), &pk(b"anyone")),
+        Standing::Authorised
+    );
+}
+
+// The readiness signal and the membership stream do not make a node that
+// has installed no epoch ready, subscribed or dialling.
+#[test]
+fn the_registry_streams_do_not_bring_an_idle_cip_state_into_an_epoch() {
+    let mut state = idle();
+    let before = snapshot(&state);
+    for (what, event) in stream_events() {
+        assert!(apply(&mut state, event).is_empty(), "{what}");
+    }
+    assert!(apply(&mut state, Event::Heartbeat).is_empty());
+    assert_eq!(snapshot(&state), before);
+    assert!(!state.is_synced());
+    assert_eq!(state.epoch_context(), None);
+}
+
+// A state fed by the registry streams ignores the slot clock and the
+// prepared epochs: neither changes it or has an effect, and the node's
+// epoch stays the one of its nonce.
+#[test]
+fn a_prototype_state_ignores_the_slot_tick_and_the_prepared_epochs() {
+    let mut state = node_state("self", HashSet::from([topic("t1")]));
+    apply(&mut state, membership_joined("self", ["t1"]));
+    apply(&mut state, membership_joined("b", ["t1"]));
+    let dial = apply(&mut state, Event::Synced);
+    assert_eq!(request_sends(&dial, "self").len(), 1, "fixture");
+    let before = snapshot(&state);
+
+    // Inputs a CIP-profile state would install on arrival, and inputs of
+    // whatever deployment.
+    let mut elsewhere = topic_snapshot(2);
+    elsewhere.deployment = DeploymentId::from_script_hash([0; 28]);
+    let events = [
+        tick(0),
+        tick(1),
+        tick(1_000),
+        prepared(cip_inputs(0, topic_snapshot(2))),
+        prepared(cip_inputs(1, elsewhere)),
+        tick(u64::MAX),
+    ];
+    for event in events {
+        assert!(apply(&mut state, event).is_empty());
+        assert_eq!(snapshot(&state), before);
+    }
+    assert_eq!(state.epoch_context(), Some(&EpochContext::prototype(0)));
+    assert_eq!(state.epoch_status().now, Slot(0));
+
+    // The heartbeat is the prototype's dial tick as it was.
+    let again = apply(&mut state, Event::Heartbeat);
+    assert_eq!(request_sends(&again, "self").len(), 1);
+}
