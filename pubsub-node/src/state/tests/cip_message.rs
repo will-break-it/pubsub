@@ -1907,6 +1907,9 @@ fn step_event(step: &Step) -> Event {
 fn step() -> impl Strategy<Value = Step> {
     let node = 0..4_u8;
     let topic = 0..2_u8;
+    // Who delivers: more often than not a peer the script began linked
+    // with, `a` or `b`.
+    let via = prop_oneof![3 => 1..3_u8, 1 => node.clone()];
     prop_oneof![
         3 => (topic.clone(), proptest::option::weighted(0.2, node.clone()))
             .prop_map(|(topic, restricted_to)| Step::Register { topic, restricted_to }),
@@ -1921,7 +1924,7 @@ fn step() -> impl Strategy<Value = Step> {
             |(from, topic, action, symmetric)| Step::Control { from, topic, action, symmetric }
         ),
         1 => (node.clone(), topic.clone()).prop_map(|(from, topic)| Step::Link { from, topic }),
-        6 => (node.clone(), node.clone(), topic.clone(), 0..3_u64, proptest::bool::weighted(0.2))
+        8 => (via, node.clone(), topic.clone(), 0..3_u64, proptest::bool::weighted(0.2))
             .prop_map(|(via, publisher, topic, n, tampered)| Step::Deliver {
                 via, publisher, topic, n, tampered
             }),
@@ -1931,17 +1934,43 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-/// A prototype-profile state for the scripts: directional relay links, or
-/// the symmetric handshake.
+/// The peers every script state begins linked with, on both topics. Node
+/// `c` is a member with no link.
+const LINKED: [&str; 2] = ["a", "b"];
+
+/// A prototype-profile state for the scripts, under directional relay
+/// links or the symmetric handshake, built by the events a node is fed:
+/// both topics registered open and subscribed, the three other nodes
+/// members of both, the node synced, and its dials to `a` and `b` accepted
+/// on both topics. A script therefore begins where a delivery from a
+/// linked peer passes the link gate and reaches the checks behind it, and
+/// goes on to remove topics, members and links as its steps say.
 fn script_state(symmetric: bool) -> NodeState {
-    if symmetric {
-        node_state_symmetric("self", HashSet::new(), accept_all("self"))
+    let topics: HashSet<TopicId> = STEP_TOPICS.into_iter().map(topic).collect();
+    let mut state = if symmetric {
+        node_state_symmetric("self", topics, accept_all("self"))
     } else {
-        node_state("self", HashSet::new())
+        node_state("self", topics)
+    };
+    apply(&mut state, membership_joined("self", STEP_TOPICS));
+    for node in &STEP_NODES[1..] {
+        apply(&mut state, membership_joined(node, STEP_TOPICS));
     }
+    apply(&mut state, Event::Synced);
+    for from in LINKED {
+        for t in STEP_TOPICS {
+            let accepted = if symmetric {
+                symmetric_accepted_from(from, t)
+            } else {
+                accepted_from(from, t)
+            };
+            apply(&mut state, accepted);
+        }
+    }
+    state
 }
 
-/// Run `steps` on a prototype-profile state. Returns how many of the
+/// Run `steps` on a script state, through `apply`. Returns how many of the
 /// effects were notifications, how many messages the state recorded, and
 /// whether the state ended with a recovery state.
 fn run_script(symmetric: bool, steps: &[Step]) -> (usize, usize, bool) {
@@ -1954,63 +1983,185 @@ fn run_script(symmetric: bool, steps: &[Step]) -> (usize, usize, bool) {
     (notified, state.received.len(), state.recovery.is_some())
 }
 
-// The scripts below reach the record point: this one, made of the same
-// steps, records a publication, a delivery over a link the handshake
-// established, and neither of two duplicates.
-#[test]
-fn a_script_of_these_steps_reaches_the_record_point() {
-    let steps = [
-        Step::Register {
-            topic: 0,
-            restricted_to: None,
-        },
-        Step::Join { node: 0, topic: 0 },
-        Step::Join { node: 1, topic: 0 },
-        Step::Synced,
-        Step::Control {
-            from: 1,
-            topic: 0,
-            action: 1,
-            symmetric: false,
-        },
-        Step::Publish {
-            publisher: 0,
-            topic: 0,
-            n: 1,
-            tampered: false,
-        },
-        Step::Deliver {
-            via: 1,
-            publisher: 2,
-            topic: 0,
-            n: 2,
-            tampered: false,
-        },
-        Step::Deliver {
-            via: 1,
-            publisher: 2,
-            topic: 0,
-            n: 2,
-            tampered: false,
-        },
-        Step::Publish {
-            publisher: 0,
-            topic: 0,
-            n: 1,
-            tampered: false,
-        },
-    ];
-    assert_eq!(run_script(false, &steps), (0, 2, false));
+/// What became of the messages of a script.
+#[derive(Debug, Default, PartialEq)]
+struct Reached {
+    /// Deliveries by a peer that were recorded.
+    from_a_peer: usize,
+    /// Publications that were recorded.
+    published: usize,
+    /// Deliveries and publications dropped as duplicates at the record
+    /// point.
+    duplicates: usize,
+    /// Deliveries whose signature did not verify, which severed the link
+    /// they came on.
+    severed: usize,
+    /// Deliveries from a peer with no link.
+    not_linked: usize,
+    /// How many messages the state recorded.
+    recorded: usize,
+    /// How many of the effects were notifications.
+    notified: usize,
 }
+
+/// Run `steps` like [`run_script`], and say how far each message got. A
+/// message step runs the function `apply` runs for its event, which returns
+/// the cause of a drop beside the effects; every other step runs `apply`.
+fn trace_script(symmetric: bool, steps: &[Step]) -> Reached {
+    let mut state = script_state(symmetric);
+    let mut reached = Reached::default();
+    for step in steps {
+        let (outcome, effects) = match step_event(step) {
+            Event::MessageReceived {
+                from,
+                message: Message::Dissemination(signed),
+            } => {
+                let (outcome, effects) = receive_message(&mut state, from, signed);
+                reached.from_a_peer += usize::from(outcome.is_ok());
+                reached.severed += misbehaved(&effects).len();
+                (Some(outcome), effects)
+            }
+            Event::Publish(signed) => {
+                let (outcome, effects) = publish_message(&mut state, signed);
+                reached.published += usize::from(outcome.is_ok());
+                (Some(outcome), effects)
+            }
+            event => (None, apply(&mut state, event)),
+        };
+        reached.duplicates += usize::from(outcome == Some(Err(DropCause::Duplicate)));
+        reached.not_linked += usize::from(outcome == Some(Err(DropCause::NotLinked)));
+        reached.notified += notifications(&effects).len();
+    }
+    reached.recorded = state.received.len();
+    reached
+}
+
+// The state the scripts begin from is linked as its description says, in
+// both handshakes: a delivery from `a` or `b` passes the link gate on
+// either topic, and one from `c` does not.
+#[test]
+fn a_script_begins_with_active_links_on_both_topics() {
+    for symmetric in [false, true] {
+        let state = script_state(symmetric);
+        assert!(state.synced);
+        let links: Vec<(TopicId, PeerId)> = state
+            .upstream
+            .iter()
+            .filter(|(_, link)| matches!(link, LinkState::Active))
+            .map(|(key, _)| (key.topic.clone(), key.peer.clone()))
+            .collect();
+        let mut expected: Vec<(TopicId, PeerId)> = STEP_TOPICS
+            .into_iter()
+            .flat_map(|t| LINKED.map(|from| (topic(t), peer(from))))
+            .collect();
+        expected.sort();
+        assert_eq!(links, expected);
+        assert!(state.received.is_empty());
+    }
+}
+
+// The steps reach every branch of the message path the property is about:
+// this script, made of them, records a publication and a delivery from a
+// linked peer, drops a duplicate of each at the record point, drops a
+// delivery from a peer with no link, and severs a link for a signature
+// that does not verify, after which that peer's next delivery finds no
+// link. Run through `apply` it records the same messages.
+#[test]
+fn a_script_of_these_steps_reaches_every_branch_of_the_message_path() {
+    let deliver = |via, n, tampered| Step::Deliver {
+        via,
+        publisher: 2,
+        topic: 0,
+        n,
+        tampered,
+    };
+    let publication = Step::Publish {
+        publisher: 0,
+        topic: 0,
+        n: 1,
+        tampered: false,
+    };
+    let steps = [
+        publication.clone(),
+        deliver(1, 2, false),
+        deliver(1, 2, false),
+        publication,
+        deliver(3, 0, false),
+        deliver(1, 0, true),
+        deliver(1, 0, false),
+    ];
+    for symmetric in [false, true] {
+        assert_eq!(
+            trace_script(symmetric, &steps),
+            Reached {
+                from_a_peer: 1,
+                published: 1,
+                duplicates: 2,
+                severed: 1,
+                not_linked: 2,
+                recorded: 2,
+                notified: 0,
+            }
+        );
+        assert_eq!(run_script(symmetric, &steps), (0, 2, false));
+    }
+}
+
+// The property below holds only for the branches its scripts reach, so the
+// scripts must reach the message path: of 400 drawn as the property draws
+// them, with the runner's fixed seed, at least half record a delivery from
+// a peer, an eighth drop a duplicate at the record point, a quarter sever
+// a link, and half record a publication (245, 74, 125 and 256 when this
+// was written). The counts are the same on every run. Both runners record
+// the same number of messages for every script, so what is counted here is
+// what the property runs.
+#[test]
+fn the_scripts_reach_the_message_path() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    let mut runner = TestRunner::deterministic();
+    let strategy = (
+        any::<bool>(),
+        proptest::collection::vec(step(), 0..SCRIPT_STEPS),
+    );
+    let cases = 400;
+    let (mut from_a_peer, mut duplicates, mut severed, mut published) = (0, 0, 0, 0);
+    for _ in 0..cases {
+        let (symmetric, steps) = strategy.new_tree(&mut runner).expect("a case").current();
+        let reached = trace_script(symmetric, &steps);
+        assert_eq!(
+            run_script(symmetric, &steps),
+            (reached.notified, reached.recorded, false)
+        );
+        from_a_peer += u32::from(reached.from_a_peer > 0);
+        duplicates += u32::from(reached.duplicates > 0);
+        severed += u32::from(reached.severed > 0);
+        published += u32::from(reached.published > 0);
+    }
+    for (what, count, least) in [
+        ("a delivery from a peer", from_a_peer, 200),
+        ("a duplicate", duplicates, 50),
+        ("a severed link", severed, 100),
+        ("a publication", published, 200),
+    ] {
+        assert!(count >= least, "{what}: {count} of {cases}");
+    }
+}
+
+/// The longest script, in steps.
+const SCRIPT_STEPS: usize = 60;
 
 proptest! {
     // A node in the prototype profile tells its application nothing through
     // notifications and never gains a recovery state, whatever it is fed:
-    // its record point is the one it had.
+    // its record point is the one it had. Every script begins linked
+    // ([`script_state`]), and `the_scripts_reach_the_message_path` counts
+    // how many get how far.
     #[test]
     fn a_prototype_state_never_emits_a_notification(
         symmetric in any::<bool>(),
-        steps in proptest::collection::vec(step(), 0..60),
+        steps in proptest::collection::vec(step(), 0..SCRIPT_STEPS),
     ) {
         let (notified, _, recovering) = run_script(symmetric, &steps);
         prop_assert_eq!(notified, 0);
