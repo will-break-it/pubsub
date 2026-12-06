@@ -1,6 +1,6 @@
 # ADR 0054: Chain access: source trait, reader rules, devnet file chain, indexer reader
 
-**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 18): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below. The check of those changes (Addendum 19) corrected what difference 21 says of the cases that change, and what the validator is relied on for once an entry is withdrawing.
+**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 18): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below. The check of those changes (Addendum 19) corrected what difference 21 says of the cases that change, and what the validator is relied on for once an entry is withdrawing. **Amended on 2026-12-06 with WP17**: the follower as built ("The follower" below; `deviations.md`, W17-1 to W17-12).
 **Date**: 2026-12-06
 **Feature**: 018-cip-reference-node (work package WP13; the devnet file chain is built by WP16, the follower by WP17, the indexer reader by WP37, which amends this record)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 11.1 to 11.5, 19 and 21; `design/epochs-chain.md` decisions D5 and D12 to D18, sections 2.5 to 2.7 and 7
@@ -177,6 +177,57 @@ registries' outputs out of the transaction that names the registries. The
 follower therefore applies a fetched range to a copy of the index. If the
 watched set changed, it discards the copy and asks for the same range
 again with the new set. `RegistryIndex` is `Clone` for this.
+
+### The follower
+
+Built by WP17 (`src/chain/follower.rs`), after DESIGN 11.7. One poll
+(`FollowerCore::step`) reads the blocks that lie the confirmation depth
+below the source's tip, keeps the registries at that horizon, and gives
+the endpoints of the node entries when they change, the narrowings of the
+epochs given when a confirmed policy state changes one, and the inputs of
+each epoch once a block after its cutoff is confirmed and the beacon has
+its randomness. What the design leaves open, and what was built
+otherwise than it says, is decided as follows; `deviations.md`, W17-1 to
+W17-12, has the reasons and the tests.
+
+- **A range is applied whole or not at all**, to a copy of the index. It
+  is fetched a second time when the copy watches other credentials than
+  were asked for, and a source whose second answer does not settle it is
+  not followed (W17-4).
+- **An answer that cannot be the chain is a source that did not answer**:
+  transactions out of the chain's order (`OutOfOrder`) or outside the
+  blocks asked for, slots that go back, a block of another height. The
+  status is `Unavailable`, nothing is applied, and the next poll asks
+  again. A cutoff is final only if what is read later lies later, so the
+  source is held to it (W17-5).
+- **Registries that make no snapshot** at a final cutoff
+  (`SnapshotError`, either kind) make the epoch `ParameterUnreadable`
+  (W17-1).
+- **A topic left with no entry** (`None` in `Applied::policies`) is
+  observed as a policy restricted to nobody, so the epoch's narrowing
+  permits no key on it from then on (W17-2; difference 22).
+- **The node outputs an index holds are not bounded by the follower.** A
+  bound that is not the protocol's would make two readers hold different
+  outputs and build different snapshots, and a reader that stopped at a
+  bound could be stopped by whoever pays for that many outputs (W17-3;
+  difference 9).
+- **The transactions kept are those after the last cutoff read**, not
+  every transaction read: the cursor index only moves forward and drops
+  what it applies (W17-6).
+- **Statuses**: which epoch is named when there is no schedule to name
+  one by, what is said of an epoch the schedule does not place or the
+  beacon refuses, and that a status is given at every poll (W17-7).
+- **Confirmed history that changes** is noticed by the horizon's hash, by
+  a tip below the horizon, and by the source's own word. The chain is
+  read again from its start. Every epoch given before, also those the
+  wall clock has left, is measured against it: given again if the same,
+  `SnapshotDiverged` and then the inputs as they are now if not (W17-8).
+- **`SnapshotKeys`** is the union over the epochs the follower follows
+  (those given, up to `prepare_ahead + 1 + 4`), given before the `Inputs`
+  that change it and only when it changes (W17-9).
+
+`follower_loop`, which maps these outputs to events and to the address
+book, is WP18's.
 
 ### The snapshot
 
@@ -394,7 +445,8 @@ Addendum 18). Differences 19 to 21 are corrections to the rules of DESIGN
     has ended. A report of entries only said nothing then, and the epoch
     would have kept every publisher of its snapshot. What the follower
     observes for `None` is WP17's to state; a restricted policy that
-    lists nobody is the reading that does not fail open.
+    lists nobody is the reading that does not fail open. WP17 built that
+    reading ("The follower" above).
 
 ### How the tests were shown to be able to fail
 

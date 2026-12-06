@@ -2195,3 +2195,431 @@ says that only `devnet` does. Public under `pubsub_node::chain`:
   failure to remove `chain.lock.break` not answered. The writer created
   that file a moment before, in the same call, and a test has no place
   between the two to put anything in the way of its removal.
+
+## WP17 — Follower and address book
+
+Starting commit `289288d`. New code only (`src/chain/follower.rs`,
+`src/chain/address_book.rs`, `src/network/directory.rs`);
+`src/network.rs` was moved to `src/network/mod.rs` unchanged. Nothing the
+prototype profile or the experiments run was touched, the pin digests are
+unedited, and no dependency was added. The package has no decision record
+of its own; what it decides about reading the chain is recorded here and
+summarised in ADR 0054 ("The follower"). `follower_loop` is not built: it
+needs `Event` and the node's queue and is WP18's.
+
+The design's step list (DESIGN 11.7) is built as written except where an
+entry below says otherwise. Four things it leaves open were decided
+(W17-1 to W17-4), and in six places what it says was not built as written
+(W17-5 to W17-10).
+
+### W17-1 — registries that make no snapshot make the epoch `ParameterUnreadable`
+
+- **Design**: step 4.4 is "Build or reuse the snapshot for `c0`" and says
+  nothing of a build that fails. `build_snapshot` answers
+  `SnapshotError::Schedule` (the parameters at the cutoff state no
+  schedule) or `SnapshotError::NoDigest` (the registries hold more than a
+  digest can count: a list longer than 2³² − 1, a key that is not 32
+  bytes) (W12-1).
+- **Built**: either is `Status(ParameterUnreadable { epoch })` for the
+  epoch, at every poll for as long as it is so, and the pass over the
+  epochs ends there. No inputs are given, and the cutoff's registries are
+  read again at the next poll.
+- **Why**: both are answers of the confirmed chain at a final cutoff, the
+  same for every node that reads it, and neither changes by asking again.
+  The node has to stop at the end of the epoch it is in and say why, which
+  is what the core does with this status. `ScheduleInconsistent` would
+  say that two readings of the schedule differ, which is not the case.
+  `Unavailable` would say that asking again helps. A status of its own
+  would be a change to `ChainStatus`, which is WP12's, for a case the
+  operator acts on in the same way: the deployment's registries cannot be
+  read at that cutoff. Held by
+  `registries_that_make_no_snapshot_make_the_epoch_unreadable`.
+
+### W17-2 — a topic left with no entry is narrowed to nobody
+
+- **Design**: step 2 feeds "each prepared epoch's accumulator"; appendix B
+  2.9 says "every winning topic entry the transaction created". Neither
+  says what is observed for a topic that a transaction leaves with no
+  entry, which `Applied::policies` reports as `None` (ADR 0054,
+  difference 22).
+- **Built**: `None` is observed as `PublicationPolicy::Restricted` with an
+  empty list. After it the epoch's narrowing permits no key on the topic,
+  whatever is observed later.
+- **Why**: an entry that went away after the cutoff authorises nobody.
+  Observing nothing would leave every publisher of the epoch's snapshot
+  permitted for the rest of the epoch, which is the reading that fails
+  open; a revocation by removal has to hold as one by a shorter list
+  does. Held by `a_topic_left_without_an_entry_is_narrowed_to_nobody`,
+  and by the property over generated policy changes, which include
+  removals.
+
+### W17-3 — the follower puts no bound on the node outputs an index holds
+
+- **Design**: silent. The index keeps every unspent output at the node
+  registry whose datum decodes, entry or not (ADR 0054, difference 9),
+  and `node_outputs()` counts them.
+- **Built**: no bound. The follower holds two indexes (at the horizon and
+  at the last cutoff read) and copies the horizon's once for each range
+  that brings transactions, twice when the range is fetched again
+  (W17-4). A range with no transaction for the index copies nothing.
+  `FollowerCore::registries()` hands out the horizon's index, so that a
+  status view can show `node_outputs()` and `unread()`.
+- **Why**: an index that left outputs out past a bound would hold other
+  outputs than an index without the bound, or with another. Which output
+  of several with one key is the entry depends on all of them (rule N),
+  so two such readers could build different snapshots, and then refuse
+  each other's links. A bound would have to be the protocol's to be one
+  every reader applies. A follower that stopped reading at a bound could
+  be stopped by anyone who pays for that many outputs, and so could every
+  node of the deployment at once. What bounds the outputs is what the
+  ledger asks of whoever creates one, and the validator, which is to
+  refuse an output that is no registration
+  (`docs/contract-requirements.md`). Held by
+  `node_outputs_that_are_no_entries_are_held_and_do_not_stop_the_reader`:
+  300 outputs that are no entries are held, the entries are read and the
+  epoch is given.
+- **Left open**: a first poll reads the chain from its start in one
+  range, so the source answers with every transaction at the watched
+  credentials at once, and the follower holds them until a cutoff is read
+  (W17-6). For a devnet that is the log. For an indexer reader it is a
+  question of how a range is asked for, which is WP37's.
+
+### W17-4 — a range is fetched again when what is watched changes, twice at most
+
+- **Design**: step 2, "first the parameter script alone until the
+  registries are known, then all three credentials"; ADR 0054, "What is
+  watched, and when".
+- **Built**: a range is fetched with `index.watched()` and applied to a
+  copy of the index. If the copy watches other credentials afterwards, it
+  is dropped and the same range is fetched with those. If the second
+  copy's credentials differ from what the second fetch asked for, the
+  answer is refused as one that cannot be the chain (W17-5) and nothing
+  is applied. The follower's own index is replaced only by a copy whose
+  fetch asked for what it watches.
+- **Why**: a source asked for the parameter script alone leaves the
+  registries' outputs out of the very transaction that names the
+  registries, and the index would never be given them. The registries of
+  an index do not change once read, so a second fetch settles it; a
+  source whose two answers for one range name different registries has
+  given two different chains. Held by
+  `the_range_that_names_the_registries_is_fetched_again_with_them` (the
+  two fetches and what each asked for; the entries created beside the
+  parameters are read),
+  `with_one_script_for_all_three_a_range_is_fetched_once` and
+  `a_source_whose_two_answers_for_one_range_differ_is_not_followed`.
+
+### W17-5 — what a source may not answer
+
+- **Design**: step 5, "Any `ChainError`: emit `Status(Unavailable)` and
+  return". `RegistryIndex::apply` answers `OutOfOrder` for transactions
+  out of the chain's order; what the follower emits for it was left to
+  this package (`tasks.md`, the note from WP13).
+- **Built**: an answer that cannot be the chain is treated as a source
+  that did not answer: `Status(Unavailable)` with the reason, nothing of
+  the range applied, and the next poll asks again. That is: transactions
+  out of the chain's order; a transaction of a block outside the range
+  asked for; a transaction in a slot before the horizon's, after the new
+  horizon's, or before that of the transaction before it; a block of
+  another height than asked for; a new horizon in a slot before the last.
+- **Why**: the follower takes a cutoff as final when a confirmed block
+  lies after it. That holds only if everything read later is in a later
+  block and in no earlier slot. A source that breaks this could put a
+  registration before a cutoff whose snapshot was given already, and the
+  node would hold a snapshot no other node builds. The source is a file
+  or an indexer and is not trusted to keep the chain's order. One test
+  for each case; in each the follower reads the range once the source
+  answers properly.
+
+### W17-6 — the transactions kept are those after the last cutoff read
+
+- **Design**: the follower holds the "ingested transactions"; the cursor
+  index is advanced by applying those with `slot ≤ c0`, and an epoch's
+  accumulator is made "by replaying ingested transactions after `c0`"
+  (appendix B 2.9, step 4.6). Nothing is ever dropped from the list.
+- **Built**: a transaction is dropped from the list when the cursor
+  applies it. The list holds the transactions in a slot after the cutoff
+  the cursor stands at, each with the policy states it confirmed.
+- **Why**: the design's list grows with every transaction the deployment
+  ever had, for as long as the node runs. The cursor only moves forward,
+  so a transaction it has applied is never applied again, and an epoch's
+  accumulator is made when the cursor stands at the epoch's cutoff, from
+  exactly the transactions the cursor has not applied. What is given up:
+  an epoch behind the last one read cannot be prepared (W17-7), which the
+  design could not do either, since its cursor does not go back. The
+  list still grows while no cutoff can be read.
+
+### W17-7 — which epoch a status names, and which epochs a poll looks at
+
+- **Design**: step 4, "For each epoch `e` from `epoch_at(wall_slot)` to
+  `+ prepare_ahead`"; `ParameterUnreadable { epoch: e }` on a `ViewError`
+  at the cutoff; `ScheduleInconsistent { epoch: e }` if
+  `cutoff_slot(P_c0, e) ≠ c0`.
+- **Built**, where the design is silent or does not hold:
+  - *The parameters cannot be read at the horizon*, so there is no
+    schedule and no `e`. The status is `ParameterUnreadable` for the epoch
+    after the last one given, or epoch 0 if none was. The core stops at
+    the end of its epoch for any epoch after its own, and this one always
+    is.
+  - *The wall clock is before the schedule's first epoch*:
+    `epoch_at(wall_slot)` is `None`. The first epoch is then the first of
+    those ahead: with `prepare_ahead` 1 it is prepared, with 0 nothing
+    is. A node started before its deployment's first epoch would
+    otherwise have no inputs when that epoch starts.
+  - *`cutoff_slot` or the schedule gives the epoch no cutoff, no start or
+    no end*: `ScheduleInconsistent`. The design has no status for a
+    schedule that does not place an epoch.
+  - *The cutoff lies before one already read*: `ScheduleInconsistent`.
+    Under one schedule cutoffs do not decrease, so the schedule at the
+    horizon has moved under an epoch already read, and the registries at
+    the earlier cutoff are no longer held (W17-6). A follower that never
+    read at the later cutoff gives such an epoch, so here two followers
+    of one chain can differ for one epoch: one has its inputs and the
+    other has none and says why. Neither holds a snapshot the other
+    would not build. It takes a schedule that is moved and moved back
+    inside one epoch, which a validator that holds a change of the
+    parameters to `min_notice` does not allow.
+    `a_cutoff_that_moved_back_is_not_read_from_the_registries_of_a_later_slot`
+    holds both followers.
+  - *An epoch behind one already read or given*, which the follower is
+    asked for when the clock it is told goes back: passed over, with no
+    status. The node is past it.
+  - *The beacon refuses the epoch*: a nonce source that cannot be asked
+    is `Unavailable` and ends the poll; `BeaconError::Schedule` is
+    `ScheduleInconsistent`; `TestBeaconOffDevnet`, `NonceSourceMissing`,
+    `DescriptorMismatch` and `MarginBelowFloor` are `ParameterUnreadable`:
+    the parameters name a beacon this node cannot take randomness from.
+  - A status that names an epoch is given at every poll for as long as it
+    holds, and the pass ends at that epoch: the epochs after it are not
+    looked at.
+- **Why**: each is a case the step list reaches and has no answer for.
+  The statuses are the three the design has; none was added.
+
+### W17-8 — confirmed history that changes
+
+- **Design**: step 1 compares the hash of `block_at(ingested_height)`
+  with the stored one; on a difference it emits `DeepRollback`, discards
+  everything but "the digests of epochs already pushed" and continues
+  from height 0. Step 4.5: if the rebuilt `(digest, eta)` differs, emit
+  `SnapshotDiverged`, "Otherwise emit `Inputs`".
+- **Built**:
+  - *How it is noticed.* Also when the source's tip is below the horizon:
+    `block_at` of a height above the tip is `Unavailable` on both chains
+    built so far, and a chain that got shorter would be reported as a
+    source that is away, for as long as it stays shorter. And when the
+    source says so itself (`ChainError::DeepRollback`), which the design
+    declares and gives no meaning in the step list.
+  - *What is kept.* For each epoch given, its snapshot and randomness,
+    not the digest alone: the keys of those snapshots are what
+    `SnapshotKeys` is made of, and they are not withdrawn by a rollback.
+    The addresses and the keys last given, and the beacon with the nonces
+    it has read (ADR 0053), stay as well.
+  - *After `SnapshotDiverged` the inputs are given.* The design gives
+    nothing. A node that has the epoch prepared and is not in it yet
+    would then enter it with the inputs of a chain that no longer exists;
+    the core acts on `SnapshotDiverged` only for the epoch it is in. With
+    the inputs given after the status, the core replaces the prepared
+    entry, and a node in the epoch has stopped at the status before.
+  - *Other randomness is divergence too*, with the same snapshot: the
+    design's `(digest, eta)`.
+  - *An epoch given before that cannot be prepared any more* (W17-1,
+    W17-7) has its status and `SnapshotDiverged`, at every poll. The
+    design's step 4 stops at the status and never reaches 4.5.
+  - *Epochs the wall clock has left.* The design looks again at the
+    epochs from `epoch_at(wall_slot)` on. A node that could not prepare
+    the next epoch is still in the one before (`max_hold_epochs`), and
+    that one would be neither compared nor narrowed after a rollback.
+    Every epoch given before is looked at again, in its order, before
+    those of the window. One that cannot be prepared any more is said to
+    have diverged, once, and is let go, with no status that asks for it
+    to be prepared: the epochs after it are then read as by a follower
+    that never gave it, so that two nodes do not differ by what one of
+    them gave before.
+- **Left open, for WP38**: while the parameters cannot be read at the
+  horizon after a rollback, no epoch is looked at again, since there is
+  no schedule to find a cutoff by; the node stops at the end of its epoch
+  by the status of W17-7. An epoch given before that lies after the
+  window (the clock went back as well) is not looked at until the window
+  reaches it. The follower takes a rollback from the source's word and
+  from one hash; a source that lies about either is WP38's
+  (`CrossChecked`).
+
+### W17-9 — the snapshot keys
+
+- **Design**: `SnapshotKeys`, "node keys of the snapshots in use", emitted
+  with `Inputs` in step 4.5.
+- **Built**: the union of `node_keys()` over the snapshots of the epochs
+  the follower follows; given only when the set differs from the one
+  given last; and before the `Inputs` that change it, so that the book
+  knows a snapshot's keys by the time the core can act on the snapshot.
+  The follower cannot know which snapshots the core has in use, so it
+  follows the epochs given up to a count of `prepare_ahead + 1 +
+  EPOCHS_KEPT_BEHIND` (4) and lets the oldest go beyond that. Those are
+  also the epochs whose narrowings a `Tip` carries.
+- **Why 4 behind**: a core holds an epoch that ended for
+  `max_hold_epochs` (default 1) when the next is not prepared, and a
+  revocation has to reach it there. The count is a constant and not the
+  core's setting, which the follower is not given; a deployment that
+  sets `max_hold_epochs` above 4 needs it raised, and WP18, which has
+  both, is where that is seen.
+
+### W17-10 — the addresses
+
+- **Design**: `Addresses`, "every winning node entry at the horizon",
+  emitted "if changed".
+- **Built**: the entries whose 32 bytes are a key the node accepts
+  (`parse_public_key`, as the snapshot does: no session can be
+  authenticated to another), active and withdrawing alike, an entry with
+  no endpoint with an empty list. Compared with the map given last, which
+  is empty before anything is given: a deployment with no node entry
+  gives no `Addresses`. While the parameters cannot be read at the
+  horizon there is no view and so no saying which outputs are entries;
+  the addresses stay as last given, by the design's "nothing already
+  pushed is withdrawn". After a rollback they are given if they differ
+  from the last given, not from nothing.
+
+### W17-11 — where the design documents differ, and which was followed
+
+DESIGN 11.7 was followed where appendix B 2.9 differs:
+`FollowerCore::new` takes the nonce source and `step` does not;
+`FollowerOutput::SnapshotKeys` exists; the transport's trait is
+`PeerDirectory` with `endpoints` and `is_registered`, not
+`AddressResolver` with `resolve`; the book has `replace_horizon` and
+`set_snapshot_keys`, not `replace`. Appendix B's step 4.3 names two of
+the four `ViewError`s; DESIGN's "any `ViewError`" was built, and
+`RegistriesChanged` and `ImmutableFieldChanged` are in the test with the
+other two. The outputs of one poll are in the design's order: a deep
+rollback's status, `Addresses`, `Status(Healthy)`, `Tip`, and then for
+each epoch its statuses, `SnapshotKeys` and `Inputs`.
+
+The nonce source is held behind a lock of the follower's own, so that the
+beacon can be built again over the same source when the chain read again
+after a rollback names another beacon. `beacon_for` takes the source by
+value.
+
+### W17-12 — files changed beyond the plan's list
+
+The plan lists `src/chain/{follower,address_book}.rs`,
+`src/network/directory.rs` and `src/network/mod.rs`. Also changed:
+`src/chain/mod.rs` (the two modules and their names), `src/lib.rs` (the
+name `PeerDirectory`, and documentation), and
+`src/chain/follower/tests.rs`, the follower's tests in a file of their
+own for their length. Public under `pubsub_node::chain`: `FollowerCore`,
+`FollowerConfig`, `FollowerOutput`, `AddressBook`; under
+`pubsub_node::chain::follower` also `EPOCHS_KEPT_BEHIND`. Public at the
+crate root: `PeerDirectory`. `FollowerConfig::poll_interval` is not read
+by the follower: it is the setting of whoever drives it (WP18). The
+follower logs nothing; what it found is in its outputs.
+
+### W17-13 — tests first, tests beyond the plan's list, and what was shown to fail
+
+- **First.** The tests were written before the bodies and run against
+  bodies that answer nothing: a `step` that returns no output, a book
+  that knows nobody, `unbuildable` and `without_randomness` with one
+  answer for every error. Of the 66 tests of that run (10 of the address
+  book, 56 of the follower) 65 failed. The one that passed,
+  `a_new_book_knows_nobody`, needs nothing of a body; it fails under one
+  of the single changes below, a book that takes everyone for
+  registered. Seven tests were added afterwards (below): 73.
+- **The plan's list, and the test for each**: inputs only when the
+  horizon has passed the cutoff and the randomness is ready
+  (`inputs_wait_for_a_block_after_the_cutoff`,
+  `inputs_wait_for_the_randomness`,
+  `the_inputs_are_the_epoch_s_slots_randomness_and_snapshot_at_the_cutoff`);
+  `ensure_block_after`
+  (`the_chain_is_asked_for_a_block_once_the_wall_clock_is_past_the_cutoff`:
+  not at the cutoff's slot, at every poll after it and with the cutoff,
+  and not once the block is there); the confirmation depth
+  (`nothing_is_read_above_the_confirmation_depth`,
+  `a_rollback_within_the_confirmation_depth_changes_nothing`);
+  `ParameterUnreadable` for each `ViewError`
+  (`an_epoch_whose_cutoff_has_no_readable_parameters_is_unreadable`, the
+  four of them, each with the test's own index reading that error at the
+  cutoff and none at the horizon); `ScheduleInconsistent`
+  (`parameters_at_the_cutoff_that_place_the_epoch_elsewhere_are_inconsistent`);
+  a shared cutoff (`epochs_that_share_a_cutoff_share_one_snapshot`: three
+  epochs under the ledger beacon, given in two polls, one allocation, and
+  `epochs_with_cutoffs_of_their_own_have_snapshots_of_their_own`); the
+  property (`narrowings_do_not_depend_on_where_the_polls_fall`: one
+  follower polls where a generated history says, a second once at the
+  end, and both give what the test folds from the history); `Addresses`
+  only on change (`addresses_are_given_when_they_change_and_not_otherwise`);
+  `SnapshotKeys`
+  (`the_snapshot_keys_are_those_of_the_snapshots_given_and_go_with_them`);
+  a deep rollback with unchanged content
+  (`after_a_deep_rollback_that_changes_nothing_the_inputs_are_given_again`)
+  and with changed content
+  (`after_a_deep_rollback_that_changes_the_snapshot_the_follower_says_so`);
+  `Unavailable` (`an_unavailable_source_withdraws_nothing`, for the tip,
+  a block and the transactions; the block asked for and the nonces have
+  a test each); the union
+  (`a_key_is_registered_if_the_horizon_or_a_snapshot_holds_it`, and the
+  property `the_book_answers_from_the_two_parts_it_was_given`).
+- **Beyond the list**: one test for each case of W17-1 to W17-10 that
+  the list does not name, and a second property,
+  `a_follower_reads_the_confirmed_chain_and_nothing_else`: over generated
+  chains that grow and roll back within the confirmation depth, with a
+  poll after every move, the horizon, the addresses, the registries and
+  the snapshot of every epoch given are those an index of the test's own
+  reads from the chain, each epoch is given once and only after its
+  cutoff is final, and no rollback or failure is reported. The
+  expectations of the follower's tests are computed apart from it, by a
+  `RegistryIndex` and `build_snapshot` of the test's own over the chain.
+  No test reads a log, and none waits on time: the clock is a
+  `ManualClock`, or the slot is told.
+- **Shown to fail.** 54 single changes were made to a copy of the two
+  files outside the checkout, one at a time, and the tests of the module
+  run against each: the confirmation depth ignored; a cutoff taken as
+  final at its own slot; the block asked for at the cutoff's slot, never,
+  always; addresses given at every poll, or not remembered; no second
+  fetch, one fetch at most, three; no entry observed as an open policy;
+  epochs kept as they were across a rollback; divergence by the digest
+  alone, by the randomness alone; the cutoff not checked against the
+  parameters there; a shorter chain not taken for a rollback; the
+  horizon's hash not compared; a reported rollback taken for a source
+  that is away; the keys of the last epoch only, not given before the
+  inputs, not given when an epoch is let go; each of the six checks of a
+  source's answer left out; live epochs not narrowed; an epoch given with
+  no narrowing; the cursor stopped a slot early; the registries at a
+  cutoff read again for every epoch; one epoch more before the anchor;
+  a beacon's schedule error and a snapshot with no digest each given the
+  other status; epochs the
+  wall clock has left not looked at, or kept when they cannot be read; an
+  unreadable horizon that always names epoch 0, or keeps the parameters
+  it had; an epoch behind not passed over; a cutoff before the cursor
+  read all the same; no epoch let go, none kept behind; a `Tip` at every
+  poll, or its last state not kept; the list of transactions not
+  shortened, or kept across a rollback; the beacon never built again;
+  and for the book: the horizon alone, the snapshots alone, both
+  required, everyone registered. 49 failed a test at once. Five passed,
+  and each was looked at:
+  - a horizon at height 0 exempted from the comparison of hashes, or
+    not: the exemption was code no test needed and no chain built so far
+    tells apart, and it was removed;
+  - a new horizon's slot not checked when its block holds no transaction:
+    `a_horizon_with_nothing_in_it_in_a_slot_before_the_last_is_refused`
+    was added;
+  - a cutoff before the cursor read all the same: the test of it reached
+    the same status by another path. The change gives a snapshot of a
+    later slot's registries under an earlier cutoff;
+    `a_cutoff_that_moved_back_is_not_read_from_the_registries_of_a_later_slot`
+    was added (W17-7);
+  - the horizon's block asked for again when nothing is confirmed: the
+    answers are the same, the question is one more.
+    `a_poll_that_finds_no_new_block_reads_nothing_again` now holds the
+    questions of such a poll;
+  - the epoch the cursor was moved for not kept: an epoch behind one that
+    was read and refused was then called inconsistent.
+    `an_epoch_behind_one_that_was_read_and_not_given_is_passed_over` was
+    added.
+
+  The four that remained were run again and each fails the test named. A
+  55th change, the book's copies made books of their own, does not
+  compile: `AddressBook` is `Clone` by being a handle.
+- **Added after the first run of the code**, for a rule the first tests
+  did not have: the three tests of an epoch the wall clock has left
+  (W17-8), and `a_deployment_with_no_node_entry_gives_no_addresses`
+  (W17-10).
+- **The two properties' cases.** 128 cases for the narrowings and 48 for
+  the confirmed chain, set in the file: a case of the second reads its
+  chain again from the start after every move, and at the default of 256
+  the test ran for more than two minutes.
