@@ -24,10 +24,10 @@
 //! - **A node entry.** The datum carries a signature by the node's identity
 //!   key over that key and the operator credential; the operator is a
 //!   verification key whose hash is among the required signers of the
-//!   transaction that created the entry; the output holds at least the
-//!   deposit, and the datum states at least the deposit. Of several such
-//!   entries with one identity key the earliest registered is the entry and
-//!   the others do not exist.
+//!   transaction that created the entry; the entry was created active, not
+//!   withdrawing; the output holds at least the deposit, and the datum
+//!   states at least the deposit. Of several such entries with one identity
+//!   key the earliest registered is the entry and the others do not exist.
 //! - **A topic entry.** Its identifier is the one derived from the first
 //!   input of the transaction that created it. Of several such entries with
 //!   one identifier the earliest is the entry.
@@ -37,9 +37,12 @@
 //! same topic identifier, continues it: the new output stands where the
 //! spent one stood, as early as it was registered, as authorised by its
 //! operator and as derived as it was. The reader relies on the script for
-//! who may do that. What it does not take from the spent entry it checks
-//! again on every output: the proof, the deposit, and the signature of an
-//! operator the entry did not have before.
+//! who may do that, and for when an entry may become withdrawing: an entry
+//! that was registered active may be continued as a withdrawing one, and
+//! is an entry until its output is spent. What the reader does not take
+//! from the spent entry it checks again on every output: the proof, the
+//! deposit, and the signature of an operator the entry did not have
+//! before.
 //!
 //! # What does not count
 //!
@@ -55,7 +58,7 @@ use std::sync::Arc;
 
 use super::datum::{
     decode_node, decode_parameters, decode_topic, BeaconSource, Credential, DatumPolicy, NodeDatum,
-    ParametersDatum, TopicDatum,
+    NodeEntryState, ParametersDatum, TopicDatum,
 };
 use super::types::{ChainTx, Hash28, OutputRef, Token, TxOutput, TxPosition};
 use crate::cip::{registration, topic_id};
@@ -208,6 +211,10 @@ struct NodeOutput {
     /// Whether the operator authorised the entry: decided when the entry
     /// was registered and again whenever its operator changed.
     operator_ok: bool,
+    /// Whether the entry was active when it was registered. One that was
+    /// registered withdrawing states an epoch from which it can be claimed
+    /// that no script computed.
+    registered_active: bool,
 }
 
 /// An unspent output at the topic registry whose datum decodes.
@@ -227,6 +234,7 @@ struct NodeLine {
     precedence: Precedence,
     operator: Credential,
     operator_ok: bool,
+    registered_active: bool,
 }
 
 /// What a spent topic output hands on to an output that continues it.
@@ -433,6 +441,7 @@ impl RegistryIndex {
                 precedence: (output.root, *input),
                 operator: output.datum.operator,
                 operator_ok: output.operator_ok,
+                registered_active: output.registered_active,
             };
             spent
                 .nodes
@@ -546,10 +555,17 @@ impl RegistryIndex {
                 Credential::Key(hash) if tx.required_signers.contains(&hash)
             ),
         };
+        // Retiring an entry spends it, which runs the registry's script. A
+        // registration runs none, so one that says it is withdrawing is
+        // held to be none, with everything that continues it.
+        let registered_active = continued.map_or(datum.state == NodeEntryState::Active, |line| {
+            line.registered_active
+        });
         // Whether the output passes every rule, and so is among those of
         // which the first in precedence is the entry. The signature is
         // verified last: it is what costs.
         let valid = operator_ok
+            && registered_active
             && output.lovelace >= deposit
             && datum.deposit >= deposit
             && self
@@ -569,6 +585,7 @@ impl RegistryIndex {
                 datum,
                 root,
                 operator_ok,
+                registered_active,
             },
         );
         true
@@ -1705,19 +1722,81 @@ mod tests {
         }
     }
 
+    fn withdrawing(datum: &NodeDatum, claimable_from: u64) -> NodeDatum {
+        NodeDatum {
+            state: NodeEntryState::Withdrawing {
+                claimable_from: EpochIndex::new(claimable_from),
+            },
+            ..datum.clone()
+        }
+    }
+
     #[test]
     fn a_withdrawing_entry_stays_an_entry_until_its_output_is_spent() {
         let mut reader = Reader::deployed();
-        let withdrawing = NodeDatum {
-            state: NodeEntryState::Withdrawing {
-                claimable_from: EpochIndex::new(9),
-            },
-            ..registration(1, Credential::Key(ALICE))
-        };
-        reader.apply(tx(1).signed_by(ALICE).node(&withdrawing));
-        assert_eq!(reader.node(1), Some(withdrawing));
-        reader.apply(tx(2).spends(1, 0));
+        let active = registration(1, Credential::Key(ALICE));
+        let retired = withdrawing(&active, 9);
+        reader.apply(tx(1).signed_by(ALICE).node(&active));
+        reader.apply(tx(2).spends(1, 0).node(&retired));
+        assert_eq!(reader.node(1), Some(retired.clone()));
+
+        // It is still one when updated as a withdrawing entry.
+        reader.apply(tx(3).spends(2, 0).node(&retired));
+        assert_eq!(reader.node(1), Some(retired));
+        reader.apply(tx(4).spends(3, 0));
         assert_eq!(reader.node(1), None);
+    }
+
+    /// No script runs when an output is created, so nothing computes the
+    /// epoch from which a registration that says it is withdrawing could
+    /// be claimed: Mallory writes one that she can claim at once, with a
+    /// key she holds, her signature and the deposit. Its key would count
+    /// as a registered identity for a deposit locked for one block. It is
+    /// no entry, and nothing that continues it is one.
+    #[test]
+    fn a_registration_that_says_it_is_withdrawing_is_not_an_entry() {
+        let active = registration(1, Credential::Key(MALLORY));
+        for claimable_from in [0, 9, u64::MAX] {
+            let born = withdrawing(&active, claimable_from);
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).signed_by(MALLORY).node(&born));
+            assert_eq!(reader.node(1), None, "{claimable_from}");
+            assert_eq!(reader.index.unread(), 0, "{claimable_from}");
+
+            // Continued as it is, with her signature again.
+            reader.apply(tx(2).spends(1, 0).signed_by(MALLORY).node(&born));
+            assert_eq!(reader.node(1), None, "{claimable_from}");
+            // Continued as an active entry.
+            reader.apply(tx(3).spends(2, 0).signed_by(MALLORY).node(&active));
+            assert_eq!(reader.node(1), None, "{claimable_from}");
+
+            // It does not stand in the way of a registration of the key.
+            let honest = registration(1, Credential::Key(ALICE));
+            reader.apply(tx(4).signed_by(ALICE).node(&honest));
+            assert_eq!(reader.node(1), Some(honest), "{claimable_from}");
+        }
+
+        // The control: the same registration, active, is an entry.
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).signed_by(MALLORY).node(&active));
+        assert_eq!(reader.node(1), Some(active));
+    }
+
+    /// A change of operator is a continuation, not a registration: the
+    /// entry stays as it was registered, and an entry that was registered
+    /// withdrawing does not become one with a new operator's signature.
+    #[test]
+    fn a_changed_operator_does_not_make_an_entry_of_one_registered_withdrawing() {
+        let mut reader = Reader::deployed();
+        let born = withdrawing(&registration(1, Credential::Key(MALLORY)), 0);
+        reader.apply(tx(1).signed_by(MALLORY).node(&born));
+        let moved = registration(1, Credential::Key(BOB));
+        reader.apply(tx(2).spends(1, 0).signed_by(BOB).node(&moved));
+        assert_eq!(reader.node(1), None);
+
+        // The same output, with nothing to continue, is a registration.
+        reader.apply(tx(3).signed_by(BOB).node(&moved));
+        assert_eq!(reader.node(1), Some(moved));
     }
 
     // ---- topic entries ----
@@ -2661,6 +2740,7 @@ mod tests {
             datum: NodeDatum,
             registered: Place,
             authorised: bool,
+            registered_active: bool,
             valid: bool,
         },
         Topic {
@@ -2732,10 +2812,15 @@ mod tests {
                         datum,
                         registered,
                         authorised,
+                        registered_active,
                         ..
-                    } if datum.node_id == node.node_id => {
-                        Some((*registered, *reference, datum.operator, *authorised))
-                    }
+                    } if datum.node_id == node.node_id => Some((
+                        *registered,
+                        *reference,
+                        datum.operator,
+                        *authorised,
+                        *registered_active,
+                    )),
                     _ => None,
                 })
                 .min();
@@ -2743,19 +2828,25 @@ mod tests {
                 node.operator,
                 Credential::Key(hash) if tx.required_signers.contains(&hash)
             );
-            let (registered, authorised) = match continued {
-                Some((registered, _, operator, authorised)) => (
+            let (registered, authorised, registered_active) = match continued {
+                Some((registered, _, operator, authorised, registered_active)) => (
                     registered,
                     if operator == node.operator {
                         authorised
                     } else {
                         signed
                     },
+                    registered_active,
                 ),
-                None => ((tx.position, output.index), signed),
+                None => (
+                    (tx.position, output.index),
+                    signed,
+                    node.state == NodeEntryState::Active,
+                ),
             };
             let (Credential::Key(hash) | Credential::Script(hash)) = node.operator;
             let valid = authorised
+                && registered_active
                 && verify_proof(&Ed25519Verifier, &node.node_id, &hash, &node.proof)
                 && output.lovelace >= deposit
                 && node.deposit >= deposit;
@@ -2763,6 +2854,7 @@ mod tests {
                 datum: node,
                 registered,
                 authorised,
+                registered_active,
                 valid,
             }
         }
