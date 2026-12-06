@@ -24,27 +24,46 @@
 //! accepted ([`Accepted::Delivered::recorded`]). The store's record is what
 //! makes the next copy of a message a duplicate; a node that forwarded a
 //! message it does not record would forward every copy that came back to
-//! it, and between such nodes the message would never stop. So what the
-//! store cannot keep is delivered where it arrived and goes no further.
+//! it, and between such nodes the message would never stop. So a message
+//! the store does not record on an arrival is delivered where it arrived
+//! and, on that arrival, goes no further.
 //!
 //! This is the acceptance point in its first form. It knows what the store
 //! holds and nothing of a stream's history beyond that. The store forgets a
 //! slot with its last body: a first content whose body it could not keep,
 //! or evicted in the same insertion to stay within its byte bounds, leaves
 //! no trace, and a slot whose bodies a byte bound evicted later is empty
-//! again. Until a stream's accepted positions are tracked, this follows:
+//! again. Which body a byte bound evicts depends on the other bodies of the
+//! stream and of the topic, so whether the store records a message, and
+//! with that whether the node forwards it, depends on them too. Until a
+//! stream's accepted positions are tracked, this follows:
 //!
 //! - A message the store does not record is accepted and delivered again
-//!   each time it arrives again. It is never forwarded.
+//!   each time it arrives again. On those arrivals it is not forwarded.
 //! - Contents for one sequence number that the store does not record are
 //!   each the first content: none is marked as a conflict and no conflict
 //!   is reported.
 //! - The ceiling of two contents holds while the store holds a body of the
 //!   slot. After a byte bound has evicted both bodies, a further pair for
 //!   the same sequence number is accepted and forwarded.
+//! - A message the store recorded and has since let go of is a first
+//!   content again. If the store can record it on a later arrival, because
+//!   it now expires after another body of its stream or because another
+//!   stream of the topic has become the largest, it is delivered and
+//!   forwarded again, and so by every node that had let go of it: one copy
+//!   sent by any linked peer crosses the mesh once more. It stops like any
+//!   message, each node recording it.
+//! - A new message, at the head of its stream and below both byte bounds,
+//!   is not recorded when its topic is at its share and it is the body the
+//!   share evicts: it is alone in its stream and no other stream of the
+//!   topic is larger, the lowest publisher key losing among equals. It is
+//!   delivered and not forwarded, at every node whose store is in that
+//!   state, the node it was published at among them.
 //!
 //! The sequence tracking that closes these is built on top of this
-//! function.
+//! function. With it a node knows an accepted position without its body:
+//! it can forward a message it accepted whatever the store kept, and drop
+//! one that arrives a second time.
 
 use super::{Effect, NodeState};
 use crate::crypto::MessageHash;

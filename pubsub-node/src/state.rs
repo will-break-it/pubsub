@@ -1325,7 +1325,11 @@ fn authenticate(state: &NodeState, signed: &SignedMessage) -> Result<MessageHash
 /// application told. A refused message is neither recorded nor forwarded.
 /// An accepted one is forwarded after its notifications if the store
 /// records it, and delivered without being forwarded if it does not: a
-/// message the node would not know again is one it must not send on.
+/// message the node would not know again is one it must not send on. The
+/// operator's log says so each time ([`log_not_forwarded`]). Until a
+/// stream's accepted positions are tracked this makes forwarding depend on
+/// what the store can keep, in both directions; the module of the
+/// acceptance point lists what follows.
 ///
 /// Both the publish and receive paths route through here, so they decide
 /// identically.
@@ -1350,6 +1354,8 @@ fn record_and_fanout(
                 if recorded {
                     let forwards = fanout(state, &signed.plain.topic, &signed, &origin, exclude);
                     effects.extend(forwards);
+                } else {
+                    log_not_forwarded(state, &signed, &origin);
                 }
                 (Ok(()), effects)
             }
@@ -1389,6 +1395,35 @@ fn record_and_fanout(
         message: Message::Dissemination(signed),
     });
     (Ok(()), effects)
+}
+
+/// Tell the operator that an accepted message was delivered to the
+/// application and sent on no link, the message store having kept no record
+/// of it. For a publication of the node's own this is a warning: nobody
+/// else received it. For a peer's delivery it is routine under a full
+/// store.
+fn log_not_forwarded(state: &NodeState, signed: &SignedMessage, origin: &Origin) {
+    match origin {
+        Origin::Local => tracing::warn!(
+            target: "pubsub_node::node",
+            event = "publication_not_sent",
+            cause = "not_stored",
+            self_id = %state.self_id,
+            topic = %signed.plain.topic,
+            publisher_id = %signed.plain.publisher_id,
+            sequence = signed.plain.sequence,
+        ),
+        Origin::Peer(from) => tracing::info!(
+            target: "pubsub_node::node",
+            event = "message_not_forwarded",
+            cause = "not_stored",
+            self_id = %state.self_id,
+            from = %from,
+            topic = %signed.plain.topic,
+            publisher_id = %signed.plain.publisher_id,
+            sequence = signed.plain.sequence,
+        ),
+    }
 }
 
 /// Transition for a locally-originated publish (`Event::Publish`).
