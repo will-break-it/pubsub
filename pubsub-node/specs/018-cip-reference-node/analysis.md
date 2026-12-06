@@ -1574,4 +1574,3 @@ with a target directory of its own; the copy is deleted.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1266 tests pass in the library (1254 before), and the
 six of the pin with their recorded digests.
-
