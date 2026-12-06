@@ -933,3 +933,219 @@ lane's history is not rewritten; ADR 0057 and F55 above have it right.
 Gates after the changes: formatting clean; clippy clean with all targets and
 all features; 703 unit tests pass (79 in `network::tcp`: the frame layer
 34, the handshake 45), the six of the pin with their recorded digests.
+
+## Addendum 11 — 2026-12-04 (WP10 review findings F61–F66)
+
+WP10 was built beside WP06 to WP08 and WP20, in a third lane, and its
+review numbered these findings F29 to F34 and this addendum 6: the commits
+of that lane use those numbers. They are F61 to F66 and addendum 11 since
+the merge of the lanes, each finding thirty-two higher, so that a number
+names one finding.
+
+The review of WP10 made eleven findings, all minor; several say the same
+thing, and they are six. Each was checked against the code, the design
+and, where it bears on it, the CIP. Five are confirmed and resolved. One
+(F66) is confirmed in part: what it says of the decoder is right, what it
+says of the design is not. The record of the decisions is `deviations.md`,
+W10-1, W10-3, W10-4 and W10-6.
+
+- **F61 (LOW, inconsistency; reported three times)** — a big integer
+  beyond 128 bits anywhere in a datum was refused as
+  `Range { what: "integer" }`, also inside an element of the endpoint
+  list: a node datum with an endpoint whose port is 2^127 was refused
+  whole, the same datum with a port of 2^127 − 1 kept with the endpoint
+  left out. DESIGN 11.2 has a malformed endpoint skipped, and appendix B
+  2.4 adds that it does not invalidate the entry; W10-1 said no datum the
+  design accepts was refused by the bound. No test held the case, because
+  the datum tests build their input from `PlutusData`, which cannot hold
+  such an integer. Only the entry's own operator can write one, so the
+  harm was to that entry; the cost was a boundary between kept and
+  refused entries that is in no layout. **Resolution**: the design's rule
+  is kept. `plutus_data::decode` gives such an integer as the end of the
+  range it lies beyond, `i128::MAX` or `i128::MIN`; every integer field
+  refuses either as `Range` under its own name (it was "integer" for all
+  of them), and an endpoint that holds one is left out. `PlutusData` is
+  unchanged (`Int(i128)`, the design's type), so no owner decision was
+  needed; what a decoded `Int` at either end stands for is in the type's
+  documentation. Tests written first and seen to fail: vectors in
+  `plutus_data.rs`, each of the 18 integer fields and five places of an
+  endpoint in `datum.rs`, the last two as bytes. The alternative the
+  review offered, keeping the refusal and correcting the record, would
+  have left the reference implementation at odds with DESIGN 11.2.
+- **F62 (LOW, docs; reported twice)** — W10-3 gave the memory `decode`
+  holds as 100,000 values of 32 bytes with at most twice that reserved,
+  6.4 MB. A vector's first allocation holds four elements, so a list, a
+  constructor or a map with one element reserves 128 bytes for it.
+  Measured again here with a counting allocator, in a build outside the
+  checkout: 12,207,616 bytes held for 99,992 bytes of input (chains of
+  one-element lists), 10,630,400 for one-pair maps, 8,497,024 for
+  one-element lists, 4,194,304 for a flat list (6,291,456 while it
+  grows); a value is 32 bytes as stated. **Resolution**: W10-3 states the
+  bound as about 128 bytes for each value, 12.8 MB at the limit, half as
+  much again for a moment while a vector grows, and the byte strings at
+  no more than twice the input; and the factor for each byte of a small
+  input, up to about 128 (the review gave 80, the figure of one shape).
+  The notes on the WP16 and WP37 task groups carry the figures. No code
+  change: the bound is finite and does not depend on what the input
+  states.
+- **F63 (LOW, inconsistency; reported twice)** — the reader of datum bytes
+  is written in the crate, where DESIGN 18 lists `minicbor` for datums
+  and appendix B 2.1 names it for this area; `deviations.md` did not say
+  so. **Resolution**: W10-6, with the reasons and the cost, and a note on
+  the WP13 task group, whose ADR 0054 takes it up. Rebuilding the reader
+  on the library's token reader, the review's alternative, was not done:
+  the walk, the limits and the faults would be the same code.
+- **F64 (LOW, docs; reported twice)** — documentation comments against the
+  constitution's rule for them: the module documentation of `plutus_data`
+  said what the ledger's decoder is understood to do and that it could
+  not be checked, and two `///` comments on test items in `datum.rs`
+  cited the design's appendix B. **Resolution**: the module documentation
+  says what the encoder writes and what the decoder takes (the unchecked
+  statement stays in W10-3); the two citations are in `//` comments.
+- **F65 (LOW, robustness)** — two index expressions on the path of
+  untrusted bytes in `plutus_data.rs` (`take(1)?[0]` and a slice of a big
+  integer's content), both in bounds by construction. **Resolution**: a
+  head reads its first byte through `peek`; the big integer is folded
+  over its bytes with checked arithmetic and slices nothing. The lint
+  `indexing_slicing` is not turned on for the crate: the prototype's code
+  and the tests index throughout, and that is not this package's to
+  change.
+- **F66 (LOW, underspecification) — confirmed in part** — the decoder
+  holds an endpoint to no class of address, a name may be the text of an
+  address (`127.0.0.1`, `0x7f.1`, `2130706433`), and the hand-off notes
+  for WP17 and WP22 said only that a name's labels are unchecked. That is
+  right, and the tests already hold `0.0.0.0`, `255.255.255.255` and the
+  fixture's `127.0.0.1` as well-formed endpoints. The finding also says
+  that the design has no rule on the class of address a node dials and
+  that these notes are the only place later packages learn of it. That is
+  not so: DESIGN 13.4 takes its address policy from appendix C 2.6, whose
+  step 3 holds every address, after resolution, to "not unspecified,
+  multicast or broadcast; and, unless `allow_private_addresses` is set,
+  not loopback, link-local, RFC 1918, RFC 6598, or unique-local IPv6";
+  appendix C states the attack as its gap G10, and WP22's tests list the
+  policy's table. What the design leaves open is connections reflected
+  at a public third party, which G10 answers with backoff and a fixed
+  first message. **Resolution**: documentation, as the finding asks.
+  W10-4 and the two notes say what the decoder does not check and point
+  at the policy, to be applied to each resolved socket address and not
+  to the kind of host in the datum. No decoder change.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 731 tests pass, the six of the pin among them with
+their recorded digests, and the five documentation tests.
+
+## Addendum 12 — 2026-12-05 (WP11 review findings F67–F73)
+
+WP11 was built in the same lane as WP10, and its review numbered these
+findings F35 to F41 and this addendum 7: the commits of that lane use those
+numbers. They are F67 to F73 and addendum 12 since the merge of the lanes,
+each finding thirty-two higher.
+
+The review of WP11 made eight findings, all minor; two say the same thing,
+and they are seven. Each was checked against the code, the design and,
+where it bears on it, the CIP. All seven are confirmed and resolved. No
+function of the package answers differently than before: the changes are
+to tests, to how one conversion is written, and to the record. The record
+of the decisions is ADR 0053.
+
+- **F67 (LOW, test coverage; reported twice)** —
+  `SystemClock::now_unix_ms` reads a system time before the Unix epoch as
+  0 and one beyond 64 bits of milliseconds as the last representable time,
+  and neither was tested: reading the first as 7 or as `u64::MAX`, or the
+  second as 0, passed every test. Its one test asserted that the machine's
+  clock reads a time between 2020 and 2100, which the constitution forbids
+  (Engineering Standards, reproducible tests: no assertion may depend on
+  wall-clock time) and which fails on a machine whose clock is not set.
+  **Resolution**: the conversion is two pure functions, `unix_ms_of` (a
+  system time) and `whole_ms` (a duration), tested with fixed times on
+  both sides of the Unix epoch, the unit, the dropped part of a
+  millisecond and both ends of the range. The test of the live clock is
+  removed and not replaced by a call that asserts nothing: such a test
+  cannot fail. The one line left untested is `unix_ms_of(SystemTime::now())`
+  (ADR 0053 says so).
+- **F68 (LOW, test coverage)** — the text of a failing nonce source's
+  error is all the ledger beacon passes on, and the test matched
+  `Unavailable(_)` only: an empty text passed. **Resolution**: the test
+  compares the whole value for each of the three failures.
+- **F69 (LOW, inconsistency in the design)** — the design's ledger example
+  (appendix B, D3; the pinned parameters datum of appendix B 2.4, which is
+  the fixture of WP10) has a window of 34,560 slots and a margin of 600.
+  DESIGN 10.3 has the node refuse a margin below 25,920 for that window.
+  Checked, and two more refusals found with it: the fixture's schedule is
+  anchored at slot 1,000 with the descriptor's first ledger epoch at slot
+  0, so every epoch that starts in that ledger epoch has no cutoff (its
+  fixing slot would be before slot 0); and with a margin at the floor the
+  greatest lead of a cutoff is 146,879 slots, above the fixture's
+  `min_notice` of 130,000 (appendix B, R-B3). The example is sound as
+  arithmetic, which is what the package's vectors use it for, and the
+  fixture is sound as bytes to decode. **Resolution**: ADR 0053
+  ("Vectors") and the note on the WP38 task group say that the example is
+  not a deployment a node runs and what one with that geometry needs. Two
+  tests hold the refusals: the margin of 600 against the floor, and the
+  example schedule's epochs in the first ledger epoch, with the first
+  epoch that has a cutoff. The files under `design/` are not edited (F13).
+  **For the owner**: the next revision of the design should give the
+  example a margin at or above the floor, or say that it is arithmetic
+  only.
+- **F70 (NIT, inconsistency)** — `ScheduleError::BeforeAnchor` prints
+  `epoch 4 precedes the schedule anchor`; appendix B 2.2 writes the
+  message with the debug form, which prints `epoch EpochIndex(4)`. ADR
+  0053 listed the other differences of the type and not this one.
+  **Resolution**: the number stays, as the text an operator reads; the ADR
+  lists it, and a test holds the text.
+- **F71 (LOW, coverage gap)** — appendix B, requirement R-B3, has the node
+  refuse at start a deployment whose `min_notice` is below
+  `max_cutoff_lead(beacon, cutoff_margin)`. It is not WP11's to build:
+  DESIGN 10.2 and 10.3 and appendix B 2.2 ask this package for
+  `max_cutoff_lead`, which exists and is tested. But no task owned the
+  check: DESIGN 15.3 step 10 has "the beacon rules of 10.3", which do not
+  include it, no test list of the plan names it, and after WP11 it stood
+  in two notes. **Resolution**: WP38, which has step 10 and the margin
+  floor. T134 and T135 carry the check after the plan's text, marked as an
+  addition, so that the plan's words stay as they are (pass 1, D1) and the
+  check is in a task; the notes on WP28 and WP38 point there. It holds for
+  either source: a devnet's genesis meets it with equality (DESIGN 16.1),
+  so T134 also runs a deployment where the two are equal.
+- **F72 (LOW, test coverage)** — three properties over the whole 64-bit
+  range drew the schedule, the epoch, the descriptor and the margin apart
+  from one another and asserted only where there was an answer. The
+  review counted the cases that reached an assertion: one or two of 256
+  for the cutoff, two to eleven for the start of an epoch, none or one for
+  promotion. The claim in T043 and ADR 0053 that the properties run over
+  the whole range held for the others (the start against the formula in
+  128 bits, the epoch of a slot, the slot clock). **Resolution**: a
+  generator draws the anchor and the lengths anywhere in 64 bits, then the
+  change and the epoch from what they leave room for, and for a cutoff the
+  descriptor and the margin from what the epoch's start leaves room for.
+  `the_start_of_any_epoch_is_in_it`, `promoting_any_schedule_moves_no_epoch`
+  and the new `the_cutoff_of_any_epoch_keeps_the_order` assert on every
+  case, the first also on the slot before the start;
+  `any_schedule_promotes_exactly_when_its_change_has_a_start` holds the
+  cases without an answer. Two tests with a fixed seed hold the spread of
+  2,000 cases (schedules with and without a change, epochs before, at and
+  after it, at the anchor, far from it, the last with a start; cutoffs
+  under either descriptor). The first failed while the generator was
+  being written, with 88 epochs at the change where it asks for 100, and
+  the generator was changed for it. The property over numbers drawn apart
+  stays as the one that only shows no panic, and says so.
+- **F73 (LOW, test coverage)** — the test of the nonce cache read its
+  bound from the implementation, so a cache of nine passed. The bound of
+  eight is a stated deviation from the design's unbounded map.
+  **Resolution**: the test writes 8.
+
+Shown to fail, one change at a time in a copy of the source outside the
+checkout: 24 changes, each of which fails at least one test. Nine are the
+review's or of its kind and were run against all tests of `epoch::`
+(before the Unix epoch as 7 and as `u64::MAX`; beyond 64 bits as 0; the
+unit as seconds and as microseconds; the failure's text dropped; a cache
+of nine and of seven; the message in the debug form). Fifteen were run
+against the one new or changed test they were made for: ten against the
+four properties of F72, four against the first-ledger-epoch test and one
+against the margin test of F69. One of the fifteen, a ledger fixing slot
+that stops at slot 0, passed the test it was first run against, which
+holds the cutoff and not the fixing slot; two tests of `beacon.rs` that
+were there before fail under it.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 735 tests pass in the library (727 before), and the six
+of the pin with their recorded digests.

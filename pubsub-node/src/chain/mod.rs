@@ -1,0 +1,33 @@
+//! Reading the registries from the chain.
+//!
+//! The node's registries and its parameters are outputs on a Cardano chain,
+//! each with its content in an inline datum. This module holds what is
+//! needed to read them, from the bytes up:
+//!
+//! - [`types`]: positions on the chain and the parts of a transaction the
+//!   reader looks at.
+//! - [`plutus_data`]: Plutus Data, the value an inline datum holds, with a
+//!   bounded decoder for untrusted bytes and an encoder.
+//! - [`datum`]: the three datums (the parameters, a node registration, a
+//!   topic registration) as typed values, each decoded from Plutus Data
+//!   against its layout and encoded to it.
+//! - [`source`]: the error of whatever the chain is read from.
+//!
+//! Nothing here performs I/O or knows the node's state.
+
+pub mod datum;
+pub mod plutus_data;
+pub mod source;
+pub mod types;
+
+pub use datum::{
+    decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
+    Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,
+    NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
+};
+pub use plutus_data::{CborFault, PlutusData};
+pub use source::ChainError;
+pub use types::{
+    BlockRef, ChainTx, ClockAnchor, Hash28, Hash32, NetworkKind, OutputRef, Slot, Token, TxOutput,
+    TxPosition,
+};

@@ -54,10 +54,21 @@
 //!   small-topic rule, the topic identifier derivation, the link handshake's
 //!   signature input, the registration proof, and the Bech32 text form of a
 //!   key. None of the prototype profile's protocol bytes pass through them.
+//! - [`chain`] — what the node reads from a Cardano chain, as values and pure
+//!   functions with no I/O: positions on the chain and the parts of a
+//!   transaction the registry reader looks at; Plutus Data, the value an
+//!   inline datum holds, with a decoder that bounds what untrusted bytes can
+//!   make it do; and the three datums (the parameters, a node registration,
+//!   a topic registration) decoded against their layouts.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
 //!   made of the nonce's eight little-endian bytes, at index zero.
+//! - [`epoch`] — beside those three: the schedule that says which slots each
+//!   epoch covers and where its registration cutoff lies, the two sources of
+//!   epoch randomness (a deterministic one for a devnet, the ledger epoch
+//!   nonce for a Cardano network) with the derivation of the randomness, and
+//!   the wall clock with the slot a time falls in.
 //! - [`Profile`], [`CipProfile`], [`DeploymentId`] — the byte constructions a
 //!   node speaks: the prototype's own, which the experiments run on, or the
 //!   CIP's, bound to one deployment. [`Profile::message_hash`] and
@@ -73,10 +84,11 @@
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
 
+pub mod chain;
 pub mod cip;
 mod connection_state;
 pub mod crypto;
-mod epoch;
+pub mod epoch;
 mod error;
 mod event;
 #[cfg(feature = "experiments")]

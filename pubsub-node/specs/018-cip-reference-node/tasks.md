@@ -705,7 +705,7 @@ guard `state.recovery.is_some()` and at the order and number of the effects
 **Story**: US4 · **Depends on**: WP04 · **Size**: M · **ADR**: none (0054,
 written in WP13)
 
-- [ ] T040 [US4] Tests first, failing for the right reason before T041: the
+- [x] T040 [US4] Tests first, failing for the right reason before T041: the
       four fixtures decode to the stated values (`parameters.hex` recomputed
       with `withdrawal_delay` and pinned); `topic-indefinite` equals `topic`;
       `encode(decode(x)) == x` for the definite fixtures; property:
@@ -714,16 +714,39 @@ written in WP13)
       over-`u64` integers, wrong constructor or arity, `t_epoch = 0`,
       `retention = 0`, `withdrawal_delay = 0`, an empty topic list; a
       malformed endpoint is skipped and a ninth dropped; arbitrary bytes never
-      panic.
-- [ ] T041 [US4] Implement. Scope: DESIGN 11.1 (types), 11.2; App B 2.4.
+      panic. Done: 81 unit tests in the files they test (2 in `types.rs`, 26
+      in `plutus_data.rs`, 53 in `datum.rs`), each group run first against
+      bodies that refuse or write nothing: 24 of 27 and 45 of 51 failed, and
+      the ones that passed are accounted for in `deviations.md` (W10-5). The
+      four fixtures were computed by a script outside the crate and are the
+      design's bytes; `parameters.hex` is appendix B's vector with the
+      header `8b` and the delay `02`, and appendix B's own vector is refused
+      for its ten fields. Then 94 single changes to the code, in a copy
+      outside the checkout: every one fails a test. Four tests or cases were
+      added or corrected because a change left the tests green without them
+      (W10-5). After the review: 83 unit tests, 55 of them in `datum.rs`
+      (`analysis.md`, Addendum 11).
+- [x] T041 [US4] Implement. Scope: DESIGN 11.1 (types), 11.2; App B 2.4.
       Files: `src/chain/{mod,types,plutus_data,datum}.rs`, `src/lib.rs`,
       `tests/fixtures/datums/{parameters,node,topic,topic-indefinite}.hex`.
-- [ ] T042 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Found: the error for bytes that are not Plutus Data carries a typed
+      fault, not text (W10-1); `NetworkKind`, `ClockAnchor` and
+      `BeaconSource` are here because WP11 needs them before WP13 (W10-2);
+      what the decoder accepts and bounds where the design has one sentence
+      (W10-3), with a note for WP16 and WP37 that the length of an inline
+      datum is theirs to bound; the datum rules where the design is silent
+      (W10-4), with a note for WP17 and WP22 that a host name is checked for
+      length and characters only. No file beyond the plan's list, no
+      dependency, `Cargo.lock` unchanged.
+- [x] T042 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: all three pass at each of the
+      package's commits; 629 tests in the library with all features (548
+      before), the six pin tests with their recorded digests. After the
+      review: 631.
 
 ---
 
@@ -731,7 +754,16 @@ written in WP13)
 
 **Story**: US4 · **Depends on**: WP02, WP10 · **Size**: M · **ADR**: 0053
 
-- [ ] T043 [US4] Tests first, failing for the right reason before T044:
+**Note**: `BeaconSource` exists: WP10 defined it in `src/chain/datum.rs`,
+where the parameters datum decodes into it, with `NetworkKind`, `ClockAnchor`
+and `Slot` in `src/chain/types.rs`. The methods this package gives the type
+are an inherent `impl` in `src/epoch/beacon.rs`; the type does not move
+(`deviations.md`, W10-2). A decoded `ParametersDatum` already has
+`t_epoch ≥ 1`, `cutoff_margin ≥ 1`, a pending change after the anchor and a
+ledger `epoch_length ≥ 1`; one built by hand need not, so
+`EpochSchedule::from_parameters` keeps its checks.
+
+- [x] T043 [US4] Tests first, failing for the right reason before T044:
       properties: `start_slot` strictly increasing; `epoch_at(start(e)) == e`;
       `end(e) == start(e + 1)`; continuity across a pending change and
       equality with `promoted()`; cutoffs never decrease with `e`;
@@ -740,22 +772,66 @@ written in WP13)
       devnet; the ledger beacon answers `NotYet` until its source has the
       nonce and then caches it; fixing slots at ledger epoch boundaries; the
       margin floor check; `SlotClock` round trip and saturation before the
-      anchor.
-- [ ] T044 [US4] Implement. Scope: DESIGN 10.2, 10.3, 11.6 (`WallClock`,
+      anchor. Done: 96 unit tests in the files they test (37 in
+      `schedule.rs`, 41 in `beacon.rs`, 18 in `clock.rs`), run first against
+      bodies that refuse or answer nothing: 87 of 95 failed. The eight that
+      passed need nothing of those bodies (a schedule's accessors, two cases
+      whose answer is `None`, five properties that hold of a function that
+      always refuses); each fails under at least one of the single changes
+      below. One of the 87 went with a bound on the seed's length that no
+      test could reach, and two were added later. The properties run over
+      the whole 64-bit range against arithmetic in 128 bits as well as over
+      the numbers a network has. The four vectors of η are the design's,
+      recomputed outside the crate before the code existed; three more,
+      computed the same way, have fields whose bytes all differ, since in
+      the design's every field repeats one byte. Then 122 single changes to
+      the three files, in a copy outside the checkout: 121 fail a test, and
+      the one that passes changes no value. One change to the time of a slot
+      far from the anchor passed at first; two properties and the examples
+      three thousand million slots from an anchor were added for it (ADR
+      0053, Consequences). After the review (`analysis.md`, F67 to F73):
+      104 unit tests (43, 41 and 20). The review found four single changes
+      outside the 122 that passed and change a value; each now fails a
+      test. Three of the properties over the whole 64-bit range had few
+      cases with an answer to assert on, so the sentence above on the whole
+      range held for the others only; the three now draw the epoch, the
+      descriptor and the margin from what the schedule leaves room for and
+      assert on every case, and two tests with a fixed seed hold the
+      spread of the cases. No test reads the machine's clock.
+- [x] T044 [US4] Implement. Scope: DESIGN 10.2, 10.3, 11.6 (`WallClock`,
       `ManualClock`, `SlotClock`; the ticker comes in WP18); App B 2.2, 2.10.
       Files: `src/epoch/{schedule,beacon,clock}.rs`, `src/epoch/mod.rs`,
-      `docs/decisions/0053-epoch-randomness-beacons.md`.
-- [ ] T045 [US4] Write ADR 0053 (Epoch randomness: deterministic test beacon
+      `docs/decisions/0053-epoch-randomness-beacons.md`. Found, each with
+      its reason in ADR 0053 ("Where the design documents differ, and what
+      was built"): `ChainError` is defined here, in `src/chain/source.rs`,
+      because the nonce source's signature names it and WP13 comes later;
+      the deployment is taken as its 28 bytes, `DeploymentId` being WP06's;
+      `ScheduleError` has `BeforeLedgerZero` and `BeaconError` has
+      `NonceSourceMissing`, `Schedule` and `MarginBelowFloor`; the margin
+      floor is `cutoff_margin_floor` and `check_cutoff_margin`;
+      `EpochSchedule` has private fields, `new` and four accessors;
+      `SlotClock::new` refuses a slot length of zero; the nonce cache holds
+      at most eight ledger epochs; the two beacons have no public
+      constructor; the module `epoch` is public. No formula and no byte of
+      the design is changed. Files beyond the plan's list:
+      `src/chain/source.rs`, `src/chain/mod.rs`, `src/lib.rs`,
+      `docs/decisions/README.md`. No dependency, `Cargo.lock` unchanged.
+- [x] T045 [US4] Write ADR 0053 (Epoch randomness: deterministic test beacon
       and ledger epoch nonce) in
       `docs/decisions/0053-epoch-randomness-beacons.md`, in the existing ADR
       format, with the decision summarised in DESIGN 19, and add it to
-      `docs/decisions/README.md`.
-- [ ] T046 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `docs/decisions/README.md`. Done: the ADR has the decision of DESIGN
+      19, the schedule and the cutoff, the vectors, the differences from the
+      design with their reasons, and what the later packages find.
+- [x] T046 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: all three pass at each of the
+      package's commits; 727 tests in the library with all features (631
+      before), the six pin tests with their recorded digests. After the
+      review: 735 tests in the library.
 
 ---
 
@@ -763,6 +839,10 @@ written in WP13)
 
 **Story**: US4 · **Depends on**: WP06, WP11 · **Size**: S · **ADR**: none
 (0052, 0054)
+
+**Note**: `EpochSchedule` has private fields. The digest reads the four
+numbers through `t_epoch()`, `anchor_epoch()`, `anchor_slot()` and
+`pending()` (ADR 0053).
 
 - [ ] T047 [US4] Tests first, failing for the right reason before T048: the
       digest vector (405-byte preimage); property: changing any one field
@@ -786,6 +866,15 @@ written in WP13)
 ## WP13 — Chain source, memory chain, registry index and reader rules
 
 **Story**: US4 · **Depends on**: WP05, WP12 · **Size**: M · **ADR**: 0054
+
+**Note**: ADR 0054 records that datums are read by the crate's own reader in
+`src/chain/plutus_data.rs` and not by `minicbor`, which DESIGN 18 lists for
+them (`deviations.md`, W10-6).
+
+**Note**: `src/chain/source.rs` exists and holds `ChainError`, as appendix B
+2.5 states it: WP11 defined it for `LedgerNonceSource`, whose signature
+names it (ADR 0053). This package adds `ChainSource` beside it. `MemoryChain`
+implements `epoch::LedgerNonceSource` for its ledger nonces.
 
 - [ ] T050 [US4] Tests first, failing for the right reason before T051: rule
       P: absent, ambiguous, token required, each immutable field changed
@@ -915,6 +1004,13 @@ index by installs from then on.
 **Story**: US4 · **Depends on**: WP13 · **Size**: M · **ADR**: none (0054,
 0061)
 
+**Note**: `plutus_data::decode` bounds nesting and the number of values, not
+the length of its input. The record reader bounds the size of an inline
+datum before it becomes a `TxOutput::inline_datum` (`deviations.md`, W10-3).
+One decoded datum holds about 128 bytes for each byte of a small input, and
+up to 12.8 MB and its byte strings whatever its length; the bound, and how
+many datums are decoded at once, are sized from that.
+
 - [ ] T061 [US4] Tests first, failing for the right reason before T062: the
       block-hash vector; a `devnet_tx_hash` vector computed and pinned here; a
       partial last line is ignored until completed; effective slots never
@@ -944,6 +1040,24 @@ index by installs from then on.
 **Note**: the tree has the file `src/network.rs`, not a directory. This
 package moves it to `src/network/mod.rs` unchanged before adding
 `directory.rs` beside it (`analysis.md`, I3).
+
+**Note**: `beacon_for` takes the deployment as its 28 bytes and, for the
+ledger epoch nonce, the nonce source; without one it answers
+`NonceSourceMissing`. `Beacon::eta` answers `Schedule(..)` for an epoch that
+starts before the descriptor's first ledger epoch; `cutoff_slot` refuses the
+same epoch first, so a follower that computes the cutoff before it asks for
+η does not reach it. The ledger beacon keeps the nonces of at most eight
+ledger epochs and does not drop them on a rollback (ADR 0053).
+
+**Note**: an `Endpoint` decoded from a datum has a port from 1 to 65535 and,
+for a host name, 1 to 255 ASCII letters, digits, `-` and `.`; nothing else
+about the name is checked (`deviations.md`, W10-4). The decoder holds an
+endpoint to no class of address: an address may be loopback, link-local,
+private, unspecified, multicast or broadcast, and a name may be the text of
+an address in a spelling that some resolvers read as one (`127.0.0.1`,
+`0x7f.1`, `2130706433`). The address book passes on
+what the datum says; the address policy is the dialler's, on each resolved
+socket address (App C 2.6, step 3).
 
 - [ ] T064 [US4] Tests first (MemoryChain and ManualClock; no timers), failing
       for the right reason before T065: inputs are emitted only when the
@@ -986,6 +1100,10 @@ refuses an acceptance that does not count admissions as it grants them, and
 `into_cip` does not check that the key and the verifier are Ed25519's: that
 is `from_parts`' to hand in (ADR 0062, "Not checked"; `analysis.md`, F39
 and F40).
+
+**Note (from WP11)**: `SlotClock::new` returns a `Result`: an anchor with a
+slot length of zero is refused (`ClockError::ZeroSlotLength`). `slot_ticker`
+is not built; it goes into `src/epoch/clock.rs` beside the clocks (ADR 0053).
 
 - [ ] T067 [US4] Tests first (tokio time paused, a manual clock, waits on
       getters), failing for the right reason before T068: five nodes reach the
@@ -1169,6 +1287,18 @@ is split out of `src/network/mod.rs` here (`analysis.md`, I3).
 
 **Note**: the tokio features added here are recorded by ADR 0056, written in
 WP24; name them in this package's commit message (`analysis.md`, C2).
+
+**Note**: a host name from the registry is untrusted text: the datum
+decoder checks its length and characters only, not its labels
+(`deviations.md`, W10-4). It holds an endpoint to no class of address
+either: an address may be loopback, link-local, private, unspecified,
+multicast or broadcast, and a name may be the text of an address in a
+spelling that some resolvers read as one (`127.0.0.1`, `0x7f.1`,
+`2130706433`), or `localhost`. The address policy of App C 2.6 (step 3) is
+therefore applied to every socket address after resolution, of a literal and
+of a name alike, never to the kind of host the datum gave; an address it
+refuses is a failed attempt for that identity (backoff), not a reason to
+resolve again.
 
 - [ ] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
@@ -1364,6 +1494,16 @@ WP24; name them in this package's commit message (`analysis.md`, C2).
 
 **Story**: US6 · **Depends on**: WP24, WP27 · **Size**: M · **ADR**: none
 (0060)
+
+**Note**: appendix B has the node check
+`min_notice ≥ max_cutoff_lead(beacon, cutoff_margin)` at start (R-B3), over
+the parameter output as first read; `epoch::max_cutoff_lead` exists.
+DESIGN 15.3 does not list the check and the plan's test lists do not name
+it. It is WP38's, with the refusal of a margin below the floor
+(`epoch::check_cutoff_margin`, ADR 0053): T134 and T135 carry it as an
+addition to the plan's text (`analysis.md`, F71). This package assembles
+the start-up sequence without it; a devnet's genesis satisfies it with
+equality (`min_notice = lead + cutoff_margin`, DESIGN 16.1).
 
 - [ ] T101 [US6] Tests first, failing for the right reason before T102:
       started on a temporary devnet directory the node reaches phase
@@ -1627,6 +1767,13 @@ none
 **Story**: US8 · **Depends on**: WP13 · **Size**: M · **ADR**: none (amends
 0054 with the verified endpoint list)
 
+**Note**: `plutus_data::decode` bounds nesting and the number of values, not
+the length of its input. The response reader bounds the size of an inline
+datum before it becomes a `TxOutput::inline_datum` (`deviations.md`, W10-3).
+One decoded datum holds about 128 bytes for each byte of a small input, and
+up to 12.8 MB and its byte strings whatever its length; the bound, and how
+many datums are decoded at once, are sized from that.
+
 - [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
       loopback port serving fixtures), failing for the right reason before
       T131: tip, block at a height, genesis to `ClockAnchor`; transactions
@@ -1658,6 +1805,31 @@ none
 **Story**: US8 · **Depends on**: WP17, WP28, WP37 · **Size**: M · **ADR**:
 0063
 
+**Note**: `BeaconError::DescriptorMismatch` is declared and nothing produces
+it yet: comparing the beacon descriptor with the network's genesis is this
+package's. The margin floor is `epoch::check_cutoff_margin`, a pure function
+that answers `MarginBelowFloor { margin, floor }`; `beacon_for` already
+refuses the deterministic source off a devnet (ADR 0053). The check of
+`min_notice` (appendix B, R-B3) is this package's too: no step of
+DESIGN 15.3 and no test list of the plan names it, so T134 and T135 carry
+it after the plan's text (`analysis.md`, F71). It holds for either beacon
+source and is made where the margin floor is, over the parameter output as
+first read.
+
+The design's ledger example (appendix B, D3, and the pinned parameters
+datum of appendix B 2.4: a window of 34,560 slots, a margin of 600,
+`min_notice` 130,000, a schedule anchored at slot 1,000 with the
+descriptor's first ledger epoch at slot 0) shows the arithmetic of the
+cutoff and is not a deployment a node runs: the margin is below the floor
+of 25,920, every epoch that starts in the descriptor's first ledger epoch
+has `CutoffUnderflow`, and with a margin at the floor `min_notice` is below
+`max_cutoff_lead` (146,879). A test that starts a node with the
+ledger-nonce beacon on that geometry takes a margin of at least 25,920, a
+`min_notice` of at least `max_cutoff_lead(beacon, cutoff_margin)`, and a
+schedule whose anchor epoch starts in a ledger epoch whose first slot is
+at least `stabilisation_window + cutoff_margin` (ADR 0053, "Vectors";
+`analysis.md`, F69).
+
 - [ ] T134 [US8] Tests first, failing for the right reason before T135:
       `CrossChecked` passes agreement and turns a differing block hash or
       transaction list into `Unavailable`, on which the node holds; the
@@ -1667,12 +1839,19 @@ none
       ledger epoch boundary (`NotYet`, brief overrun, install); a rollback
       deeper than the confirmation depth with unchanged content continues,
       with a changed running snapshot stops the node, which resumes at the
-      next epoch.
+      next epoch. Added to the plan's list after the review of WP11
+      (`analysis.md`, F71): the runtime refuses a deployment whose
+      `min_notice` is below `max_cutoff_lead(beacon, cutoff_margin)`, under
+      either beacon source, and runs one where the two are equal.
 - [ ] T135 [US8] Implement. Scope: DESIGN 10.3 (rules), 11.7 (deep rollback),
       11.9, 15.3 (steps 5 and 10). Files:
       `src/chain/{cross_check,follower,mod}.rs`, `src/runtime/mod.rs`,
       `src/config/validate.rs`, `tests/cip_in_process.rs`,
-      `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`.
+      `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`. Added
+      to the plan's scope after the review of WP11 (`analysis.md`, F71):
+      the start-up check `min_notice ≥ max_cutoff_lead(beacon,
+      cutoff_margin)` of appendix B, requirement R-B3, made with the margin
+      floor.
 - [ ] T136 [US8] Write ADR 0063 (Indexer trust, cross-checking and rollback
       handling) in
       `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`, in the
