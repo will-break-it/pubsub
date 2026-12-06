@@ -199,15 +199,24 @@ built.
   copied, and the fixed-size fields are arrays, not allocations.
 - What is allocated is measured, by `tests/wire_allocation.rs`, whose
   allocator counts the requests of the thread that decodes. An input
-  refused by the envelope or by the link body costs nothing. A link message
-  that is accepted costs one request of its body's length (137 to 145
-  bytes), for the comparison. A published message that is accepted costs
-  four requests, three if its payload is empty, none larger than the input
-  plus 18 bytes: the CIP decoder encodes what it read to compare and copies
-  the payload, once, and the envelope encodes the body once more, through
-  the CIP's encoder, into a buffer of the body's length. A published
-  message that is refused for its structure costs nothing or one request of
-  at most 32 bytes.
+  refused by the envelope costs nothing, and so does a link body that
+  cannot be read. A link message that is accepted costs one request of its
+  body's length (137 to 145 bytes), for the comparison. A published message
+  that is accepted costs four requests, three if its payload is empty, none
+  larger than the input plus 18 bytes: the CIP decoder encodes what it read
+  to compare and copies the payload, once, and the envelope encodes the
+  body once more, through the CIP's encoder, into a buffer of the body's
+  length. A published message that is refused for its structure costs
+  nothing or one request of at most 32 bytes.
+- A body that is read and refused as `NonCanonical`, because it is in
+  another form than its encoding, costs that one encoding, since encoding
+  it is how the form is found. For a link message that is one request of
+  the body's length: the 140 bytes of a message with its epoch, 7, written
+  as `18 07` cost one request of 138. For a published message it is one
+  request of 192 bytes and the payload, made by the CIP decoder; a body in
+  another form is at least one byte longer than the shortest, so the
+  request exceeds the input by 17 bytes at most. A header in another form
+  is refused before the body is looked at and costs nothing.
 
 Where the 18 bytes come from: the encoder of `cip::message` reserves, for
 every message it writes, the bytes around a payload at their widest, 192,
@@ -388,7 +397,9 @@ F92). All are confirmed.
   are now drawn over the five widths of a head, the shortest message and
   the two inputs of four bytes are fixed cases, and the property has a
   branch for the first bytes of a published message followed by a few of
-  any kind.
+  any kind. Since the check of these fixes (below) it also draws, on their
+  own, published messages with both integers and the payload's length in
+  one byte each.
 - **A payload over the limit is `TooLarge` at every length** (F88), by the
   check of the body's length described under "The strict decoder". It was
   `BadType` for most such payloads, against appendix C 2.3.2 rule 4 and
@@ -445,6 +456,36 @@ F92). All are confirmed.
 - **A documentation comment named a section of the design** (F90). It is
   an ordinary comment now.
 
+The check of these fixes made three findings (`analysis.md`, F93 to F95),
+all minor and all confirmed; none is in the code.
+
+- **A figure recorded as measured was not** (F93). This record and the
+  ledger said that with the reserve at 17 five of the eleven tests of the
+  allocation test fail, the property among them. Measured again, in 200
+  runs of the tests as they stood: three fail on every run, and the
+  property in 64. Only four of the eleven can fail on that constant; the
+  fifth that uses it asserts that a text is larger than the input and the
+  reserve, which a smaller reserve leaves true. The sentence under
+  "Consequences" is corrected in place.
+- **The property could draw the extreme and seldom did** (F94). A
+  published message with both integers and the payload's length below 24
+  was one in 75 of those drawn, and reached the decoder unchanged in fewer
+  cases still: with the reserve at 17 the property passed two runs in
+  three. The three fixed tests held the constant; the property alone did
+  not. Such messages are now drawn on their own, a quarter of all messages,
+  and with the reserve at 17 the property failed in each of 400 runs.
+- **Two summaries said "costs nothing" of what costs one request** (F95):
+  the list above, of an input "refused by the envelope or by the link
+  body", and the comment at the head of the test. A link message in
+  another form than its encoding is read, encoded and then refused, and a
+  published message in another form costs the CIP decoder's encoding,
+  which the list did not name. The property's arm for `NonCanonical`
+  already allowed one request, and the statement of what holds was right.
+  The list has an item for it, and a fixed test,
+  `a_message_in_another_form_than_its_encoding_costs_that_encoding`, holds
+  the three cases: the link message, the published message, and a header
+  in another form, which costs nothing.
+
 ## Consequences
 
 - The experiments' output is unaffected: the module is new and nothing in
@@ -496,10 +537,20 @@ F92). All are confirmed.
   checked for its length only; a second copy of the payload in the CIP
   decoder; the CIP encoder's reserve one byte larger; the buffer of the
   envelope's comparison 19 bytes larger. Every one fails at least two
-  tests. Two to the tests: with the reserve at 17, five of the eleven
-  tests of the allocation test fail, the property among them; without the
-  bound for the text of an error the property fails. At the reviewed
-  commit the tests passed with the reserve at 17 and with one bound.
+  tests. Two to the tests: with the reserve at 17, three of the eleven
+  tests of the allocation test fail on every run, and the property in
+  about one run in three (64 of 200); without the bound for the text of an
+  error the property fails (200 of 200). At the reviewed commit the tests
+  passed with the reserve at 17 and with one bound. This item said "five
+  of the eleven, the property among them" until the check of the fixes
+  (F93).
+- After that check the property draws the shortest messages on their own
+  and a twelfth test holds what a refusal for the form costs. With the
+  reserve at 17, five of the twelve fail, the property among them, in each
+  of 400 runs: the three as before, the property, and the new test, which
+  asserts that a published message in another form stays a byte below the
+  reserve. The new test also fails with the CIP encoder's reserve one byte
+  larger and with the buffer of the envelope's comparison one byte larger.
 
 ## Alternatives considered
 

@@ -1229,7 +1229,9 @@ for its length only on the way out, and the record says why. What
 `from_wire` costs for each frame, and that it is spent before the checks of
 the core, is recorded for WP21 and WP22. The counts of T073 are those of
 the package as it was built: after the review `src/wire/` has 65 unit
-tests and `tests/wire_allocation.rs` 11.
+tests and `tests/wire_allocation.rs` 11, and 12 after the check of the
+review's fixes (`analysis.md`, F93 to F95), which also made the property
+draw the shortest messages on their own.
 
 - [x] T070 [US5] Tests first, failing for the right reason before T071: exact
       bytes of a link control message (139 bytes for a small epoch); the

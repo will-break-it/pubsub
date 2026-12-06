@@ -1460,8 +1460,10 @@ the packages that give the conversion its caller. The record is ADR 0055,
   cases that assert the excess exactly, with the cases where it is 17, 16
   and −2; the property draws the sequence number, the timestamp and the
   epoch over the five widths of a head and payloads over three. With the
-  old figure five of the eleven tests fail, the property among them. ADR
-  0055 and T070 are corrected.
+  old figure three of the eleven tests fail on every run, and the property
+  in about one run in three (corrected in place: "five of the eleven, the
+  property among them" stood here until the check of the fixes, F93 and
+  F94 in addendum 16). ADR 0055 and T070 are corrected.
 - **F87 (HIGH, test coverage; part of the third report of F86)** — the one
   assertion made for every result, the input and the reserve, is false for
   a short input that the CIP decoder refuses for an item's type: `82 00 87
@@ -1545,8 +1547,10 @@ eight changes to the code (four to the check of a body's length, the
 emitter checked for its length only, a second copy of the payload in the
 CIP decoder, the CIP encoder's reserve one byte larger, the buffer of the
 envelope's comparison 19 bytes larger), each failing at least two tests;
-and two to the tests (the reserve at 17; no bound for the text of an
-error), each failing the property.
+and two to the tests: no bound for the text of an error, which fails the
+property, and the reserve at 17, which fails three fixed tests and, as the
+tests then stood, the property in one run of three (corrected in place;
+F93).
 
 The gates pass at each of the four commits of code and tests, each checked
 in a copy of its tree before it was made; 1,170 tests pass in the library
@@ -1554,3 +1558,79 @@ in a copy of its tree before it was made; 1,170 tests pass in the library
 `wire::convert` for the keys on the way out), the 11 of
 `tests/wire_allocation.rs` (7 before), and the six of the pin with their
 recorded digests.
+
+## Addendum 16 — 2026-12-06 (the check of the WP19 fixes: F93–F95)
+
+Numbered in the lane that built WP19, like addendum 15.
+
+The check of the fixes for F86–F92 made three findings, all minor: a
+figure in the record of the fixes, the strength of the property, and two
+summary sentences. Each was checked against the code and measured in a
+copy of the source outside the checkout before anything was changed. All
+three are confirmed. None is in the code of the decoder, which is
+unchanged.
+
+- **F93 (LOW, record; introduced with the fixes)** — ADR 0055 and F86
+  above said, as measured, that with the reserve at 17 five of the eleven
+  tests of `tests/wire_allocation.rs` fail, the property among them. Not
+  so. Measured in 200 runs of the tests as they stood, with `const
+  RESERVE: usize = 17`: three fail on every run
+  (`the_reserve_is_what_the_shortest_message_leaves_of_the_widest`,
+  `an_accepted_message_costs_its_bytes_three_times_and_its_payload_once`,
+  `the_shortest_message_is_where_a_request_exceeds_the_input_most`), and
+  the property in 64 runs; the check counted 8 of 40. Only four of the
+  eleven can fail on that constant: the fifth that uses it,
+  `a_refusal_by_the_cip_decoder_costs_at_most_the_text_of_an_error`,
+  asserts that the text is larger than the input and the reserve, and a
+  smaller reserve leaves that true. It is the kind of defect F86 was, a
+  figure written down and not measured, in the record of its own fix.
+  **Resolution**: the three sentences are corrected in place, in F86, in
+  the paragraph under F92 and in ADR 0055, each saying what stood there.
+  The other figure of that paragraph was measured again and holds: without
+  the bound for the text of an error the property fails, in 200 runs of
+  200.
+- **F94 (LOW, test coverage)** — the property could draw the message in
+  which a request exceeds the input most, and seldom did. The sequence
+  number and the timestamp were below 24 in one draw of five each and the
+  payload's length in three of nine, so one published message in 75 had all
+  three heads in one byte, and it had to reach the decoder as it was or
+  with a byte of content changed: less than one case in a run of 256. With
+  the reserve at 17 the property passed 136 runs of 200, which is about one
+  such case in 660. The fixed tests held the constant on every run, so what
+  F86 found was covered; the property, which the fix said draws the
+  extreme, held it one run in three. **Resolution**: published messages
+  with both integers and the payload's length below 24 are drawn on their
+  own, with a weight of two beside three each for link messages and
+  published messages of any width. With the reserve at 17 the property
+  fails, in 400 runs of 400; unchanged it passed 300 runs of 300.
+- **F95 (LOW, docs; the sentence of ADR 0055 is older than the fixes)** —
+  the comment at the head of `tests/wire_allocation.rs` said that "what the
+  envelope or the body of a link message refuses costs nothing", and ADR
+  0055 that "an input refused by the envelope or by the link body costs
+  nothing". A link message in another form than its encoding is read
+  without a request, encoded to be compared, and refused as
+  `NonCanonical`: one request of the body's length. Reproduced: 140 bytes
+  with the epoch written as `18 07`, one request of 138. The ADR's list
+  also left out the published message in another form, which costs the
+  one encoding the CIP decoder makes, 192 bytes and the payload; the input
+  is at least a byte longer than the shortest, so that is the input and 17
+  bytes at most. Reproduced with the sequence number 0 written as `18 00`
+  and payloads of 0, 5, 23 and 1,000 bytes. The property's arm for
+  `NonCanonical` (at most one request, of at most the input and the
+  reserve) and the ADR's statement of what holds were right.
+  **Resolution**: the comment and the list say it, and
+  `a_message_in_another_form_than_its_encoding_costs_that_encoding`
+  asserts the three cases exactly: the link message, the published
+  message, and a header in another form, which is refused before the body
+  is looked at and costs nothing.
+
+Shown to fail, one change at a time in a copy of the source outside the
+checkout, against `tests/wire_allocation.rs`: the reserve at 17 fails
+five of the twelve tests, the property and the new test among them, on
+every one of 400 runs; the CIP encoder's reserve one byte larger fails
+four, the new test among them; the buffer of the envelope's comparison one
+byte larger fails five, the new test among them.
+
+The gates pass at the commit of the test and at the commit of the record;
+the library's tests are unchanged, the allocation test has 12 (11 before),
+and the six of the pin pass with their recorded digests.
