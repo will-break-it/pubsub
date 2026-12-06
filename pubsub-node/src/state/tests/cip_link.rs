@@ -466,6 +466,7 @@ fn cip_parts() -> CipParts {
         profile: CipProfile {
             deployment: cip_deployment(),
         },
+        recovery: RecoveryConfig::default(),
     }
 }
 

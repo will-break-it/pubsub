@@ -475,6 +475,10 @@ impl Driver {
                     });
                 }
                 Effect::Misbehaved { .. } => outcome.severed += 1,
+                // The application's notifications are the CIP profile's;
+                // the cores an experiment drives are in the prototype
+                // profile and emit none.
+                Effect::Notify(_) => {}
             }
         }
     }

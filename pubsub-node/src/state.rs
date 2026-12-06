@@ -28,6 +28,7 @@ use crate::message::{
 use crate::peer::PeerId;
 use crate::profile::{CipProfile, Profile, ProfileError};
 use crate::received::{Origin, ReceivedDelivery};
+use crate::recovery::{AppNotification, DeliverySource, Recovery, RecoveryConfig};
 use crate::strategies::acceptance::ConnectionAcceptanceStrategy;
 use crate::strategies::config::NodeStrategies;
 use crate::strategies::connection::ConnectionStrategy;
@@ -188,6 +189,11 @@ pub(crate) struct NodeState {
     /// Installed with the snapshot; empty until one is, and never read in
     /// the prototype profile, whose open topic takes any key.
     registered_nodes: Arc<BTreeSet<PublicKey>>,
+    /// The recovery state: the message store and its settings. Present in
+    /// the CIP profile and only there. Where it is present the record point
+    /// is the acceptance point ([`recovery::accept`]) and `seen` is not
+    /// used; where it is absent the record point keeps its set of hashes.
+    recovery: Option<Recovery>,
 }
 
 /// Whether a key may publish on a topic, as the node sees it now.
@@ -230,6 +236,9 @@ impl Standing {
 pub(crate) struct CipParts {
     /// What the profile is bound to: the deployment.
     pub(crate) profile: CipProfile,
+    /// The settings of recovery: the bounds of the message store among
+    /// them.
+    pub(crate) recovery: RecoveryConfig,
 }
 
 impl NodeState {
@@ -274,6 +283,7 @@ impl NodeState {
             refused_dials: BTreeSet::new(),
             selected: BTreeSet::new(),
             registered_nodes: Arc::default(),
+            recovery: None,
         }
     }
 
@@ -290,7 +300,10 @@ impl NodeState {
     /// ([`ConnectionAcceptanceStrategy::counts_admissions_as_granted`]);
     /// [`ProfileError::PublisherLinksUnsupported`] if either publisher
     /// strategy is present; and [`ProfileError::IdentityNotEd25519`] unless
-    /// the node's identity is a valid Ed25519 public key.
+    /// the node's identity is a valid Ed25519 public key. A node in the CIP
+    /// profile keeps a message store, bounded by the recovery settings:
+    /// [`ProfileError::Recovery`] if a setting is out of bounds
+    /// ([`RecoveryConfig::validate`]).
     // Called by the tests only until the node's CIP constructor exists.
     #[allow(dead_code)]
     // The parts are the state's to keep: those to come are not `Copy`.
@@ -307,8 +320,10 @@ impl NodeState {
         }
         // Taken apart by name, so that a part added later cannot be left
         // out of the state.
-        let CipParts { profile } = parts;
+        let CipParts { profile, recovery } = parts;
+        recovery.validate()?;
         self.profile = Profile::Cip(profile);
+        self.recovery = Some(Recovery::new(recovery));
         Ok(self)
     }
 
@@ -358,6 +373,15 @@ impl NodeState {
         } else {
             Standing::NotInSnapshot
         }
+    }
+
+    /// The retention of `topic`, in complete epochs, as its registry entry
+    /// states it: `None` for a topic that is not registered and for one
+    /// whose entry states none.
+    pub(crate) fn topic_retention(&self, topic: &TopicId) -> Option<u64> {
+        self.registered_topics
+            .get(topic)
+            .and_then(TopicEntry::retention)
     }
 
     /// A signed control message for `to` carrying `action`, in the
@@ -673,6 +697,11 @@ pub(crate) enum Effect {
         /// A static cause tag for the operator log.
         cause: &'static str,
     },
+    /// Tell the application: a message was accepted, or something about a
+    /// stream changed. The executor hands the notification to the node's
+    /// notification sink. Emitted by the acceptance point of the CIP
+    /// profile; a node in the prototype profile emits none.
+    Notify(AppNotification),
 }
 
 impl Effect {
@@ -1230,28 +1259,111 @@ fn fanout(
         .collect()
 }
 
+/// Check 4 of the message path, with the duplicate's fast path before the
+/// verifier: the message has a form in the node's profile, and its signature
+/// verifies over that form. Returns the message's hash under the profile.
+///
+/// The bytes the publisher signed are built once and serve both the hash
+/// and the signature.
+///
+/// - A message with no form in the profile has no bytes a signature could
+///   cover: [`DropCause::MalformedForProfile`], and the verifier is not
+///   asked.
+/// - A message the store holds under this hash, with the very signature
+///   bytes that were verified when it was accepted, is the same message:
+///   [`DropCause::Duplicate`], and the verifier is not asked again. A known
+///   hash under other signature bytes says nothing of those bytes, so they
+///   are verified like any other.
+/// - A signature that does not verify: [`DropCause::InvalidSignature`].
+///
+/// Reads the state and changes nothing.
+fn authenticate(state: &NodeState, signed: &SignedMessage) -> Result<MessageHash, DropCause> {
+    let preimage = state
+        .profile
+        .message_preimage(&signed.plain)
+        .ok_or(DropCause::MalformedForProfile)?;
+    let hash = Profile::hash_preimage(&preimage);
+    let held_as_signed = state.recovery.as_ref().is_some_and(|recovery| {
+        recovery
+            .store
+            .get(&hash)
+            .is_some_and(|held| held.signature == signed.signature)
+    });
+    if held_as_signed {
+        return Err(DropCause::Duplicate);
+    }
+    state
+        .verifier
+        .verify(
+            signed.plain.publisher_id.as_public_key(),
+            &preimage,
+            &signed.signature,
+        )
+        .map_err(|_| DropCause::InvalidSignature)?;
+    Ok(hash)
+}
+
 /// Record a verified message and fan it out — the shared tail of both paths
 /// (R9). The caller has already run every check, including signature
-/// verification, so this is the single record point.
+/// verification, so this is the single record point. `hash` is the message's
+/// hash under the node's profile ([`authenticate`]).
 ///
-/// The duplicate-suppression gate sits here (FR-012/013): keyed on the content
-/// hash and checked **after** verification, so a forged message that fails
-/// verification never enters `seen`. An already-seen hash is dropped
-/// (`duplicate`) — not recorded, not fanned out — which bounds forwarding in a
-/// cyclic mesh and suppresses a re-published / relayed-back copy (FR-015). A
-/// first-seen message is marked seen, recorded with the given `origin`, then
-/// forwarded to the strategy-selected downstream (split-horizon `exclude`).
-/// Both the publish and receive paths route through here, so they dedup
+/// **Prototype profile.** The duplicate-suppression gate sits here
+/// (FR-012/013): keyed on the content hash and checked **after**
+/// verification, so a forged message that fails verification never enters
+/// `seen`. An already-seen hash is dropped (`duplicate`) — not recorded, not
+/// fanned out — which bounds forwarding in a cyclic mesh and suppresses a
+/// re-published / relayed-back copy (FR-015). A first-seen message is marked
+/// seen, recorded with the given `origin`, then forwarded to the
+/// strategy-selected downstream (split-horizon `exclude`).
+///
+/// **CIP profile.** The message goes to the acceptance point
+/// ([`recovery::accept`]), which decides over the message store: a content
+/// it holds is a duplicate, a third content for one topic, publisher and
+/// sequence number is refused, and anything else is stored and the
+/// application told. A refused message is neither recorded nor forwarded;
+/// an accepted one is forwarded after its notifications.
+///
+/// Both the publish and receive paths route through here, so they decide
 /// identically.
 fn record_and_fanout(
     state: &mut NodeState,
     signed: SignedMessage,
+    hash: MessageHash,
     origin: Origin,
     exclude: Option<&PeerId>,
 ) -> (MessageOutcome, Vec<Effect>) {
+    if state.recovery.is_some() {
+        let source = match origin {
+            Origin::Local => DeliverySource::Publish,
+            Origin::Peer(_) => DeliverySource::Dissemination,
+        };
+        let mut effects = Vec::new();
+        let accepted = recovery::accept(state, &signed, hash, origin.clone(), source, &mut effects);
+        return match accepted {
+            Ok(recovery::Accepted::Delivered { .. }) => {
+                let forwards = fanout(state, &signed.plain.topic, &signed, &origin, exclude);
+                effects.extend(forwards);
+                (Ok(()), effects)
+            }
+            Err(refusal) => {
+                let cause = DropCause::from(refusal);
+                tracing::info!(
+                    target: "pubsub_node::node",
+                    event = "message_dropped",
+                    cause = cause.log_tag(),
+                    self_id = %state.self_id,
+                    topic = %signed.plain.topic,
+                    publisher_id = %signed.plain.publisher_id,
+                );
+                // The acceptance point appends nothing when it refuses.
+                (Err(cause), Vec::new())
+            }
+        };
+    }
     // `insert` returns false if the hash was already present: that is the
     // duplicate, dropped before any record or fan-out.
-    if !state.seen.insert(MessageHash::of(&signed.plain)) {
+    if !state.seen.insert(hash) {
         let cause = DropCause::Duplicate;
         tracing::info!(
             target: "pubsub_node::node",
@@ -1276,11 +1388,12 @@ fn record_and_fanout(
 ///
 /// The receive-path checks **minus** the connection gate and severance: the
 /// topic must be subscribed, registered, and the publisher authorized (proxy
-/// allowed — `publisher_id` need not be the node itself), and the signature must
-/// verify. A failing check is a plain `message_dropped` and **never** a
-/// severance (there is no upstream to sever). A passing message is recorded with
-/// [`Origin::Local`] and fanned out to every downstream on the topic (no
-/// split-horizon exclusion).
+/// allowed — `publisher_id` need not be the node itself), the message must
+/// have a form in the node's profile, and the signature must verify. A
+/// failing check is a plain `message_dropped` and **never** a severance
+/// (there is no upstream to sever). A passing message goes to the record
+/// point with [`Origin::Local`] and is fanned out to every downstream on the
+/// topic (no split-horizon exclusion).
 // FR-001..005,007,011,016; ADR 0021 §4; data-model §2.
 fn handle_publish(state: &mut NodeState, signed: SignedMessage) -> Vec<Effect> {
     publish_message(state, signed).1
@@ -1288,42 +1401,26 @@ fn handle_publish(state: &mut NodeState, signed: SignedMessage) -> Vec<Effect> {
 
 /// [`handle_publish`], with what became of the message beside the effects.
 fn publish_message(state: &mut NodeState, signed: SignedMessage) -> (MessageOutcome, Vec<Effect>) {
-    if let Some(cause) = validate_dissemination(state, &signed.plain) {
-        tracing::info!(
-            target: "pubsub_node::node",
-            event = "message_dropped",
-            cause = cause.log_tag(),
-            self_id = %state.self_id,
-            topic = %signed.plain.topic,
-            publisher_id = %signed.plain.publisher_id,
-        );
-        return (Err(cause), Vec::new());
+    // A publish has no upstream to sever — an invalid signature here is a
+    // plain drop like any other, not misbehavior (FR-004).
+    let checked = match validate_dissemination(state, &signed.plain) {
+        Some(cause) => Err(cause),
+        None => authenticate(state, &signed),
+    };
+    match checked {
+        Ok(hash) => record_and_fanout(state, signed, hash, Origin::Local, None),
+        Err(cause) => {
+            tracing::info!(
+                target: "pubsub_node::node",
+                event = "message_dropped",
+                cause = cause.log_tag(),
+                self_id = %state.self_id,
+                topic = %signed.plain.topic,
+                publisher_id = %signed.plain.publisher_id,
+            );
+            (Err(cause), Vec::new())
+        }
     }
-
-    if state
-        .verifier
-        .verify(
-            signed.plain.publisher_id.as_public_key(),
-            &signed.plain.signed_bytes(),
-            &signed.signature,
-        )
-        .is_err()
-    {
-        // A publish has no upstream to sever — an invalid signature here is a
-        // plain drop, not misbehavior (FR-004).
-        let cause = DropCause::InvalidSignature;
-        tracing::info!(
-            target: "pubsub_node::node",
-            event = "message_dropped",
-            cause = cause.log_tag(),
-            self_id = %state.self_id,
-            topic = %signed.plain.topic,
-            publisher_id = %signed.plain.publisher_id,
-        );
-        return (Err(cause), Vec::new());
-    }
-
-    record_and_fanout(state, signed, Origin::Local, None)
 }
 
 /// Transition for a signed dissemination message.
@@ -1331,11 +1428,11 @@ fn publish_message(state: &mut NodeState, signed: SignedMessage) -> (MessageOutc
 /// Records the delivery when the delivering peer holds an **admitting link**
 /// for the message's topic — any `Active` upstream entry, either kind — its
 /// topic is subscribed **and** a registered (legitimate) topic, its publisher
-/// is authorized, and its signature verifies; otherwise the message is dropped
-/// (with an info-level `message_dropped` event carrying the cause). A recorded
-/// message is then fanned out per the fan-out strategy, excluding the
-/// deliverer (split-horizon) — the same record-and-forward tail the publish
-/// path uses.
+/// is authorized, it has a form in the node's profile, and its signature
+/// verifies; otherwise the message is dropped (with an info-level
+/// `message_dropped` event carrying the cause). A recorded message is then
+/// fanned out per the fan-out strategy, excluding the deliverer
+/// (split-horizon) — the same record-and-forward tail the publish path uses.
 // The link gate is the FIRST check (keyed on the delivering peer — a payload
 // carries a publisher identity, not the sender's); the pre-existing chain
 // runs unchanged after it — subscribed?, registered?, authorized?, signature?
@@ -1377,66 +1474,60 @@ fn receive_message(
         return (Err(cause), Vec::new());
     };
 
-    // The shared subscribed → registered → authorized chain (R9); a failure is a
-    // plain drop logged with the receive-path `from=` field. The connection gate
-    // above and the signature-failure severance below stay path-specific.
-    if let Some(cause) = validate_dissemination(state, &signed.plain) {
-        tracing::info!(
-            target: "pubsub_node::node",
-            event = "message_dropped",
-            cause = cause.log_tag(),
-            self_id = %state.self_id,
-            from = %from,
-            topic = %signed.plain.topic,
-            publisher_id = %signed.plain.publisher_id,
-        );
-        return (Err(cause), Vec::new());
-    }
-
-    let verify_outcome = state.verifier.verify(
-        signed.plain.publisher_id.as_public_key(),
-        &signed.plain.signed_bytes(),
-        &signed.signature,
-    );
-    if verify_outcome.is_err() {
-        let cause = DropCause::InvalidSignature;
-        tracing::info!(
-            target: "pubsub_node::node",
-            event = "message_dropped",
-            cause = cause.log_tag(),
-            self_id = %state.self_id,
-            from = %from,
-            topic = %signed.plain.topic,
-            publisher_id = %signed.plain.publisher_id,
-        );
-        // Reaching signature verification means the link gate, subscription,
-        // registration, and authorization checks all passed — so a failure
-        // here, over the admitting link, is misbehavior. Sever silently: remove
-        // the entry that admitted the message and raise the misbehavior signal
-        // (the executor logs `connection_severed`); no Terminated is sent.
-        let topic = signed.plain.topic.clone();
-        let kind = admitting_key.kind;
-        state.upstream.remove(&admitting_key);
-        // Teardown atomicity of the symmetric establishment protocol: on a
-        // symmetric node every relay link is bidirectional by construction,
-        // so severing the admitting half removes its mirror too (ADR 0034).
-        if state.symmetric_edges && kind == LinkKind::Relay {
-            state.downstream.remove(&admitting_key);
+    // The shared subscribed → registered → authorized chain (R9), then the
+    // message's form and signature; a failure is logged with the
+    // receive-path `from=` field. The connection gate above and the
+    // signature-failure severance below stay path-specific.
+    let checked = match validate_dissemination(state, &signed.plain) {
+        Some(cause) => Err(cause),
+        None => authenticate(state, &signed),
+    };
+    let hash = match checked {
+        Ok(hash) => hash,
+        Err(cause) => {
+            tracing::info!(
+                target: "pubsub_node::node",
+                event = "message_dropped",
+                cause = cause.log_tag(),
+                self_id = %state.self_id,
+                from = %from,
+                topic = %signed.plain.topic,
+                publisher_id = %signed.plain.publisher_id,
+            );
+            if cause != DropCause::InvalidSignature {
+                return (Err(cause), Vec::new());
+            }
+            // Reaching signature verification means the link gate,
+            // subscription, registration, and authorization checks all
+            // passed — so a failure here, over the admitting link, is
+            // misbehavior. Sever silently: remove the entry that admitted
+            // the message and raise the misbehavior signal (the executor
+            // logs `connection_severed`); no Terminated is sent.
+            let topic = signed.plain.topic.clone();
+            let kind = admitting_key.kind;
+            state.upstream.remove(&admitting_key);
+            // Teardown atomicity of the symmetric establishment protocol: on
+            // a symmetric node every relay link is bidirectional by
+            // construction, so severing the admitting half removes its
+            // mirror too (ADR 0034).
+            if state.symmetric_edges && kind == LinkKind::Relay {
+                state.downstream.remove(&admitting_key);
+            }
+            let report = Effect::Misbehaved {
+                peer: from,
+                topic,
+                kind,
+                cause: cause.log_tag(),
+            };
+            return (Err(cause), vec![report]);
         }
-        let report = Effect::Misbehaved {
-            peer: from,
-            topic,
-            kind,
-            cause: cause.log_tag(),
-        };
-        return (Err(cause), vec![report]);
-    }
+    };
 
     // Record the delivery (origin = the delivering peer) and fan it out to the
     // node's other downstream on the topic, excluding the deliverer
     // (split-horizon). The shared record-and-forward tail with the publish path
     // (R9); the publish path passes `Origin::Local` and no exclusion.
-    record_and_fanout(state, signed, Origin::Peer(from.clone()), Some(&from))
+    record_and_fanout(state, signed, hash, Origin::Peer(from.clone()), Some(&from))
 }
 
 // Why a message was dropped.
@@ -1449,6 +1540,9 @@ mod handlers;
 
 // The link handshake of the CIP profile.
 mod link;
+
+// The acceptance point of the CIP profile.
+mod recovery;
 
 // Synchronous state-machine tests: construct a NodeState, apply scripted
 // events, assert on state and returned effects after each step. No async

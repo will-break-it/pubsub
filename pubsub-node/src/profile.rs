@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::cip;
 use crate::crypto::{MessageHash, Signer};
 use crate::message::{PlainMessage, SignedMessage};
+use crate::recovery::RecoveryConfigError;
 
 /// Identifies a deployment: the script hash of its parameter output. Nodes
 /// of different deployments never share a topology, and the link handshake
@@ -86,6 +87,9 @@ pub enum ProfileError {
     /// The node's identity is not a valid Ed25519 public key.
     #[error("the node identity is not a valid Ed25519 public key")]
     IdentityNotEd25519,
+    /// A recovery setting is out of bounds.
+    #[error("the recovery settings are not usable: {0}")]
+    Recovery(#[from] RecoveryConfigError),
 }
 
 /// The byte constructions a node speaks.

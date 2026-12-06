@@ -16,6 +16,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::network::{Network, NetworkHandle, NetworkSender, RoutingFrame};
 use crate::peer::PeerId;
 use crate::received::ReceivedDelivery;
+use crate::recovery::{AppNotification, NotificationSink};
 use crate::state::{apply, Effect, NodeState};
 use crate::subscription_registry::{MembershipEvent, SubscriptionRegistry};
 use crate::topic::TopicId;
@@ -149,6 +150,11 @@ impl Node {
         // id inside the loop task (to stamp outbound frames as `from`).
         let sender = handle.sender();
         let loop_self_id = node_id.clone();
+        // What the node tells its application goes to a sink, in the order
+        // the transition emitted it. A node built here is in the prototype
+        // profile, which tells nothing: its sink takes a notification and
+        // keeps none.
+        let notifications: Arc<dyn NotificationSink> = Arc::new(DiscardNotifications);
 
         // The node starts with an empty subscription set and derives it — and
         // its candidate sets — by folding the subscription-registry `watch` stream (ADR
@@ -190,7 +196,7 @@ impl Node {
                     apply(&mut guard, event)
                 };
                 for effect in effects {
-                    execute_effect(&sender, &loop_self_id, effect).await;
+                    execute_effect(&sender, &loop_self_id, notifications.as_ref(), effect).await;
                 }
                 if is_shutdown {
                     break;
@@ -482,9 +488,19 @@ impl Drop for Node {
 /// and is its own warn event, `link_violation`, without the topic: the topic
 /// of such a report is whatever the offending message named, and a name is
 /// text of the peer's choosing that must not reach the log.
-async fn execute_effect(sender: &NetworkSender, self_id: &PeerId, effect: Effect) {
+///
+/// `Notify` hands its notification to `notifications`, the node's sink.
+/// The effects of a batch are executed one after the other, so the sink
+/// receives a delivery before the forwards of the same message are sent.
+async fn execute_effect(
+    sender: &NetworkSender,
+    self_id: &PeerId,
+    notifications: &dyn NotificationSink,
+    effect: Effect,
+) {
     let handshake_violation = effect.is_handshake_violation();
     match effect {
+        Effect::Notify(notification) => notifications.notify(notification),
         Effect::Send { to, message } => {
             if let Err(error) = sender.send(self_id, &to, message).await {
                 tracing::warn!(
@@ -521,6 +537,14 @@ async fn execute_effect(sender: &NetworkSender, self_id: &PeerId, effect: Effect
             );
         }
     }
+}
+
+/// The sink of a node that has no application listening: a notification
+/// handed to it is dropped.
+struct DiscardNotifications;
+
+impl NotificationSink for DiscardNotifications {
+    fn notify(&self, _notification: AppNotification) {}
 }
 
 /// The network mailbox producer: forwards each inbound frame from the
@@ -634,4 +658,151 @@ async fn registry_indexer_loop<R: SubscriptionRegistry, T: TopicRegistry>(
     // alive for the loop; drop them explicitly when the task ends.
     drop(topic_registry);
     drop(subscription_registry);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::{execute_effect, DiscardNotifications};
+    use crate::connection_state::LinkKind;
+    use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
+    use crate::epoch::EpochIndex;
+    use crate::message::{Message, MessagePayload, PlainMessage, PublisherId, SignedMessage};
+    use crate::network::{InMemoryNetwork, Network};
+    use crate::peer::PeerId;
+    use crate::received::Origin;
+    use crate::recovery::{AppNotification, Delivery, DeliverySource, NotificationSink, StreamKey};
+    use crate::state::Effect;
+    use crate::topic::TopicId;
+
+    /// A sink that keeps what it is handed, in order.
+    #[derive(Default)]
+    struct Collected(Mutex<Vec<AppNotification>>);
+
+    impl NotificationSink for Collected {
+        fn notify(&self, notification: AppNotification) {
+            self.0.lock().expect("not poisoned").push(notification);
+        }
+    }
+
+    fn peer(byte: u8) -> PeerId {
+        PeerId::new(PublicKey::new(vec![byte; 32]))
+    }
+
+    fn message(sequence: u64) -> SignedMessage {
+        SignedMessage {
+            plain: PlainMessage {
+                topic: TopicId::from_id([0x77; 32]),
+                publisher_id: PublisherId::new(PublicKey::new(vec![4; 32])),
+                parent_hash: None,
+                sequence,
+                timestamp: Timestamp::from_millis(0),
+                payload: MessagePayload::Ping(sequence),
+            },
+            signature: Signature::new(vec![0x5a; 64]),
+        }
+    }
+
+    fn delivered(sequence: u64) -> AppNotification {
+        AppNotification::Delivered(Box::new(Delivery {
+            message: message(sequence),
+            hash: MessageHash::new([u8::try_from(sequence).expect("small"); 32]),
+            origin: Origin::Local,
+            source: DeliverySource::Publish,
+            late: false,
+            conflicts_with: None,
+            first_epoch: EpochIndex::new(3),
+        }))
+    }
+
+    fn equivocation() -> AppNotification {
+        AppNotification::Equivocation {
+            stream: StreamKey::of(&message(1)),
+            sequence: 1,
+            first: MessageHash::new([1; 32]),
+            second: MessageHash::new([2; 32]),
+        }
+    }
+
+    // The executor's arm for a notification: the sink is handed each one,
+    // whole and in the order of the batch, and the other effects of the
+    // batch are executed as before, each in its place: at the time the sink
+    // holds the first delivery nothing has been sent, and the message that
+    // follows it in the batch is on the wire before the next notification
+    // is handed over.
+    #[tokio::test]
+    async fn the_executor_hands_each_notification_to_the_sink_in_order() {
+        let network = InMemoryNetwork::new();
+        let node = network.register(peer(1)).await.expect("registers");
+        let mut other = network.register(peer(2)).await.expect("registers");
+        let mut mailbox = other.take_receiver();
+        let sender = node.sender();
+        let sink = Collected::default();
+
+        let batch = vec![
+            Effect::Notify(delivered(1)),
+            Effect::Send {
+                to: peer(2),
+                message: Message::Dissemination(message(1)),
+            },
+            Effect::Notify(equivocation()),
+            Effect::Misbehaved {
+                peer: peer(2),
+                topic: TopicId::from_id([0x77; 32]),
+                kind: LinkKind::Relay,
+                cause: "invalid_signature",
+            },
+            Effect::Notify(delivered(2)),
+        ];
+        let mut seen_at_each_step = Vec::new();
+        for effect in batch {
+            execute_effect(&sender, node.id(), &sink, effect).await;
+            let notified = sink.0.lock().expect("not poisoned").len();
+            seen_at_each_step.push((notified, mailbox.try_recv().is_ok()));
+        }
+
+        assert_eq!(
+            seen_at_each_step,
+            [(1, false), (1, true), (2, false), (2, false), (3, false)]
+        );
+        assert_eq!(
+            *sink.0.lock().expect("not poisoned"),
+            vec![delivered(1), equivocation(), delivered(2)]
+        );
+    }
+
+    // The sink of a node with no application listening takes a
+    // notification and the executor goes on to the next effect.
+    #[tokio::test]
+    async fn a_node_without_a_listener_discards_a_notification_and_goes_on() {
+        let network = InMemoryNetwork::new();
+        let node = network.register(peer(1)).await.expect("registers");
+        let mut other = network.register(peer(2)).await.expect("registers");
+        let mut mailbox = other.take_receiver();
+        let sender = node.sender();
+
+        execute_effect(
+            &sender,
+            node.id(),
+            &DiscardNotifications,
+            Effect::Notify(delivered(1)),
+        )
+        .await;
+        assert!(mailbox.try_recv().is_err(), "a notification sends nothing");
+
+        execute_effect(
+            &sender,
+            node.id(),
+            &DiscardNotifications,
+            Effect::Send {
+                to: peer(2),
+                message: Message::Dissemination(message(1)),
+            },
+        )
+        .await;
+        let frame = mailbox.try_recv().expect("the send that followed arrived");
+        assert_eq!(frame.from, peer(1));
+        assert_eq!(frame.message, Message::Dissemination(message(1)));
+    }
 }

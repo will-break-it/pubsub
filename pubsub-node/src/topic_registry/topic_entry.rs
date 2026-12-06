@@ -27,6 +27,10 @@
 //! the stream's diff does not change such an entry: read as the stream reads
 //! it, removing the last listed key would open a topic whose policy keeps it
 //! restricted. A stated policy changes only by being stated again.
+//!
+//! A CIP topic entry also states for how many complete epochs the topic's
+//! messages are kept: its [`retention`](TopicEntry::retention). The
+//! registry stream states none.
 
 use std::collections::BTreeSet;
 
@@ -80,12 +84,14 @@ enum Source {
     Stated,
 }
 
-/// A registered topic's publication policy, with the source that gave it.
-/// Two entries are equal when both are.
+/// A registered topic's publication policy, with the source that gave it,
+/// and the retention the topic states if it states one. Two entries are
+/// equal when all three are.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TopicEntry {
     policy: PublicationPolicy,
     source: Source,
+    retention: Option<u64>,
 }
 
 impl TopicEntry {
@@ -99,7 +105,30 @@ impl TopicEntry {
         Self {
             policy,
             source: Source::Stated,
+            retention: None,
         }
+    }
+
+    /// This entry, stating that the topic's messages are kept for
+    /// `retention` complete epochs. The value is the topic's own and is
+    /// kept as stated; what a node honours of it is the node's to decide.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the install of an epoch's topics states a topic's retention; the tests state one until then"
+        )
+    )]
+    #[must_use]
+    pub(crate) fn with_retention(mut self, retention: u64) -> Self {
+        self.retention = Some(retention);
+        self
+    }
+
+    /// For how many complete epochs the topic's messages are kept, if the
+    /// entry states it. An entry of the registry stream states none.
+    pub(crate) fn retention(&self) -> Option<u64> {
+        self.retention
     }
 
     /// The topic's publication policy.
@@ -113,6 +142,7 @@ impl TopicEntry {
         Self {
             policy: policy_of_set(publishers),
             source: Source::Stream,
+            retention: None,
         }
     }
 
@@ -401,6 +431,66 @@ mod tests {
         assert_eq!(
             stated.policy(),
             &PublicationPolicy::Restricted(keys(&[b"k1"])),
+        );
+    }
+
+    #[test]
+    fn an_entry_states_no_retention_until_it_is_given_one() {
+        assert_eq!(
+            TopicEntry::from_policy(PublicationPolicy::Open).retention(),
+            None
+        );
+        assert_eq!(
+            TopicEntry::from_publishers(keys(&[b"k1"])).retention(),
+            None
+        );
+    }
+
+    // The value is kept as stated, whatever it is: a node holds it to what
+    // it honours when it uses it. Stating one changes nothing else, and the
+    // last statement stands.
+    #[test]
+    fn a_stated_retention_is_kept_as_stated() {
+        for retention in [0, 1, 5, u64::MAX] {
+            let entry = TopicEntry::from_policy(PublicationPolicy::Restricted(keys(&[b"k1"])))
+                .with_retention(retention);
+            assert_eq!(entry.retention(), Some(retention));
+            assert_eq!(
+                entry.policy(),
+                &PublicationPolicy::Restricted(keys(&[b"k1"]))
+            );
+        }
+        let restated = TopicEntry::from_policy(PublicationPolicy::Open)
+            .with_retention(5)
+            .with_retention(9);
+        assert_eq!(restated.retention(), Some(9));
+    }
+
+    #[test]
+    fn two_entries_that_differ_in_retention_are_not_equal() {
+        let plain = TopicEntry::from_policy(PublicationPolicy::Open);
+        assert_ne!(plain.clone().with_retention(5), plain);
+        assert_ne!(
+            plain.clone().with_retention(5),
+            plain.clone().with_retention(6)
+        );
+        assert_eq!(plain.clone().with_retention(5), plain.with_retention(5));
+    }
+
+    // A diff of the registry stream is about who may publish; it leaves the
+    // retention where it was.
+    #[test]
+    fn a_diff_leaves_the_retention_as_it_was() {
+        let mut stated = TopicEntry::from_policy(PublicationPolicy::Open).with_retention(5);
+        stated.apply_publishers_diff(keys(&[b"k1"]), &BTreeSet::new());
+        assert_eq!(stated.retention(), Some(5));
+
+        let mut of_stream = TopicEntry::from_publishers(keys(&[b"k1"])).with_retention(5);
+        of_stream.apply_publishers_diff(keys(&[b"k2"]), &keys(&[b"k1"]));
+        assert_eq!(of_stream.retention(), Some(5));
+        assert_eq!(
+            of_stream.policy(),
+            &PublicationPolicy::Restricted(keys(&[b"k2"]))
         );
     }
 

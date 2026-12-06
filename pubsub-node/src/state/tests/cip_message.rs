@@ -1,14 +1,35 @@
 //! The message path of the CIP profile.
 //!
-//! The states are built by [`cip_state`]: real Ed25519 keys and a topic
-//! given by its identifier. What a snapshot will install (the registered
-//! nodes, a topic's policy) is written into the state, there being no
-//! snapshot yet; everything else reaches the state as events.
+//! The states are built by [`cip_state`] and its variants: real Ed25519
+//! keys and a topic given by its identifier. What a snapshot will install
+//! (the registered nodes, a topic's policy and retention, the epoch's
+//! index) and the links are written into the state, there being no
+//! snapshot yet and the handshake having its own tests; a message reaches
+//! the state as the event that carries it.
+//!
+//! `apply` returns the effects. The cause of a drop is what the handler
+//! logs, and a log is not read here: where a test names a cause it calls
+//! the function `apply` runs for the event ([`receive_message`],
+//! [`publish_message`]), which returns the cause beside the effects.
+//!
+//! "Nothing changed" is asserted on a [`Fingerprint`]: every field of the
+//! state a message could touch, and what the store says of the messages
+//! the test handles.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
+use proptest::prelude::*;
+
+use super::super::recovery::{accept, AcceptRefusal};
 use super::super::*;
 use super::*;
+use crate::crypto::{Signature, VerifyError};
+use crate::epoch::EpochIndex;
+use crate::recovery::config::MIN_STREAM_MAX_BYTES;
+use crate::recovery::{
+    Delivery, DeliveryRecord, RecoveryConfigError, StreamKey, STORED_OVERHEAD_BYTES,
+};
 use crate::topic_registry::PublicationPolicy;
 
 /// The node under test is node 0; the others are peers and publishers.
@@ -17,16 +38,33 @@ const NODE: u16 = 0;
 /// How many numbered nodes the tests draw on.
 const CAST: u16 = 8;
 
-/// The identities of the numbered nodes, made once: deriving a key from its
-/// seed is costly.
-fn cast() -> &'static [PeerId] {
-    static CAST_MEMBERS: OnceLock<Vec<PeerId>> = OnceLock::new();
-    CAST_MEMBERS.get_or_init(|| (0..CAST).map(cip_node).collect())
+/// One numbered node: its signer and its identity.
+struct Member {
+    signer: Ed25519Signer,
+    id: PeerId,
+}
+
+/// The numbered nodes, made once: deriving a key from its seed is the
+/// costly part of a signer.
+fn cast() -> &'static [Member] {
+    static CAST_MEMBERS: OnceLock<Vec<Member>> = OnceLock::new();
+    CAST_MEMBERS.get_or_init(|| {
+        (0..CAST)
+            .map(|n| Member {
+                signer: cip_signer(n),
+                id: cip_node(n),
+            })
+            .collect()
+    })
+}
+
+fn member(n: u16) -> &'static Member {
+    &cast()[usize::from(n)]
 }
 
 /// The identity of node `n`.
 fn id(n: u16) -> PeerId {
-    cast()[usize::from(n)].clone()
+    member(n).id.clone()
 }
 
 /// The key of node `n`, as a publisher's.
@@ -263,4 +301,1415 @@ fn the_checks_before_the_signature_ask_the_standing() {
         validate_dissemination(&unregistered, &plain(2, topic_t(), 0, b"a")),
         Some(DropCause::TopicNotRegistered)
     );
+}
+
+// ---- the message path: fixtures --------------------------------------------
+
+/// The index of the epoch the states of these tests are in.
+const EPOCH: u64 = 7;
+
+/// The Ed25519 verifier, counting how often it is asked. Beside what
+/// Ed25519 takes it takes the signatures a test names, so that a test can
+/// hold two signatures that both verify for one message.
+struct CountingVerifier {
+    asked: AtomicUsize,
+    also_valid: Mutex<Vec<Signature>>,
+}
+
+impl CountingVerifier {
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    fn take_as_valid(&self, signature: &Signature) {
+        self.also_valid
+            .lock()
+            .expect("not poisoned")
+            .push(signature.clone());
+    }
+}
+
+impl Verifier for CountingVerifier {
+    fn verify(&self, key: &PublicKey, msg: &[u8], sig: &Signature) -> Result<(), VerifyError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.also_valid.lock().expect("not poisoned").contains(sig) {
+            return Ok(());
+        }
+        Ed25519Verifier.verify(key, msg, sig)
+    }
+}
+
+/// The CIP profile of the test states.
+fn profile() -> Profile {
+    Profile::Cip(CipProfile {
+        deployment: cip_deployment(),
+    })
+}
+
+/// `plain` signed by node `publisher` under the CIP profile.
+fn sign(publisher: u16, plain: PlainMessage) -> SignedMessage {
+    profile()
+        .sign_message(&member(publisher).signer, plain)
+        .expect("the publisher holds the key and the message has a CIP form")
+}
+
+/// A signed message of node `publisher` on the topic, at `sequence`.
+fn message(publisher: u16, sequence: u64, payload: &[u8]) -> SignedMessage {
+    sign(publisher, plain(publisher, topic_t(), sequence, payload))
+}
+
+/// The hash of a message under the CIP profile.
+fn hash_of(message: &SignedMessage) -> MessageHash {
+    profile()
+        .message_hash(&message.plain)
+        .expect("the message has a CIP form")
+}
+
+fn link_key(topic: &TopicId, n: u16) -> LinkKey {
+    LinkKey::new(topic.clone(), id(n), LinkKind::Relay)
+}
+
+/// Give the state an active link with node `n` on `topic`: both halves, as
+/// the handshake of the CIP profile leaves them.
+fn link(state: &mut NodeState, topic: &TopicId, n: u16) {
+    state.upstream.insert(link_key(topic, n), LinkState::Active);
+    state
+        .downstream
+        .insert(link_key(topic, n), LinkState::Active);
+}
+
+/// A state in the CIP profile under the recovery settings given, verifying
+/// with a counting verifier: in epoch [`EPOCH`], subscribed to the topic,
+/// which is open, with the nodes 0 to 5 registered and active links with
+/// the nodes 1, 2 and 3.
+fn ready_with(recovery: RecoveryConfig) -> (NodeState, Arc<CountingVerifier>) {
+    let verifier = Arc::new(CountingVerifier {
+        asked: AtomicUsize::new(0),
+        also_valid: Mutex::new(Vec::new()),
+    });
+    let mut state = cip_state_recovering(
+        Arc::clone(&verifier) as Arc<dyn Verifier>,
+        Arc::new(cip_signer(NODE)),
+        strategies(),
+        recovery,
+    );
+    state.epoch.index = EpochIndex::new(EPOCH);
+    state
+        .registered_topics
+        .insert(topic_t(), TopicEntry::from_policy(PublicationPolicy::Open));
+    state.subscriptions.insert(topic_t());
+    state.registered_nodes = registered(&[0, 1, 2, 3, 4, 5]);
+    for n in [1, 2, 3] {
+        link(&mut state, &topic_t(), n);
+    }
+    (state, verifier)
+}
+
+/// [`ready_with`] under the default settings.
+fn ready() -> (NodeState, Arc<CountingVerifier>) {
+    ready_with(RecoveryConfig::default())
+}
+
+/// `message` as node `from` delivers it.
+fn delivery(from: u16, message: &SignedMessage) -> Event {
+    Event::MessageReceived {
+        from: id(from),
+        message: Message::Dissemination(message.clone()),
+    }
+}
+
+/// What `apply` runs for [`delivery`], with the outcome.
+fn receive(
+    state: &mut NodeState,
+    from: u16,
+    message: &SignedMessage,
+) -> (MessageOutcome, Vec<Effect>) {
+    receive_message(state, id(from), message.clone())
+}
+
+/// What `apply` runs for `Event::Publish`, with the outcome.
+fn publish(state: &mut NodeState, message: &SignedMessage) -> (MessageOutcome, Vec<Effect>) {
+    publish_message(state, message.clone())
+}
+
+/// The store of a CIP-profile state.
+fn store(state: &NodeState) -> &crate::recovery::MessageStore {
+    &state
+        .recovery
+        .as_ref()
+        .expect("a CIP-profile state has its recovery state")
+        .store
+}
+
+/// What the store says of one message.
+#[derive(Debug, PartialEq)]
+struct Held {
+    body: bool,
+    slot: Vec<MessageHash>,
+    first_epoch: Option<EpochIndex>,
+    expires_at: Option<EpochIndex>,
+}
+
+/// Everything of a state that a message could change, with what the store
+/// says of the messages named.
+#[derive(Debug, PartialEq)]
+struct Fingerprint {
+    subscriptions: BTreeSet<TopicId>,
+    received: Vec<ReceivedDelivery>,
+    candidates: BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
+    registered_topics: BTreeMap<TopicId, TopicEntry>,
+    registered_nodes: Arc<BTreeSet<PublicKey>>,
+    upstream: BTreeMap<LinkKey, LinkState>,
+    downstream: BTreeMap<LinkKey, LinkState>,
+    epoch: EpochContext,
+    synced: bool,
+    seen: BTreeSet<MessageHash>,
+    admitted_counts: BTreeMap<(TopicId, LinkKind), usize>,
+    admitted: BTreeMap<TopicId, BTreeSet<PeerId>>,
+    refused_dials: BTreeSet<(TopicId, PeerId)>,
+    selected: BTreeSet<(TopicId, PeerId)>,
+    stored: Option<(usize, u64)>,
+    held: Vec<Held>,
+}
+
+fn fingerprint(state: &NodeState, messages: &[&SignedMessage]) -> Fingerprint {
+    let store = state.recovery.as_ref().map(|recovery| &recovery.store);
+    Fingerprint {
+        subscriptions: state.subscriptions.clone(),
+        received: state.received.clone(),
+        candidates: state.candidates.clone(),
+        registered_topics: state
+            .registered_topics
+            .iter()
+            .map(|(topic, entry)| (topic.clone(), entry.clone()))
+            .collect(),
+        registered_nodes: Arc::clone(&state.registered_nodes),
+        upstream: state.upstream.clone(),
+        downstream: state.downstream.clone(),
+        epoch: state.epoch,
+        synced: state.synced,
+        seen: state.seen.iter().cloned().collect(),
+        admitted_counts: state.admitted_counts.clone(),
+        admitted: state.admitted.clone(),
+        refused_dials: state.refused_dials.clone(),
+        selected: state.selected.clone(),
+        stored: store.map(|store| (store.len(), store.bytes())),
+        held: store
+            .into_iter()
+            .flat_map(|store| {
+                messages.iter().filter_map(move |message| {
+                    let hash = profile().message_hash(&message.plain)?;
+                    Some(Held {
+                        body: store.contains(&hash),
+                        slot: store.slot_hashes(&StreamKey::of(message), message.plain.sequence),
+                        first_epoch: store.first_epoch(&hash),
+                        expires_at: store.expires_at(&hash),
+                    })
+                })
+            })
+            .collect(),
+    }
+}
+
+/// The notifications among `effects`, in order.
+fn notifications(effects: &[Effect]) -> Vec<AppNotification> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Notify(notification) => Some(notification.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The kind of each effect, in order.
+fn kinds(effects: &[Effect]) -> Vec<&'static str> {
+    effects
+        .iter()
+        .map(|effect| match effect {
+            Effect::Send { .. } => "send",
+            Effect::Misbehaved { .. } => "misbehaved",
+            Effect::Notify(_) => "notify",
+        })
+        .collect()
+}
+
+/// The forwards among `effects`, by recipient.
+fn forwards(effects: &[Effect]) -> Vec<(PeerId, SignedMessage)> {
+    let mut sends = signed_sends(effects);
+    sends.sort_by(|a, b| a.0.cmp(&b.0));
+    sends
+}
+
+/// `message` as forwarded to each of the nodes numbered `to`, by recipient.
+fn forwarded(message: &SignedMessage, to: &[u16]) -> Vec<(PeerId, SignedMessage)> {
+    let mut sends: Vec<_> = to.iter().map(|n| (id(*n), message.clone())).collect();
+    sends.sort_by(|a, b| a.0.cmp(&b.0));
+    sends
+}
+
+/// The delivery of `message` the application is told of: accepted in
+/// [`EPOCH`], not late.
+fn delivered(
+    message: &SignedMessage,
+    origin: Origin,
+    conflicts_with: Option<&SignedMessage>,
+) -> AppNotification {
+    let source = match origin {
+        Origin::Local => DeliverySource::Publish,
+        Origin::Peer(_) => DeliverySource::Dissemination,
+    };
+    AppNotification::Delivered(Box::new(Delivery {
+        message: message.clone(),
+        hash: hash_of(message),
+        origin,
+        source,
+        late: false,
+        conflicts_with: conflicts_with.map(hash_of),
+        first_epoch: EpochIndex::new(EPOCH),
+    }))
+}
+
+/// Assert that `message`, as node `from` delivers it, is dropped for
+/// `cause` with no effect and no change to the state.
+fn assert_dropped_unchanged(
+    state: &mut NodeState,
+    from: u16,
+    message: &SignedMessage,
+    cause: DropCause,
+) {
+    let before = fingerprint(state, &[message]);
+    let (outcome, effects) = receive(state, from, message);
+    assert_eq!(outcome, Err(cause));
+    assert!(effects.is_empty(), "a drop for {cause:?} has no effect");
+    assert_eq!(fingerprint(state, &[message]), before);
+}
+
+// ---- construction ----------------------------------------------------------
+
+#[test]
+fn a_state_enters_the_cip_profile_with_a_store_and_a_prototype_state_has_none() {
+    let prototype = node_state("self", HashSet::new());
+    assert!(prototype.recovery.is_none());
+
+    let settings = RecoveryConfig {
+        default_retention_epochs: 9,
+        ..RecoveryConfig::default()
+    };
+    let (state, _) = ready_with(settings.clone());
+    let recovery = state.recovery.as_ref().expect("present");
+    assert_eq!(recovery.config, settings);
+    assert_eq!((recovery.store.len(), recovery.store.bytes()), (0, 0));
+}
+
+#[test]
+fn into_cip_refuses_recovery_settings_that_are_out_of_bounds() {
+    let prototype = || {
+        NodeState::new(
+            id(NODE),
+            BTreeSet::new(),
+            0,
+            Arc::new(Ed25519Verifier),
+            Arc::new(cip_signer(NODE)),
+            strategies(),
+            Arc::new(ForwardToAll),
+        )
+    };
+    let parts = |recovery| CipParts {
+        profile: CipProfile {
+            deployment: cip_deployment(),
+        },
+        recovery,
+    };
+
+    let no_retention = RecoveryConfig {
+        max_retention_epochs: 0,
+        ..RecoveryConfig::default()
+    };
+    assert!(matches!(
+        prototype().into_cip(parts(no_retention)),
+        Err(ProfileError::Recovery(RecoveryConfigError::TooSmall {
+            name: "max_retention_epochs",
+            min: 1
+        }))
+    ));
+
+    let stream_above_store = RecoveryConfig {
+        store_max_bytes: MIN_STREAM_MAX_BYTES,
+        stream_max_bytes: MIN_STREAM_MAX_BYTES + 1,
+        ..RecoveryConfig::default()
+    };
+    assert!(matches!(
+        prototype().into_cip(parts(stream_above_store)),
+        Err(ProfileError::Recovery(
+            RecoveryConfigError::StreamExceedsStore
+        ))
+    ));
+
+    assert!(prototype()
+        .into_cip(parts(RecoveryConfig::default()))
+        .is_ok());
+}
+
+// ---- a message that is accepted --------------------------------------------
+
+// Through `apply`: the application is told first, then the message is sent
+// on every link of the topic but the one it arrived on, unchanged.
+#[test]
+fn a_received_message_is_stored_delivered_and_forwarded() {
+    let (mut state, verifier) = ready();
+    let m = message(4, 0, b"hello");
+
+    let effects = apply(&mut state, delivery(1, &m));
+
+    assert_eq!(kinds(&effects), ["notify", "send", "send"]);
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&m, Origin::Peer(id(1)), None)]
+    );
+    assert_eq!(forwards(&effects), forwarded(&m, &[2, 3]));
+    assert_eq!(verifier.asked(), 1);
+
+    let hash = hash_of(&m);
+    assert_eq!(store(&state).get(&hash), Some(&m));
+    assert_eq!(store(&state).len(), 1);
+    assert_eq!(
+        store(&state).first_epoch(&hash),
+        Some(EpochIndex::new(EPOCH))
+    );
+    assert_eq!(
+        state.received,
+        vec![ReceivedDelivery {
+            origin: Origin::Peer(id(1)),
+            message: Message::Dissemination(m),
+        }]
+    );
+    // The prototype's set of hashes is not the CIP profile's.
+    assert!(state.seen.is_empty());
+}
+
+// Through `apply`: a publication is the same path with no arrival link.
+#[test]
+fn a_published_message_is_stored_delivered_and_sent_on_every_link() {
+    let (mut state, verifier) = ready();
+    let m = message(4, 0, b"hello");
+
+    let effects = apply(&mut state, Event::Publish(m.clone()));
+
+    assert_eq!(kinds(&effects), ["notify", "send", "send", "send"]);
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&m, Origin::Local, None)]
+    );
+    assert_eq!(forwards(&effects), forwarded(&m, &[1, 2, 3]));
+    assert_eq!(verifier.asked(), 1);
+    assert_eq!(store(&state).get(&hash_of(&m)), Some(&m));
+    assert_eq!(
+        state.received,
+        vec![ReceivedDelivery {
+            origin: Origin::Local,
+            message: Message::Dissemination(m),
+        }]
+    );
+}
+
+// The node's own key publishes like any other registered node's.
+#[test]
+fn the_node_publishes_under_its_own_key() {
+    let (mut state, _) = ready();
+    let m = message(NODE, 0, b"mine");
+    let (outcome, effects) = publish(&mut state, &m);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&m, Origin::Local, None)]
+    );
+    assert_eq!(forwards(&effects), forwarded(&m, &[1, 2, 3]));
+}
+
+#[test]
+fn a_node_with_no_other_link_delivers_and_forwards_nothing() {
+    let (mut state, _) = ready();
+    for n in [2, 3] {
+        state.upstream.remove(&link_key(&topic_t(), n));
+        state.downstream.remove(&link_key(&topic_t(), n));
+    }
+    let m = message(4, 0, b"hello");
+    let (outcome, effects) = receive(&mut state, 1, &m);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(kinds(&effects), ["notify"]);
+}
+
+// The functions the tests below call are the ones `apply` runs.
+#[test]
+fn apply_returns_the_effects_of_the_message_path() {
+    let m = message(4, 0, b"hello");
+    let other = message(5, 3, b"other");
+
+    let (mut via_apply, _) = ready();
+    let (mut direct, _) = ready();
+    let from_apply = apply(&mut via_apply, delivery(1, &m));
+    let (_, from_function) = receive(&mut direct, 1, &m);
+    assert_eq!(kinds(&from_apply), kinds(&from_function));
+    assert_eq!(notifications(&from_apply), notifications(&from_function));
+    assert_eq!(forwards(&from_apply), forwards(&from_function));
+
+    let from_apply = apply(&mut via_apply, Event::Publish(other.clone()));
+    let (_, from_function) = publish(&mut direct, &other);
+    assert_eq!(kinds(&from_apply), kinds(&from_function));
+    assert_eq!(notifications(&from_apply), notifications(&from_function));
+    assert_eq!(forwards(&from_apply), forwards(&from_function));
+    assert_eq!(
+        fingerprint(&via_apply, &[&m, &other]),
+        fingerprint(&direct, &[&m, &other])
+    );
+}
+
+// ---- the checks, each with its cause ---------------------------------------
+
+// Check 0: the peer that delivers holds an active link on the topic.
+#[test]
+fn check_0_a_message_from_a_peer_without_an_active_link_is_not_linked() {
+    let (mut state, verifier) = ready();
+    let m = message(4, 0, b"hello");
+
+    // Node 4 has no link, although it is the publisher and is registered.
+    assert_dropped_unchanged(&mut state, 4, &m, DropCause::NotLinked);
+
+    // A dial that is still pending is not a link.
+    state
+        .upstream
+        .insert(link_key(&topic_t(), 5), LinkState::AwaitingAccept);
+    assert_dropped_unchanged(&mut state, 5, &m, DropCause::NotLinked);
+
+    // A link on another topic is not a link on this one.
+    let other = cip_topic(0x78);
+    link(&mut state, &other, 4);
+    assert_dropped_unchanged(&mut state, 4, &m, DropCause::NotLinked);
+
+    assert_eq!(verifier.asked(), 0);
+    assert!(apply(&mut state, delivery(4, &m)).is_empty());
+}
+
+// Check 0': the node subscribes to the topic.
+#[test]
+fn check_0_prime_a_message_on_a_topic_the_node_does_not_subscribe_to() {
+    let (mut state, verifier) = ready();
+    let other = cip_topic(0x78);
+    state.registered_topics.insert(
+        other.clone(),
+        TopicEntry::from_policy(PublicationPolicy::Open),
+    );
+    link(&mut state, &other, 1);
+    let m = sign(4, plain(4, other, 0, b"hello"));
+
+    assert_dropped_unchanged(&mut state, 1, &m, DropCause::TopicNotSubscribed);
+    let (outcome, effects) = publish(&mut state, &m);
+    assert_eq!(outcome, Err(DropCause::TopicNotSubscribed));
+    assert!(effects.is_empty());
+    assert_eq!(verifier.asked(), 0);
+}
+
+// Check 1: the topic is registered. The snapshot keeps every subscribed
+// topic registered, so the state is written: the check stands for a state
+// in which it did not.
+#[test]
+fn check_1_a_message_on_a_topic_that_is_not_registered() {
+    let (mut state, verifier) = ready();
+    let other = cip_topic(0x78);
+    state.subscriptions.insert(other.clone());
+    link(&mut state, &other, 1);
+    let m = sign(4, plain(4, other, 0, b"hello"));
+
+    assert_dropped_unchanged(&mut state, 1, &m, DropCause::TopicNotRegistered);
+    let (outcome, effects) = publish(&mut state, &m);
+    assert_eq!(outcome, Err(DropCause::TopicNotRegistered));
+    assert!(effects.is_empty());
+    assert_eq!(verifier.asked(), 0);
+}
+
+// Check 2: the publisher may publish. On an open topic that is the key of a
+// registered node and no other.
+#[test]
+fn check_2_an_open_topic_accepts_the_keys_of_registered_nodes_only() {
+    let (mut state, verifier) = ready();
+
+    // Node 6 holds a valid key and signs correctly; it is not registered.
+    let unregistered = message(6, 0, b"hello");
+    assert_dropped_unchanged(
+        &mut state,
+        1,
+        &unregistered,
+        DropCause::PublisherNotAuthorized,
+    );
+    let (outcome, effects) = publish(&mut state, &unregistered);
+    assert_eq!(outcome, Err(DropCause::PublisherNotAuthorized));
+    assert!(effects.is_empty());
+    assert_eq!(verifier.asked(), 0, "refused before the signature is read");
+
+    // Registered, the same message is accepted.
+    state.registered_nodes = registered(&[0, 1, 2, 3, 4, 5, 6]);
+    let (outcome, _) = receive(&mut state, 1, &unregistered);
+    assert_eq!(outcome, Ok(()));
+
+    // A registered node that delivers its own message is its publisher too.
+    let own = message(2, 0, b"from the peer itself");
+    let (outcome, _) = receive(&mut state, 2, &own);
+    assert_eq!(outcome, Ok(()));
+}
+
+#[test]
+fn check_2_a_restricted_topic_accepts_its_listed_keys_only() {
+    let (mut state, _) = ready();
+    // Node 6 is listed and not registered; node 4 is registered and not
+    // listed.
+    state
+        .registered_topics
+        .insert(topic_t(), TopicEntry::from_policy(restricted(&[6])));
+    assert_dropped_unchanged(
+        &mut state,
+        1,
+        &message(4, 0, b"hello"),
+        DropCause::PublisherNotAuthorized,
+    );
+    let (outcome, _) = receive(&mut state, 1, &message(6, 0, b"hello"));
+    assert_eq!(outcome, Ok(()));
+}
+
+#[test]
+fn check_2_a_restricted_topic_with_an_empty_list_accepts_nobody() {
+    let (mut state, verifier) = ready();
+    state
+        .registered_topics
+        .insert(topic_t(), TopicEntry::from_policy(restricted(&[])));
+    for publisher in [NODE, 1, 4, 6] {
+        let m = message(publisher, 0, b"hello");
+        assert_dropped_unchanged(&mut state, 1, &m, DropCause::PublisherNotAuthorized);
+        let (outcome, effects) = publish(&mut state, &m);
+        assert_eq!(outcome, Err(DropCause::PublisherNotAuthorized));
+        assert!(effects.is_empty());
+    }
+    assert_eq!(verifier.asked(), 0);
+}
+
+// Check 4, first half: the message has a form in the profile. One whose
+// payload is longer than the CIP's limit has none, and so has no bytes a
+// signature could cover: it is dropped before the verifier is asked, and the
+// link is kept.
+#[test]
+fn check_4_a_message_with_no_cip_form_is_malformed_for_the_profile() {
+    let (mut state, verifier) = ready();
+    let too_long = vec![0x61; crate::cip::message::MAX_PAYLOAD_LEN + 1];
+    let m = SignedMessage {
+        plain: plain(4, topic_t(), 0, &too_long),
+        signature: Signature::new(vec![0x5a; 64]),
+    };
+    assert_dropped_unchanged(&mut state, 1, &m, DropCause::MalformedForProfile);
+    let (outcome, effects) = publish(&mut state, &m);
+    assert_eq!(outcome, Err(DropCause::MalformedForProfile));
+    assert!(effects.is_empty());
+
+    // A payload of exactly the limit has a form.
+    let at_limit = message(4, 1, &too_long[1..]);
+    let (outcome, _) = receive(&mut state, 1, &at_limit);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(
+        verifier.asked(),
+        1,
+        "asked for the message of the limit only"
+    );
+
+    // A topic given by a name has no form either, whatever the state holds
+    // for it.
+    let named = topic("named");
+    state.subscriptions.insert(named.clone());
+    state.registered_topics.insert(
+        named.clone(),
+        TopicEntry::from_policy(PublicationPolicy::Open),
+    );
+    link(&mut state, &named, 1);
+    let on_a_name = SignedMessage {
+        plain: plain(4, named, 0, b"hello"),
+        signature: Signature::new(vec![0x5a; 64]),
+    };
+    assert_dropped_unchanged(&mut state, 1, &on_a_name, DropCause::MalformedForProfile);
+    assert_eq!(verifier.asked(), 1);
+}
+
+// Check 4, second half: the signature verifies. A peer that forwards a
+// message that passed every earlier check and does not verify loses its
+// link, both halves, and is reported; nothing is said to it. The admission
+// set and the node's own selections are not the link's and stay.
+#[test]
+fn check_4_a_received_message_with_an_invalid_signature_severs_the_link() {
+    let (mut state, verifier) = ready();
+    state
+        .admitted
+        .insert(topic_t(), BTreeSet::from([id(1), id(2)]));
+    state
+        .admitted_counts
+        .insert((topic_t(), LinkKind::Relay), 2);
+    state.selected.insert((topic_t(), id(1)));
+    let mut m = message(4, 0, b"hello");
+    m.plain.sequence = 1;
+
+    let mut expected = fingerprint(&state, &[&m]);
+    let effects = apply(&mut state, delivery(1, &m));
+
+    match effects.as_slice() {
+        [report @ Effect::Misbehaved {
+            peer,
+            topic,
+            kind: LinkKind::Relay,
+            cause: "invalid_signature",
+        }] => {
+            assert_eq!((peer, topic), (&id(1), &topic_t()));
+            assert!(!report.is_handshake_violation());
+        }
+        _ => panic!("one report of the severed link, and nothing sent"),
+    }
+    expected.upstream.remove(&link_key(&topic_t(), 1));
+    expected.downstream.remove(&link_key(&topic_t(), 1));
+    assert_eq!(fingerprint(&state, &[&m]), expected);
+    assert_eq!(verifier.asked(), 1);
+
+    // The cause, from the function `apply` ran; the link with node 2 goes
+    // the same way.
+    let (outcome, _) = receive(&mut state, 2, &m);
+    assert_eq!(outcome, Err(DropCause::InvalidSignature));
+    assert_eq!(state.upstream.len(), 1);
+    assert_eq!(state.downstream.len(), 1);
+}
+
+// On the publish path there is no link to sever: the message is dropped and
+// that is all.
+#[test]
+fn check_4_a_published_message_with_an_invalid_signature_is_dropped_and_nothing_else() {
+    let (mut state, verifier) = ready();
+    let mut m = message(4, 0, b"hello");
+    m.plain.sequence = 1;
+
+    let before = fingerprint(&state, &[&m]);
+    assert!(apply(&mut state, Event::Publish(m.clone())).is_empty());
+    assert_eq!(fingerprint(&state, &[&m]), before);
+
+    let (outcome, effects) = publish(&mut state, &m);
+    assert_eq!(outcome, Err(DropCause::InvalidSignature));
+    assert!(effects.is_empty());
+    assert_eq!(fingerprint(&state, &[&m]), before);
+    assert_eq!(verifier.asked(), 2);
+}
+
+// The order of the checks: the topic and the publisher's standing are asked
+// before the signature is read. A message that fails an earlier check and
+// carries a signature that does not verify is dropped for the earlier
+// check, the link is kept, and the verifier is not asked.
+#[test]
+fn a_bad_signature_is_not_looked_at_before_the_checks_that_need_none() {
+    let (mut state, verifier) = ready();
+    let mut unregistered = message(6, 0, b"hello");
+    unregistered.signature = Signature::new(vec![0x5a; 64]);
+    assert_dropped_unchanged(
+        &mut state,
+        1,
+        &unregistered,
+        DropCause::PublisherNotAuthorized,
+    );
+
+    let other = cip_topic(0x78);
+    link(&mut state, &other, 1);
+    let mut unsubscribed = sign(4, plain(4, other, 0, b"hello"));
+    unsubscribed.signature = Signature::new(vec![0x5a; 64]);
+    assert_dropped_unchanged(&mut state, 1, &unsubscribed, DropCause::TopicNotSubscribed);
+
+    assert_eq!(verifier.asked(), 0);
+}
+
+// Check 5 and the fast path before the signature: a copy of a held message
+// with the very signature that was verified when it was accepted is a
+// duplicate, and the verifier is not asked again.
+#[test]
+fn check_5_a_byte_identical_duplicate_is_dropped_without_verification() {
+    let (mut state, verifier) = ready();
+    let m = message(4, 0, b"hello");
+    let (outcome, _) = receive(&mut state, 1, &m);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(verifier.asked(), 1);
+
+    // From the same peer, from another peer, and published.
+    assert_dropped_unchanged(&mut state, 1, &m, DropCause::Duplicate);
+    assert_dropped_unchanged(&mut state, 2, &m, DropCause::Duplicate);
+    let before = fingerprint(&state, &[&m]);
+    let (outcome, effects) = publish(&mut state, &m);
+    assert_eq!(outcome, Err(DropCause::Duplicate));
+    assert!(effects.is_empty());
+    assert_eq!(fingerprint(&state, &[&m]), before);
+
+    assert_eq!(verifier.asked(), 1, "no copy was verified again");
+    assert!(apply(&mut state, delivery(3, &m)).is_empty());
+    assert_eq!(verifier.asked(), 1);
+}
+
+// A copy of a held message with other signature bytes was not verified
+// before, so it is verified now. If it verifies it is the duplicate it
+// claims to be.
+#[test]
+fn check_5_a_known_hash_with_another_valid_signature_is_verified_and_is_a_duplicate() {
+    let (mut state, verifier) = ready();
+    let m = message(4, 0, b"hello");
+    let (outcome, _) = receive(&mut state, 1, &m);
+    assert_eq!(outcome, Ok(()));
+
+    let mut resigned = m.clone();
+    resigned.signature = Signature::new(vec![0xab; 64]);
+    verifier.take_as_valid(&resigned.signature);
+    assert_eq!(hash_of(&resigned), hash_of(&m));
+
+    assert_dropped_unchanged(&mut state, 2, &resigned, DropCause::Duplicate);
+    assert_eq!(verifier.asked(), 2, "the other signature was verified");
+    // The copy the store holds is the one it accepted.
+    assert_eq!(store(&state).get(&hash_of(&m)), Some(&m));
+}
+
+// If it does not verify, the peer forwarded a forged copy of a message the
+// node holds, and loses its link like any peer that forwards a message with
+// an invalid signature.
+#[test]
+fn check_5_a_known_hash_with_an_invalid_signature_is_verified_and_severs() {
+    let (mut state, verifier) = ready();
+    let m = message(4, 0, b"hello");
+    let (outcome, _) = receive(&mut state, 1, &m);
+    assert_eq!(outcome, Ok(()));
+
+    let mut forged = m.clone();
+    forged.signature = Signature::new(vec![0xcd; 64]);
+    let mut expected = fingerprint(&state, &[&m]);
+
+    let (outcome, effects) = receive(&mut state, 2, &forged);
+
+    assert_eq!(outcome, Err(DropCause::InvalidSignature));
+    assert_eq!(
+        misbehaved(&effects),
+        vec![(id(2), topic_t(), "invalid_signature")]
+    );
+    assert_eq!(kinds(&effects), ["misbehaved"]);
+    expected.upstream.remove(&link_key(&topic_t(), 2));
+    expected.downstream.remove(&link_key(&topic_t(), 2));
+    assert_eq!(fingerprint(&state, &[&m]), expected);
+    assert_eq!(verifier.asked(), 2);
+}
+
+// Check 6: two different contents for one topic, publisher and sequence
+// number are both accepted, delivered and forwarded, the second marked and
+// the pair reported; a third is dropped.
+#[test]
+fn check_6_a_second_content_is_delivered_as_a_conflict_and_a_third_is_dropped() {
+    let (mut state, _) = ready();
+    let first = message(4, 9, b"one");
+    let second = message(4, 9, b"two");
+    let third = message(4, 9, b"three");
+
+    let effects = apply(&mut state, delivery(1, &first));
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&first, Origin::Peer(id(1)), None)]
+    );
+
+    let effects = apply(&mut state, delivery(2, &second));
+    assert_eq!(kinds(&effects), ["notify", "notify", "send", "send"]);
+    assert_eq!(
+        notifications(&effects),
+        vec![
+            delivered(&second, Origin::Peer(id(2)), Some(&first)),
+            AppNotification::Equivocation {
+                stream: StreamKey::of(&first),
+                sequence: 9,
+                first: hash_of(&first),
+                second: hash_of(&second),
+            },
+        ]
+    );
+    assert_eq!(forwards(&effects), forwarded(&second, &[1, 3]));
+    assert_eq!(state.received.len(), 2);
+    assert_eq!(store(&state).len(), 2);
+
+    // The third, from each peer and published: dropped, nothing changed.
+    let before = fingerprint(&state, &[&first, &second, &third]);
+    for from in [1, 2, 3] {
+        let (outcome, effects) = receive(&mut state, from, &third);
+        assert_eq!(outcome, Err(DropCause::SequenceConflict));
+        assert!(effects.is_empty());
+    }
+    let (outcome, effects) = publish(&mut state, &third);
+    assert_eq!(outcome, Err(DropCause::SequenceConflict));
+    assert!(effects.is_empty());
+    assert!(apply(&mut state, delivery(3, &third)).is_empty());
+    assert_eq!(fingerprint(&state, &[&first, &second, &third]), before);
+
+    // Each of the pair is a duplicate from now on.
+    assert_dropped_unchanged(&mut state, 3, &first, DropCause::Duplicate);
+    assert_dropped_unchanged(&mut state, 3, &second, DropCause::Duplicate);
+
+    // Another sequence number of the same publisher, and the same sequence
+    // number of another publisher, are other slots.
+    let (outcome, _) = receive(&mut state, 1, &message(4, 10, b"three"));
+    assert_eq!(outcome, Ok(()));
+    let (outcome, effects) = receive(&mut state, 1, &message(5, 9, b"three"));
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(notifications(&effects).len(), 1);
+}
+
+// The ceiling holds for the node's own publications as for any other.
+#[test]
+fn check_6_a_second_published_content_is_reported_and_a_third_is_dropped() {
+    let (mut state, _) = ready();
+    let first = message(NODE, 0, b"one");
+    let second = message(NODE, 0, b"two");
+    let third = message(NODE, 0, b"three");
+
+    apply(&mut state, Event::Publish(first.clone()));
+    let effects = apply(&mut state, Event::Publish(second.clone()));
+    assert_eq!(
+        kinds(&effects),
+        ["notify", "notify", "send", "send", "send"]
+    );
+    assert_eq!(
+        notifications(&effects),
+        vec![
+            delivered(&second, Origin::Local, Some(&first)),
+            AppNotification::Equivocation {
+                stream: StreamKey::of(&first),
+                sequence: 0,
+                first: hash_of(&first),
+                second: hash_of(&second),
+            },
+        ]
+    );
+    let (outcome, effects) = publish(&mut state, &third);
+    assert_eq!(outcome, Err(DropCause::SequenceConflict));
+    assert!(effects.is_empty());
+}
+
+// ---- what the store is told ------------------------------------------------
+
+/// The epoch at which the store lets go of `message`.
+fn expiry(state: &NodeState, message: &SignedMessage) -> Option<u64> {
+    store(state)
+        .expires_at(&hash_of(message))
+        .map(EpochIndex::get)
+}
+
+#[test]
+fn the_retention_of_a_topic_is_what_its_entry_states() {
+    let (mut state, _) = ready();
+    assert_eq!(state.topic_retention(&topic_t()), None, "none stated");
+    assert_eq!(state.topic_retention(&cip_topic(0x78)), None, "no entry");
+    state.registered_topics.insert(
+        topic_t(),
+        TopicEntry::from_policy(PublicationPolicy::Open).with_retention(5),
+    );
+    assert_eq!(state.topic_retention(&topic_t()), Some(5));
+    assert_eq!(state.topic_retention(&cip_topic(0x78)), None);
+}
+
+// A message accepted in epoch e on a topic with retention R leaves at
+// e + R + 1. R is the topic's, held to what the node honours, or the
+// node's default where the topic states none.
+#[test]
+fn a_message_is_stored_for_its_topics_retention_from_the_epoch_of_acceptance() {
+    let settings = RecoveryConfig {
+        default_retention_epochs: 3,
+        max_retention_epochs: 40,
+        ..RecoveryConfig::default()
+    };
+    let (mut state, _) = ready_with(settings);
+
+    let by_default = message(4, 0, b"a");
+    assert_eq!(receive(&mut state, 1, &by_default).0, Ok(()));
+    assert_eq!(expiry(&state, &by_default), Some(EPOCH + 3 + 1));
+
+    state.registered_topics.insert(
+        topic_t(),
+        TopicEntry::from_policy(PublicationPolicy::Open).with_retention(5),
+    );
+    let stated = message(4, 1, b"b");
+    assert_eq!(receive(&mut state, 1, &stated).0, Ok(()));
+    assert_eq!(expiry(&state, &stated), Some(EPOCH + 5 + 1));
+
+    state.registered_topics.insert(
+        topic_t(),
+        TopicEntry::from_policy(PublicationPolicy::Open).with_retention(100),
+    );
+    let clamped = message(4, 2, b"c");
+    assert_eq!(receive(&mut state, 1, &clamped).0, Ok(()));
+    assert_eq!(expiry(&state, &clamped), Some(EPOCH + 40 + 1));
+
+    // The epoch of first acceptance is the node's, not one the message
+    // could name; a later epoch counts from itself.
+    state.epoch.index = EpochIndex::new(EPOCH + 2);
+    let later = message(4, 3, b"d");
+    let (_, effects) = receive(&mut state, 1, &later);
+    assert_eq!(expiry(&state, &later), Some(EPOCH + 2 + 40 + 1));
+    match notifications(&effects).as_slice() {
+        [AppNotification::Delivered(delivery)] => {
+            assert_eq!(delivery.first_epoch, EpochIndex::new(EPOCH + 2));
+        }
+        _ => panic!("one delivery"),
+    }
+    // What was stored before is where it was.
+    assert_eq!(expiry(&state, &by_default), Some(EPOCH + 3 + 1));
+}
+
+// The list of received deliveries is kept or not as the settings say; the
+// application is told either way.
+#[test]
+fn deliveries_are_recorded_in_the_list_only_when_the_settings_say_so() {
+    let settings = RecoveryConfig {
+        delivery_record: DeliveryRecord::NotificationsOnly,
+        ..RecoveryConfig::default()
+    };
+    let (mut state, _) = ready_with(settings);
+    let m = message(4, 0, b"hello");
+    let effects = apply(&mut state, delivery(1, &m));
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&m, Origin::Peer(id(1)), None)]
+    );
+    assert_eq!(forwards(&effects), forwarded(&m, &[2, 3]));
+    assert!(state.received.is_empty());
+    assert_eq!(store(&state).get(&hash_of(&m)), Some(&m));
+
+    let (mut both, _) = ready();
+    apply(&mut both, delivery(1, &m));
+    assert_eq!(both.received.len(), 1);
+}
+
+/// A state like [`ready`] whose store holds the least `validate` permits,
+/// subscribed to three open topics, with a small message of node 4 held on
+/// the second and the third. Each topic's share of the store is then a
+/// third of it: 43,861 bytes.
+fn small_store() -> (NodeState, Arc<CountingVerifier>, [TopicId; 3]) {
+    let settings = RecoveryConfig {
+        store_max_bytes: MIN_STREAM_MAX_BYTES,
+        stream_max_bytes: MIN_STREAM_MAX_BYTES,
+        ..RecoveryConfig::default()
+    };
+    let (mut state, verifier) = ready_with(settings);
+    let topics = [topic_t(), cip_topic(0x78), cip_topic(0x79)];
+    for other in &topics[1..] {
+        state.registered_topics.insert(
+            other.clone(),
+            TopicEntry::from_policy(PublicationPolicy::Open),
+        );
+        state.subscriptions.insert(other.clone());
+        let (outcome, _) = publish(&mut state, &sign(4, plain(4, other.clone(), 0, b"small")));
+        assert_eq!(outcome, Ok(()));
+    }
+    assert_eq!(store(&state).len(), 2);
+    (state, verifier, topics)
+}
+
+/// A payload whose message is accounted above a third of the smallest
+/// store, so that its body cannot be held by [`small_store`].
+fn payload_above_a_share(fill: u8) -> Vec<u8> {
+    let share = usize::try_from(MIN_STREAM_MAX_BYTES / 3).expect("fits");
+    let overhead = usize::try_from(STORED_OVERHEAD_BYTES).expect("fits");
+    vec![fill; share - overhead + 1]
+}
+
+// A message is accepted whether or not the store can keep its body: it is
+// delivered and forwarded all the same.
+//
+// Without its body a first content leaves no trace in the store, and the
+// acceptance point in this form knows nothing but the store: the same
+// message arriving again is accepted, delivered and forwarded again. This
+// needs a body larger than its topic's share (or one evicted early by a
+// byte bound) and ends when a stream's accepted positions are tracked.
+#[test]
+fn a_first_content_the_store_cannot_hold_is_accepted_and_accepted_again() {
+    let (mut state, _, _) = small_store();
+    let large = message(4, 0, &payload_above_a_share(0x61));
+
+    for _ in 0..2 {
+        let effects = apply(&mut state, delivery(1, &large));
+        assert_eq!(kinds(&effects), ["notify", "send", "send"]);
+        assert_eq!(
+            notifications(&effects),
+            vec![delivered(&large, Origin::Peer(id(1)), None)]
+        );
+        assert_eq!(forwards(&effects), forwarded(&large, &[2, 3]));
+        assert!(!store(&state).contains(&hash_of(&large)));
+        assert_eq!(store(&state).len(), 2, "the other topics kept theirs");
+    }
+}
+
+// A second content the store cannot hold is one of the pair all the same:
+// the slot records it. Offered again it is a duplicate, found by the slot
+// after its signature was verified, there being no held copy to compare
+// with; and a third content is beyond the pair.
+#[test]
+fn a_second_content_the_store_cannot_hold_still_completes_the_pair() {
+    let (mut state, verifier, _) = small_store();
+    let first = message(4, 0, b"small");
+    let second = message(4, 0, &payload_above_a_share(0x62));
+    let third = message(4, 0, b"third");
+
+    let (outcome, _) = receive(&mut state, 1, &first);
+    assert_eq!(outcome, Ok(()));
+    let effects = apply(&mut state, delivery(1, &second));
+    assert_eq!(
+        notifications(&effects),
+        vec![
+            delivered(&second, Origin::Peer(id(1)), Some(&first)),
+            AppNotification::Equivocation {
+                stream: StreamKey::of(&first),
+                sequence: 0,
+                first: hash_of(&first),
+                second: hash_of(&second),
+            },
+        ]
+    );
+    assert_eq!(forwards(&effects), forwarded(&second, &[2, 3]));
+    assert!(!store(&state).contains(&hash_of(&second)));
+
+    let asked = verifier.asked();
+    assert_dropped_unchanged(&mut state, 2, &second, DropCause::Duplicate);
+    assert_eq!(verifier.asked(), asked + 1);
+    assert_dropped_unchanged(&mut state, 2, &third, DropCause::SequenceConflict);
+}
+
+// The two byte bounds of the settings reach the store each as itself: the
+// one per stream bounds a stream, the one for the store bounds the whole.
+// Three times the smallest stream bound for the store, the smallest for a
+// stream, and messages accounted at 60,256 bytes: a stream holds two of
+// them, and the store has room for the two streams' four.
+#[test]
+fn the_store_is_bounded_per_stream_and_in_total_as_the_settings_say() {
+    let settings = RecoveryConfig {
+        store_max_bytes: 3 * MIN_STREAM_MAX_BYTES,
+        stream_max_bytes: MIN_STREAM_MAX_BYTES,
+        ..RecoveryConfig::default()
+    };
+    let (mut state, _) = ready_with(settings);
+    let of_four: Vec<_> = (0..3).map(|n| message(4, n, &vec![0x61; 60_000])).collect();
+    let of_five: Vec<_> = (0..2).map(|n| message(5, n, &vec![0x62; 60_000])).collect();
+    for m in of_four.iter().chain(&of_five) {
+        let (outcome, effects) = receive(&mut state, 1, m);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(notifications(&effects).len(), 1);
+    }
+
+    let held = |m: &SignedMessage| store(&state).contains(&hash_of(m));
+    // Node 4's stream let go of its oldest to take its third; node 5's
+    // stream and the store as a whole had room.
+    assert_eq!(
+        of_four.iter().map(held).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+    assert_eq!(of_five.iter().map(held).collect::<Vec<_>>(), [true, true]);
+    assert_eq!(store(&state).len(), 4);
+    assert_eq!(store(&state).bytes(), 4 * (60_000 + STORED_OVERHEAD_BYTES));
+}
+
+// ---- the acceptance point without a store ----------------------------------
+
+// A state that keeps no store has no acceptance point. The record point
+// does not send such a state there; asked all the same, it refuses and
+// touches nothing.
+#[test]
+fn the_acceptance_point_refuses_a_state_that_keeps_no_store() {
+    let mut state = state_subscribed(vec![topic("t1")]);
+    let m = signed(signed_ping(&signer(), topic("t1"), 1));
+    let before = fingerprint(&state, &[]);
+    let mut effects = Vec::new();
+    let refused = accept(
+        &mut state,
+        &m,
+        MessageHash::of(&m.plain),
+        Origin::Local,
+        DeliverySource::Publish,
+        &mut effects,
+    );
+    assert_eq!(refused, Err(AcceptRefusal::NotParticipating));
+    assert_eq!(
+        DropCause::from(AcceptRefusal::NotParticipating),
+        DropCause::NotParticipating
+    );
+    assert!(effects.is_empty());
+    assert_eq!(fingerprint(&state, &[]), before);
+}
+
+// ---- the prototype profile beside it ---------------------------------------
+
+/// One step of a script for a prototype-profile state. Nodes and topics are
+/// numbered within a small cast, so that a random script often names a
+/// registered topic, a member and a linked peer.
+#[derive(Clone, Debug)]
+enum Step {
+    Register {
+        topic: u8,
+        restricted_to: Option<u8>,
+    },
+    Remove {
+        topic: u8,
+    },
+    Join {
+        node: u8,
+        topic: u8,
+    },
+    Leave {
+        node: u8,
+    },
+    Synced,
+    Heartbeat,
+    Epoch {
+        nonce: u64,
+    },
+    Shutdown,
+    Control {
+        from: u8,
+        topic: u8,
+        action: u8,
+        symmetric: bool,
+    },
+    Link {
+        from: u8,
+        topic: u8,
+    },
+    Deliver {
+        via: u8,
+        publisher: u8,
+        topic: u8,
+        n: u64,
+        tampered: bool,
+    },
+    Publish {
+        publisher: u8,
+        topic: u8,
+        n: u64,
+        tampered: bool,
+    },
+}
+
+const STEP_NODES: [&str; 4] = ["self", "a", "b", "c"];
+const STEP_TOPICS: [&str; 2] = ["t0", "t1"];
+
+fn step_node(n: u8) -> &'static str {
+    STEP_NODES[usize::from(n) % STEP_NODES.len()]
+}
+
+fn step_topic(t: u8) -> &'static str {
+    STEP_TOPICS[usize::from(t) % STEP_TOPICS.len()]
+}
+
+/// The signed message of a payload event.
+fn payload_of(event: Event) -> SignedMessage {
+    match event {
+        Event::MessageReceived {
+            message: Message::Dissemination(signed),
+            ..
+        } => signed,
+        _ => unreachable!("the payload helpers build a dissemination delivery"),
+    }
+}
+
+fn step_event(step: &Step) -> Event {
+    match *step {
+        Step::Register {
+            topic: t,
+            restricted_to,
+        } => Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
+            topic: topic(step_topic(t)),
+            publishers: restricted_to
+                .into_iter()
+                .map(|n| alias_public(step_node(n)))
+                .collect(),
+        }),
+        Step::Remove { topic: t } => Event::TopicRegistryUpdate(TopicRegistryEvent::Removed {
+            topic: topic(step_topic(t)),
+        }),
+        Step::Join { node, topic: t } => membership_joined(step_node(node), [step_topic(t)]),
+        Step::Leave { node } => Event::MembershipUpdate(MembershipEvent::Left {
+            node: peer(step_node(node)),
+        }),
+        Step::Synced => Event::Synced,
+        Step::Heartbeat => Event::Heartbeat,
+        Step::Epoch { nonce } => Event::Epoch { nonce },
+        Step::Shutdown => Event::Shutdown,
+        Step::Control {
+            from,
+            topic: t,
+            action,
+            symmetric,
+        } => {
+            let (from, t) = (step_node(from), step_topic(t));
+            match (action % 4, symmetric) {
+                (0, false) => request_from(from, t),
+                (1, false) => accepted_from(from, t),
+                (2, false) => terminated_from(from, t),
+                (_, false) => rejected_from(from, t),
+                (0, true) => symmetric_request_from(from, t),
+                (1, true) => symmetric_accepted_from(from, t),
+                (2, true) => symmetric_terminated_from(from, t),
+                (_, true) => symmetric_rejected_from(from, t),
+            }
+        }
+        Step::Link { from, topic: t } => Event::MessageReceived {
+            from: peer(step_node(from)),
+            message: Message::Link(LinkMessage {
+                plain: PlainLink {
+                    emitter: peer(step_node(from)),
+                    action: ConnectionAction::Request {
+                        topic: topic(step_topic(t)),
+                    },
+                    epoch: EpochIndex::new(0),
+                },
+                signature: Signature::new(vec![0x5a; 64]),
+            }),
+        },
+        Step::Deliver {
+            via,
+            publisher,
+            topic: t,
+            n,
+            tampered,
+        } => {
+            let message = if tampered {
+                tampered_payload_from(step_node(publisher), step_topic(t), n)
+            } else {
+                payload_from(step_node(publisher), step_topic(t), n)
+            };
+            Event::MessageReceived {
+                from: peer(step_node(via)),
+                message: Message::Dissemination(payload_of(message)),
+            }
+        }
+        Step::Publish {
+            publisher,
+            topic: t,
+            n,
+            tampered,
+        } => {
+            let message = if tampered {
+                tampered_payload_from(step_node(publisher), step_topic(t), n)
+            } else {
+                payload_from(step_node(publisher), step_topic(t), n)
+            };
+            Event::Publish(payload_of(message))
+        }
+    }
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let node = 0..4_u8;
+    let topic = 0..2_u8;
+    prop_oneof![
+        3 => (topic.clone(), proptest::option::weighted(0.2, node.clone()))
+            .prop_map(|(topic, restricted_to)| Step::Register { topic, restricted_to }),
+        1 => topic.clone().prop_map(|topic| Step::Remove { topic }),
+        4 => (node.clone(), topic.clone()).prop_map(|(node, topic)| Step::Join { node, topic }),
+        1 => node.clone().prop_map(|node| Step::Leave { node }),
+        2 => Just(Step::Synced),
+        2 => Just(Step::Heartbeat),
+        1 => any::<u64>().prop_map(|nonce| Step::Epoch { nonce }),
+        1 => Just(Step::Shutdown),
+        6 => (node.clone(), topic.clone(), 0..4_u8, any::<bool>()).prop_map(
+            |(from, topic, action, symmetric)| Step::Control { from, topic, action, symmetric }
+        ),
+        1 => (node.clone(), topic.clone()).prop_map(|(from, topic)| Step::Link { from, topic }),
+        6 => (node.clone(), node.clone(), topic.clone(), 0..3_u64, proptest::bool::weighted(0.2))
+            .prop_map(|(via, publisher, topic, n, tampered)| Step::Deliver {
+                via, publisher, topic, n, tampered
+            }),
+        4 => (node, topic, 0..3_u64, proptest::bool::weighted(0.2)).prop_map(
+            |(publisher, topic, n, tampered)| Step::Publish { publisher, topic, n, tampered }
+        ),
+    ]
+}
+
+/// A prototype-profile state for the scripts: directional relay links, or
+/// the symmetric handshake.
+fn script_state(symmetric: bool) -> NodeState {
+    if symmetric {
+        node_state_symmetric("self", HashSet::new(), accept_all("self"))
+    } else {
+        node_state("self", HashSet::new())
+    }
+}
+
+/// Run `steps` on a prototype-profile state. Returns how many of the
+/// effects were notifications, how many messages the state recorded, and
+/// whether the state ended with a recovery state.
+fn run_script(symmetric: bool, steps: &[Step]) -> (usize, usize, bool) {
+    let mut state = script_state(symmetric);
+    let mut notified = 0;
+    for step in steps {
+        let effects = apply(&mut state, step_event(step));
+        notified += notifications(&effects).len();
+    }
+    (notified, state.received.len(), state.recovery.is_some())
+}
+
+// The scripts below reach the record point: this one, made of the same
+// steps, records a publication, a delivery over a link the handshake
+// established, and neither of two duplicates.
+#[test]
+fn a_script_of_these_steps_reaches_the_record_point() {
+    let steps = [
+        Step::Register {
+            topic: 0,
+            restricted_to: None,
+        },
+        Step::Join { node: 0, topic: 0 },
+        Step::Join { node: 1, topic: 0 },
+        Step::Synced,
+        Step::Control {
+            from: 1,
+            topic: 0,
+            action: 1,
+            symmetric: false,
+        },
+        Step::Publish {
+            publisher: 0,
+            topic: 0,
+            n: 1,
+            tampered: false,
+        },
+        Step::Deliver {
+            via: 1,
+            publisher: 2,
+            topic: 0,
+            n: 2,
+            tampered: false,
+        },
+        Step::Deliver {
+            via: 1,
+            publisher: 2,
+            topic: 0,
+            n: 2,
+            tampered: false,
+        },
+        Step::Publish {
+            publisher: 0,
+            topic: 0,
+            n: 1,
+            tampered: false,
+        },
+    ];
+    assert_eq!(run_script(false, &steps), (0, 2, false));
+}
+
+proptest! {
+    // A node in the prototype profile tells its application nothing through
+    // notifications and never gains a recovery state, whatever it is fed:
+    // its record point is the one it had.
+    #[test]
+    fn a_prototype_state_never_emits_a_notification(
+        symmetric in any::<bool>(),
+        steps in proptest::collection::vec(step(), 0..60),
+    ) {
+        let (notified, _, recovering) = run_script(symmetric, &steps);
+        prop_assert_eq!(notified, 0);
+        prop_assert!(!recovering);
+    }
 }

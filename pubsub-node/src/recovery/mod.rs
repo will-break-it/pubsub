@@ -14,6 +14,9 @@
 //! - `store`: the message store. Bodies by hash; per stream and sequence
 //!   number at most two contents; expiry by epoch; byte bounds per stream and
 //!   per topic.
+//! - `Recovery`: what a node in the CIP profile holds of all this, its
+//!   settings and its store. The acceptance point that reads and writes it
+//!   is part of the node's state transitions.
 //!
 //! The constants below are part of the recovery exchange: both ends respect
 //! them, so they are not configuration.
@@ -23,7 +26,7 @@ pub mod config;
     not(test),
     expect(
         dead_code,
-        reason = "the store has no caller until the acceptance point exists"
+        reason = "the acceptance point asks the store for a verdict and inserts; its other readers are serving, the tracker and the epoch install"
     )
 )]
 mod store;
@@ -32,6 +35,7 @@ pub mod types;
 use crate::cip::message::MAX_ENCODED_LEN;
 
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
+pub(crate) use store::{MessageStore, SlotVerdict};
 pub use types::{
     AppNotification, ChainCheck, Delivery, DeliverySource, EquivocationEvidence, GapEntry,
     NotificationSink, RecoveryStatus, SeqRange, StreamKey, Tick, UnrecoverableReason,
@@ -64,6 +68,25 @@ pub const REQUEST_COST_BYTES: u64 = 512;
 /// What a stored message counts for beyond its payload, in bytes: the store
 /// accounts a message as its payload length plus this.
 pub const STORED_OVERHEAD_BYTES: u64 = 256;
+
+/// The recovery state of a node: its settings and the message store they
+/// bound. A node in the CIP profile has one; a node in the prototype
+/// profile has none and keeps its set of message hashes.
+pub(crate) struct Recovery {
+    /// The settings, as validated when the node entered the CIP profile.
+    pub(crate) config: RecoveryConfig,
+    /// The messages the node has accepted and still holds.
+    pub(crate) store: MessageStore,
+}
+
+impl Recovery {
+    /// The recovery state of a node that has accepted nothing, with a store
+    /// bounded as `config` says.
+    pub(crate) fn new(config: RecoveryConfig) -> Self {
+        let store = MessageStore::new(config.store_max_bytes, config.stream_max_bytes);
+        Self { config, store }
+    }
+}
 
 #[cfg(test)]
 mod tests {

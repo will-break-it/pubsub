@@ -157,6 +157,17 @@ fn cip_state_with(
     signer: Arc<dyn Signer>,
     strategies: NodeStrategies,
 ) -> NodeState {
+    cip_state_recovering(verifier, signer, strategies, RecoveryConfig::default())
+}
+
+/// [`cip_state_with`] under the recovery settings given, for a test that
+/// needs a store with bounds of its own.
+fn cip_state_recovering(
+    verifier: Arc<dyn Verifier>,
+    signer: Arc<dyn Signer>,
+    strategies: NodeStrategies,
+    recovery: RecoveryConfig,
+) -> NodeState {
     NodeState::new(
         PeerId::new(signer.public_key()),
         BTreeSet::new(),
@@ -170,8 +181,9 @@ fn cip_state_with(
         profile: CipProfile {
             deployment: cip_deployment(),
         },
+        recovery,
     })
-    .expect("the fixture's identity and strategies fit the CIP profile")
+    .expect("the fixture's identity, strategies and settings fit the CIP profile")
 }
 
 fn sorted(mut v: Vec<TopicId>) -> Vec<TopicId> {
@@ -357,7 +369,7 @@ fn misbehaved(effects: &[Effect]) -> Vec<(PeerId, TopicId, &'static str)> {
             Effect::Misbehaved {
                 peer, topic, cause, ..
             } => Some((peer.clone(), topic.clone(), *cause)),
-            Effect::Send { .. } => None,
+            Effect::Send { .. } | Effect::Notify(_) => None,
         })
         .collect()
 }
@@ -368,7 +380,7 @@ fn severed_kinds(effects: &[Effect]) -> Vec<LinkKind> {
         .iter()
         .filter_map(|effect| match effect {
             Effect::Misbehaved { kind, .. } => Some(*kind),
-            Effect::Send { .. } => None,
+            Effect::Send { .. } | Effect::Notify(_) => None,
         })
         .collect()
 }
