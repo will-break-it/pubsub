@@ -549,14 +549,16 @@ impl RegistryIndex {
         if output.payment != self.config.parameter_script {
             return false;
         }
-        let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_parameters) else {
-            return false;
-        };
+        // The token first: anyone can pay the script an output with a
+        // datum, and telling that it lacks the token costs no decoding.
         if let Some((policy, name)) = &self.config.parameter_token {
             if held(&output.tokens, policy, name) != Some(1) {
                 return false;
             }
         }
+        let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_parameters) else {
+            return false;
+        };
         let reference = reference(tx, output);
         self.replace(&reference);
         if self.fixed.is_none() {
