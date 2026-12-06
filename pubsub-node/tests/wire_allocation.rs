@@ -13,8 +13,9 @@
 //! fixed reserve of 18 bytes, or than the 32 bytes of the text of an error
 //! where that is more; no input costs more than four requests; a message
 //! that is accepted costs exactly what its length and its payload's length
-//! say; and what the envelope or the body of a link message refuses costs
-//! nothing.
+//! say; a message that is read and refused because it is in another form
+//! than its encoding costs that one encoding; and what the envelope
+//! refuses, or a link message that cannot be read, costs nothing.
 //!
 //! The counter is the one place in the crate's tests where `unsafe`
 //! appears: an allocator cannot be written without it. Every method hands
@@ -474,12 +475,67 @@ fn a_refusal_by_the_cip_decoder_costs_at_most_the_text_of_an_error() {
     }
 }
 
+#[test]
+fn a_message_in_another_form_than_its_encoding_costs_that_encoding() {
+    // A link message with its epoch, 7, in two bytes. It is read, and
+    // found by encoding it: one request of the body's length.
+    let valid = encode(&WireMessage::Link(link()));
+    assert_eq!(valid[72], 0x07);
+    let bytes = [&valid[..72], &[0x18, 0x07], &valid[73..]].concat();
+    assert_eq!(bytes.len(), 140);
+    let (result, usage) = measured(|| decode(&bytes));
+    assert_eq!(result, Err(WireError::NonCanonical));
+    assert_eq!(
+        usage,
+        Usage {
+            requests: 1,
+            largest: 138,
+            total: 138,
+        },
+    );
+
+    // A published message with its sequence number, 0, in two bytes. The
+    // CIP's decoder encodes what it read into the widest buffer, and the
+    // envelope has nothing left to compare. The input is a byte longer
+    // than the shortest, so the request exceeds it by a byte less than
+    // the reserve.
+    for len in [0, 5, 23, 1000] {
+        let valid = encode(&WireMessage::Dissemination(shortest(len)));
+        assert_eq!(valid[105], 0x00);
+        let bytes = [&valid[..105], &[0x18, 0x00], &valid[106..]].concat();
+        let (result, usage) = measured(|| decode(&bytes));
+        assert_eq!(result, Err(WireError::NonCanonical), "a payload of {len}");
+        let encoded = WIDEST_AROUND_PAYLOAD + len;
+        assert_eq!(
+            usage,
+            Usage {
+                requests: 1,
+                largest: encoded,
+                total: encoded,
+            },
+            "a payload of {len}",
+        );
+        assert!(usage.largest < bytes.len() + RESERVE, "a payload of {len}");
+    }
+    let valid = encode(&WireMessage::Dissemination(shortest(23)));
+    let bytes = [&valid[..105], &[0x18, 0x00], &valid[106..]].concat();
+    let (_, usage) = measured(|| decode(&bytes));
+    assert_eq!(usage.largest, bytes.len() + RESERVE - 1);
+
+    // A header in another form is refused before the body is looked at.
+    let valid = encode(&WireMessage::Link(link()));
+    for header in [&[0x98, 0x02, 0x01][..], &[0x82, 0x18, 0x01]] {
+        let bytes = [header, &valid[2..]].concat();
+        let (result, usage) = measured(|| decode(&bytes));
+        assert_eq!(result, Err(WireError::NonCanonical));
+        assert_eq!(usage, Usage::NONE, "{header:02x?}");
+    }
+}
+
 // ---- any bytes ----
 
 /// Integers spread over the five widths of a CBOR head. Drawn uniformly, an
-/// integer is in nine bytes all but always, and the messages in which a
-/// request exceeds the input most, with every head in one byte, do not
-/// occur.
+/// integer is in nine bytes all but always.
 fn any_integer() -> impl Strategy<Value = u64> {
     prop_oneof![
         0_u64..24,
@@ -532,7 +588,32 @@ fn any_message() -> impl Strategy<Value = WireMessage> {
                 ..message(0)
             })
         });
-    prop_oneof![any_link, any_published]
+    // The messages in which a request exceeds the input most: both
+    // integers and the payload's length in one byte each. Drawn head by
+    // head, as above, all three are that short in one published message
+    // of 75, and with a reserve one byte too small the property passed two
+    // runs in three. So they are drawn on their own.
+    let any_shortest = (
+        any::<[u8; 32]>(),
+        0_u64..24,
+        0_u64..24,
+        0_usize..24,
+        any::<u8>(),
+    )
+        .prop_map(|(topic, sequence, timestamp_ms, len, fill)| {
+            WireMessage::Dissemination(DecodedMessage {
+                topic,
+                sequence,
+                timestamp_ms,
+                payload: vec![fill; len],
+                ..message(0)
+            })
+        });
+    prop_oneof![
+        3 => any_link,
+        3 => any_published,
+        2 => any_shortest,
+    ]
 }
 
 /// Bytes as a peer might send them: anything; a header and anything; the
