@@ -1275,6 +1275,16 @@ struct TxParts {
 /// era on a flag that says whether its scripts passed, and its auxiliary
 /// data. Only the body's fields 0 and 14 and the flag are read; the rest
 /// is passed over. Nothing may follow the transaction.
+///
+/// The rule for what is refused: every way of writing a transaction that
+/// the ledger reads is read here, and only what the ledger cannot read is
+/// refused. A transaction the ledger applied and this refused would stop
+/// the reader at its block for good, and anyone can pay a watched address.
+/// So the transaction, its body, each set and each input may state a
+/// length or end with a break, a set may stand under tag 258, a number
+/// may be written longer than it needs, and what is refused is what no
+/// ledger decoder takes: an input that is not two items, an identifier or
+/// a key hash that is not of its length, a field twice, another tag.
 fn decode_tx(cbor: &[u8], tx_hash: &Hash32) -> Result<TxParts, &'static str> {
     const NOT_A_TX: &str = "bytes that are not a transaction";
     let mut decoder = Decoder::new(cbor);
@@ -1370,13 +1380,18 @@ fn decode_set<T>(
 }
 
 /// A transaction input: the identifier of a transaction and the index of
-/// one of its outputs.
+/// one of its outputs. The ledger reads it as a record of two items, which
+/// states its length or ends with a break.
 fn decode_input(decoder: &mut Decoder<'_>) -> Option<OutputRef> {
-    if decoder.array().ok()? != Some(2) {
+    let stated = decoder.array().ok()?;
+    if stated.is_some_and(|items| items != 2) {
         return None;
     }
     let tx_id = decoder.bytes().ok()?.try_into().ok()?;
     let index = u32::try_from(decoder.u64().ok()?).ok()?;
+    if stated.is_none() {
+        end_of_indefinite(decoder)?;
+    }
     Some(OutputRef { tx_id, index })
 }
 
@@ -1794,6 +1809,8 @@ mod tests {
         tagged: bool,
         /// The body and its arrays of indefinite length.
         indefinite: bool,
+        /// Each input, a pair, of indefinite length.
+        indefinite_pairs: bool,
         /// The flag beside the body; `None` writes a transaction of an
         /// era without one.
         valid: Option<bool>,
@@ -1808,6 +1825,7 @@ mod tests {
                 signers: None,
                 tagged: false,
                 indefinite: false,
+                indefinite_pairs: false,
                 valid: Some(true),
             }
         }
@@ -1837,11 +1855,20 @@ mod tests {
                 body,
                 &|encoder| {
                     for input in inputs {
-                        encoder
-                            .array(2)
-                            .and_then(|e| e.bytes(&input.tx_id))
-                            .and_then(|e| e.u32(input.index))
-                            .expect("a vector");
+                        if self.indefinite_pairs {
+                            encoder
+                                .begin_array()
+                                .and_then(|e| e.bytes(&input.tx_id))
+                                .and_then(|e| e.u32(input.index))
+                                .and_then(|e| e.end())
+                                .expect("a vector");
+                        } else {
+                            encoder
+                                .array(2)
+                                .and_then(|e| e.bytes(&input.tx_id))
+                                .and_then(|e| e.u32(input.index))
+                                .expect("a vector");
+                        }
                     }
                 },
                 inputs.len(),
@@ -2056,6 +2083,57 @@ mod tests {
         assert!(decode_tx(&cbor, &hash).is_err());
     }
 
+    /// The ledger reads an input as a record, which may be written with
+    /// indefinite length: the two items and a break. A transaction with
+    /// such an input is on the chain like any other.
+    #[test]
+    fn an_input_of_indefinite_length_is_read() {
+        // One input in a set of definite length: `9f`, the identifier, the
+        // index, `ff`.
+        let mut field = vec![0x81, 0x9f, 0x58, 0x20];
+        field.extend_from_slice(&[9; 32]);
+        field.extend_from_slice(&[0x00, 0xff]);
+        let (cbor, hash) = body_of(&[(0, &field), (2, &[0x00])]);
+        assert_eq!(
+            decode_tx(&cbor, &hash).map(|parts| parts.inputs),
+            Ok(vec![input(9, 0)])
+        );
+
+        // Every way of writing at once: the body, the sets and the pairs
+        // of indefinite length, the sets under their tag.
+        let mut shape = Shape::plain(vec![input(7, 1), input(3, 0)]);
+        shape.collateral = vec![input(5, 5)];
+        shape.reference = vec![input(6, 6)];
+        shape.signers = Some(vec![[0xaa; 28]]);
+        shape.tagged = true;
+        shape.indefinite = true;
+        shape.indefinite_pairs = true;
+        let (cbor, hash) = shape.written();
+        assert_eq!(
+            decode_tx(&cbor, &hash),
+            Ok(TxParts {
+                valid: true,
+                inputs: vec![input(7, 1), input(3, 0)],
+                required_signers: vec![[0xaa; 28]],
+            })
+        );
+    }
+
+    /// The ledger's decoder takes a number written in more bytes than it
+    /// needs, so a field's key and an input's index may be.
+    #[test]
+    fn a_number_written_longer_than_it_needs_is_read() {
+        // Field 0 under the key `18 00`, and index 1 as `19 00 01`.
+        let mut body = vec![0xa1, 0x18, 0x00, 0x81, 0x82, 0x58, 0x20];
+        body.extend_from_slice(&[9; 32]);
+        body.extend_from_slice(&[0x19, 0x00, 0x01]);
+        let hash: Hash32 = Blake2b256::digest(&body).into();
+        assert_eq!(
+            decode_tx(&around(&body, Some(true)), &hash).map(|parts| parts.inputs),
+            Ok(vec![input(9, 1)])
+        );
+    }
+
     /// A body written by hand, from its fields.
     fn body_of(fields: &[(u8, &[u8])]) -> (Vec<u8>, Hash32) {
         let mut body = Vec::new();
@@ -2099,6 +2177,27 @@ mod tests {
             field.extend_from_slice(&[0x00, 0x00]);
             field
         };
+        // An input of indefinite length with a third item, with one item,
+        // and without its break (the set's break then ends the input and
+        // nothing ends the set).
+        let three_items_no_count: Vec<u8> = {
+            let mut field = vec![0x81, 0x9f, 0x58, 0x20];
+            field.extend_from_slice(&[9; 32]);
+            field.extend_from_slice(&[0x00, 0x00, 0xff]);
+            field
+        };
+        let one_item_no_count: Vec<u8> = {
+            let mut field = vec![0x81, 0x9f, 0x58, 0x20];
+            field.extend_from_slice(&[9; 32]);
+            field.push(0xff);
+            field
+        };
+        let no_break: Vec<u8> = {
+            let mut field = vec![0x9f, 0x9f, 0x58, 0x20];
+            field.extend_from_slice(&[9; 32]);
+            field.extend_from_slice(&[0x00, 0xff]);
+            field
+        };
         let other_tag: Vec<u8> = {
             let mut field = vec![0xd9, 0x01, 0x03];
             field.extend_from_slice(&one_input);
@@ -2109,7 +2208,7 @@ mod tests {
             field.extend_from_slice(&[7; 27]);
             field
         };
-        let cases: [&[(u8, &[u8])]; 9] = [
+        let cases: [&[(u8, &[u8])]; 12] = [
             // No inputs at all.
             &[(2, &[0x00])],
             &[(0, &one_input), (0, &one_input)],
@@ -2117,6 +2216,9 @@ mod tests {
             &[(0, &short_id)],
             &[(0, &wide_index)],
             &[(0, &three_items)],
+            &[(0, &three_items_no_count)],
+            &[(0, &one_item_no_count)],
+            &[(0, &no_break)],
             &[(0, &other_tag)],
             &[(0, &one_input), (14, &short_signer)],
             // Inputs that are a map.
@@ -2143,16 +2245,27 @@ mod tests {
             prop::option::of(prop::collection::vec(any::<[u8; 28]>(), 0..4)),
             any::<bool>(),
             any::<bool>(),
+            any::<bool>(),
             prop::option::of(any::<bool>()),
         )
             .prop_map(
-                |(inputs, collateral, reference, signers, tagged, indefinite, valid)| Shape {
+                |(
                     inputs,
                     collateral,
                     reference,
                     signers,
                     tagged,
                     indefinite,
+                    indefinite_pairs,
+                    valid,
+                )| Shape {
+                    inputs,
+                    collateral,
+                    reference,
+                    signers,
+                    tagged,
+                    indefinite,
+                    indefinite_pairs,
                     valid,
                 },
             )

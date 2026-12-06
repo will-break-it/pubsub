@@ -1343,14 +1343,37 @@ impl Scripted {
         signers: Vec<Hash28>,
         valid: bool,
     ) -> Self {
+        Self::written(serial, inputs, outputs, signers, valid, false)
+    }
+
+    /// As [`Scripted::new`]. With `no_lengths` the body, its inputs and
+    /// each input are written without a stated length and end with a
+    /// break, which the ledger reads as well.
+    fn written(
+        serial: u64,
+        inputs: Vec<OutputRef>,
+        outputs: Vec<MemoryOutput>,
+        signers: Vec<Hash28>,
+        valid: bool,
+        no_lengths: bool,
+    ) -> Self {
         let mut body = Vec::new();
         let mut encoder = Encoder::new(&mut body);
         let written = (|| {
-            encoder.map(3 + u64::from(!signers.is_empty()))?;
-            encoder.u8(0)?.tag(Tag::new(258))?;
-            encoder.array(inputs.len() as u64)?;
-            for input in &inputs {
-                encoder.array(2)?.bytes(&input.tx_id)?.u32(input.index)?;
+            if no_lengths {
+                encoder.begin_map()?.u8(0)?.begin_array()?;
+                for input in &inputs {
+                    encoder.begin_array()?.bytes(&input.tx_id)?;
+                    encoder.u32(input.index)?.end()?;
+                }
+                encoder.end()?;
+            } else {
+                encoder.map(3 + u64::from(!signers.is_empty()))?;
+                encoder.u8(0)?.tag(Tag::new(258))?;
+                encoder.array(inputs.len() as u64)?;
+                for input in &inputs {
+                    encoder.array(2)?.bytes(&input.tx_id)?.u32(input.index)?;
+                }
             }
             encoder.u8(1)?.array(outputs.len() as u64)?;
             for output in &outputs {
@@ -1365,6 +1388,9 @@ impl Scripted {
                 for signer in &signers {
                     encoder.bytes(signer)?;
                 }
+            }
+            if no_lengths {
+                encoder.end()?;
             }
             Ok::<(), minicbor::encode::Error<std::convert::Infallible>>(())
         })();
@@ -1784,6 +1810,46 @@ fn a_page_shorter_than_asked_for_is_not_taken_for_the_last() {
     assert_eq!(read, expected);
 }
 
+/// A transaction whose inputs state no length is on the chain like any
+/// other, and anyone can pay a watched address with one. It is read, and
+/// so is what stands beside it.
+#[test]
+fn a_transaction_written_without_lengths_is_read_like_any_other() {
+    let mut history = History::new();
+    let plain = Scripted::new(
+        1,
+        vec![funding(1)],
+        vec![pays(WATCHED_A, 2_000_000, None)],
+        Vec::new(),
+        true,
+    );
+    let without = Scripted::written(
+        2,
+        vec![funding(2), plain.output(0)],
+        vec![pays(WATCHED_A, 3_000_000, Some(vec![0x01]))],
+        vec![[0x51; 28]],
+        true,
+        true,
+    );
+    assert!(
+        without.cbor.windows(3).any(|at| at == [0x9f, 0x58, 0x20]),
+        "an input that begins without a length"
+    );
+    history.push(10, vec![plain]);
+    history.push(20, vec![without]);
+    let expected = history
+        .memory
+        .transactions(&[WATCHED_A], 0, 2)
+        .expect("the chain in memory");
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[1].inputs.len(), 2);
+    let read = history
+        .client()
+        .transactions(&[WATCHED_A], 0, 2)
+        .expect("both transactions");
+    assert_eq!(read, expected);
+}
+
 #[test]
 fn a_range_is_above_its_first_height_and_up_to_its_last() {
     let mut history = seven_transactions();
@@ -2139,6 +2205,8 @@ struct TxSpec {
     outputs: Vec<OutputSpec>,
     signers: Vec<u8>,
     valid: bool,
+    /// Written without stated lengths: see [`Scripted::written`].
+    no_lengths: bool,
 }
 
 fn any_tx() -> impl Strategy<Value = TxSpec> {
@@ -2154,14 +2222,18 @@ fn any_tx() -> impl Strategy<Value = TxSpec> {
         prop::collection::vec(output, 0..4),
         prop::collection::vec(1_u8..5, 0..3),
         prop::bool::weighted(0.85),
+        any::<bool>(),
     )
-        .prop_map(|(spends, fresh, outputs, signers, valid)| TxSpec {
-            spends,
-            fresh,
-            outputs,
-            signers,
-            valid,
-        })
+        .prop_map(
+            |(spends, fresh, outputs, signers, valid, no_lengths)| TxSpec {
+                spends,
+                fresh,
+                outputs,
+                signers,
+                valid,
+                no_lengths,
+            },
+        )
 }
 
 const CREDENTIALS: [Hash28; 3] = [WATCHED_A, WATCHED_B, ELSEWHERE];
@@ -2208,7 +2280,14 @@ fn written(blocks: &[Vec<TxSpec>]) -> History {
                 })
                 .collect();
             let signers = spec.signers.iter().map(|n| [*n; 28]).collect();
-            let tx = Scripted::new(u64::from(serial), inputs, outputs, signers, spec.valid);
+            let tx = Scripted::written(
+                u64::from(serial),
+                inputs,
+                outputs,
+                signers,
+                spec.valid,
+                spec.no_lengths,
+            );
             if tx.valid {
                 unspent.extend(
                     (0_u32..)
