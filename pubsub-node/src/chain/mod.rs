@@ -11,13 +11,16 @@
 //! - [`datum`]: the three datums (the parameters, a node registration, a
 //!   topic registration) as typed values, each decoded from Plutus Data
 //!   against its layout and encoded to it.
-//! - [`source`]: the error of whatever the chain is read from.
+//! - [`source`]: the questions the reader asks of whatever the chain is read
+//!   from, and the error such a source answers with.
+//! - [`memory`]: a chain held in memory, written by calls, with rollbacks.
 //! - [`snapshot`]: the digest of a registry snapshot, and the fold of the
 //!   policy states confirmed after an epoch's cutoff into its narrowings.
 //!
 //! Nothing here performs I/O or knows the node's state.
 
 pub mod datum;
+pub mod memory;
 pub mod plutus_data;
 pub mod snapshot;
 pub mod source;
@@ -28,9 +31,10 @@ pub use datum::{
     Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,
     NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
 };
+pub use memory::{MemoryChain, MemoryOutput, MemoryTx};
 pub use plutus_data::{CborFault, PlutusData};
 pub use snapshot::{snapshot_digest, NarrowingAccumulator};
-pub use source::ChainError;
+pub use source::{ChainError, ChainSource};
 pub use types::{
     BlockRef, ChainTx, ClockAnchor, Hash28, Hash32, NetworkKind, OutputRef, Slot, Token, TxOutput,
     TxPosition,
