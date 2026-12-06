@@ -737,6 +737,16 @@ guard `state.recovery.is_some()` and at the order and number of the effects
       `cip_message.rs` where the file had 38 (W09-11); it cannot be changed
       without rewriting history.
 
+**After the review** (`analysis.md`, addendum 13; `deviations.md`, W09-9 and
+W09-12): a message is forwarded only if the store records it once it is
+accepted, since one the store forgets is new again on every arrival and
+circulated without end where the links form a cycle; what remains until
+WP31 is stated as three limits, each with its test. The property over
+random event sequences begins on a linked state and a test counts how far
+its scripts get. The test that wrote every tag out a second time is gone:
+one test writes out the three tags an effect carries, and the others are
+log fields. `cip_message.rs` has 47 tests.
+
 ---
 
 ## WP10 — Chain value types, Plutus Data, datums
@@ -1156,6 +1166,18 @@ and F40).
 slot length of zero is refused (`ClockError::ZeroSlotLength`). `slot_ticker`
 is not built; it goes into `src/epoch/clock.rs` beside the clocks (ADR 0053).
 
+**Note (from WP09)**: under `DeliveryRecord::Both`, the default of
+`RecoveryConfig`, every message a CIP-profile state accepts is appended to
+`NodeState.received`, which nothing bounds or drains and which the store's
+byte bounds do not reach (`deviations.md`, W09-12; `analysis.md`, F80). A
+node built by `Node::from_parts` with `Both` keeps every accepted message
+for as long as it runs. That is what the in-process tests of this package
+want (`Node::received_messages`) and what no node on a network may do: the
+documentation of `NodeParts` says so where it takes the recovery settings,
+and the runtime sets `NotificationsOnly` (WP28). Until WP31 a linked peer
+can also have one message delivered any number of times (W09-9, limit 1),
+each an entry in that list.
+
 - [ ] T067 [US4] Tests first (tokio time paused, a manual clock, waits on
       getters), failing for the right reason before T068: five nodes reach the
       full mesh in epoch 0; a CIP-signed message published at one node reaches
@@ -1483,6 +1505,14 @@ resolve again.
 **Story**: US6 · **Depends on**: WP18 · **Size**: M · **ADR**: none (0060,
 0062)
 
+**Note (from WP09)**: a publication the store does not record is delivered
+to the node's application and sent on no link (`deviations.md`, W09-9).
+Step 10 of DESIGN 8.4 then answers `Accepted` with `forwarded_to: 0`, the
+batch holding `Notify(Delivered)` for the hash and no `Send`. With
+sequence numbers taken from the cursor this needs a body larger than the
+stream bound or the topic's share; `publish_signed` reaches it with any
+sequence number below a stream at its bound.
+
 - [ ] T095 [US6] Tests first (through `apply`), failing for the right reason
       before T096: each rejection in its order, with no state change;
       sequences 0 then 1 with the parent linked; a publisher key from
@@ -1556,6 +1586,12 @@ addition to the plan's text (`analysis.md`, F71). This package assembles
 the start-up sequence without it; a devnet's genesis satisfies it with
 equality (`min_notice = lead + cutoff_margin`, DESIGN 16.1).
 
+**Note (from WP09)**: start-up step 4 of appendix E sets
+`recovery.delivery_record` to `NotificationsOnly`. No test list of the plan
+names it, and with `Both` the list of received deliveries of a running node
+grows without bound (`deviations.md`, W09-12; `analysis.md`, F80). T101
+carries a test of it as an addition to the plan's text.
+
 - [ ] T101 [US6] Tests first, failing for the right reason before T102:
       started on a temporary devnet directory the node reaches phase
       `running`; while the clock anchor is unavailable (a source that fails a
@@ -1564,6 +1600,10 @@ equality (`min_notice = lead + cutoff_margin`, DESIGN 16.1).
       `AlreadyRunning`; shutdown sends `Terminated` on every link and removes
       the socket; a stopped event loop gives `StopReason::EventLoopStopped`;
       each `RuntimeError` maps to its exit code.
+      Added after the review of WP09 (`analysis.md`, F80): the node the
+      runtime starts keeps no list of received deliveries, whatever its
+      configuration (`DeliveryRecord::NotificationsOnly`): after a message
+      is delivered to it, `Node::received_messages` is empty.
 - [ ] T102 [US6] Implement. Scope: DESIGN 15.3; App E 2.5, E8 (start-up line),
       E9 (single instance); signals and end-of-input on standard input. Files:
       `src/runtime/{mod,signals}.rs`, `src/cli/run.rs`, `src/cli/mod.rs`,
@@ -1645,16 +1685,38 @@ wall-clock time (`analysis.md`, C1).
 **Story**: US7 · **Depends on**: WP15 · **Size**: M · **ADR**: none (0058)
 
 **Note (from WP09)**: the acceptance point (`src/state/recovery.rs`) decides
-from the store's slot alone, so a first content whose body the store does
-not hold is accepted again when it arrives again.
-`state::tests::cip_message::a_first_content_the_store_cannot_hold_is_accepted_and_accepted_again`
-asserts that, and is the test to turn round when the tracker knows an
-accepted position without its body. `AcceptRefusal` has `Duplicate`,
-`Excess` and `NotParticipating`; `Settled`, `StreamLimit` and `RateLimited`
-are added here with what refuses for them, and their drop causes and tags
-exist (`deviations.md`, W09-6). `Accepted::Delivered.late` is always
-`false` until a position can have been reported missing. Forwarding after
-`accept` does not ask the publisher's standing a second time (W09-7).
+from the store's slot alone, and the store forgets a slot with its last
+body. A message is forwarded only if the store records it once accepted
+(`Accepted::Delivered.recorded`), so nothing the store forgets circulates.
+Three limits remain for this package to close, each asserted by a test of
+`state::tests::cip_message` that is to be turned round (`deviations.md`,
+W09-9; `analysis.md`, F74 and F75):
+
+1. a message the store does not record (below a stream at its bound, which
+   255 messages of the largest payload reach under the default settings; or
+   larger than a bound) is delivered again every time it arrives:
+   `a_first_content_the_store_cannot_hold_is_delivered_and_never_forwarded`,
+   `a_message_below_a_full_stream_is_delivered_and_never_forwarded`;
+2. contents for one sequence number that the store does not record are each
+   a first content, with no `conflicts_with` and no `Equivocation`:
+   `until_positions_are_tracked_contents_below_a_full_stream_are_each_the_first`;
+3. after the stream bound has evicted both bodies of a slot, a third and a
+   fourth content for it are accepted and forwarded as a new pair, against
+   the ceiling of two (CIP, "Duplicate suppression"):
+   `until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot`.
+
+T111 carries the tests that close them as an addition to the plan's text.
+Whether a message the tracker knows and the store does not record is
+forwarded is decided here; the condition on forwarding may stay as it is,
+since what the tracker refuses never reaches it.
+`a_message_no_node_records_does_not_circulate` (four nodes, every pair
+linked) must keep passing whatever is decided. `AcceptRefusal` has
+`Duplicate`, `Excess` and `NotParticipating`; `Settled`, `StreamLimit` and
+`RateLimited` are added here with what refuses for them, and their drop
+causes and tags exist (`deviations.md`, W09-6). `Accepted::Delivered.late`
+is always `false` until a position can have been reported missing.
+Forwarding after `accept` does not ask the publisher's standing a second
+time (W09-7).
 
 - [ ] T111 [US7] Tests first, failing for the right reason before T112:
       property: tracker invariants under random sequences; the grace period;
@@ -1666,6 +1728,15 @@ exist (`deviations.md`, W09-6). `Accepted::Delivered.late` is always
       authorisation change parks gaps, keeps bodies, stops forwarding; bodies
       of an ended topic stay until expiry; property: every accepted message is
       notified exactly once.
+      Added after the review of WP09 (`analysis.md`, F74 to F76), by turning
+      round the tests the note above names: a message replayed below the
+      lowest held sequence number of a stream at its bound is dropped and
+      not delivered a second time; a third content for a slot whose two
+      bodies a byte bound evicted is refused, and a second one there is
+      reported against the first; no message is notified twice across a
+      store that overflows (the property above, run with streams at their
+      bound and bodies larger than a share); between four nodes that are
+      all linked, a message none of them records stops.
 - [ ] T112 [US7] Implement. Scope: DESIGN 14.1 (rate bucket, evidence
       pruning), 14.2, 14.3 (acceptance in full, `ChainCheck`, `on_tick`),
       14.4; App D 2.5, 2.6 and the `accept`, `on_tick`, `on_epoch_installed`

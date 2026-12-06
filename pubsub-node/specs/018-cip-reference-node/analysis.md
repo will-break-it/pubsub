@@ -1149,3 +1149,137 @@ were there before fail under it.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 735 tests pass in the library (727 before), and the six
 of the pin with their recorded digests.
+
+## Addendum 13 — 2026-12-06 (WP09 review findings F74–F80)
+
+Numbered in the lane that built WP09, from the last number this lane's
+ledger holds; another lane may hold the same numbers until the lanes are
+merged, as with addenda 9 and 12.
+
+The review of WP09 made eight findings: one blocker and one major that say
+the same thing, one more major and five minors; they are seven. Each was
+checked against the code, DESIGN 8.1, 14.1 to 14.3, 14.10 and 17, ADR 0058
+and, for F74 and F75, the CIP ("Dissemination, recovery and retention").
+All seven are confirmed. F74 is fixed in the code. F75 is fixed for
+forwarding where the store records nothing and stated as a limit, with its
+tests, where the store records a new pair. F76 to F79 are resolved. F80 is
+recorded and left to the packages that build a node. The record is
+`deviations.md`, W09-9 and W09-12, and ADR 0058.
+
+- **F74 (CRITICAL, inconsistency with the CIP; reported twice)** — a
+  message the store keeps no trace of was accepted, delivered and
+  forwarded on every arrival. The acceptance point decided from the
+  store's slot alone and `record_and_fanout` forwarded on every `Ok`; the
+  store forgets a slot with its last body, evicts the body just inserted
+  when it is the lowest sequence number of a stream at its bound, and
+  never stores a body larger than a bound. Under the default settings a
+  stream is at its bound with 255 messages of the largest payload, and
+  any linked peer can then send a validly signed message of that
+  publisher at a lower sequence number: it needs no forged signature, the
+  message being the publisher's own. Where the links form a cycle each
+  copy came back and was forwarded again. Reproduced before the change by
+  a test: between four nodes that are all linked the copies in flight per
+  round were 1, 3, 6, 12, 24, 48 (the test stops at six rounds). The CIP
+  ends flooding by duplicate suppression; a node that forwards what its
+  duplicate suppression will not know again has no end to it. ADR 0058 and
+  W09-9 had predicted "a second time". **Resolution**: `accept` reports
+  whether the store records the message in its slot once it is accepted
+  (`Accepted::Delivered.recorded`), and `record_and_fanout` forwards only
+  then. A message the store does not record is delivered to the node's
+  application and sent on no link, a publication of the node's own
+  included. A second content whose body cannot be held is recorded in its
+  slot (F43) and forwarded as before. Six tests failed before the change
+  (W09-12 names them), among them the package's own test of the limit,
+  which asserted the forwards and is turned round. The stricter
+  alternative, refusing such a message before it is delivered, was not
+  taken: the node cannot tell a message it accepted and forgot from one it
+  never saw, and the CIP has every new verified message delivered. What
+  remains is that such a message is delivered on every arrival, one
+  delivery for each copy the sender itself sends, until WP31 knows an
+  accepted position without its body.
+- **F75 (HIGH, inconsistency with the CIP)** — the ceiling of two contents
+  per topic, publisher and sequence number, and the report of a conflict,
+  do not outlive a forgotten slot, and the publisher can make the slot
+  forget. (a) A publisher that has filled its stream publishes any number
+  of contents at a lower sequence number: each is evicted in the insertion
+  that brought it, so each was the first content, delivered unmarked,
+  forwarded, and never reported. (b) After the stream bound has evicted
+  both bodies of a slot that held a reported pair, a third and a fourth
+  content are accepted and forwarded as a new pair: four contents
+  forwarded for one triple, against "MUST NOT forward more than two".
+  DESIGN 17 ("Equivocation flooding") was not met as stated.
+  **Resolution**: (a) is closed for forwarding by F74's change: none of
+  those contents is recorded, so none is forwarded, and only a node the
+  publisher sends them to itself sees them; they are still delivered
+  unmarked and unreported there. (b) is not closed. It is the store's
+  rule, recorded in ADR 0058 ("the ceiling is therefore enforced for as
+  long as a body of the slot is retained"), and closing it in the store
+  needs slots without bodies and a bound on them, which is the bounded
+  record of DESIGN 14.1 and 14.2 and is WP31's; the tracker then refuses
+  both cases as positions it knows to be accepted. Each further pair takes
+  the publisher's signature on its contents and on about the stream bound
+  of accepted messages. Both are stated as limits 2 and 3 of W09-9 and
+  asserted by
+  `until_positions_are_tracked_contents_below_a_full_stream_are_each_the_first`
+  and
+  `until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot`,
+  which WP31 turns round (T111, as an addition).
+- **F76 (MEDIUM, docs and test coverage)** — W09-9 and the note on the
+  WP31 task group said such a message was "accepted, delivered and
+  forwarded a second time" and gave a body larger than a topic's share
+  (beyond 8,160 topics) as the case. They did not say that it recurs on
+  every arrival, that forwarding sustained itself, that the ceiling and
+  the report were lost with the slot, or that one stream at its bound
+  under the default settings is enough; and the one test of the limit used
+  the smallest store. **Resolution**: W09-9 is rewritten with the cases,
+  the default-settings one first, and the three limits that remain; the
+  note on WP31 lists them with their tests, and T111 carries the tests
+  that close them. The default-settings case, the mesh, and both of F75's
+  cases have tests now. ADR 0058 has a paragraph under its consequences.
+- **F77 (LOW, test coverage)** — the property the plan lists for the
+  package, `a_prototype_state_never_emits_a_notification`, drew scripts
+  for a state with no topic, member or link, so it reached the checks
+  behind the link gate almost never: the review sampled 4,000 scripts and
+  found one that recorded a peer's delivery and none that severed a link,
+  and a notification added beside the report of a severed link passed.
+  **Resolution**: the scripts begin on a linked state built by events, the
+  generator names a linked peer in seven deliveries of eight, and
+  `the_scripts_reach_the_message_path` asserts, over 400 scripts with a
+  fixed seed, floors for the scripts that record a peer's delivery (200;
+  245 counted), drop a duplicate (50; 74), sever a link (100; 125) and
+  record a publication (200; 256). The review's change now fails the
+  property, as do five other places a notification could be added to the
+  prototype's path.
+- **F78 (LOW, constitution alignment)** — three tests asserted the string
+  or the form of every `DropCause::log_tag`. Sixteen of the nineteen tags
+  are read by the log only; the constitution has no test assert on a log
+  field, ADR 0062 says of these tags that no test reads them, and the
+  note on the WP09 task group says the same. **Resolution**: one test
+  writes out the three tags that an effect carries (`invalid_signature`,
+  `emitter_not_sender`, `invalid_link_signature`); the tests of the
+  strings and of their form are removed. Completeness, uniqueness and the
+  two handshake violations are tested as before. W09-2 says so.
+- **F79 (NIT, constitution alignment)** — the documentation of
+  `authenticate` began "Check 4 of the message path", a numbering that
+  only DESIGN 8.1 defines. **Resolution**: it says what the step is.
+- **F80 (LOW, underspecification)** — under `DeliveryRecord::Both`, the
+  default (DESIGN 14.10), every message a CIP-profile state accepts is
+  appended to `NodeState.received`, which nothing bounds or drains; the
+  store's byte bounds do not reach it. Any authorised publisher grows it,
+  and until WP31 so does any linked peer, by one entry for each copy of a
+  message the store does not record. The design has the runtime set
+  `NotificationsOnly`, and no test list names that. **Not changed here**:
+  the default is the design's and keeps `Node::received_messages`
+  working, and no constructor builds a CIP-profile node yet. Notes on
+  WP18 (the documentation of `NodeParts`) and WP28 (T101 carries a test
+  of the runtime's setting, as an addition).
+
+Shown to fail, one change at a time in a copy of the source outside the
+checkout, against the tests of `state::`: twelve changes, six to the
+condition on forwarding and six that add a notification to the prototype's
+path. Each fails at least one test (`deviations.md`, W09-12).
+
+The gates pass at each of the four commits of code and tests; 1,099 tests
+pass in the library at the last (1,093 before: eight more in
+`cip_message.rs`, two fewer in `drop_cause.rs`), and the six of the pin
+with their recorded digests.

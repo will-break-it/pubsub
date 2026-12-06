@@ -617,11 +617,17 @@ message that fails verification still never enters `seen`.
   `malformed_for_profile`, and for the third content of a slot
   `equivocation_excess` (appendix A 3.7, appendix D 3) in one place and
   `sequence_conflict` in another (the publish verdicts of appendix E).
-- **Built**: every cause that had a tag keeps it, a test writing each out a
-  second time. A cause that had none has its variant's name in lower case
-  with underscores: `publisher_revoked`, `malformed_for_profile`,
-  `sequence_conflict`, `settled`, `stream_limit`, `rate_limited`,
-  `not_participating`. `NotLinked` keeps the existing `not_connected`.
+- **Built**: every cause that had a tag keeps it. A cause that had none has
+  its variant's name in lower case with underscores: `publisher_revoked`,
+  `malformed_for_profile`, `sequence_conflict`, `settled`, `stream_limit`,
+  `rate_limited`, `not_participating`. `NotLinked` keeps the existing
+  `not_connected`. The tags are log fields and no test reads them (ADR
+  0062), but for three: `invalid_signature`, `emitter_not_sender` and
+  `invalid_link_signature` leave the node as the cause of a report
+  (`Effect::Misbehaved.cause`), and a test writes those out a second time.
+  The others were compared with the strings before the change by reading
+  the diff. (The package first had a test write every tag out; the review
+  took that back, W09-12.)
 - **Reason**: one rule for the new tags, and the tag of `SequenceConflict`
   is then the string a publisher is answered with for the same refusal.
 - `DropCause` is exported from `src/lib.rs`, as the type a publish verdict
@@ -745,22 +751,86 @@ message that fails verification still never enters `seen`.
   behaviour: "executed by `Node` through a sink that is a no-op for
   `Node::new`".
 
-### W09-9 — a body the store does not hold
+### W09-9 — a message the store does not record
 
-Not a deviation: ADR 0058 has it under what WP09 has to expect, and it is
-recorded here because a test of this package asserts it. The acceptance
-point knows what the store holds and nothing else. A first content whose
-body cannot be held (it is larger than its topic's share) is recorded
-nowhere, and a slot is forgotten when none of its bodies is held any more,
-so such a message is `First` again when it arrives again: accepted,
-delivered and forwarded a second time.
-`a_first_content_the_store_cannot_hold_is_accepted_and_accepted_again`
-shows it with a store of the smallest size `validate` permits, three
-topics and a body just above a third of it. With the default settings a
-topic's share is smaller than the largest message only beyond 8,160
-topics; a body evicted early to keep a byte bound is the likelier way to
-it. The stream tracker (WP31) closes it: an accepted position is then
-known without its body.
+- **Design** (14.3): "Forwarding happens after `accept` returns `Ok`". ADR
+  0058 has, under what WP09 has to expect, that the first form of the
+  acceptance point delivers and forwards "a second time" a message the
+  store has forgotten.
+- **Built**: forwarding happens after `accept` returns `Ok` and says that
+  the store records the message in its slot once it is accepted
+  (`Accepted::Delivered.recorded`, a field the design's type does not
+  have). A message the store does not record is accepted and delivered to
+  the node's application, and is sent on no link. This holds for the
+  node's own publications too: `publish_message` answers `Ok` and the
+  effects carry no `Send`.
+- **Reason**: the acceptance point in this form knows what the store holds
+  and nothing else, and the store forgets a slot with its last body (ADR
+  0058). A message it does not record is therefore the first content of an
+  empty slot every time it arrives, not only the second time. If it were
+  forwarded, every copy that came back would be forwarded again, and
+  wherever the links form a cycle the message would never stop: between
+  four nodes that are all linked, the copies in flight doubled every round
+  (1, 3, 6, 12, 24, 48 in the test before the change, which stops at six
+  rounds; the review's probe ran to 6,144). The CIP ends flooding by
+  duplicate suppression ("Dissemination, recovery and retention"), so a
+  node may forward only what its duplicate suppression will know again. The
+  same paragraph has the cache hold what a node accepts "for forwarding".
+- **What the store does not record**:
+  - a first content whose body is larger than the stream bound or than its
+    topic's share. Under the default settings a share is smaller than the
+    largest message only beyond 8,160 topics;
+  - a first content below a stream that is at its bound: the stream bound
+    evicts from the lowest sequence number upwards, so the body just
+    inserted is the one that leaves. Under the default settings a stream
+    is at its bound with 255 messages of the largest payload
+    (16,776,960 of 16,777,216 bytes), and any linked peer can then send a
+    validly signed message of that publisher with a lower sequence number.
+    This is the case that matters, and it needs no unusual settings;
+  - any content, first or second, evicted with the rest of its slot in the
+    insertion that brought it.
+  A second content whose body cannot be held is recorded in its slot (ADR
+  0058) and is forwarded as before.
+- **Limits that remain until the stream tracker (WP31)**, each asserted by
+  a test so that WP31 has to turn it round:
+  1. A message the store does not record is delivered again every time it
+     arrives again: the application is told more than once, and under
+     `DeliveryRecord::Both` the list of received deliveries grows by one
+     entry each time (W09-12, on that list). It costs the sender one
+     message per delivery and reaches the nodes it sends to itself.
+     `a_first_content_the_store_cannot_hold_is_delivered_and_never_forwarded`,
+     `a_message_below_a_full_stream_is_delivered_and_never_forwarded`.
+  2. Contents for one sequence number that the store does not record are
+     each a first content: none is marked with `conflicts_with` and no
+     `Equivocation` is reported, however many there are. None is
+     forwarded.
+     `until_positions_are_tracked_contents_below_a_full_stream_are_each_the_first`.
+  3. The ceiling of two contents per topic, publisher and sequence number
+     (CIP, "Duplicate suppression": a node MUST NOT forward more than two)
+     and the report hold while the store holds a body of the slot, as ADR
+     0058 says of the store. After the stream bound has evicted both
+     bodies, a third and a fourth content for that sequence number are
+     accepted and forwarded as a new pair, and reported as one. It takes
+     the publisher's signature on each further content and on the
+     messages that push its stream past the bound again, about the
+     stream bound in accepted bytes for each further pair.
+     `until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot`.
+  DESIGN 17 has "Equivocation flooding: two contents per (topic,
+  publisher, sequence); evidence bounded". Until WP31 that row holds
+  subject to limits 2 and 3.
+- **What the tracker changes**: an accepted position is then known without
+  its body, so the second arrival of 1 is `Settled` and dropped, and the
+  further contents of 2 and 3 arrive at positions the tracker knows to be
+  accepted. The condition on forwarding stays correct with the tracker and
+  can stay: what the tracker refuses never reaches it. Whether a message
+  that is accepted, not recorded by the store and known to the tracker
+  should then be forwarded is WP31's to decide, with the tests named
+  above.
+- **Not built here**: keeping the two hashes of a slot after a byte bound
+  evicted its bodies, which would close limit 3 in the store. The store's
+  metadata is bounded by its bodies today (ADR 0058); slots without bodies
+  need a bound of their own, which is the bounded record of DESIGN 14.1
+  and 14.2 and is WP31's.
 
 ### W09-10 — files changed beyond the plan's list
 
@@ -815,7 +885,9 @@ changed:
   after signing, over two topics and four nodes, under either handshake.
   No effect is a notification and the state gains no store. A fixed script
   of the same steps beside it records a publication and a delivery and
-  drops two duplicates, so the steps do reach the record point.
+  drops two duplicates, so the steps do reach the record point. (The
+  scripts seldom did: W09-12 has what the review found and what the
+  property is now.)
 - **Shown to fail**, one change at a time in a copy of the source outside
   the checkout, each run against the tests of `state::`, `node::`,
   `recovery::` and the topic entry: 53 changes. 26 to the message path
@@ -841,6 +913,86 @@ changed:
   `cip_message.rs`"; the file had 38 tests then, 41 being what a filter on
   the name matched across the crate. The count here is the right one, and
   the message cannot be changed without rewriting history.
+
+### W09-12 — after the review of the package
+
+The review made eight findings, seven of them distinct (`analysis.md`,
+addendum 13). What changed:
+
+- **Forwarding** follows an acceptance the store records (W09-9, which is
+  rewritten: it said such a message was accepted, delivered and forwarded
+  "a second time", and named a body larger than a topic's share as the
+  case). Six tests, all failing before the change:
+  `a_first_content_the_store_cannot_hold_is_delivered_and_never_forwarded`
+  (the package's test of the limit, turned round),
+  `a_publication_the_store_cannot_hold_is_delivered_and_sent_to_nobody`,
+  `a_message_below_a_full_stream_is_delivered_and_never_forwarded` (the
+  default settings, 255 messages),
+  `a_message_no_node_records_does_not_circulate` (four nodes, every pair
+  linked: the copies per round were 1, 3, 6, 12, 24, 48 before the change
+  and are 1 after it),
+  `a_second_content_that_leaves_with_the_first_is_reported_and_not_forwarded`
+  and
+  `until_positions_are_tracked_contents_below_a_full_stream_are_each_the_first`.
+  A seventh,
+  `until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot`,
+  passed before and after: it asserts limit 3 of W09-9, which this change
+  does not close.
+- **The property** `a_prototype_state_never_emits_a_notification` drew its
+  scripts for a state that knew no topic, no member and no link, so a
+  script reached the checks behind the link gate only where its own steps
+  had built a link first: the review counted one script in 4,000 that
+  recorded a peer's delivery and none that severed a link, and a
+  notification added beside the report of a severed link passed. Every
+  script now begins on a state with both topics registered and subscribed,
+  three members and active links with two of them on both topics, built by
+  the events a node is fed, and seven deliveries in eight name a peer the
+  script began linked with. `the_scripts_reach_the_message_path` counts,
+  over 400 scripts drawn as the property draws them with a fixed seed, how
+  many record a peer's delivery (245), drop a duplicate at the record point
+  (74), sever a link (125) and record a publication (256), and asserts a
+  floor for each. The fixed script beside the property reaches a
+  publication, a peer's delivery, a duplicate of each, a peer without a
+  link and a severed link, in both handshakes.
+- **The tags**: three tests of `src/state/drop_cause.rs` asserted the
+  string of every cause's tag or its form. Sixteen of the nineteen tags
+  are read by the log and by nothing else, and the constitution has no
+  test assert on a log field; ADR 0062 says of these tags that no test
+  reads them. One test now writes out the three tags that leave the node
+  in an effect (W09-2). The tests that the list of causes is complete,
+  that no two share a tag, and of the two handshake violations are as
+  they were. When a publication's refusal is answered with a cause's tag
+  (DESIGN 8.4), the tags it can carry become values a caller reads, and
+  their tests come with that package.
+- **A citation**: the documentation of `authenticate` began "Check 4 of
+  the message path", a number only DESIGN 8.1 defines. It says what the
+  step is.
+- **The list of received deliveries** is not changed. Under
+  `DeliveryRecord::Both`, the library's default (DESIGN 14.10), every
+  accepted message is appended to `NodeState.received`, which nothing
+  bounds or drains and which the store's byte bounds do not reach: an
+  authorised publisher, and with limit 1 of W09-9 any linked peer, grows
+  it. The design has the runtime set `NotificationsOnly` (appendix E,
+  start-up step 4); no constructor does so yet, there being none for the
+  CIP profile outside the tests. The notes on WP18 and WP28 in `tasks.md`
+  carry it.
+
+Shown to fail, one change at a time in a copy of the source outside the
+checkout, each run against the tests of `state::`: twelve changes, each of
+which fails at least one test.
+
+- The condition on forwarding: removed (the six tests above); read as "the
+  body is held" (the second content the store cannot hold is then not
+  forwarded, one test); not applied to the node's own publications (two);
+  read as "a second content, or held" (the second content that leaves
+  with the first, one); never true (twelve); true for first contents only
+  (four).
+- A notification added to the prototype's path, each caught by the
+  property and by at least one other test: beside the report of a severed
+  link (the change that passed before); where a delivery finds no link;
+  where a delivery fails a check before the signature; where a
+  publication fails a check; at the record point for a duplicate; at the
+  record point for a new message.
 
 ## WP10 — Chain value types, Plutus Data, datums
 

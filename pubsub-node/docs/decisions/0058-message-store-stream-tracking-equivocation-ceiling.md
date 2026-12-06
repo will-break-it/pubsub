@@ -400,6 +400,21 @@ this one (ADR 0060).
   message a second time. This needs a full stream, a full topic share or a
   body larger than a bound, and ends with WP31; WP09 should say so where it
   tests the duplicate path.
+- **After the review of WP09** (`specs/018-cip-reference-node/analysis.md`,
+  addendum 13): "a second time" understated the bullet above. Such a
+  message is unknown on every arrival, and a node that forwarded it would
+  forward every copy that came back: where the links form a cycle it would
+  never stop, and one stream at its bound under the default settings is
+  enough for any linked peer to start it. The acceptance function of WP09
+  therefore says whether the store records a message once it is accepted,
+  and only a recorded message is forwarded; one the store does not record
+  is delivered where it arrived. Until WP31 it is delivered on every
+  arrival, contents for a sequence number the store does not record are
+  each taken for the first, and the ceiling ends with the last body of a
+  slot, as stated above for the store: after a byte bound evicted both
+  bodies a further pair is accepted and forwarded.
+  `specs/018-cip-reference-node/deviations.md`, W09-9, has the cases and
+  the tests that assert each limit.
 - **The store's caller names the subscribed topics** at every epoch
   install, after `evict_expired`. A caller that never does gets shares that
   only ever shrink as topics appear, which is safe and wasteful.
