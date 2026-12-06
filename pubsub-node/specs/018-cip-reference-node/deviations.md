@@ -845,3 +845,188 @@ DESIGN 11.2 has one sentence. What was built, and tested, beyond it:
   the endpoint list. All three were written first and failed against the
   reader as it was. No change was tried against them in a copy of the
   source; what they were seen to fail for is the old behaviour.
+
+## WP12 — Epoch inputs, snapshot digest, narrowing
+
+Starting commit `46be163`. New code only (`src/epoch/inputs.rs`,
+`src/chain/snapshot.rs`); nothing the prototype profile or the experiments
+run was touched, the pin digests are unedited, and no dependency was added.
+No byte of the digest's layout and no rule of the narrowing is changed.
+
+### W12-1 — the digest of a snapshot is an `Option`
+
+- **Design**: `snapshot_digest(snapshot: &RegistrySnapshot) -> [u8; 32]`
+  (appendix B 2.6), over a layout in which every key and every topic
+  identifier is 32 bytes (DESIGN 10.1).
+- **Tree**: a snapshot's keys are `PublicKey` and its topics `TopicId`
+  (DESIGN 10.1), and its fields are public. A `PublicKey` holds bytes of any
+  length, and a `TopicId` is a name or an identifier (DESIGN 3.2). So a
+  snapshot can be built that the layout has no place for, and the function
+  has to say what it does with one.
+- **Built**: `snapshot_digest` returns `Option<[u8; 32]>`. It is `None` when
+  a node key or a publisher key is not 32 bytes long, when a topic (an
+  entry's, or one a node lists) is a name, or when a list has more elements
+  than the layout's `u32` counts. This is how the crate's other CIP
+  constructions answer a value with no CIP form (`PlainLink::signed_bytes`;
+  W06-1, W06-4).
+- **Why the bytes are not written as they are held**: the layout counts its
+  lists and gives no element a length, so a key of another length moves
+  every byte after it, and two different snapshots could then share one
+  preimage. A name of 32 bytes has the bytes of an identifier (W03-4), so
+  reading `as_bytes` would give a snapshot with a named topic the digest of
+  a snapshot with another topic. A digest is there to tell snapshots apart.
+- **Why the snapshot's types are not narrowed instead**: `PublicKey` and
+  `TopicId` are the types the state holds its registered nodes, candidates
+  and topics in, and an epoch's install moves the snapshot's values into
+  those fields (DESIGN 9.4). Private fields with a checking constructor
+  would change the type every later package of the slice reads, for a case
+  only hand-built values reach.
+- **For WP13**: `build_snapshot` makes its node keys through
+  `parse_public_key`, its publisher keys from the datum's 32 bytes and its
+  topics through `TopicId::from_id`, so the digest of what it builds is
+  always `Some`. The other arm has to be written all the same, and without
+  a panic; which error of `build_snapshot` stands for it is that package's
+  to choose. **For WP14 and WP15**: the state shows `snapshot.digest` and
+  does not compute it.
+
+### W12-2 — where the design documents differ, and which was followed
+
+Where `DESIGN.md` and appendix B differ, `DESIGN.md` wins.
+
+- The snapshot's value types are `NodeRecord` and `TopicRecord` (DESIGN 3.2
+  and 10.1), not appendix B's `SnapshotNode` and `SnapshotTopic`.
+- `deployment` is a `DeploymentId`, the type of `src/profile.rs` (DESIGN 3.2
+  and 10.1), not appendix B's alias of `Hash28`. The beacon functions of
+  WP11 take the 28 bytes (ADR 0053); a caller that holds a snapshot passes
+  `*snapshot.deployment.as_bytes()`.
+- `PublicationPolicy` is the topic registry's (DESIGN 3.2). Appendix B 2.3
+  defines a second one; it is not built.
+- `ChainStatus` has six variants: DESIGN 10.1 adds `SnapshotDiverged` to
+  the five of appendix B 2.3.
+- `TipNarrowing::observe`, `TipNarrowing::permits` and the derive of
+  `Default` are appendix B 2.3's. DESIGN 10.1 lists the two fields only;
+  DESIGN 9.6 names `permits(key, node_keys)` and gives the rule.
+- The derives are appendix B's: `EpochInputs` and `TipView` are `Clone` and
+  `Debug` and are not compared; the others are also `PartialEq` and `Eq`.
+  `DegradedPolicy` has no `Default`: DESIGN 9.1 states the default (`Hold`)
+  as that of `EpochConfig`, which is WP14's.
+- All of DESIGN 10.1's listing is in `src/epoch/inputs.rs`, as DESIGN 3.1
+  places it, `EpochInputs`, `TipView`, `ChainStatus` and `DegradedPolicy`
+  included: they are plain records, and the events that carry them are
+  WP14's and WP15's.
+
+### W12-3 — stated where the design is silent
+
+- **`members` does not look at whether the topic is live.** It gives the
+  active entries that list the topic, in ascending key order, also for a
+  topic that has ended or has no entry. Liveness needs the epoch, which
+  `members` is not given; the install intersects a node's topics with the
+  live ones first (DESIGN 9.4, steps 2 and 4) and then asks for the members
+  of what is left. A test holds this
+  (`members_does_not_ask_whether_the_topic_is_live`).
+- **A narrowing with nothing observed permits every key**, and `permits`
+  is not the whole of a publisher's standing: the snapshot's policy has to
+  authorise the key as well (appendix B, D15). That conjunction is the
+  state's (`publisher_standing`, DESIGN 6.5), not this package's.
+- **A narrowing does not depend on the order of what it observed, nor on a
+  state being observed twice.** The design asks for independence from how
+  the sequence is split among polls; the stronger property holds and is
+  tested, and it is what lets two readers that saw the same confirmed
+  states in different batches compare their maps for equality.
+- **`NarrowingAccumulator` holds the narrowings and no epoch.** Appendix B
+  2.6 comments its content as "epoch, narrowings" and gives it `new()` with
+  no argument and no accessor for an epoch. The reader keeps one
+  accumulator for each epoch it has prepared (DESIGN 11.4) and knows which
+  is which. The type derives `Clone`, `Debug` and `Default`.
+- **`current()` hands out the map the accumulator holds, shared, and the
+  next observation changes a copy** (`Arc::make_mut`). A map the state was
+  given in a `TipView` is therefore never changed under it, two calls with
+  no observation between them give the same allocation, and a poll that
+  observes nothing copies nothing.
+- **The digest is hashed as the layout is written.** No preimage is built
+  outside the tests: the layout is the size of the snapshot, and hashing it
+  needs no second copy of the registries in memory. The tests collect the
+  same writes into a vector, which is where the 405 bytes of the design's
+  vector are compared.
+- **Memory.** An accumulator's map has one entry per topic whose policy the
+  chain confirmed a state of since the cutoff, and an entry's list only
+  shrinks after the first restricted state. Both are bounded by what the
+  chain confirms within one epoch, and by the datum reader's bounds on one
+  list (W10-3).
+
+### W12-4 — files changed beyond the plan's list
+
+The plan lists `src/epoch/inputs.rs` and `src/chain/snapshot.rs`. Also
+changed: `src/epoch/mod.rs` and `src/chain/mod.rs` (the two modules, their
+re-exports under `pubsub_node::epoch` and `pubsub_node::chain`, a line each
+in the module documentation) and `src/lib.rs` (documentation only). The
+crate root has no new alias, as after WP11.
+
+### W12-5 — tests first, tests beyond the plan's list, and what was shown to fail
+
+- **First.** The tests were written before the bodies and run, in a copy
+  of the source outside the checkout, against bodies that answer nothing:
+  `topic_live` false, `members` and `node_keys` empty, `observe` doing
+  nothing, `permits` true, no digest, no count, an accumulator that keeps
+  nothing. Of the 48 tests of that run 39 failed. Three of the nine that
+  passed were the tests that a publisher key of another length, a topic
+  entry under a name and a name among a node's topics leave a snapshot
+  without a digest, which a function that gives no digest satisfies; each
+  got a control beside it (the same entry with 32 bytes, or under an
+  identifier, has a digest) and then failed as well. The six that still
+  pass against such bodies need nothing of them: an accumulator that has
+  observed nothing is empty; a topic ending at the first epoch, and a
+  topic the snapshot does not hold, are not live; with nothing observed
+  every key is permitted; the order of the observed states does not
+  matter; and the test that counts how often the generated snapshots have
+  a place for each kind of change, which is about the generator. Each of
+  the first five fails under at least one of the single changes below,
+  except the first, which only a `new()` that is not empty would fail.
+- **Beyond the list**: the layout written a second time in the tests, from
+  raw bytes with its own sorting and its own copy of the tag, compared
+  with the digest over generated snapshots whose keys and identifiers
+  share all but their first or their last byte; three vectors beside the
+  design's, computed outside the crate (one in which no byte of a field
+  repeats, with no pending change, a node with no topic, a topic
+  restricted to nobody and the first and the last epoch as ends; the empty
+  snapshot; one node and no topic entry); "changing any one field" as 23
+  named kinds of change, each made to the design's vector at three places
+  and, in the property, wherever a generated snapshot has a place for it,
+  with a test on a fixed run of 512 generated snapshots that every kind is
+  made at least 64 times; the cases the layout's counts and marker bytes
+  are there for (a topic moved from one node's list to the next, an open
+  topic against one restricted to nobody, an active entry against a
+  withdrawing one); a snapshot with no layout, by each of its four causes;
+  the count at the end of 32 bits; `topic_live` as a property around the
+  end and at both ends of the range; `members` as a property against a
+  loop over the entries; the narrowing as the conjunction over every
+  observed state, with `PublicationPolicy::authorises` as the reading of
+  one state; removal and listing again followed by any further states;
+  independence of order and repetition; through the accumulator, that a
+  map handed out is not changed afterwards and that every map taken on
+  the way is that of the observations up to there.
+- **Shown to fail**, one change at a time in a copy of the source outside
+  the checkout, each run against the tests of the two files: 28 changes
+  to `inputs.rs` and 76 to `snapshot.rs`. Every one fails at least one
+  test. They are: each comparison, each condition and each branch of
+  `topic_live`, `members`, `node_keys`, `observe` and `permits` changed,
+  dropped or inverted; in the layout, each field dropped, integers
+  written little-endian, neighbouring fields exchanged, every marker byte
+  dropped or exchanged, every count dropped, every list written
+  descending, the lists inside an entry not written, every key and
+  identifier written as held, the tag dropped, replaced or written
+  without its length, the deployment written with a length; the digest
+  field hashed, the hash taken of nothing; the count narrowed to 16 and
+  to 8 bits, wrapped and saturated; the accumulator keeping the latest
+  state only, the first only, one kind only, one topic for all, copying
+  on every call, starting over while a map of its is held elsewhere.
+- **What the round changed.** A node count written as the topic count
+  failed the property against the second writing of the layout and no
+  example: the three vectors had as many nodes as topics. The fourth
+  vector was computed and added for it. An accumulator that starts over
+  when a map it handed out is still held failed the split property and no
+  example: the example compared one field of the last map and now
+  compares the whole narrowing. One entry of the list of changes as first
+  written added a function nothing calls and changed no behaviour, and
+  one did not compile; each was replaced by the change it was meant to
+  be, and both then failed tests.

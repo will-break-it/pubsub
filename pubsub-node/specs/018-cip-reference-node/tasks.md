@@ -844,22 +844,51 @@ ledger `epoch_length ≥ 1`; one built by hand need not, so
 numbers through `t_epoch()`, `anchor_epoch()`, `anchor_slot()` and
 `pending()` (ADR 0053).
 
-- [ ] T047 [US4] Tests first, failing for the right reason before T048: the
+- [x] T047 [US4] Tests first, failing for the right reason before T048: the
       digest vector (405-byte preimage); property: changing any one field
       changes the digest, and insertion order does not; `topic_live` at its
       boundaries; `members` excludes and `node_keys` includes a withdrawing
       entry; property: `permits` never becomes true again along any sequence
       of observed policies (remove then re-add stays removed), and the
       accumulated result does not depend on how the sequence is split.
-- [ ] T048 [US4] Implement. Scope: DESIGN 10.1, 9.6 (the `TipNarrowing` rule),
+      Done: 49 unit tests in the files they test (24 in
+      `src/epoch/inputs.rs`, 25 in `src/chain/snapshot.rs`). The 48 written
+      first were run against bodies that answer nothing: 39 failed, and 42
+      once three tests of a snapshot with no digest had a control beside
+      them; the six that pass against such bodies need nothing of them
+      (`deviations.md`, W12-5). The design's vector is held as its 405
+      bytes and its digest, recomputed outside the crate before the
+      function existed, with three more computed the same way. "Changing
+      any one field" is 23 named kinds of change, each made to the
+      design's vector and, in the property, wherever a generated snapshot
+      has a place for it; a test on a fixed run holds how often that is.
+      The digest is also compared with the layout written a second time
+      from raw bytes. Then 104 single changes to the two files, in a copy
+      outside the checkout: every one fails a test. The round added the
+      fourth vector and strengthened one example of the accumulator.
+- [x] T048 [US4] Implement. Scope: DESIGN 10.1, 9.6 (the `TipNarrowing` rule),
       11.4 (`snapshot_digest`, `NarrowingAccumulator`); App B 2.3. Files:
-      `src/epoch/inputs.rs`, `src/chain/snapshot.rs`.
-- [ ] T049 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `src/epoch/inputs.rs`, `src/chain/snapshot.rs`. Found, each with its
+      reason in `deviations.md`: `snapshot_digest` returns an `Option`,
+      `None` for a snapshot with a key that is not 32 bytes or a topic
+      identified by a name, which the snapshot's types can hold and the
+      layout cannot (W12-1); where DESIGN 10.1 and appendix B 2.3 differ
+      the names, the deployment's type and the sixth `ChainStatus` are
+      DESIGN's (W12-2); `members` does not look at liveness, the
+      accumulator holds no epoch and hands out a shared map that a later
+      observation does not change, and the layout is hashed as it is
+      written (W12-3). No byte of the layout and no rule of the narrowing
+      is changed. `build_snapshot` is WP13's. Files beyond the plan's
+      list: `src/epoch/mod.rs`, `src/chain/mod.rs`, `src/lib.rs` (W12-4).
+      No dependency, `Cargo.lock` unchanged.
+- [x] T049 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: all three pass at each of the
+      package's commits; 1080 tests in the library with all features (1031
+      before), the six pin tests with their recorded digests.
 
 ---
 
@@ -875,6 +904,17 @@ them (`deviations.md`, W10-6).
 2.5 states it: WP11 defined it for `LedgerNonceSource`, whose signature
 names it (ADR 0053). This package adds `ChainSource` beside it. `MemoryChain`
 implements `epoch::LedgerNonceSource` for its ledger nonces.
+
+**Note (from WP12)**: `src/chain/snapshot.rs` exists and holds
+`snapshot_digest` and `NarrowingAccumulator`; this package adds
+`build_snapshot` beside them. `snapshot_digest` returns an `Option`: `None`
+for a snapshot with a key that is not 32 bytes or a topic identified by a
+name (`deviations.md`, W12-1). What `build_snapshot` makes (node keys through
+`parse_public_key`, publisher keys from the datum's 32 bytes, topics through
+`TopicId::from_id`) always has a digest; the other arm is written without a
+panic, and which error stands for it is this package's to choose. The
+digest does not read the snapshot's `digest` field, so it is computed on the
+snapshot with the field at any value and then written to it.
 
 - [ ] T050 [US4] Tests first, failing for the right reason before T051: rule
       P: absent, ambiguous, token required, each immutable field changed
@@ -910,6 +950,15 @@ implements `epoch::LedgerNonceSource` for its ledger nonces.
 ## WP14 — Core epoch engine I: events, install, advance, dial retries
 
 **Story**: US4 · **Depends on**: WP09, WP12 · **Size**: M · **ADR**: 0052
+
+**Note (from WP12)**: `EpochInputs`, `RegistrySnapshot`, `TipView`,
+`ChainStatus` and `DegradedPolicy` exist in `src/epoch/inputs.rs`.
+`RegistrySnapshot::members` gives the active entries that list a topic and
+does not look at whether the topic is live or has an entry, so the install
+intersects with the live topics first, as DESIGN 9.4 orders it.
+`DegradedPolicy` has no `Default`; the default of `EpochConfig` is this
+package's to state. The state shows `snapshot.digest` and does not compute
+it (`deviations.md`, W12-1 to W12-3).
 
 **Note**: the install is the first caller of `TopicEntry::from_policy`
 outside the tests, so the lint allowance on it goes with this package. An
@@ -1036,6 +1085,15 @@ many datums are decoded at once, are sized from that.
 ## WP17 — Follower and address book
 
 **Story**: US4 · **Depends on**: WP13 · **Size**: M · **ADR**: none (0054)
+
+**Note (from WP12)**: a `NarrowingAccumulator` holds the narrowings of one
+epoch and no epoch index: the follower keeps one for each epoch it has
+prepared. `current()` hands out the map the accumulator holds, and the next
+observation changes a copy, so a map already sent in a `TipView` or in
+`EpochInputs` is never changed afterwards and a poll that observes nothing
+copies nothing. The narrowings depend only on which policy states were
+observed for which topic, not on their order nor on the poll they came in
+(`deviations.md`, W12-3).
 
 **Note**: the tree has the file `src/network.rs`, not a directory. This
 package moves it to `src/network/mod.rs` unchanged before adding
