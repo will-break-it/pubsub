@@ -1,14 +1,21 @@
 //! The devnet chain: a chain kept in a file that any process may extend.
 //!
 //! A devnet has no ledger node. Its chain is a directory of two files, and
-//! two more that are there only for a moment:
+//! three more that are there only for a moment:
 //!
 //! ```text
 //! <dir>/genesis.toml       format = 1, system_start_unix_ms, slot_length_ms; written once
 //! <dir>/chain.log          only ever appended to; one record on each line
 //! <dir>/chain.lock         there only while a process is appending
 //! <dir>/chain.lock.break   there only while a process removes a lock left behind
+//! <dir>/genesis.toml.<process>-<count>.new
+//!                          there only while a process makes the devnet: the genesis,
+//!                          whole, before it is given its name
 //! ```
+//!
+//! A process that is stopped can leave one of the three behind. What
+//! follows from that is said under "Appending" for the two of the lock,
+//! and at [`DevnetChain::init`] for the third.
 //!
 //! [`DevnetChain`] reads the directory as a [`ChainSource`] and appends to
 //! it. Several processes may hold one each on the same directory, and each
@@ -84,7 +91,8 @@
 //! removes the lock file, removes `chain.lock.break`, and then tries for
 //! the lock like every other writer. Of several writers that find the same
 //! lock left behind, one removes it, and none removes the lock another has
-//! taken since.
+//! taken since. A writer that cannot remove the lock file removes
+//! `chain.lock.break` all the same, and the failure is its answer.
 //!
 //! The lock orders the writers that keep to it. It is a file, and it is
 //! as strong as one. It has two limits.
@@ -3680,6 +3688,46 @@ mod tests {
         assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
         assert!(!has_lock(dir.path()));
         assert!(!break_path(dir.path()).exists());
+    }
+
+    /// A writer that cannot remove a lock left behind ends its turn all
+    /// the same. The failure is its answer, and it leaves no file of a
+    /// turn, which would stop every writer after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_is_ended_when_the_lock_left_behind_cannot_be_removed() {
+        let dir = devnet();
+        let clock = ScriptedClock::after(secs(10));
+        let (lock, breaking) = (lock_path(dir.path()), break_path(dir.path()));
+        // At the lock's place, last written ten seconds ago, and not to
+        // be removed as a file is: a directory.
+        fs::create_dir(&lock).expect("a directory at the lock's place");
+        File::open(&lock)
+            .and_then(|lock| lock.set_modified(script_start()))
+            .expect("the directory's time is set");
+
+        let failed = Lock::remove_left_behind(&lock, &breaking, LOCK_TIMING, clock.as_ref());
+        assert!(matches!(failed, Err(ChainError::Io(_))), "{failed:?}");
+        assert!(lock.is_dir());
+        assert!(!breaking.exists());
+
+        // A writer that comes for the lock has that answer at once.
+        let mut chain = open_with(dir.path(), 3, &clock);
+        let failed = chain.submit(gift(1));
+        assert!(matches!(failed, Err(ChainError::Io(_))), "{failed:?}");
+        assert_eq!(clock.pauses(), []);
+        assert!(lock.is_dir());
+        assert!(!breaking.exists());
+        assert_eq!(log_of(dir.path()), "");
+
+        // Once the directory is out of the way, a lock left behind is
+        // removed like any other: no turn stands in the way.
+        fs::remove_dir(&lock).expect("removed by hand");
+        leave_lock(dir.path());
+        assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
+        assert_eq!(clock.pauses(), []);
+        assert!(!has_lock(dir.path()));
+        assert!(!breaking.exists());
     }
 
     /// Only a lock that is held is waited for. Any other failure to
