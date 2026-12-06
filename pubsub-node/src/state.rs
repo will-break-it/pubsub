@@ -1321,8 +1321,10 @@ fn authenticate(state: &NodeState, signed: &SignedMessage) -> Result<MessageHash
 /// ([`recovery::accept`]), which decides over the message store: a content
 /// it holds is a duplicate, a third content for one topic, publisher and
 /// sequence number is refused, and anything else is stored and the
-/// application told. A refused message is neither recorded nor forwarded;
-/// an accepted one is forwarded after its notifications.
+/// application told. A refused message is neither recorded nor forwarded.
+/// An accepted one is forwarded after its notifications if the store
+/// records it, and delivered without being forwarded if it does not: a
+/// message the node would not know again is one it must not send on.
 ///
 /// Both the publish and receive paths route through here, so they decide
 /// identically.
@@ -1341,9 +1343,13 @@ fn record_and_fanout(
         let mut effects = Vec::new();
         let accepted = recovery::accept(state, &signed, hash, origin.clone(), source, &mut effects);
         return match accepted {
-            Ok(recovery::Accepted::Delivered { .. }) => {
-                let forwards = fanout(state, &signed.plain.topic, &signed, &origin, exclude);
-                effects.extend(forwards);
+            Ok(recovery::Accepted::Delivered { recorded, .. }) => {
+                // A message the store does not record would be new again
+                // when a copy came back, and forwarded again: it stops here.
+                if recorded {
+                    let forwards = fanout(state, &signed.plain.topic, &signed, &origin, exclude);
+                    effects.extend(forwards);
+                }
                 (Ok(()), effects)
             }
             Err(refusal) => {

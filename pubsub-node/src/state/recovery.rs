@@ -17,15 +17,34 @@
 //!
 //! An accepted message is stored for its topic's retention, counted from the
 //! epoch the node is in, and the application receives it. A refused message
-//! changes nothing and emits nothing. Forwarding is the caller's: it
-//! follows an acceptance and never a refusal.
+//! changes nothing and emits nothing.
+//!
+//! Forwarding is the caller's. It never follows a refusal, and it follows an
+//! acceptance only if the store records the message in its slot once it is
+//! accepted ([`Accepted::Delivered::recorded`]). The store's record is what
+//! makes the next copy of a message a duplicate; a node that forwarded a
+//! message it does not record would forward every copy that came back to
+//! it, and between such nodes the message would never stop. So what the
+//! store cannot keep is delivered where it arrived and goes no further.
 //!
 //! This is the acceptance point in its first form. It knows what the store
-//! holds and nothing of a stream's history beyond that: a message whose
-//! body the store could not keep, or evicted early to stay within its byte
-//! bounds, is unknown again when the slot it was in is forgotten, and is
-//! accepted again if it arrives again. The sequence tracking that closes
-//! this is built on top of this function.
+//! holds and nothing of a stream's history beyond that. The store forgets a
+//! slot with its last body: a first content whose body it could not keep,
+//! or evicted in the same insertion to stay within its byte bounds, leaves
+//! no trace, and a slot whose bodies a byte bound evicted later is empty
+//! again. Until a stream's accepted positions are tracked, this follows:
+//!
+//! - A message the store does not record is accepted and delivered again
+//!   each time it arrives again. It is never forwarded.
+//! - Contents for one sequence number that the store does not record are
+//!   each the first content: none is marked as a conflict and no conflict
+//!   is reported.
+//! - The ceiling of two contents holds while the store holds a body of the
+//!   slot. After a byte bound has evicted both bodies, a further pair for
+//!   the same sequence number is accepted and forwarded.
+//!
+//! The sequence tracking that closes these is built on top of this
+//! function.
 
 use super::{Effect, NodeState};
 use crate::crypto::MessageHash;
@@ -47,6 +66,13 @@ pub(crate) enum Accepted {
         /// The hash of the content accepted first for the same topic,
         /// publisher and sequence number, if this message is the second.
         conflicts_with: Option<MessageHash>,
+        /// Whether the store records the message in its slot now that it
+        /// is accepted, so that its next copy is a duplicate. Not so for a
+        /// message whose slot did not outlive the insertion: a first
+        /// content whose body could not be kept, or any content evicted
+        /// with the rest of its slot to keep a byte bound. Only a recorded
+        /// message may be forwarded.
+        recorded: bool,
     },
 }
 
@@ -81,6 +107,9 @@ impl From<AcceptRefusal> for DropCause {
 /// acceptance the notifications are appended to `effects`, in this order:
 /// the delivery, then for a second content the report of the conflict. On a
 /// refusal nothing is appended and the state is as it was.
+///
+/// The caller forwards the message only if the acceptance says the store
+/// records it.
 pub(crate) fn accept(
     state: &mut NodeState,
     message: &SignedMessage,
@@ -107,13 +136,16 @@ pub(crate) fn accept(
         SlotVerdict::Conflict { other } => Some(other),
     };
 
-    // The slot records the hash whether or not the body can be held, so the
+    // The message is accepted whether or not its body can be held, so the
     // hashes the store reports as evicted, this one perhaps among them,
-    // change nothing here: the message is accepted either way.
+    // change nothing of that. What is asked afterwards is whether the slot
+    // records the hash: a slot lives only while it holds a body, and may
+    // not have outlived the insertion.
     let retention = recovery.config.retention_for(topic_retention);
     recovery
         .store
         .insert(hash.clone(), message.clone(), first_epoch, retention);
+    let recorded = recovery.store.verdict(&stream, sequence, &hash) == SlotVerdict::Duplicate;
 
     if recovery.config.delivery_record == DeliveryRecord::Both {
         state.received.push(ReceivedDelivery {
@@ -143,5 +175,6 @@ pub(crate) fn accept(
     Ok(Accepted::Delivered {
         late: false,
         conflicts_with,
+        recorded,
     })
 }
