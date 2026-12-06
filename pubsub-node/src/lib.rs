@@ -64,7 +64,9 @@
 //!   after an epoch's cutoff into what they leave permitted. Beside them,
 //!   and the one part that reads and writes files: the chain of a devnet
 //!   ([`chain::DevnetChain`]), a log that every process of the devnet reads
-//!   by the same rules and any of them may append to.
+//!   by the same rules and any of them may append to. With the `indexer`
+//!   feature there is a second part that performs I/O: `chain::koios`, the
+//!   chain of a Cardano network read over HTTP from a Koios indexer.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness

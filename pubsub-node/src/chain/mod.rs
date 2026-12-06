@@ -16,19 +16,24 @@
 //! - [`memory`]: a chain held in memory, written by calls, with rollbacks.
 //! - [`devnet`]: a devnet's chain, kept in a file that every process of
 //!   the devnet reads by the same rules and any of them may append to.
+//! - `koios`: a Cardano network's chain, read over HTTP from a Koios
+//!   indexer. Compiled only with the `indexer` feature, which adds the
+//!   HTTP client and a TLS stack.
 //! - [`index`]: the registries as the chain's transactions leave them, and
 //!   the rules by which an output at a registry counts as an entry.
 //! - [`snapshot`]: the snapshot an epoch is derived from, built from the
 //!   registries at its cutoff; the snapshot's digest; and the fold of the
 //!   policy states confirmed after the cutoff into the epoch's narrowings.
 //!
-//! Nothing here knows the node's state, and only [`devnet`] performs I/O:
-//! it reads and writes the files of a devnet's chain. The rest is values
-//! and functions over them.
+//! Nothing here knows the node's state, and only two parts perform I/O:
+//! [`devnet`] reads and writes the files of a devnet's chain, and `koios`
+//! asks an indexer. The rest is values and functions over them.
 
 pub mod datum;
 pub mod devnet;
 pub mod index;
+#[cfg(feature = "indexer")]
+pub mod koios;
 pub mod memory;
 pub mod plutus_data;
 pub mod snapshot;
@@ -45,6 +50,8 @@ pub use index::{
     Applied, CipRules, DeploymentConfig, OutOfOrder, RegistryIndex, RegistryRules, RegistryView,
     ViewError,
 };
+#[cfg(feature = "indexer")]
+pub use koios::{KoiosClient, KoiosConfig, KoiosConfigError, KoiosGenesis};
 pub use memory::{MemoryChain, MemoryOutput, MemoryTx};
 pub use plutus_data::{CborFault, PlutusData};
 pub use snapshot::{
