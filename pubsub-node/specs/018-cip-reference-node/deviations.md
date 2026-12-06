@@ -1085,7 +1085,11 @@ unedited, and no dependency was added. The file format, the block hash, the
 identifier of a transaction and the waiting times of the lock are the
 design's. What follows is where the design is silent, where its two
 documents differ, and three places where what it says was not built as
-written (W16-1, W16-2, W16-5).
+written (W16-1, W16-2, W16-5). The review of the package (`analysis.md`,
+Addendum 16, F92 to F98) changed how a lock left behind is removed, what
+a writer removes when it lets go, where the lock's time comes from and
+how `init` writes; W16-6, W16-7 and W16-10 say what is built now and what
+was built first.
 
 ### W16-1 — the chain's model is the module's own, not a `MemoryChain`
 
@@ -1205,7 +1209,7 @@ written (W16-1, W16-2, W16-5).
   Under the two rules of the design a record with no input, written a
   second time whole, would take effect twice and create the same output
   references twice. `MemoryChain` gives no effect to such a transaction
-  (ADR 0054, difference 16), and the file chain now does the same; the
+  (ADR 0054, difference 13), and the file chain now does the same; the
   property compares the two on generated histories that write records a
   second time. Only a transaction that took effect counts: one that was
   skipped because its record misstated its identifier takes effect when a
@@ -1222,8 +1226,12 @@ written (W16-1, W16-2, W16-5).
   is about outputs spent, and an output never created can be spent once.
   The credentials a transaction "touches" by spending are those of the
   outputs earlier transactions created, as on `MemoryChain`.
-- **`took_effect(0)` is false**, and a height above the tip is
-  `ChainError::Unavailable`.
+- **A height or a range above the tip is `ChainError::Unavailable`**, in
+  `block_at`, in `transactions` (an `upto` above the tip) and in
+  `took_effect`, as on `MemoryChain` (ADR 0054, difference 15): an empty
+  answer would read as if the chain had those blocks and nothing was in
+  them. Height 0 is the chain before any line: `block_at(0)` is slot 0
+  with a hash of zeroes, and `took_effect(0)` is false.
 
 ### W16-6 — appending
 
@@ -1235,27 +1243,74 @@ written (W16-1, W16-2, W16-5).
   The unfinished line is then a block (a record if it happens to be one
   whole, otherwise by W16-2) and the writer's line is the block after it:
   the height `submit` returns is the tip's plus two.
-- **The lock's time is the operating system's.** The age of a lock file is
-  its modification time against the system clock, and the waiting is real
-  time. The `WallClock` a chain is opened with says which slot a writer is
-  in and nothing else: with a manual clock or a clock driven by the log, a
-  lock's age read from that clock would never pass, or pass at once. The
-  three times are in one value (`LOCK_TIMING`), which a test compares with
-  the design's, and the tests in which a writer gives up run with a
-  shorter one. No test asserts on elapsed time. That a writer waits is
-  shown by the order of the lines: the holder of the lock writes its line
-  and lets the lock go, and the waiting writer's line is the second. That
-  a lock left behind is removed is shown by the append succeeding where
-  nobody else removes the file. The tests give a lock file its age by
-  setting its modification time.
-- **What the lock gives.** It orders the writers that keep to it. A writer
-  held up for more than ten seconds inside its append can find its lock
-  removed as left behind, and its line written beside another writer's.
-  Each line is still written whole, by one write to a file opened for
-  appending, and every reader reads the file the same way, so the chain
-  stays one chain; what can be lost is the height a writer was told. The
-  module's documentation says so. A lock whose time lies in the future, or
-  cannot be read, is not taken for left behind.
+- **The lock's time is the operating system's, behind a seam.** The age of
+  a lock file is its modification time against the system clock, and the
+  waiting is real time. The `WallClock` a chain is opened with says which
+  slot a writer is in and nothing else: with a manual clock or a clock
+  driven by the log, a lock's age read from that clock would never pass,
+  or pass at once. The lock has a clock of its own instead (`LockClock`,
+  private to `src/chain/devnet.rs`): the time a file's modification time
+  is compared with, a time that never goes back for how long a writer has
+  waited, and the pause. `open` gives a chain the operating system's. The
+  tests give a scripted one, on which time passes only in a writer's
+  pause, by the length of the pause, and the test says what another
+  process does during a pause (review finding F94; as first built the
+  lock read the system clock and slept directly, and three lock tests
+  had outcomes that rested on real time). The three waiting times are
+  held by what a writer does: 500 pauses of 10 ms and then
+  `ChainError::Unavailable`; a lock ten seconds old removed with no
+  pause, one a millisecond younger after one pause, one five seconds and
+  10 ms old at the 499th. That a writer waits, and that
+  `ensure_block_after` looks again under the lock, is shown by the holder
+  writing its line and letting go during a pause, with no thread and no
+  sleep. The lock files of these tests are written at whole seconds,
+  which every file system keeps. One test dates lock files an hour to
+  either side of the operating system's clock: a chain as it is opened
+  removes the earlier, and the later is not left behind to that clock.
+  No writer waits in it. The tests with
+  several writers in threads use a clock on which no time passes, so that
+  no writer gives up, or the operating system's, and assert on what was
+  written.
+- **How a lock left behind is removed.** The design has "a lock older
+  than 10 s is stale" and does not say how it is removed. To look at the
+  file's age and to remove the file by its path are two steps. As first
+  built, a second writer that had seen the same lock left behind could
+  remove the lock the first had just taken, and both then appended as if
+  each held it: more than one tick for one request, and a height returned
+  that was another writer's line (F92). **Built now**: a writer that
+  finds a lock left behind creates a second file, `chain.lock.break`,
+  with `create_new`. Holding it, the writer looks at the lock file's age
+  again and removes the lock file; then it removes `chain.lock.break` and
+  tries for the lock like every other writer. A writer that finds
+  `chain.lock.break` there leaves the lock alone and tries again after
+  its pause. The directory so has a fourth file for a moment, which
+  DESIGN 11.5 does not list.
+- **A lock file holds its writer's token** (the process, a count within
+  it, and the time), and a writer lets go by removing the lock file only
+  if it still holds that token. As first built it removed whatever was at
+  the path, which for a writer whose lock had been taken for left behind
+  was the next writer's lock (F93).
+- **What the lock gives, and the two limits that remain.** It orders the
+  writers that keep to it. (1) A writer held up for ten seconds or longer
+  inside its append is taken for gone: its lock is removed, and its line
+  can be written beside another writer's. Each line is still written
+  whole, by one write to a file opened for appending, and every reader
+  reads the file the same way, so the chain stays one chain; what can be
+  lost is the height a writer was told. If such a writer lets go in the
+  instant in which its lock is being removed, between a look at the file
+  and its removal in either process, the next writer's lock can be
+  removed with it. (2) `chain.lock.break` is never taken for left behind.
+  A writer that stops between creating and removing it, which is a few
+  system calls and only while a lock left behind is there, leaves it; from
+  then on a lock left behind stays and writers give up with
+  `ChainError::Unavailable`, whose text names both files, until
+  `chain.lock.break` is removed by hand. To remove that file by its age
+  would be the same two steps one file further out. A devnet that stops
+  and says why was chosen over one in which two writers can hold the
+  lock. The module's documentation states both limits. A lock whose time
+  lies in the future, or cannot be read, is not taken for left behind. A
+  failure to create the lock file other than that it is there is
+  answered at once, as `ChainError::Io`.
 - **`ensure_block_after` looks twice.** It reads the log and returns if
   the chain has a block after the slot or the writer's slot is not after
   it; then it takes the lock, reads again, and returns without writing if
@@ -1271,9 +1326,21 @@ written (W16-1, W16-2, W16-5).
 
 ### W16-7 — `init`, `open`, and a log that is away
 
-- **`init`** creates the directory if it is not there, then
-  `genesis.toml`, then an empty `chain.log`. It refuses, and writes
-  neither file, when the directory has a `genesis.toml` (the plan's test)
+- **`init`** creates the directory if it is not there, writes the
+  genesis under another name (`genesis.toml.<process>-<count>.new`) and
+  flushes it, creates an empty `chain.log` with `create_new`, and then
+  renames the genesis to `genesis.toml`. A `genesis.toml` is so there
+  only whole and only with its log; of several calls at once the one that
+  created the log makes the devnet; and a call that fails on the way
+  removes what it created, so that a later call finds the directory as
+  this one did (F95). As first built the genesis was created under its
+  name before its content was written, and a failure after that left a
+  directory that `init` refused for good and `open` could not read. What
+  remains: a process that is stopped between creating the log and the
+  renaming leaves the file under the other name and an empty
+  `chain.log`, for which `init` refuses the directory until it is removed
+  by hand. `init` refuses, and writes neither file, when the directory
+  has a `genesis.toml` (the plan's test)
   **or a `chain.log`**: a log without a genesis is the rest of a devnet,
   and a new genesis beside it would give its lines other times. It also
   refuses a slot length of 0 and a number above 2^63 − 1, which a TOML
@@ -1350,9 +1417,10 @@ says that only `devnet` does. Public under `pubsub_node::chain`:
   (`the_first_block_s_hash_is_the_design_s_vector`, and line by line in
   `line_n_is_block_n_and_its_hash_is_over_the_block_before_and_the_line`);
   the `devnet_tx_hash` vector, pinned here
-  (`a_transaction_s_identifier_is_the_pinned_vector`: two inputs, three
-  outputs with a token, a datum and neither, two signers; its identifier
-  `7c6b5e51…d2a9`, its line and its block hash, computed outside the crate;
+  (`a_transaction_s_identifier_is_the_pinned_vector`: two inputs, two
+  outputs (one with a token and a datum, one with neither), one signer;
+  its identifier `7c6b5e51…d2a9`, its line and its block hash, computed
+  outside the crate;
   and the transaction with nothing in it, `258de03b…ebb6`); a partial
   last line (`a_last_line_without_its_end_is_not_yet_a_block`); slots
   (`slots_never_decrease`, and as a property); a double spend
@@ -1364,13 +1432,20 @@ says that only `devnet` does. Public under `pubsub_node::chain`:
   writing, `a_line_at_the_limit_is_read_and_a_longer_one_is_not` at the
   limit); writers (`several_writers_write_whole_lines`: four writers,
   each its own handle, twelve lines each; every line is a record and each
-  writer was told the height its line has); a stale lock
-  (`a_lock_left_behind_is_removed`); one tick at most
+  writer was told the height its line has; and
+  `writers_the_lock_does_not_order_still_write_whole_lines`: six writers
+  of twenty lines each with every lock file taken for left behind at
+  once, so that they append at the same time); a stale lock
+  (`a_lock_left_behind_is_removed`, and with eight writers that find it
+  together
+  `writers_that_find_a_lock_left_behind_together_write_one_after_another`);
+  one tick at most
   (`asked_for_a_block_the_chain_appends_one_tick_at_the_writer_s_slot`,
   `of_two_processes_asked_for_one_block_one_appends`,
   `of_many_processes_asked_at_once_one_appends`,
-  `a_process_that_waited_for_the_lock_looks_again`); `init`
-  (`init_refuses_an_existing_genesis`); the two properties
+  `a_process_that_waited_for_the_lock_looks_again`,
+  `of_processes_that_find_a_lock_left_behind_together_one_appends_the_block`);
+  `init` (`init_refuses_an_existing_genesis`); the two properties
   (`a_history_read_through_the_file_is_the_history_in_memory`,
   `two_readers_of_one_file_agree_block_by_block`).
 - **The first property.** A generated history is a sequence of lines:
@@ -1477,3 +1552,59 @@ says that only `devnet` does. Public under `pubsub_node::chain`:
   tests. The 101 were run again after these additions and after the lock
   tests were rewritten without elapsed time (W16-6); the counts above
   are of that run.
+- **After the review** (`analysis.md`, Addendum 16). The file has 80
+  tests (68 before). What the paragraphs above say of the lock and of
+  `init` is of the code as first built; the 101 changes were not run
+  again, since the copy they were made in is deleted, and the lock and
+  `init` are rewritten. The tests of the lock no longer set a real
+  modification time against the real clock nor order their events with
+  sleeps: they run on a scripted clock (W16-6), and
+  `the_waiting_times_are_the_design_s`, which compared the three
+  constants with themselves, is replaced by tests of what a writer does
+  with them. New are: a lock another writer is removing is left to that
+  writer; the lock's age is looked at again in the writer's turn; a
+  writer that removed a lock left behind holds the lock, with its token
+  in the file; a writer removes no lock but its own; a turn that was not
+  ended is ended by no other writer; a lock dated ahead is not left
+  behind; a lock that cannot be created is an error at once; the chain's
+  lock goes by the operating system's clock; eight writers, and eight
+  processes asked for a block, that find one lock left behind together,
+  100 rounds each; writers the lock does not order; an `init` that fails
+  leaves nothing behind (a `chain.log` that is a link to no file, on
+  Unix); of several `init` at once one makes the devnet.
+- **The new tests were not written before the fix**, because they need
+  the scripted clock, which the code as first built had no place for.
+  They were shown to fail against the first behaviour put back behind
+  the seam, in a copy of the source outside the checkout, since deleted.
+  A lock left behind removed by its path with no second file: the
+  example with another writer at the lock fails in every run (9 of 9),
+  and one of the two tests with eight writers in 7 of 9. A writer that
+  removes whatever is at the lock's path: `a_writer_removes_no_lock_but_its_own`
+  fails. The genesis created under its name: `an_init_that_fails_leaves_nothing_behind`
+  fails. A line appended in two writes: the test with writers the lock
+  does not order fails in 6 of 6 runs, and no other test does.
+- **Shown to fail after the review**: 34 single changes to the lock and
+  to `init`, each run against the 80 tests. 31 fail at least one test:
+  the three above and the line in two writes; no second look in the
+  turn; the turn's file not looked for; the turn not ended; no lock file
+  after a removal; a lock file that is there taken; a lock that is its
+  writer's taken for another's; no token written; one token for all
+  writers of a moment; `>= stale` as `>`; a lock dated ahead taken for
+  left behind; no pause; `>= give_up` as `>`; giving up at once, and
+  never; each waiting time changed (10 ms as 11, 5 s as 6, 10 s as 11
+  and as 9); every failure to create the lock file waited out; a file
+  that is gone an error where a writer removes one; the operating
+  system's clock read as the Unix epoch, and as a day ahead; no second
+  look under the lock for a block; `init` leaving the genesis under its
+  other name on failure, taking a log that is there, not looking for a
+  genesis, copying the genesis and keeping the other name.
+- **The three that pass.** The operating system's lock clock with a time
+  waited that stands still, and with a pause that does not wait: what
+  they change is how long a writer really waits, which no test asserts
+  on. `init` not removing the log it created when the renaming of the
+  genesis fails: no test can make that renaming fail, since what would
+  stand in its way is found by the look for a genesis before it. Three
+  of the changes hung the run in place of failing it before the scripted
+  clock counted a writer's rounds (no pause; no token written and a lock
+  taken for another's, after which no lock is let go and writers in
+  threads wait without end); with the count they fail.

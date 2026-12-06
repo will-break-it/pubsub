@@ -1446,3 +1446,132 @@ reader changes.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1186 tests pass in the library (1185 before), and the
 six of the pin with their recorded digests.
+
+## Addendum 16 — 2026-12-06 (WP16 review findings F92–F98)
+
+The review of WP16 made nine findings, which are seven: two were each
+reported twice. Each was checked against the code, DESIGN 11.5, appendix
+B 2.7 and the constitution. All seven are confirmed and all are resolved.
+Three change what the file chain does: F92, F93 and F95. The chain is
+read by no node yet, so no node behaved differently for them. The
+package has no ADR; the record of the decisions is `deviations.md`,
+W16-5 to W16-7 and W16-10.
+
+Single changes were tried in a copy of the crate outside the checkout,
+with a target directory of its own; the copy is deleted.
+
+- **F92 (MAJOR, reported twice; a lock that two writers could hold)** — a
+  writer that found `chain.lock` older than ten seconds looked at its age
+  and then removed the file by its path: two steps. A second writer that
+  had seen the same lock left behind could remove the lock the first had
+  just taken, and both then appended as if each held the lock. The
+  reviewers saw more than one tick for one `ensure_block_after` and a
+  height from `submit` that was another writer's line, in 1 to 10 of 300
+  to 400 rounds of eight writers; no writer was held up, so this was not
+  the limit the module stated. It is the ordinary case after a writer is
+  stopped, since every node of a devnet asks for a block at the same
+  cutoff. Checked: confirmed by reading; the design says only that such
+  a lock "is stale". **Resolution**: a lock left behind is removed by
+  the writer that holds a second file, `chain.lock.break`, created with
+  `create_new`; that writer looks at the lock's age again, removes the
+  lock, removes the second file, and then tries for the lock like every
+  other. A writer that finds the second file there leaves the lock
+  alone. Tests: an example in which another writer is at the lock
+  (`a_lock_another_writer_is_removing_is_left_to_that_writer`), the
+  second look (`a_lock_is_looked_at_again_before_it_is_removed`), that
+  the writer holds the lock afterwards
+  (`a_writer_that_removed_a_lock_left_behind_holds_the_lock`), and eight
+  writers and eight processes asked for a block that find one lock left
+  behind together, 100 rounds each. Against the first behaviour put back
+  the example fails in every run and one of the two tests in threads in
+  seven runs of nine. Two limits remain and are stated in the
+  module's documentation and in W16-6: a writer held up for ten seconds
+  or longer inside its append, as before; and a `chain.lock.break` left
+  by a writer that stopped in the few system calls it holds it for,
+  which no writer removes, after which writers give up with an error
+  that names the file until it is removed by hand. Removing that file by
+  its age would be the same two steps again; a devnet that stops and
+  says why was chosen over one in which two writers hold the lock.
+- **F93 (MINOR; the lock of another writer removed)** — a writer let go
+  by removing whatever was at the lock's path. A writer whose lock had
+  been taken for left behind so removed the next writer's lock, and a
+  third writer could come in. Checked: confirmed; the reviewer's probe
+  is now `a_writer_removes_no_lock_but_its_own`. **Resolution**: a lock
+  file holds a token of its writer (the process, a count within it, the
+  time), and a writer removes the lock file only if it still holds that
+  token. To read the token and to remove the file are again two steps;
+  what is left is the instant between them, for a writer already held
+  up for ten seconds, and W16-6 and the module say so.
+- **F94 (MINOR, reported twice; tests whose outcome rested on real time,
+  and rules with no test that can fail)** — the lock read the system
+  clock, measured its wait with `Instant` and slept, none of which a
+  test could replace. `a_lock_that_stays_held_is_given_up_on` held only
+  if two calls ended within five seconds;
+  `a_process_that_waited_for_the_lock_looks_again` and
+  `a_writer_waits_for_the_lock_and_writes_after_its_holder` ordered
+  their events with sleeps of 100 ms and 60 ms, and the first passed
+  without reaching the second look if its thread was late;
+  `the_waiting_times_are_the_design_s` compared the constants with
+  themselves. Four single changes passed all tests: `>= stale` as `>`, a
+  lock dated ahead taken for left behind, the sleep removed, every
+  failure to create the lock file retried. W16-6 and W16-10 said that no
+  lock test asserts on elapsed time, which was true only of assertions
+  that name a duration. Checked: confirmed against the constitution
+  ("time-sensitive logic uses an injected clock"). **Resolution**: the
+  lock takes its time from `LockClock` (the time a file's age is
+  measured against, the time waited, the pause), the operating system's
+  in a chain that is opened and a scripted one in the tests, on which
+  time passes only in a pause and the test says what another process
+  does meanwhile. The three waiting times, the two boundaries, the
+  lock dated ahead, the failure that is not waited out, the holder that
+  lets go while a writer waits and the second look are each a test with
+  no thread and no sleep, and each of the four changes now fails one.
+  `ensure_block_after` is not split in two as the review proposed: the
+  pause is the place where the test lets the other writer append, and
+  the test then covers the two halves together. Two changes to the
+  operating system's clock still pass, because what they change is how
+  long a writer really waits (W16-10).
+- **F95 (MINOR; `init` that could leave half a devnet)** — `genesis.toml`
+  was created under its name before its content was written, and the
+  log after it. A failure in between, or a process stopped there, left
+  an empty or partial genesis, or a genesis without a log, which `init`
+  refused for good and `open` could not read; a concurrent `open` could
+  read the genesis while it was empty. Checked: confirmed.
+  **Resolution**: the genesis is written and flushed under another
+  name, the log is created with `create_new`, and the genesis is then
+  renamed; a call that fails removes what it created. Of several calls
+  at once the one that created the log makes the devnet. Tests:
+  `an_init_that_fails_leaves_nothing_behind`,
+  `of_several_inits_at_once_one_makes_the_devnet`, and the listing of
+  the directory in two tests that were there. What remains is a process
+  stopped between creating the log and the renaming, which leaves an
+  empty log and the file under the other name to remove by hand (W16-7,
+  and the documentation of `init`).
+- **F96 (MINOR; a claim no test held)** — that each line is written
+  whole when the lock orders nobody rested on "one `write_all`", and the
+  only test with several writers ran under a working lock, where an
+  append in two writes also leaves whole lines. Checked: confirmed; the
+  change passed all tests. **Resolution**:
+  `writers_the_lock_does_not_order_still_write_whole_lines`, in which
+  every lock file is taken for left behind at once. It fails under the
+  change in every run made. It allows a line with nothing in it between
+  records: a writer that reads the log while another's line is half
+  written ends that line itself, as it would an unfinished one.
+- **F97 (MINOR, docs, reported twice)** — W16-10 described the pinned
+  transaction as having three outputs and two signers. It has two
+  outputs, one with a token and a datum and one with neither, and one
+  signer; a reviewer recomputed the identifier and the block hash from
+  the code's vector and both are the pinned ones. **Resolution**: the
+  sentence is corrected.
+- **F98 (MINOR, docs)** — W16-5 cited ADR 0054, difference 16, for a
+  repeated identifier taking no effect on `MemoryChain`; that is
+  difference 13. And that `block_at` and `transactions` answer
+  `ChainError::Unavailable` above the tip was in no entry, while the
+  note for WP17 in `tasks.md` cited W16-1 for it. **Resolution**: the
+  citation is corrected; W16-5 states the answers above the tip, with
+  ADR 0054, difference 15, and the note for WP17 cites it.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1266 tests pass in the library (1254 before), and the
+six of the pin with their recorded digests.
+

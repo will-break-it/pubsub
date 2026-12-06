@@ -1181,6 +1181,17 @@ write registrations write them active.
       correction to the design in this package's ADR, or in `deviations.md` if
       it has none; `git status` clean.
 
+**Note**: after the review of this package (`analysis.md`, Addendum 16, F92
+to F98). A lock left behind is removed under a second file,
+`chain.lock.break`, so that of several writers that find it one removes it;
+a lock file holds its writer's token and a writer removes only its own; the
+lock's time is behind a seam and its tests run on a scripted clock; `init`
+writes the genesis under another name and names it once the log is created
+(`deviations.md`, W16-6, W16-7). The file has 80 tests, and 34 single
+changes to the lock and to `init` were run against them, of which 31 fail a
+test (W16-10). All three gates pass at each commit of the round, the pin
+with its recorded digests.
+
 ---
 
 ## WP17 — Follower and address book
@@ -1257,7 +1268,7 @@ socket address (App C 2.6, step 3).
 
 **Note (from WP16)**: the file chain answers as `MemoryChain` does where
 the two can be compared (`deviations.md`, W16-1): a height or a range above
-its tip is `ChainError::Unavailable`. It reads the log again on every
+its tip is `ChainError::Unavailable` (W16-5). It reads the log again on every
 question, so a tip is never older than the call. A devnet whose `chain.log`
 is away answers every question with `ChainError::Io` of kind `NotFound`
 (W16-7). `ensure_block_after` appends a tick only when the clock the chain
@@ -1754,7 +1765,14 @@ took effect: the same inputs, outputs and signers submitted twice take
 effect once. `submit` refuses, with `ChainError::Io` of kind `InvalidInput`
 and nothing written, a transaction whose line would be longer than
 `MAX_LINE_LEN` or that has a datum longer than `MAX_DATUM_LEN` (16 KiB).
-`init` refuses a directory that has a `genesis.toml` or a `chain.log`.
+`init` refuses a directory that has a `genesis.toml` or a `chain.log`; one
+that was stopped half way leaves an empty `chain.log` and a
+`genesis.toml.*.new` to remove by hand, and one that fails leaves nothing
+(W16-7). A writer that was stopped while it removed a lock left behind
+leaves `chain.lock.break`, which no writer removes: appends then answer
+`ChainError::Unavailable`, with both files named, until it is removed by
+hand (W16-6). A command that tidies a devnet's directory is the place for
+both.
 `tick` as appendix E has it, `ensure_block_after(tip.slot)` on a chain
 opened with a manual clock, appends one tick, or none if another process
 appended a block after that slot between the two looks: the slot it
