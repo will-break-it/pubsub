@@ -1153,6 +1153,37 @@ impl RegistryRules for AnyProof {
 }
 
 #[test]
+fn a_deployment_with_no_node_entry_gives_no_addresses() {
+    let mut world = World::new(0, 1);
+    let b1 = world.block(
+        900,
+        vec![tx(0xd0)
+            .spends(0x01, 0)
+            .signed()
+            .parameters(&parameters())
+            .topic(&topic_datum(topic_one(), DatumPolicy::Open))],
+    );
+    // Nobody had an address before and nobody has one now.
+    assert_eq!(world.poll_at(950), vec![healthy(b1)]);
+    assert_eq!(world_view(&world), Ok(()));
+
+    // The first entry is a change.
+    let b2 = world.block(
+        951,
+        vec![tx(0x30)
+            .signed()
+            .node(&registration(3, vec![endpoint(3, 3003)]))],
+    );
+    assert_eq!(
+        world.poll(),
+        vec![
+            Seen::Addresses(BTreeMap::from([(key(3), vec![endpoint(3, 3003)])])),
+            healthy(b2),
+        ],
+    );
+}
+
+#[test]
 fn an_entry_whose_identity_is_no_key_has_no_address() {
     let no_key = [0xff; 32];
     assert!(parse_public_key(&no_key).is_err());
