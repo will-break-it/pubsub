@@ -29,28 +29,40 @@
 //!   states at least the deposit. Of several such entries with one identity
 //!   key the earliest registered is the entry and the others do not exist.
 //! - **A topic entry.** Its identifier is the one derived from the first
-//!   input of the transaction that created it. Of several such entries with
-//!   one identifier the earliest is the entry.
+//!   input of the transaction that created it. An output with any other
+//!   identifier is not an output of the topic at all. Of several outputs
+//!   of one topic the earliest is the entry.
 //!
 //! Spending an entry does run its script. A transaction that spends an
 //! entry and pays the registry an output with the same identity key, or the
 //! same topic identifier, continues it: the new output stands where the
-//! spent one stood, as early as it was registered, as authorised by its
-//! operator and as derived as it was. The reader relies on the script for
-//! who may do that, and for when an entry may become withdrawing: an entry
-//! that was registered active may be continued as a withdrawing one, and
-//! is an entry until its output is spent. What the reader does not take
-//! from the spent entry it checks again on every output: the proof, the
-//! deposit, and the signature of an operator the entry did not have
+//! spent one stood, as early as it was registered and, for a node, as
+//! authorised by its operator as it was. The reader relies on the script
+//! for who may do that, and for when an entry may become withdrawing: an
+//! entry that was registered active may be continued as a withdrawing one,
+//! and is an entry until its output is spent. What the reader does not
+//! take from the spent entry it checks again on every output: the proof,
+//! the deposit, and the signature of an operator the entry did not have
 //! before.
+//!
+//! If a transaction spends several node outputs with one key, the new
+//! output continues the earliest registered of those that passed every
+//! rule, or of them all if none did. An output that is no entry, which
+//! anyone can pay the registry, so takes nothing from an entry it is spent
+//! with.
 //!
 //! # What does not count
 //!
 //! An output at a registry created before the transaction that creates the
 //! first parameter output is not read: until then the index does not know
-//! which scripts are the registries. An output with no inline datum, or
-//! with a datum that does not decode, is not an entry; it is
-//! [counted](RegistryIndex::unread) and otherwise ignored.
+//! which scripts are the registries.
+//!
+//! An output with no inline datum, or with a datum that does not decode,
+//! is not an entry. Neither is an output at the topic registry whose
+//! identifier its transaction does not derive, unless it continues an
+//! output of that topic. These are [counted](RegistryIndex::unread) and
+//! otherwise ignored: the index does not hold them, and a transaction that
+//! spends one spends nothing of the registries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -153,13 +165,18 @@ pub struct OutOfOrder {
 /// of a range of transactions does not show.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Applied {
-    /// For each topic one of whose entries the transaction spent or
-    /// created, and which has an entry after it: the identifier and the
-    /// publication policy that entry states. Ascending by identifier.
+    /// For each topic one of whose outputs the transaction spent or
+    /// created: the identifier, and the publication policy the topic's
+    /// entry states after the transaction, or `None` if the topic has no
+    /// entry after it. Ascending by identifier.
     ///
-    /// Each is a policy state the chain confirms at the transaction's
-    /// position. It need not differ from the one before.
-    pub policies: Vec<([u8; 32], DatumPolicy)>,
+    /// Each is a state the chain confirms at the transaction's position.
+    /// It need not differ from the one before. A topic with no entry has
+    /// no policy that could authorise anyone: whoever narrows an epoch's
+    /// publishers by these states has to take `None` into account, or a
+    /// topic whose entry went away would keep the publishers of the
+    /// epoch's snapshot.
+    pub policies: Vec<([u8; 32], Option<DatumPolicy>)>,
 }
 
 /// Where an entry was registered: the position of the transaction that
@@ -217,20 +234,20 @@ struct NodeOutput {
     registered_active: bool,
 }
 
-/// An unspent output at the topic registry whose datum decodes.
+/// An unspent output of a topic: at the topic registry, with a datum that
+/// decodes, and with the identifier derived from the first input of the
+/// transaction that created the first output of its line of continuations.
 #[derive(Clone, Debug)]
 struct TopicOutput {
     datum: TopicDatum,
     root: Root,
-    /// Whether the identifier is the one derived from the first input of
-    /// the transaction that created the entry. Only such an output can be
-    /// the entry.
-    derived: bool,
 }
 
 /// What a spent node output hands on to an output that continues it.
 #[derive(Clone, Copy, Debug)]
 struct NodeLine {
+    /// Whether the spent output passed every rule.
+    valid: bool,
     precedence: Precedence,
     operator: Credential,
     operator_ok: bool,
@@ -241,12 +258,13 @@ struct NodeLine {
 #[derive(Clone, Copy, Debug)]
 struct TopicLine {
     precedence: Precedence,
-    derived: bool,
 }
 
 /// What the inputs of one transaction spent, by identity key and by topic
-/// identifier. Of several spent outputs with one key or one identifier the
-/// first in precedence is kept, whatever the order of the inputs.
+/// identifier, whatever the order of the inputs. Of several spent node
+/// outputs with one key the first in precedence among the valid ones is
+/// kept, or among them all if none was valid. Of several spent outputs of
+/// one topic the first in precedence is kept.
 #[derive(Debug, Default)]
 struct Spent {
     nodes: BTreeMap<[u8; 32], NodeLine>,
@@ -256,11 +274,14 @@ struct Spent {
 /// The registries as the transactions applied so far leave them. See the
 /// [module documentation](self).
 ///
-/// The index holds every unspent output at a registry whose datum decodes,
-/// entry or not: an output that is no entry can be spent and continued
-/// like any other, and what continues it stands where it stood. What
-/// bounds their number is what the ledger asks of whoever creates an
-/// output.
+/// The index holds every unspent output at the node registry whose datum
+/// decodes, entry or not: an output that is no entry can be spent and
+/// continued, and what continues it stands where it stood and can be an
+/// entry. What bounds [their number](Self::node_outputs) is what the
+/// ledger asks of whoever creates an output. Of the topic registry it
+/// holds the outputs of topics only: an output whose identifier was not
+/// derived can never be an entry, and neither can what spends it, so
+/// nothing is lost by not holding it.
 #[derive(Clone)]
 pub struct RegistryIndex {
     config: DeploymentConfig,
@@ -274,7 +295,7 @@ pub struct RegistryIndex {
     topics: BTreeMap<OutputRef, TopicOutput>,
     /// The valid node outputs, by identity key, in precedence.
     node_order: BTreeMap<[u8; 32], BTreeSet<Precedence>>,
-    /// The derived topic outputs, by topic identifier, in precedence.
+    /// The topic outputs, by topic identifier, in precedence.
     topic_order: BTreeMap<[u8; 32], BTreeSet<Precedence>>,
     unread: u64,
 }
@@ -350,9 +371,11 @@ impl RegistryIndex {
 
         let policies = touched
             .into_iter()
-            .filter_map(|id| {
-                let (_, entry) = self.topic_order.get(&id)?.first()?;
-                Some((id, self.topics.get(entry)?.datum.policy.clone()))
+            .map(|id| {
+                (
+                    id,
+                    self.entry_of_topic(&id).map(|entry| entry.policy.clone()),
+                )
             })
             .collect();
         Ok(Applied { policies })
@@ -401,11 +424,8 @@ impl RegistryIndex {
             .collect();
         let topics = self
             .topic_order
-            .iter()
-            .filter_map(|(id, order)| {
-                let (_, entry) = order.first()?;
-                Some((*id, self.topics.get(entry)?.datum.clone()))
-            })
+            .keys()
+            .filter_map(|id| Some((*id, self.entry_of_topic(id)?.clone())))
             .collect();
         Ok(RegistryView {
             parameters: parameters.clone(),
@@ -416,10 +436,26 @@ impl RegistryIndex {
 
     /// How many outputs at a watched credential were read as nothing: with
     /// no inline datum, with a datum that does not decode as what the
-    /// credential holds, or at the parameter script without the token.
+    /// credential holds, at the parameter script without the token, or at
+    /// the topic registry with an identifier that was not derived.
     #[must_use]
     pub fn unread(&self) -> u64 {
         self.unread
+    }
+
+    /// How many unspent outputs at the node registry the index holds,
+    /// entries or not. Each holds what its creator paid into it; that is
+    /// the only bound on their number.
+    #[must_use]
+    pub fn node_outputs(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The datum of the entry of the topic `id`, if the topic has one: of
+    /// its outputs, the first in precedence.
+    fn entry_of_topic(&self, id: &[u8; 32]) -> Option<&TopicDatum> {
+        let (_, entry) = self.topic_order.get(id)?.first()?;
+        Some(&self.topics.get(entry)?.datum)
     }
 
     fn watches(&self, payment: &Hash28) -> bool {
@@ -436,8 +472,9 @@ impl RegistryIndex {
         if self.parameters.remove(input).is_some() {
             return;
         }
-        if let Some(output) = self.forget_node(input) {
+        if let Some((output, valid)) = self.forget_node(input) {
             let line = NodeLine {
+                valid,
                 precedence: (output.root, *input),
                 operator: output.datum.operator,
                 operator_ok: output.operator_ok,
@@ -447,7 +484,9 @@ impl RegistryIndex {
                 .nodes
                 .entry(output.datum.node_id)
                 .and_modify(|kept| {
-                    if line.precedence < kept.precedence {
+                    // A valid output before one that is not, then by
+                    // precedence.
+                    if (!line.valid, line.precedence) < (!kept.valid, kept.precedence) {
                         *kept = line;
                     }
                 })
@@ -455,7 +494,6 @@ impl RegistryIndex {
         } else if let Some(output) = self.forget_topic(input) {
             let line = TopicLine {
                 precedence: (output.root, *input),
-                derived: output.derived,
             };
             touched.insert(output.datum.topic_id);
             spent
@@ -470,15 +508,18 @@ impl RegistryIndex {
         }
     }
 
-    fn forget_node(&mut self, reference: &OutputRef) -> Option<NodeOutput> {
+    /// Removes the node output under `reference`, if the index holds one,
+    /// and returns it with whether it was valid.
+    fn forget_node(&mut self, reference: &OutputRef) -> Option<(NodeOutput, bool)> {
         let output = self.nodes.remove(reference)?;
+        let mut valid = false;
         if let Some(order) = self.node_order.get_mut(&output.datum.node_id) {
-            order.remove(&(output.root, *reference));
+            valid = order.remove(&(output.root, *reference));
             if order.is_empty() {
                 self.node_order.remove(&output.datum.node_id);
             }
         }
-        Some(output)
+        Some((output, valid))
     }
 
     fn forget_topic(&mut self, reference: &OutputRef) -> Option<TopicOutput> {
@@ -591,8 +632,10 @@ impl RegistryIndex {
         true
     }
 
-    /// Reads `output` as a topic registration, if it is at the topic
-    /// registry and its datum decodes as one.
+    /// Reads `output` as an output of a topic, if it is one: at the topic
+    /// registry, with a datum that decodes, and either continuing an
+    /// output of the topic that the transaction spends or carrying the
+    /// identifier the transaction derives.
     fn read_topic(
         &mut self,
         tx: &ChainTx,
@@ -609,38 +652,31 @@ impl RegistryIndex {
         let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_topic) else {
             return false;
         };
-        let reference = reference(tx, output);
-
-        let (root, derived) = match spent.topics.get(&datum.topic_id) {
-            Some(line) => (line.precedence.0, line.derived),
-            None => (
-                Root {
-                    position: tx.position,
-                    index: output.index,
-                },
-                tx.inputs
-                    .iter()
-                    .min()
-                    .is_some_and(|first| self.rules.topic_id(first) == datum.topic_id),
-            ),
+        let root = if let Some(line) = spent.topics.get(&datum.topic_id) {
+            line.precedence.0
+        } else {
+            let derived = tx
+                .inputs
+                .iter()
+                .min()
+                .is_some_and(|first| self.rules.topic_id(first) == datum.topic_id);
+            if !derived {
+                return false;
+            }
+            Root {
+                position: tx.position,
+                index: output.index,
+            }
         };
 
+        let reference = reference(tx, output);
         self.replace(&reference);
         touched.insert(datum.topic_id);
-        if derived {
-            self.topic_order
-                .entry(datum.topic_id)
-                .or_default()
-                .insert((root, reference));
-        }
-        self.topics.insert(
-            reference,
-            TopicOutput {
-                datum,
-                root,
-                derived,
-            },
-        );
+        self.topic_order
+            .entry(datum.topic_id)
+            .or_default()
+            .insert((root, reference));
+        self.topics.insert(reference, TopicOutput { datum, root });
         true
     }
 }
@@ -1481,6 +1517,36 @@ mod tests {
         assert_eq!(reader.node(1), Some(honest));
     }
 
+    /// A node output that is no entry is held all the same, since what
+    /// continues it can be one. How many node outputs the index holds can
+    /// be asked.
+    #[test]
+    fn node_outputs_that_are_no_entries_are_held_and_counted() {
+        let mut reader = Reader::deployed();
+        assert_eq!(reader.index.node_outputs(), 0);
+
+        let unproven = NodeDatum {
+            proof: [0; 64],
+            ..registration(1, Credential::Key(ALICE))
+        };
+        let other = registration(2, Credential::Key(ALICE));
+        reader.apply(
+            tx(1)
+                .signed_by(ALICE)
+                .spends(9, 0)
+                .node(&unproven)
+                .node(&unproven)
+                .pays(NODES, DEPOSIT, None)
+                .topic(&topic(derived(r(9, 0)), DatumPolicy::Open)),
+        );
+        reader.apply(tx(2).signed_by(ALICE).node(&other));
+        assert_eq!(reader.view().nodes, BTreeMap::from([(key(2), other)]));
+        assert_eq!(reader.index.node_outputs(), 3);
+
+        reader.apply(tx(3).spends(1, 0).spends(2, 0));
+        assert_eq!(reader.index.node_outputs(), 1);
+    }
+
     /// An update spends the entry, which runs the registry's script: the
     /// reader takes the operator's authorisation from the entry it
     /// continues and asks for no signature while the operator stays.
@@ -1697,27 +1763,81 @@ mod tests {
     }
 
     /// When a transaction spends two outputs under one key, an output that
-    /// continues them stands where the earlier registered of the two stood
-    /// and is as authorised as that one was, in whatever order the
-    /// transaction lists its inputs.
+    /// continues them continues the earlier registered of those that passed
+    /// every rule, in whatever order the transaction lists its inputs. An
+    /// output that is no entry, which anyone can pay the registry ahead of
+    /// a registration, takes nothing from the entry it is spent with.
     #[test]
-    fn a_continuation_of_two_outputs_continues_the_earlier_registered() {
+    fn a_continuation_of_two_outputs_continues_the_earlier_registered_that_was_valid() {
         let entry = registration(1, Credential::Key(ALICE));
-        for inputs in [[r(1, 0), r(2, 0)], [r(2, 0), r(1, 0)]] {
-            // The earlier was not signed, the later was.
+        let rival = registration(1, Credential::Key(BOB));
+        let merged = NodeDatum {
+            topics: BTreeSet::from([[0x72; 32]]),
+            ..entry.clone()
+        };
+        for inputs in [[r(1, 0), r(3, 0)], [r(3, 0), r(1, 0)]] {
+            let merging = || tx(4).spends_ref(inputs[0]).spends_ref(inputs[1]);
+
+            // The earlier is a copy of Alice's registration that she did
+            // not sign, the later is her registration. Between the two Bob
+            // registered the key.
             let mut reader = Reader::deployed();
             reader.apply(tx(1).node(&entry));
-            reader.apply(tx(2).signed_by(ALICE).node(&entry));
-            let merged = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
-            reader.apply(merged.node(&entry));
-            assert_eq!(reader.node(1), None, "{inputs:?}");
+            reader.apply(tx(2).signed_by(BOB).node(&rival));
+            reader.apply(tx(3).signed_by(ALICE).node(&entry));
+            reader.apply(merging().node(&merged));
+            // The output stands where her registration stood, behind
+            // Bob's, and not where the copy stood.
+            assert_eq!(reader.node(1), Some(rival.clone()), "{inputs:?}");
+            // And it is as authorised as her registration was.
+            reader.apply(tx(5).spends(2, 0));
+            assert_eq!(reader.node(1), Some(merged.clone()), "{inputs:?}");
 
-            // The earlier was signed, the later was not.
+            // Both were valid: the output stands where the earlier stood,
+            // ahead of Bob's.
             let mut reader = Reader::deployed();
             reader.apply(tx(1).signed_by(ALICE).node(&entry));
+            reader.apply(tx(2).signed_by(BOB).node(&rival));
+            reader.apply(tx(3).signed_by(ALICE).node(&entry));
+            reader.apply(merging().node(&merged));
+            assert_eq!(reader.node(1), Some(merged.clone()), "{inputs:?}");
+
+            // The earlier was valid, the later a copy she did not sign.
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).signed_by(ALICE).node(&entry));
+            reader.apply(tx(2).signed_by(BOB).node(&rival));
+            reader.apply(tx(3).node(&entry));
+            reader.apply(merging().node(&merged));
+            assert_eq!(reader.node(1), Some(merged.clone()), "{inputs:?}");
+        }
+    }
+
+    /// Of two spent outputs under one key neither of which passed every
+    /// rule, the earlier registered is continued, with its standing.
+    #[test]
+    fn a_continuation_of_two_outputs_that_were_no_entries_continues_the_earlier() {
+        let entry = registration(1, Credential::Key(ALICE));
+        let short = NodeDatum {
+            deposit: DEPOSIT - 1,
+            ..entry.clone()
+        };
+        for inputs in [[r(1, 0), r(2, 0)], [r(2, 0), r(1, 0)]] {
+            let merging = || tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
+
+            // The earlier was not signed. The later was, and stated too
+            // small a deposit.
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).node(&entry));
+            reader.apply(tx(2).signed_by(ALICE).node(&short));
+            reader.apply(merging().node(&entry));
+            assert_eq!(reader.node(1), None, "{inputs:?}");
+
+            // The earlier was signed and stated too small a deposit. The
+            // later was not signed.
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).signed_by(ALICE).node(&short));
             reader.apply(tx(2).node(&entry));
-            let merged = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
-            reader.apply(merged.node(&entry));
+            reader.apply(merging().node(&entry));
             assert_eq!(reader.node(1), Some(entry.clone()), "{inputs:?}");
         }
     }
@@ -1820,7 +1940,7 @@ mod tests {
         let applied = reader.apply(tx(1).spends_ref(seed).topic(&entry));
         assert_eq!(reader.view().topics, BTreeMap::from([(id, entry)]));
         assert!(reader.view().nodes.is_empty());
-        assert_eq!(applied.policies, [(id, restricted(&[7]))]);
+        assert_eq!(applied.policies, [(id, Some(restricted(&[7])))]);
     }
 
     #[test]
@@ -1859,15 +1979,38 @@ mod tests {
         reader.apply(tx(1).spends(9, 0).topic(&owners));
         let applied = reader.apply(tx(2).spends(9, 1).topic(&theirs));
         assert_eq!(reader.topic(id), Some(owners.clone()));
-        // The policy that is confirmed for the topic is the owner's.
-        assert_eq!(applied.policies, [(id, restricted(&[7]))]);
+        // Their output is none of the topic's: the transaction did not
+        // touch the topic, and nothing is reported for it.
+        assert!(applied.policies.is_empty());
+        assert_eq!(reader.index.unread(), 1);
 
         let mut reader = Reader::deployed();
         let applied = reader.apply(tx(2).spends(9, 1).topic(&theirs));
         assert_eq!(reader.topic(id), None);
         assert!(applied.policies.is_empty());
+        assert_eq!(reader.index.unread(), 1);
         reader.apply(tx(1).spends(9, 0).topic(&owners));
         assert_eq!(reader.topic(id), Some(owners));
+    }
+
+    /// An output with an identifier its transaction does not derive is
+    /// read as nothing and not held, so it is nothing to continue. A
+    /// transaction that spends it and pays the registry an output with its
+    /// identifier is held to the derivation like any other: an owner whose
+    /// creating transaction also spends a copy that someone planted
+    /// creates the topic.
+    #[test]
+    fn an_output_that_derives_nothing_is_nothing_to_continue() {
+        let id = derived(r(9, 0));
+        let open = topic(id, DatumPolicy::Open);
+        let mut reader = Reader::deployed();
+        reader.apply(tx(0x20).spends(9, 1).topic(&topic(id, restricted(&[7]))));
+        assert_eq!(reader.index.unread(), 1);
+
+        let applied = reader.apply(tx(1).spends(0x20, 0).spends(9, 0).topic(&open));
+        assert_eq!(reader.topic(id), Some(open));
+        assert_eq!(applied.policies, [(id, Some(DatumPolicy::Open))]);
+        assert_eq!(reader.index.unread(), 1);
     }
 
     #[test]
@@ -1876,7 +2019,7 @@ mod tests {
             let mut reader = Reader::deployed();
             reader.apply(tx(1).topic(&topic(id, DatumPolicy::Open)));
             assert_eq!(reader.topic(id), None);
-            assert_eq!(reader.index.unread(), 0);
+            assert_eq!(reader.index.unread(), 1);
         }
     }
 
@@ -1889,18 +2032,20 @@ mod tests {
         let mut reader = Reader::deployed();
         let applied = reader.apply(tx(1).spends(9, 0).topic(&lower).topic(&upper));
         assert_eq!(reader.topic(id), Some(lower));
-        assert_eq!(applied.policies, [(id, DatumPolicy::Open)]);
+        assert_eq!(applied.policies, [(id, Some(DatumPolicy::Open))]);
 
         // The lower one is spent and not made again. The other is the entry
         // now, and its policy is one the chain confirms with this
         // transaction.
         let applied = reader.apply(tx(2).spends(1, 0));
         assert_eq!(reader.topic(id), Some(upper));
-        assert_eq!(applied.policies, [(id, restricted(&[7]))]);
+        assert_eq!(applied.policies, [(id, Some(restricted(&[7])))]);
 
+        // The last output of the topic is spent: the topic has no entry,
+        // and the transaction says so.
         let applied = reader.apply(tx(3).spends(1, 1));
         assert_eq!(reader.topic(id), None);
-        assert!(applied.policies.is_empty());
+        assert_eq!(applied.policies, [(id, None)]);
     }
 
     /// A change of policy spends the entry and makes it again. The
@@ -1915,7 +2060,7 @@ mod tests {
         let narrowed = topic(id, restricted(&[8]));
         let applied = reader.apply(tx(2).spends(0, 5).spends(1, 0).topic(&narrowed));
         assert_eq!(reader.topic(id), Some(narrowed));
-        assert_eq!(applied.policies, [(id, restricted(&[8]))]);
+        assert_eq!(applied.policies, [(id, Some(restricted(&[8])))]);
 
         let ending = TopicDatum {
             state: TopicEntryState::Ending {
@@ -1925,7 +2070,7 @@ mod tests {
         };
         let applied = reader.apply(tx(3).spends(2, 0).topic(&ending));
         assert_eq!(reader.topic(id), Some(ending));
-        assert_eq!(applied.policies, [(id, DatumPolicy::Open)]);
+        assert_eq!(applied.policies, [(id, Some(DatumPolicy::Open))]);
     }
 
     /// A topic's creating transaction made two outputs for it. The one that
@@ -1944,34 +2089,28 @@ mod tests {
         let changed = topic(id, restricted(&[8]));
         let applied = reader.apply(tx(2).spends(1, 0).topic(&changed));
         assert_eq!(reader.topic(id), Some(changed));
-        assert_eq!(applied.policies, [(id, restricted(&[8]))]);
+        assert_eq!(applied.policies, [(id, Some(restricted(&[8])))]);
     }
 
-    /// When a transaction spends two outputs with one topic identifier, an
-    /// output that continues them stands where the earlier of the two stood
-    /// and is as derived as that one was, in whatever order the transaction
-    /// lists its inputs.
+    /// When a transaction spends two outputs of one topic, an output that
+    /// continues them stands where the earlier of the two stood, in
+    /// whatever order the transaction lists its inputs.
     #[test]
     fn a_continuation_of_two_topic_outputs_continues_the_earlier() {
         let id = derived(r(9, 0));
-        let open = topic(id, DatumPolicy::Open);
-        for inputs in [[r(1, 0), r(2, 0)], [r(2, 0), r(1, 0)]] {
-            // The earlier is a copy that derives nothing, the later the
-            // topic.
+        let [first, second, third] =
+            [DatumPolicy::Open, restricted(&[7]), restricted(&[8])].map(|policy| topic(id, policy));
+        let merged = topic(id, restricted(&[9]));
+        for inputs in [[r(1, 0), r(1, 2)], [r(1, 2), r(1, 0)]] {
             let mut reader = Reader::deployed();
-            reader.apply(tx(1).spends(9, 1).topic(&open));
-            reader.apply(tx(2).spends(9, 0).topic(&open));
-            let merged = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
-            reader.apply(merged.topic(&open));
-            assert_eq!(reader.topic(id), None, "{inputs:?}");
-
-            // The earlier is the topic, the later a copy.
-            let mut reader = Reader::deployed();
-            reader.apply(tx(1).spends(9, 0).topic(&open));
-            reader.apply(tx(2).spends(9, 1).topic(&open));
-            let merged = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
-            reader.apply(merged.topic(&open));
-            assert_eq!(reader.topic(id), Some(open.clone()), "{inputs:?}");
+            let creation = tx(1).spends(9, 0);
+            reader.apply(creation.topic(&first).topic(&second).topic(&third));
+            // The first and the third are spent and one output made for
+            // both. It stands where the first stood, ahead of the second,
+            // and not where the third stood, behind it.
+            let merging = tx(3).spends_ref(inputs[0]).spends_ref(inputs[1]);
+            reader.apply(merging.topic(&merged));
+            assert_eq!(reader.topic(id), Some(merged.clone()), "{inputs:?}");
         }
     }
 
@@ -1993,7 +2132,9 @@ mod tests {
         assert_eq!(reader.topic(id), Some(owners.clone()));
         let applied = reader.apply(tx(4).spends(3, 0).topic(&theirs));
         assert_eq!(reader.topic(id), Some(owners));
-        assert_eq!(applied.policies, [(id, restricted(&[7]))]);
+        // None of the three was an output of the topic.
+        assert!(applied.policies.is_empty());
+        assert_eq!(reader.index.unread(), 3);
     }
 
     /// Whoever owns one topic cannot spend its entry to make an entry of
@@ -2007,7 +2148,43 @@ mod tests {
         let applied = reader.apply(tx(2).spends(1, 0).topic(&topic(other, DatumPolicy::Open)));
         assert_eq!(reader.topic(mine), None);
         assert_eq!(reader.topic(other), None);
-        assert!(applied.policies.is_empty());
+        assert_eq!(applied.policies, [(mine, None)]);
+    }
+
+    /// A topic's entry is spent after an epoch's cutoff and nothing counts
+    /// in its place: no output, one with a datum that does not decode, or
+    /// one paid elsewhere. The transaction reports the topic with no
+    /// policy. Were it silent, a reader would go on accepting every
+    /// publisher the epoch's snapshot authorised.
+    #[test]
+    fn a_transaction_that_leaves_a_topic_without_an_entry_reports_it() {
+        let id = derived(r(9, 0));
+        let entry = topic(id, restricted(&[7]));
+        let endings = [
+            ("no output", tx(2).spends(1, 0)),
+            (
+                "a datum that does not decode",
+                tx(2).spends(1, 0).pays(TOPICS, 2, Some(vec![0xff])),
+            ),
+            (
+                "an output elsewhere",
+                tx(2)
+                    .spends(1, 0)
+                    .pays(ELSEWHERE, 2, Some(encode_topic(&entry))),
+            ),
+        ];
+        for (what, ending) in endings {
+            let mut reader = Reader::deployed();
+            reader.apply(tx(1).spends(9, 0).topic(&entry));
+            let applied = reader.apply(ending);
+            assert_eq!(reader.topic(id), None, "{what}");
+            assert_eq!(applied.policies, [(id, None)], "{what}");
+
+            // A transaction that touches no output of the topic says
+            // nothing of it.
+            let applied = reader.apply(tx(3).spends(9, 1).pays(TOPICS, 2, None));
+            assert!(applied.policies.is_empty(), "{what}");
+        }
     }
 
     #[test]
@@ -2046,9 +2223,32 @@ mod tests {
         );
         assert_eq!(
             applied.policies,
-            [(low, restricted(&[2])), (high, restricted(&[1]))],
+            [
+                (low, Some(restricted(&[2]))),
+                (high, Some(restricted(&[1])))
+            ],
         );
         assert_eq!(reader.node(1), Some(entry));
+
+        // One topic is left without an entry and the other is changed:
+        // both are reported, in the same order. Transaction 3 made the
+        // output of `high` first and that of `low` third.
+        let cases = [(low, r(3, 2), high, r(3, 0)), (high, r(3, 0), low, r(3, 2))];
+        for (ended, ended_output, kept, kept_output) in cases {
+            let mut reader = Reader {
+                index: reader.index.clone(),
+                height: reader.height,
+            };
+            let applied = reader.apply(
+                tx(4)
+                    .spends_ref(ended_output)
+                    .spends_ref(kept_output)
+                    .topic(&topic(kept, DatumPolicy::Open)),
+            );
+            let mut expected = [(ended, None), (kept, Some(DatumPolicy::Open))];
+            expected.sort_by_key(|(id, _)| *id);
+            assert_eq!(applied.policies, expected);
+        }
     }
 
     // ---- what is read, and when ----
@@ -2104,7 +2304,7 @@ mod tests {
                 topics: BTreeMap::from([(id, open)]),
             }),
         );
-        assert_eq!(applied.policies, [(id, DatumPolicy::Open)]);
+        assert_eq!(applied.policies, [(id, Some(DatumPolicy::Open))]);
     }
 
     #[test]
@@ -2746,7 +2946,6 @@ mod tests {
         Topic {
             datum: TopicDatum,
             created: Place,
-            derived: bool,
         },
     }
 
@@ -2787,9 +2986,13 @@ mod tests {
                         self.held.push((reference_of(tx, output), held));
                     }
                 } else if output.payment == first.topic_registry {
-                    if let Ok(topic) = decode_topic(&datum_of(output)) {
-                        touched.insert(topic.topic_id);
-                        let held = Self::topic(tx, output, topic, &spent);
+                    let topic = decode_topic(&datum_of(output)).ok();
+                    if let Some(held) =
+                        topic.and_then(|topic| Self::topic(tx, output, topic, &spent))
+                    {
+                        if let Held::Topic { datum, .. } = &held {
+                            touched.insert(datum.topic_id);
+                        }
                         self.held.push((reference_of(tx, output), held));
                     }
                 }
@@ -2813,8 +3016,9 @@ mod tests {
                         registered,
                         authorised,
                         registered_active,
-                        ..
+                        valid,
                     } if datum.node_id == node.node_id => Some((
+                        !*valid,
                         *registered,
                         *reference,
                         datum.operator,
@@ -2829,7 +3033,7 @@ mod tests {
                 Credential::Key(hash) if tx.required_signers.contains(&hash)
             );
             let (registered, authorised, registered_active) = match continued {
-                Some((registered, _, operator, authorised, registered_active)) => (
+                Some((_, registered, _, operator, authorised, registered_active)) => (
                     registered,
                     if operator == node.operator {
                         authorised
@@ -2859,39 +3063,37 @@ mod tests {
             }
         }
 
-        /// What is decided about a topic output when it is created.
+        /// What is decided about a topic output when it is created, if
+        /// it is an output of a topic: it continues one the transaction
+        /// spends, or its identifier is the one the transaction derives.
         fn topic(
             tx: &ChainTx,
             output: &TxOutput,
             topic: TopicDatum,
             spent: &[(OutputRef, Held)],
-        ) -> Held {
+        ) -> Option<Held> {
             let continued = spent
                 .iter()
                 .filter_map(|(reference, held)| match held {
-                    Held::Topic {
-                        datum,
-                        created,
-                        derived,
-                    } if datum.topic_id == topic.topic_id => Some((*created, *reference, *derived)),
+                    Held::Topic { datum, created } if datum.topic_id == topic.topic_id => {
+                        Some((*created, *reference))
+                    }
                     _ => None,
                 })
                 .min();
-            let (created, derived) = match continued {
-                Some((created, _, derived)) => (created, derived),
-                None => (
-                    (tx.position, output.index),
-                    tx.inputs
-                        .iter()
-                        .min()
-                        .is_some_and(|input| topic_id::derive(input) == topic.topic_id),
-                ),
+            let created = if let Some((created, _)) = continued {
+                created
+            } else {
+                let first = tx.inputs.iter().min()?;
+                if topic_id::derive(first) != topic.topic_id {
+                    return None;
+                }
+                (tx.position, output.index)
             };
-            Held::Topic {
+            Some(Held::Topic {
                 datum: topic,
                 created,
-                derived,
-            }
+            })
         }
 
         fn nodes(&self) -> BTreeMap<[u8; 32], NodeDatum> {
@@ -2919,12 +3121,7 @@ mod tests {
         fn topics(&self) -> BTreeMap<[u8; 32], TopicDatum> {
             let mut best: BTreeMap<[u8; 32], (Place, OutputRef, &TopicDatum)> = BTreeMap::new();
             for (reference, held) in &self.held {
-                if let Held::Topic {
-                    datum,
-                    created,
-                    derived: true,
-                } = held
-                {
+                if let Held::Topic { datum, created } = held {
                     let this = (*created, *reference, datum);
                     let kept = best.entry(datum.topic_id).or_insert(this);
                     if (this.0, this.1) < (kept.0, kept.1) {
@@ -2996,9 +3193,9 @@ mod tests {
                 prop_assert_eq!(index.view(), model.view());
 
                 let topics = model.topics();
-                let expected: Vec<([u8; 32], DatumPolicy)> = touched
+                let expected: Vec<([u8; 32], Option<DatumPolicy>)> = touched
                     .iter()
-                    .filter_map(|id| topics.get(id).map(|topic| (*id, topic.policy.clone())))
+                    .map(|id| (*id, topics.get(id).map(|topic| topic.policy.clone())))
                     .collect();
                 prop_assert_eq!(applied.policies, expected);
             }
@@ -3087,9 +3284,118 @@ mod tests {
         }
     }
 
+    /// The identifiers in `ids` that occur more than once.
+    fn repeated(ids: &[[u8; 32]]) -> bool {
+        ids.len() > ids.iter().collect::<BTreeSet<_>>().len()
+    }
+
+    /// What one generated history reaches of what the properties are
+    /// about, by the names the test below gives the cases.
+    fn reached(deployed: bool, steps: &[Step]) -> BTreeSet<&'static str> {
+        let mut writer = Writer::new();
+        let mut txs = Vec::new();
+        if deployed {
+            txs.push(writer.deployment());
+        }
+        txs.extend(written(&mut writer, steps, 0));
+        let mut chain = memory_chain();
+        push(&mut chain, &txs, &[1]);
+
+        let mut reached = BTreeSet::new();
+        let mut note = |case: &'static str, holds: bool| {
+            if holds {
+                reached.insert(case);
+            }
+        };
+        let mut model = Model::default();
+        let mut positions = BTreeMap::new();
+        for tx in all_of(&mut chain) {
+            // The node outputs the transaction spends, by key: whether one
+            // of them was valid, and whether one was not.
+            let mut spent: BTreeMap<[u8; 32], (bool, bool)> = BTreeMap::new();
+            for (reference, held) in &model.held {
+                if let (Held::Node { datum, valid, .. }, true) =
+                    (held, tx.inputs.contains(reference))
+                {
+                    let (some_valid, some_not) = spent.entry(datum.node_id).or_default();
+                    *some_valid |= *valid;
+                    *some_not |= !*valid;
+                }
+            }
+            let touched = model.apply(&tx);
+            let topics = model.topics();
+            note(
+                "a topic left without an entry",
+                touched.iter().any(|id| !topics.contains_key(id)),
+            );
+            note(
+                "a valid and an invalid output continued as one",
+                model.held.iter().any(|(reference, held)| match held {
+                    Held::Node { datum, .. } => {
+                        reference.tx_id == tx.tx_hash
+                            && spent.get(&datum.node_id) == Some(&(true, true))
+                    }
+                    _ => false,
+                }),
+            );
+            positions.insert(tx.tx_hash, tx.position);
+        }
+
+        let mut valid_nodes = Vec::new();
+        let mut topic_outputs = Vec::new();
+        for (reference, held) in &model.held {
+            let created_by = positions.get(&reference.tx_id);
+            match held {
+                Held::Node {
+                    datum,
+                    registered,
+                    registered_active,
+                    valid,
+                    ..
+                } => {
+                    note("a node output that is no entry", !valid);
+                    note("a node output registered withdrawing", !registered_active);
+                    // A valid output that stands where an earlier
+                    // transaction's output stood.
+                    note(
+                        "a valid continuation",
+                        *valid && created_by != Some(&registered.0),
+                    );
+                    if *valid {
+                        valid_nodes.push(datum.node_id);
+                    }
+                }
+                Held::Topic { datum, created } => {
+                    note(
+                        "a continued output of a topic",
+                        created_by != Some(&created.0),
+                    );
+                    topic_outputs.push(datum.topic_id);
+                }
+                Held::Parameters(_) => {}
+            }
+        }
+        note("two valid outputs under one key", repeated(&valid_nodes));
+        note("two outputs of one topic", repeated(&topic_outputs));
+        match model.view() {
+            Ok(view) => {
+                note("a view with a node entry", !view.nodes.is_empty());
+                note("a view with a topic entry", !view.topics.is_empty());
+            }
+            Err(ViewError::ParameterAbsent) => note("no parameter output", true),
+            Err(ViewError::ParameterAmbiguous) => note("two parameter outputs", true),
+            Err(ViewError::RegistriesChanged | ViewError::ImmutableFieldChanged) => {
+                note("changed parameters", true);
+            }
+        }
+        reached
+    }
+
     /// The generated histories reach what the properties are about: views
     /// with entries, keys and topics with several outputs, continuations,
-    /// and the states with no view.
+    /// registrations that are none, topics left without an entry, and the
+    /// states with no view. A valid and an invalid output of one key
+    /// continued as one is rare in them; the examples hold that rule.
     #[test]
     fn the_generated_histories_reach_the_cases() {
         use proptest::strategy::ValueTree;
@@ -3097,81 +3403,38 @@ mod tests {
 
         let rng = TestRng::deterministic_rng(RngAlgorithm::ChaCha);
         let mut runner = TestRunner::new_with_rng(Config::default(), rng);
-        let (mut with_nodes, mut with_topics, mut contested, mut continued) = (0, 0, 0, 0);
-        let (mut absent, mut ambiguous, mut changed, mut invalid) = (0, 0, 0, 0);
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for _ in 0..256 {
             let (deployed, steps) = any_history(24)
                 .new_tree(&mut runner)
                 .expect("a history")
                 .current();
-            let mut writer = Writer::new();
-            let mut txs = Vec::new();
-            if deployed {
-                txs.push(writer.deployment());
-            }
-            txs.extend(written(&mut writer, &steps, 0));
-            let mut chain = memory_chain();
-            push(&mut chain, &txs, &[1]);
-            let mut model = Model::default();
-            let mut positions = BTreeMap::new();
-            for tx in all_of(&mut chain) {
-                model.apply(&tx);
-                positions.insert(tx.tx_hash, tx.position);
-            }
-            let valid_nodes: Vec<[u8; 32]> = model
-                .held
-                .iter()
-                .filter_map(|(_, held)| match held {
-                    Held::Node {
-                        datum, valid: true, ..
-                    } => Some(datum.node_id),
-                    _ => None,
-                })
-                .collect();
-            let distinct: BTreeSet<[u8; 32]> = valid_nodes.iter().copied().collect();
-            contested += usize::from(valid_nodes.len() > distinct.len());
-            // A valid output that stands where an earlier transaction's
-            // output stood.
-            continued += usize::from(model.held.iter().any(|(reference, held)| match held {
-                Held::Node {
-                    registered,
-                    valid: true,
-                    ..
-                } => positions.get(&reference.tx_id) != Some(&registered.0),
-                _ => false,
-            }));
-            invalid += usize::from(model.held.iter().any(|(_, held)| {
-                matches!(
-                    held,
-                    Held::Node { valid: false, .. } | Held::Topic { derived: false, .. }
-                )
-            }));
-            match model.view() {
-                Ok(view) => {
-                    with_nodes += usize::from(!view.nodes.is_empty());
-                    with_topics += usize::from(!view.topics.is_empty());
-                }
-                Err(ViewError::ParameterAbsent) => absent += 1,
-                Err(ViewError::ParameterAmbiguous) => ambiguous += 1,
-                Err(ViewError::RegistriesChanged | ViewError::ImmutableFieldChanged) => {
-                    changed += 1;
-                }
+            for case in reached(deployed, &steps) {
+                *counts.entry(case).or_default() += 1;
             }
         }
-        for (what, count, least) in [
-            ("a view with a node entry", with_nodes, 64),
-            ("a view with a topic entry", with_topics, 64),
-            ("two valid outputs under one key", contested, 32),
-            ("a valid continuation", continued, 16),
-            ("an output that is no entry", invalid, 64),
-            ("no parameter output", absent, 8),
-            ("two parameter outputs", ambiguous, 8),
-            ("changed parameters", changed, 1),
+        for (what, least) in [
+            ("a view with a node entry", 64),
+            ("a view with a topic entry", 64),
+            ("two valid outputs under one key", 32),
+            ("a valid continuation", 16),
+            ("a node output that is no entry", 64),
+            ("a node output registered withdrawing", 60),
+            ("a valid and an invalid output continued as one", 2),
+            ("two outputs of one topic", 24),
+            ("a continued output of a topic", 16),
+            ("a topic left without an entry", 48),
+            ("no parameter output", 8),
+            ("two parameter outputs", 8),
+            ("changed parameters", 1),
         ] {
+            let count = counts.remove(what).unwrap_or(0);
             assert!(
                 count >= least,
                 "{what}: {count} of 256, at least {least} wanted"
             );
         }
+        // Every case `reached` names is asked for above.
+        assert_eq!(counts, BTreeMap::new());
     }
 }
