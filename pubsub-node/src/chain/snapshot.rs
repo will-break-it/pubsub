@@ -1299,14 +1299,22 @@ mod tests {
         }
 
         /// The order in which the entries, the topics of a node and the
-        /// publishers of a topic are inserted does not change the digest.
+        /// publishers of a topic are inserted does not change the digest: a
+        /// snapshot filled in another order has the digest of the layout
+        /// written from the first order.
+        ///
+        /// A snapshot's maps and sets keep no insertion order, so the two
+        /// snapshots are equal values and any function gives them one
+        /// digest. What can go wrong is the order the lists are written
+        /// in, and so the comparison is with the layout as the tests write
+        /// it and not with the digest of the other snapshot.
         #[test]
         fn insertion_order_does_not_change_the_digest(raw in any_raw(), by in 0_usize..8) {
             let reordered = raw.reordered(by);
-            let digest = snapshot_digest(&raw.snapshot());
-            prop_assert!(digest.is_some());
-            prop_assert_eq!(snapshot_digest(&reordered.snapshot()), digest);
-            prop_assert_eq!(reordered.layout(), raw.layout());
+            prop_assert_eq!(
+                snapshot_digest(&reordered.snapshot()),
+                Some(sha256(&raw.layout()))
+            );
         }
 
         /// Changing any one field changes the digest: each of the 23 kinds
