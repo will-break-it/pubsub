@@ -2015,6 +2015,40 @@ mod tests {
         assert_eq!(reader.index.unread(), 1);
     }
 
+    /// Someone paid the registry an output with a topic's identifier
+    /// before the topic was created. The owner spends it together with an
+    /// output of the topic, to take back what it holds, and makes one
+    /// output for both. The planted output is not held and stands nowhere:
+    /// the new output continues the topic's, where that one stood, and not
+    /// ahead of the topic's creation, in whatever order the transaction
+    /// lists its inputs.
+    #[test]
+    fn a_topic_output_spent_with_one_planted_before_the_topic_is_continued() {
+        let id = derived(r(9, 0));
+        let [lower, upper, changed] =
+            [restricted(&[7]), DatumPolicy::Open, restricted(&[8])].map(|policy| topic(id, policy));
+        for inputs in [[r(0x20, 0), r(1, 1)], [r(1, 1), r(0x20, 0)]] {
+            let mut reader = Reader::deployed();
+            reader.apply(tx(0x20).spends(9, 1).topic(&upper));
+            reader.apply(tx(1).spends(9, 0).topic(&lower).topic(&upper));
+
+            // The upper of the topic's two outputs is spent with the
+            // planted one. What is made for both stands behind the lower,
+            // which stays the entry.
+            let merging = tx(2).spends_ref(inputs[0]).spends_ref(inputs[1]);
+            let applied = reader.apply(merging.topic(&changed));
+            assert_eq!(reader.topic(id), Some(lower.clone()), "{inputs:?}");
+            assert_eq!(applied.policies, [(id, Some(restricted(&[7])))]);
+            assert_eq!(reader.index.unread(), 1);
+
+            // The lower is spent: what continued the upper is an output of
+            // the topic, and the entry now.
+            let applied = reader.apply(tx(3).spends(1, 0));
+            assert_eq!(reader.topic(id), Some(changed.clone()), "{inputs:?}");
+            assert_eq!(applied.policies, [(id, Some(restricted(&[8])))]);
+        }
+    }
+
     #[test]
     fn a_topic_created_by_a_transaction_without_inputs_is_no_entry() {
         for id in [[0x7a; 32], [0; 32], derived(r(0, 0))] {
