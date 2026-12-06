@@ -932,7 +932,7 @@ to it. ADR 0054 records the changed signature as a correction to DESIGN
 computed on the snapshot with the field at any value and then written to
 it.
 
-- [ ] T050 [US4] Tests first, failing for the right reason before T051: rule
+- [x] T050 [US4] Tests first, failing for the right reason before T051: rule
       P: absent, ambiguous, token required, each immutable field changed
       (including `withdrawal_delay`); rule N: bad proof, operator not among
       the required signers, script operator, short deposit, duplicate node id
@@ -943,23 +943,57 @@ it.
       properties: the view does not depend on how transactions are batched,
       and an index rebuilt after a rollback equals a fresh one; `MemoryChain`
       tips beyond the confirmed prefix, `rollback_to`, ledger nonces.
-- [ ] T051 [US4] Implement. Scope: DESIGN 11.1 (`ChainSource`), 11.3, 11.4
+      Done: 93 unit tests in the files they test (56 in
+      `src/chain/index.rs`, 29 in `src/chain/memory.rs`, 8 for
+      `build_snapshot` in `src/chain/snapshot.rs`), seven of them
+      properties. Every rule has a test in which a transaction anyone could
+      submit tries to pass it. The 52 tests of the index written first were
+      run against bodies that read nothing: 50 failed, and the two that
+      passed, the batching and the rollback property, hold for a reader of
+      nothing. The eight of `build_snapshot` failed before its body. The
+      tests of `MemoryChain` were written with it and not run against empty
+      bodies. Afterwards 137 single changes to the three files, in a copy
+      outside the checkout, were each run against the tests; the four that
+      first passed, and three gaps found while listing the changes, each
+      got a test, and all 137 now fail one (ADR 0054, "How the tests were
+      shown to be able to fail").
+- [x] T051 [US4] Implement. Scope: DESIGN 11.1 (`ChainSource`), 11.3, 11.4
       (`build_snapshot`), 11.5 (`MemoryChain`); App B 2.5, 2.6. First version
       of `docs/contract-requirements.md`: the validator rules the reader
       relies on. Files: `src/chain/{source,memory,index,snapshot}.rs`,
       `docs/decisions/0054-chain-access-reader-rules-devnet-indexer.md`,
-      `docs/contract-requirements.md`.
-- [ ] T052 [US4] Write ADR 0054 (Chain access: source trait, reader rules,
+      `docs/contract-requirements.md`. Found, each with its reason in ADR
+      0054 ("Where the design documents differ, and what was built"):
+      `apply` returns `Result<Applied, OutOfOrder>` and reports the
+      policies of the topics a transaction touched; outputs are read by
+      index and the parameter outputs of a transaction before its others;
+      registry outputs count from the first parameter output on, so the
+      range that creates it is fetched again with the registries watched,
+      and the index is `Clone` for that; `unread()`; a reference seen twice
+      holds what came last; the token quantity is summed with a check;
+      `build_snapshot` returns `SnapshotError`; `publication_policy` is
+      public; `CipRules`, the `RegistryRules` of a node, is built here;
+      `MemoryChain` takes `MemoryTx` with the identifier given, has a block
+      hash of its own, and refuses a range above its tip. No rule of DESIGN
+      11.3 is changed. File beyond the plan's list: `src/chain/mod.rs`. No
+      dependency, `Cargo.lock` unchanged.
+- [x] T052 [US4] Write ADR 0054 (Chain access: source trait, reader rules,
       devnet file chain, indexer reader) in
       `docs/decisions/0054-chain-access-reader-rules-devnet-indexer.md`, in
       the existing ADR format, with the decision summarised in DESIGN 19, and
-      add it to `docs/decisions/README.md`.
-- [ ] T053 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      add it to `docs/decisions/README.md`. Done. The devnet file chain and
+      the indexer reader are stated there as decided and are built by WP16
+      and WP37; WP37 amends the record.
+- [x] T053 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: all three pass at each of the
+      package's commits; 1173 tests in the library with all features (1080
+      before), the six pin tests with their recorded digests. The
+      corrections are in ADR 0054; `deviations.md` has no entry for this
+      package.
 
 ---
 
@@ -1076,6 +1110,24 @@ One decoded datum holds about 128 bytes for each byte of a small input, and
 up to 12.8 MB and its byte strings whatever its length; the bound, and how
 many datums are decoded at once, are sized from that.
 
+**Note (from WP13)**: `MemoryChain::push_block(slot, Vec<MemoryTx>)` takes a
+transaction with its identifier given; `DevnetTx`, its identifier and the
+pinned vector are this package's. For the property, a record of the file is
+a block of one `MemoryTx` and a tick is an empty block. Three things differ
+between the two chains, and the property is written with them in mind (ADR
+0054, differences 13 to 16). The block hash: `MemoryChain`'s is over the
+parent's hash and the block's content, the file's over the parent's hash and
+the line, so the property compares heights, slots, which transactions took
+effect and the views, not hashes. The identifier: `MemoryChain` gives no
+effect to a transaction with the identifier of an earlier one that took
+effect. The file's rules skip a transaction that spends a spent input, so a
+record repeated whole is skipped if it has an input; a record with no input
+repeated whole would take effect twice under the rules of DESIGN 11.5 and
+make one output reference twice (the index then holds the later output).
+Whether the file reader skips it, as the chain in memory does, is this
+package's to state. The range: `MemoryChain` answers `Unavailable` for a
+height or a range above its tip.
+
 - [ ] T061 [US4] Tests first, failing for the right reason before T062: the
       block-hash vector; a `devnet_tx_hash` vector computed and pinned here; a
       partial last line is ignored until completed; effective slots never
@@ -1113,6 +1165,25 @@ observed for which topic, not on their order nor on the poll they came in
 `SnapshotError`, which is a `ScheduleError` or `NoDigest` (W12-1; WP13
 builds it). DESIGN 11.7, step 4.4, says nothing of a build that fails, so
 what the follower emits for either is this package's to state.
+
+**Note (from WP13)**: `RegistryIndex::apply` returns `Result<Applied,
+OutOfOrder>`. `OutOfOrder` is a source that returned transactions out of the
+chain's order; what the follower emits for it is this package's to state.
+The index has to be given every output at a credential it watches *once the
+transaction is applied*, and the transaction that creates the first
+parameter output adds the two registries to `watched()`. So a range is
+fetched with `index.watched()` and applied to a clone of the index; if the
+clone's `watched()` differs afterwards, the clone is dropped and the same
+range fetched again with the new set (ADR 0054, "What is watched, and
+when"). The registries of an index never change after that, so one rebuild
+fetches a range twice at most once. `Applied::policies` lists, for every
+topic the transaction touched, the policy of the topic's entry after it:
+for each prepared epoch whose cutoff is before the transaction's slot these
+go to `NarrowingAccumulator::observe` through `TopicId::from_id` and
+`publication_policy`. `unread()` counts outputs read as nothing, for a
+status view. `CipRules` is the `RegistryRules` of a node. `MemoryChain` is
+both a `ChainSource` and a `LedgerNonceSource`; a test that gives one chain
+to the follower and to the beacon shares it behind a wrapper of its own.
 
 **Note**: the tree has the file `src/network.rs`, not a directory. This
 package moves it to `src/network/mod.rs` unchanged before adding
@@ -1850,6 +1921,17 @@ datum before it becomes a `TxOutput::inline_datum` (`deviations.md`, W10-3).
 One decoded datum holds about 128 bytes for each byte of a small input, and
 up to 12.8 MB and its byte strings whatever its length; the bound, and how
 many datums are decoded at once, are sized from that.
+
+**Note (from WP13)**: the reader's rules take three things from a source on
+trust (ADR 0054, "The source"). `ChainTx::inputs` is every ordinary
+spending input of the transaction and no reference or collateral input: the
+topic identifier is derived from the smallest of them, and an entry is spent
+only by one of them. `ChainTx::required_signers` is the transaction body's
+required-signers field, not the keys that happened to witness it: a node
+registration counts only with its operator's key hash there. Only
+transactions the ledger applied in full are returned: one that failed its
+scripts spends its collateral and creates none of its outputs. The first
+step of T131 checks that the Koios responses give each of the three.
 
 - [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
       loopback port serving fixtures), failing for the right reason before
