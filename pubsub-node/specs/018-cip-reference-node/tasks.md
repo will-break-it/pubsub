@@ -903,22 +903,55 @@ ledger `epoch_length ≥ 1`; one built by hand need not, so
 numbers through `t_epoch()`, `anchor_epoch()`, `anchor_slot()` and
 `pending()` (ADR 0053).
 
-- [ ] T047 [US4] Tests first, failing for the right reason before T048: the
+- [x] T047 [US4] Tests first, failing for the right reason before T048: the
       digest vector (405-byte preimage); property: changing any one field
       changes the digest, and insertion order does not; `topic_live` at its
       boundaries; `members` excludes and `node_keys` includes a withdrawing
       entry; property: `permits` never becomes true again along any sequence
       of observed policies (remove then re-add stays removed), and the
       accumulated result does not depend on how the sequence is split.
-- [ ] T048 [US4] Implement. Scope: DESIGN 10.1, 9.6 (the `TipNarrowing` rule),
+      Done: 49 unit tests in the files they test (24 in
+      `src/epoch/inputs.rs`, 25 in `src/chain/snapshot.rs`). The 48 written
+      first were run against bodies that answer nothing: 39 failed, and 42
+      once three tests of a snapshot with no digest had a control beside
+      them; the six that pass against such bodies need nothing of them
+      (`deviations.md`, W12-5). The design's vector is held as its 405
+      bytes and its digest, recomputed outside the crate before the
+      function existed, with three more computed the same way. "Changing
+      any one field" is 23 named kinds of change, each made to the
+      design's vector and, in the property, wherever a generated snapshot
+      has a place for it; a test on a fixed run holds how often that is.
+      The digest is also compared with the layout written a second time
+      from raw bytes. Then 104 single changes to the two files, in a copy
+      outside the checkout: every one fails a test. The round added the
+      fourth vector and strengthened one example of the accumulator.
+      After the review (`analysis.md`, Addendum 17): the insertion-order
+      property compared two equal snapshots and could not fail on the
+      order; it now compares with the layout as the tests write it, and
+      fails under each of eight single changes it passed before (F97).
+- [x] T048 [US4] Implement. Scope: DESIGN 10.1, 9.6 (the `TipNarrowing` rule),
       11.4 (`snapshot_digest`, `NarrowingAccumulator`); App B 2.3. Files:
-      `src/epoch/inputs.rs`, `src/chain/snapshot.rs`.
-- [ ] T049 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `src/epoch/inputs.rs`, `src/chain/snapshot.rs`. Found, each with its
+      reason in `deviations.md`: `snapshot_digest` returns an `Option`,
+      `None` for a snapshot with a key that is not 32 bytes or a topic
+      identified by a name, which the snapshot's types can hold and the
+      layout cannot (W12-1); where DESIGN 10.1 and appendix B 2.3 differ
+      the names, the deployment's type and the sixth `ChainStatus` are
+      DESIGN's (W12-2); `members` does not look at liveness, the
+      accumulator holds no epoch and hands out a shared map that a later
+      observation does not change, and the layout is hashed as it is
+      written (W12-3). No byte of the layout and no rule of the narrowing
+      is changed. `build_snapshot` is WP13's. Files beyond the plan's
+      list: `src/epoch/mod.rs`, `src/chain/mod.rs`, `src/lib.rs` (W12-4).
+      No dependency, `Cargo.lock` unchanged.
+- [x] T049 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: all three pass at each of the
+      package's commits; 1080 tests in the library with all features (1031
+      before), the six pin tests with their recorded digests.
 
 ---
 
@@ -935,7 +968,30 @@ them (`deviations.md`, W10-6).
 names it (ADR 0053). This package adds `ChainSource` beside it. `MemoryChain`
 implements `epoch::LedgerNonceSource` for its ledger nonces.
 
-- [ ] T050 [US4] Tests first, failing for the right reason before T051: rule
+**Note (from WP12)**: `src/chain/snapshot.rs` exists and holds
+`snapshot_digest` and `NarrowingAccumulator`; this package adds
+`build_snapshot` beside them. `snapshot_digest` returns an `Option`: `None`
+for a snapshot with a key that is not 32 bytes or a topic identified by a
+name (`deviations.md`, W12-1). In what `build_snapshot` makes (node keys
+through `parse_public_key`, publisher keys from the datum's 32 bytes, topics
+through `TopicId::from_id`) every key and every topic has its place in the
+layout, and the one cause of `None` no type excludes is a list of more than
+2^32 − 1 elements. The arm is settled (W12-1; `analysis.md`, F96):
+`build_snapshot` returns `Result<RegistrySnapshot, SnapshotError>`, not the
+`ScheduleError` of DESIGN 11.4 and appendix B 2.6. `SnapshotError` is new in
+`src/chain/snapshot.rs`: `Schedule(ScheduleError)`, with a `From`, and
+`NoDigest` for a snapshot `snapshot_digest` answers with `None`; it derives
+what `ScheduleError` derives. No `expect`, no `unreachable!`, no variant
+added to `ScheduleError`, no digest of zeroes. The arm has a test: the step
+that computes the digest and writes it to the field is a function of its
+own over a snapshot, tested with a snapshot that has a key of 31 bytes
+(`NoDigest`) beside a control, since no test brings `build_snapshot` itself
+to it. ADR 0054 records the changed signature as a correction to DESIGN
+11.4. The digest does not read the snapshot's `digest` field, so it is
+computed on the snapshot with the field at any value and then written to
+it.
+
+- [x] T050 [US4] Tests first, failing for the right reason before T051: rule
       P: absent, ambiguous, token required, each immutable field changed
       (including `withdrawal_delay`); rule N: bad proof, operator not among
       the required signers, script operator, short deposit, duplicate node id
@@ -946,29 +1002,98 @@ implements `epoch::LedgerNonceSource` for its ledger nonces.
       properties: the view does not depend on how transactions are batched,
       and an index rebuilt after a rollback equals a fresh one; `MemoryChain`
       tips beyond the confirmed prefix, `rollback_to`, ledger nonces.
-- [ ] T051 [US4] Implement. Scope: DESIGN 11.1 (`ChainSource`), 11.3, 11.4
+      Done: 93 unit tests in the files they test (56 in
+      `src/chain/index.rs`, 29 in `src/chain/memory.rs`, 8 for
+      `build_snapshot` in `src/chain/snapshot.rs`), seven of them
+      properties. Every rule has a test in which a transaction anyone could
+      submit tries to pass it. The 52 tests of the index written first were
+      run against bodies that read nothing: 50 failed, and the two that
+      passed, the batching and the rollback property, hold for a reader of
+      nothing. The eight of `build_snapshot` failed before its body. The
+      tests of `MemoryChain` were written with it and not run against empty
+      bodies. Afterwards 137 single changes to the three files, in a copy
+      outside the checkout, were each run against the tests; the four that
+      first passed, and three gaps found while listing the changes, each
+      got a test, and each of the 137 then failed one in the run that was
+      made of it (ADR 0054, "How the tests were shown to be able to fail").
+      After the review (`analysis.md`, Addendum 18, F99 to F111): that
+      record was of one run each, and the review made five single changes
+      that passed every test, one of them only in some runs of a generated
+      property; each has an example test now. The rollback property
+      compared two indexes built from nothing and so held nothing of the
+      index; it now also goes on from a copy kept at the fork. Three rules
+      changed, tests first (ADR 0054, differences 19 to 22): a
+      registration that says it is withdrawing is no entry, so "a
+      withdrawing entry stays a node key" holds for an entry that retired
+      by a continuation; of several spent node outputs with one key the
+      valid one is continued; a topic output that derives nothing is not
+      held; and `apply` reports a topic left without an entry. 105 unit
+      tests then (64, 33 and 8), seven of them properties. After the
+      check of those fixes (Addendum 19, F112 and F113): one example more,
+      for an output of a topic spent with a copy planted before the
+      topic, which is the second case in which the topic rule differs
+      from the design's; 106 unit tests now (65, 33 and 8).
+- [x] T051 [US4] Implement. Scope: DESIGN 11.1 (`ChainSource`), 11.3, 11.4
       (`build_snapshot`), 11.5 (`MemoryChain`); App B 2.5, 2.6. First version
       of `docs/contract-requirements.md`: the validator rules the reader
       relies on. Files: `src/chain/{source,memory,index,snapshot}.rs`,
       `docs/decisions/0054-chain-access-reader-rules-devnet-indexer.md`,
-      `docs/contract-requirements.md`.
-- [ ] T052 [US4] Write ADR 0054 (Chain access: source trait, reader rules,
+      `docs/contract-requirements.md`. Found, each with its reason in ADR
+      0054 ("Where the design documents differ, and what was built"):
+      `apply` returns `Result<Applied, OutOfOrder>` and reports the
+      policies of the topics a transaction touched; outputs are read by
+      index and the parameter outputs of a transaction before its others;
+      registry outputs count from the first parameter output on, so the
+      range that creates it is fetched again with the registries watched,
+      and the index is `Clone` for that; `unread()`; a reference seen twice
+      holds what came last; the token quantity is summed with a check;
+      `build_snapshot` returns `SnapshotError`; `publication_policy` is
+      public; `CipRules`, the `RegistryRules` of a node, is built here;
+      `MemoryChain` takes `MemoryTx` with the identifier given, has a block
+      hash of its own, and refuses a range above its tip. No rule of DESIGN
+      11.3 is changed. File beyond the plan's list: `src/chain/mod.rs`. No
+      dependency, `Cargo.lock` unchanged. After the review, three rules of
+      DESIGN 11.3 are corrected and `Applied::policies` carries an
+      `Option` (ADR 0054, differences 19 to 22); `MemoryChain` keeps the
+      slots it was asked for a block after (`block_requests`, difference
+      17); `RegistryIndex::node_outputs` counts the node outputs held; the
+      parameter token is tested before the datum is decoded.
+- [x] T052 [US4] Write ADR 0054 (Chain access: source trait, reader rules,
       devnet file chain, indexer reader) in
       `docs/decisions/0054-chain-access-reader-rules-devnet-indexer.md`, in
       the existing ADR format, with the decision summarised in DESIGN 19, and
-      add it to `docs/decisions/README.md`.
-- [ ] T053 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      add it to `docs/decisions/README.md`. Done. The devnet file chain and
+      the indexer reader are stated there as decided and are built by WP16
+      and WP37; WP37 amends the record.
+- [x] T053 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: all three pass at each of the
+      package's commits; 1173 tests in the library with all features (1080
+      before), the six pin tests with their recorded digests. The
+      corrections are in ADR 0054; `deviations.md` has no entry for this
+      package. After the review: all three pass at each of its commits;
+      1185 tests in the library, the six pin tests with their recorded
+      digests. After the check of the review's fixes: all three pass;
+      1186 tests in the library, the six pin tests with their recorded
+      digests.
 
 ---
 
 ## WP14 — Core epoch engine I: events, install, advance, dial retries
 
 **Story**: US4 · **Depends on**: WP09, WP12 · **Size**: M · **ADR**: 0052
+
+**Note (from WP12)**: `EpochInputs`, `RegistrySnapshot`, `TipView`,
+`ChainStatus` and `DegradedPolicy` exist in `src/epoch/inputs.rs`.
+`RegistrySnapshot::members` gives the active entries that list a topic and
+does not look at whether the topic is live or has an entry, so the install
+intersects with the live topics first, as DESIGN 9.4 orders it.
+`DegradedPolicy` has no `Default`; the default of `EpochConfig` is this
+package's to state. The state shows `snapshot.digest` and does not compute
+it (`deviations.md`, W12-1 to W12-3).
 
 **Note**: the install is the first caller of `TopicEntry::from_policy`
 outside the tests, so the lint allowance on it goes with this package. An
@@ -1082,7 +1207,32 @@ One decoded datum holds about 128 bytes for each byte of a small input, and
 up to 12.8 MB and its byte strings whatever its length; the bound, and how
 many datums are decoded at once, are sized from that.
 
-- [ ] T061 [US4] Tests first, failing for the right reason before T062: the
+**Note (from WP13)**: `MemoryChain::push_block(slot, Vec<MemoryTx>)` takes a
+transaction with its identifier given; `DevnetTx`, its identifier and the
+pinned vector are this package's. For the property, a record of the file is
+a block of one `MemoryTx` and a tick is an empty block. Some things differ
+between the two chains, and the property is written with them in mind (ADR
+0054, differences 13 to 18). The block hash: `MemoryChain`'s is over the
+parent's hash and the block's content, the file's over the parent's hash and
+the line, so the property compares heights, slots, which transactions took
+effect and the views, not hashes. The identifier: `MemoryChain` gives no
+effect to a transaction with the identifier of an earlier one that took
+effect. The file's rules skip a transaction that spends a spent input, so a
+record repeated whole is skipped if it has an input; a record with no input
+repeated whole would take effect twice under the rules of DESIGN 11.5 and
+make one output reference twice (the index then holds the later output).
+Whether the file reader skips it, as the chain in memory does, is this
+package's to state. The range: `MemoryChain` answers `Unavailable` for a
+height or a range above its tip. A block on request: the file chain's
+`ensure_block_after` appends a tick, `MemoryChain`'s makes no block and
+keeps the slot it was asked for (`block_requests()`), so the property does
+not call it on the chain in memory. The transaction index: 0 on the file
+chain, the place in the block as pushed on `MemoryChain`, which is 0 for a
+block of one. The views compared are those of the rules as corrected after
+the review of WP13 (ADR 0054, differences 19 to 21): the devnet tools that
+write registrations write them active.
+
+- [x] T061 [US4] Tests first, failing for the right reason before T062: the
       block-hash vector; a `devnet_tx_hash` vector computed and pinned here; a
       partial last line is ignored until completed; effective slots never
       decrease; a double spend is skipped but counted as a block; a
@@ -1092,21 +1242,85 @@ many datums are decoded at once, are sized from that.
       existing genesis; property: a random history read through the file
       equals the same history in `MemoryChain`, and two readers of one file
       agree block by block.
-- [ ] T062 [US4] Implement. Scope: DESIGN 11.5 (file format with `signers`,
+- [x] T062 [US4] Implement. Scope: DESIGN 11.5 (file format with `signers`,
       lock, `Durability`); App B 2.7. Files: `src/chain/devnet.rs`,
       `src/chain/mod.rs`.
-- [ ] T063 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T063 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
       it has none; `git status` clean.
 
+**Note**: after the review of this package (`analysis.md`, Addendum 20, F114
+to F120). A lock left behind is removed under a second file,
+`chain.lock.break`, so that of several writers that find it one removes it;
+a lock file holds its writer's token and a writer removes only its own; the
+lock's time is behind a seam and its tests run on a scripted clock; `init`
+writes the genesis under another name and names it once the log is created
+(`deviations.md`, W16-6, W16-7). The file has 80 tests, and 34 single
+changes to the lock and to `init` were run against them, of which 31 fail a
+test (W16-10). All three gates pass at each commit of the round, the pin
+with its recorded digests.
+
+**Note**: after the check of those fixes (`analysis.md`, Addendum 21, F121
+and F122). No code changed. The file has 81 tests: new is the rule that a
+writer that cannot remove a lock left behind ends its turn all the same,
+which three single changes passed without (W16-10). The module's
+documentation lists the file `init` writes the genesis under among those
+that are there only for a moment.
+
 ---
 
 ## WP17 — Follower and address book
 
 **Story**: US4 · **Depends on**: WP13 · **Size**: M · **ADR**: none (0054)
+
+**Note (from WP12)**: a `NarrowingAccumulator` holds the narrowings of one
+epoch and no epoch index: the follower keeps one for each epoch it has
+prepared. `current()` hands out the map the accumulator holds, and the next
+observation changes a copy, so a map already sent in a `TipView` or in
+`EpochInputs` is never changed afterwards and a poll that observes nothing
+copies nothing. The narrowings depend only on which policy states were
+observed for which topic, not on their order nor on the poll they came in
+(`deviations.md`, W12-3). `build_snapshot` answers a failure with
+`SnapshotError`, which is a `ScheduleError` or `NoDigest` (W12-1; WP13
+builds it). DESIGN 11.7, step 4.4, says nothing of a build that fails, so
+what the follower emits for either is this package's to state.
+
+**Note (from WP13)**: `RegistryIndex::apply` returns `Result<Applied,
+OutOfOrder>`. `OutOfOrder` is a source that returned transactions out of the
+chain's order; what the follower emits for it is this package's to state.
+The index has to be given every output at a credential it watches *once the
+transaction is applied*, and the transaction that creates the first
+parameter output adds the two registries to `watched()`. So a range is
+fetched with `index.watched()` and applied to a clone of the index; if the
+clone's `watched()` differs afterwards, the clone is dropped and the same
+range fetched again with the new set (ADR 0054, "What is watched, and
+when"). The registries of an index never change after that, so one rebuild
+fetches a range twice at most once. `Applied::policies` lists, for every
+topic the transaction touched, the policy of the topic's entry after it,
+or `None` if the topic has no entry after it:
+for each prepared epoch whose cutoff is before the transaction's slot these
+go to `NarrowingAccumulator::observe` through `TopicId::from_id` and
+`publication_policy`. What is observed for `None` is this package's to
+state. A topic's entry that goes away after the cutoff authorises nobody,
+and the reading that does not fail open is
+`PublicationPolicy::Restricted` with an empty list, after which the
+narrowing permits no key (ADR 0054, difference 22). The case arises when
+an entry is spent with nothing valid in its place, and also when an ended
+topic's entry is removed as the CIP allows; by then the topic's epochs
+are over. `unread()` counts outputs read as nothing and `node_outputs()`
+the node outputs the index holds, entries or not, for a status view: the
+second has no bound but what the ledger asks for an output (ADR 0054,
+difference 9), and the index is cloned for every fetched range.
+`CipRules` is the `RegistryRules` of a node. `MemoryChain` is
+both a `ChainSource` and a `LedgerNonceSource`; a test that gives one chain
+to the follower and to the beacon shares it behind a wrapper of its own.
+`MemoryChain::ensure_block_after` makes no block: it keeps the slot of
+every call (`block_requests()`), which is how the test of T064 sees that
+the follower asked, and the test pushes the block itself (ADR 0054,
+difference 17).
 
 **Note**: the tree has the file `src/network.rs`, not a directory. This
 package moves it to `src/network/mod.rs` unchanged before adding
@@ -1129,6 +1343,16 @@ an address in a spelling that some resolvers read as one (`127.0.0.1`,
 `0x7f.1`, `2130706433`). The address book passes on
 what the datum says; the address policy is the dialler's, on each resolved
 socket address (App C 2.6, step 3).
+
+**Note (from WP16)**: the file chain answers as `MemoryChain` does where
+the two can be compared (`deviations.md`, W16-1): a height or a range above
+its tip is `ChainError::Unavailable` (W16-5). It reads the log again on every
+question, so a tip is never older than the call. A devnet whose `chain.log`
+is away answers every question with `ChainError::Io` of kind `NotFound`
+(W16-7). `ensure_block_after` appends a tick only when the clock the chain
+was opened with reads a slot after the one asked for, and under the lock
+only if no other process appended such a block meanwhile (W16-6); with a
+clock that follows the log it never appends.
 
 - [ ] T064 [US4] Tests first (MemoryChain and ManualClock; no timers), failing
       for the right reason before T065: inputs are emitted only when the
@@ -1696,6 +1920,41 @@ carries a test of it as an addition to the plan's text.
 
 **Story**: US6 · **Depends on**: WP16, WP25 · **Size**: M · **ADR**: 0061
 
+**Note (from WP13)**: a devnet has no validators, so its builders are what
+keeps to `docs/contract-requirements.md`. `register_node` writes an active
+entry (ADR 0054, difference 20). `update_node` leaves the state of the
+entry as it is, active or withdrawing with its `claimable_from` (N2;
+`analysis.md`, F113). The reader reads no `claimable_from`, so the property
+of T104 that compares the ledger scan with the index's view does not see a
+builder that changes it; that takes a test of the builder.
+
+**Note (from WP16)**: what the builders and the commands get from
+`DevnetChain` (`deviations.md`, W16-2 to W16-7). `submit` writes the record
+at the slot of the clock the chain was opened with and returns the height
+of its line, whether or not the transaction takes effect; `took_effect`
+says which. Skipped are a double spend, a record that misstates its
+identifier, and a transaction with the identifier of an earlier one that
+took effect: the same inputs, outputs and signers submitted twice take
+effect once. `submit` refuses, with `ChainError::Io` of kind `InvalidInput`
+and nothing written, a transaction whose line would be longer than
+`MAX_LINE_LEN` or that has a datum longer than `MAX_DATUM_LEN` (16 KiB).
+`init` refuses a directory that has a `genesis.toml` or a `chain.log`; one
+that was stopped half way leaves an empty `chain.log` and a
+`genesis.toml.*.new` to remove by hand, and one that fails leaves nothing
+(W16-7). A writer that was stopped while it removed a lock left behind
+leaves `chain.lock.break`, which no writer removes: appends then answer
+`ChainError::Unavailable`, with both files named, until it is removed by
+hand (W16-6). A command that tidies a devnet's directory is the place for
+both.
+`tick` as appendix E has it, `ensure_block_after(tip.slot)` on a chain
+opened with a manual clock, appends one tick, or none if another process
+appended a block after that slot between the two looks: the slot it
+returns is read from the tip afterwards. A chain opened with a clock fixed
+at 0, as `LogClock` holds one, appends nothing when it is read. For ADR
+0061: the devnet verifies no signature and runs no script; a line that is
+not a record is a block with nothing in it; the lock is a file and orders
+only the writers that keep to it.
+
 - [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`
       validates; every genesis entry is in the epoch 0 snapshot (cutoff `s0 +
@@ -1731,6 +1990,13 @@ carries a test of it as an addition to the plan's text.
 **Note**: the 40 s bound is measured at the end of the package and recorded in
 `analysis.md`; it is not a test assertion, because no assertion may depend on
 wall-clock time (`analysis.md`, C1).
+
+**Note (from WP16)**: for `degraded_hold`. While `chain.log` is renamed
+away every question to the chain is `ChainError::Io` of kind `NotFound`, and
+no append creates a new log (`deviations.md`, W16-7). A reader that finds
+the log shorter than it last read it answers `ChainError::Malformed` for as
+long as it is, so the harness puts back the file it took away and not a
+shorter copy made earlier.
 
 - [ ] T108 [US6] Tests first (separate processes, chain-log clock, no sleeps),
       failing for the right reason before T109: five processes form the full
@@ -1960,6 +2226,10 @@ time (W09-7).
 **Story**: US7 · **Depends on**: WP28, WP33 · **Size**: M · **ADR**: none
 (0059)
 
+**Note (from WP16)**: `Durability` is defined in `src/chain/devnet.rs` and
+public as `pubsub_node::chain::Durability` (`deviations.md`, W16-8). This
+package uses it from there or moves it to where both can reach it.
+
 - [ ] T124 [US7] Tests first, failing for the right reason before T125: the
       48-byte cursor vector; a torn segment tail is truncated; a corrupt
       tracker file is set aside, a corrupt cursor file is an error; another
@@ -2022,6 +2292,20 @@ datum before it becomes a `TxOutput::inline_datum` (`deviations.md`, W10-3).
 One decoded datum holds about 128 bytes for each byte of a small input, and
 up to 12.8 MB and its byte strings whatever its length; the bound, and how
 many datums are decoded at once, are sized from that.
+
+**Note (from WP13)**: the reader's rules take three things from a source on
+trust (ADR 0054, "The source"). `ChainTx::inputs` is every ordinary
+spending input of the transaction and no reference or collateral input: the
+topic identifier is derived from the smallest of them, and an entry is spent
+only by one of them. `ChainTx::required_signers` is the transaction body's
+required-signers field, not the keys that happened to witness it: a node
+registration counts only with its operator's key hash there. Only
+transactions the ledger applied in full are returned: one that failed its
+scripts spends its collateral and creates none of its outputs. The first
+step of T131 checks that the Koios responses give each of the three. A
+transaction's `tx_index` is the ledger's index of it in its block; the
+index asks only that positions increase along the chain (ADR 0054,
+difference 18).
 
 - [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
       loopback port serving fixtures), failing for the right reason before
@@ -2127,7 +2411,12 @@ registered, and that operator can present it again in another deployment,
 or in the same one after the node's holder withdrew, without the holder
 taking part. The feedback is that a later version of the proof bind the
 deployment's script hash and say whether a proof outlives a withdrawal.
-`docs/cip-feedback.md` carries it with the others.
+`docs/cip-feedback.md` carries it with the others. The review of WP13
+added what the reader's rules make of it (`analysis.md`, F111; ADR 0054,
+Consequences): the earliest registration of a key is the entry, so a
+registration by such an operator cannot be displaced by the key's holder
+while its output stands. The feedback names both remedies: the deployment
+in the proof, or a way for a key to revoke an operator.
 
 - [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
       behaviour. Doc tests pass; every test named in `correspondence.md`

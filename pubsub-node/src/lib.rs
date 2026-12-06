@@ -58,8 +58,13 @@
 //!   functions with no I/O: positions on the chain and the parts of a
 //!   transaction the registry reader looks at; Plutus Data, the value an
 //!   inline datum holds, with a decoder that bounds what untrusted bytes can
-//!   make it do; and the three datums (the parameters, a node registration,
-//!   a topic registration) decoded against their layouts.
+//!   make it do; the three datums (the parameters, a node registration, a
+//!   topic registration) decoded against their layouts; and the digest of a
+//!   registry snapshot, with the fold of the publication policies confirmed
+//!   after an epoch's cutoff into what they leave permitted. Beside them,
+//!   and the one part that reads and writes files: the chain of a devnet
+//!   ([`chain::DevnetChain`]), a log that every process of the devnet reads
+//!   by the same rules and any of them may append to.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
@@ -67,8 +72,11 @@
 //! - [`epoch`] — beside those three: the schedule that says which slots each
 //!   epoch covers and where its registration cutoff lies, the two sources of
 //!   epoch randomness (a deterministic one for a devnet, the ledger epoch
-//!   nonce for a Cardano network) with the derivation of the randomness, and
-//!   the wall clock with the slot a time falls in.
+//!   nonce for a Cardano network) with the derivation of the randomness,
+//!   the wall clock with the slot a time falls in, and the values the chain
+//!   reader hands to the node's state: the registry snapshot an epoch is
+//!   derived from, the inputs of one epoch, and what the chain has confirmed
+//!   since.
 //! - [`Profile`], [`CipProfile`], [`DeploymentId`] — the byte constructions a
 //!   node speaks: the prototype's own, which the experiments run on, or the
 //!   CIP's, bound to one deployment. [`Profile::message_hash`] and

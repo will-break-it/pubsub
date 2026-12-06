@@ -12,6 +12,10 @@
 //! - [`beacon`]: the two sources of epoch randomness, the slot at which
 //!   each fixes an epoch's randomness, and the derivation of the randomness.
 //! - [`clock`]: the wall clock and the slot a time falls in.
+//! - [`inputs`]: the values the chain reader hands to the node's state: the
+//!   registry snapshot an epoch is derived from, the inputs of one epoch,
+//!   the narrowing of a topic's publication policy by what the chain has
+//!   confirmed since, and the reader's health.
 //!
 //! The schedule and the beacons are pure functions over numbers read from
 //! the chain, apart from the ledger epoch nonce, which a beacon asks its
@@ -20,6 +24,7 @@
 pub mod beacon;
 pub mod clock;
 mod context;
+pub mod inputs;
 pub mod schedule;
 
 pub use beacon::{
@@ -29,4 +34,8 @@ pub use beacon::{
 };
 pub use clock::{ClockError, ManualClock, SlotClock, SystemClock, WallClock};
 pub use context::{EpochContext, EpochIndex, EpochRandomness};
+pub use inputs::{
+    ChainStatus, DegradedPolicy, EpochInputs, Narrowings, NodeRecord, RegistrySnapshot,
+    TipNarrowing, TipView, TopicRecord,
+};
 pub use schedule::{cutoff_slot, max_cutoff_lead, EpochSchedule, ScheduleError};

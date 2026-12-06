@@ -1634,3 +1634,503 @@ byte larger fails five, the new test among them.
 The gates pass at the commit of the test and at the commit of the record;
 the library's tests are unchanged, the allocation test has 12 (11 before),
 and the six of the pin pass with their recorded digests.
+
+## Addendum 17 — 2026-12-06 (WP12 review findings F96–F98)
+
+WP12 was built beside WP09 and WP19, in another lane, and its review
+numbered these findings F74 to F76 and this addendum 13: the commits of
+that lane use those numbers. They are F96 to F98 and addendum 17 since the
+merge of the lanes, each finding twenty-two higher and each addendum four,
+so that a number names one finding.
+
+The review of WP12 made three findings, all minor. Each was checked
+against the code, the design and the CIP. All three are confirmed and
+resolved. No function of the package answers differently than before: the
+changes are to one test, to one comment and to the record. The package has
+no ADR; the record of its decisions is `deviations.md`, W12-1 to W12-5.
+
+- **F96 (LOW, a decision left open for the next package)** —
+  `snapshot_digest` returns an `Option` (W12-1), and `build_snapshot`,
+  which is WP13's, has to answer `None` with something. DESIGN 11.4 and
+  appendix B 2.6 give it `Result<RegistrySnapshot, ScheduleError>`, and
+  none of the seven variants of `ScheduleError` can say that a snapshot
+  has no digest. W12-1 and the note on the WP13 group left the choice to
+  WP13, which could then only add a second correction to the design on its
+  own, reuse a schedule error for something that is not one, or panic.
+  Checked: what `build_snapshot` makes has 32-byte keys and identifiers by
+  construction, and the one cause of `None` that no type excludes is a
+  list of more than 2^32 − 1 elements. **Resolution**: settled in W12-1
+  and in the note. `build_snapshot` returns
+  `Result<RegistrySnapshot, SnapshotError>`, a new type of
+  `src/chain/snapshot.rs` with `Schedule(ScheduleError)` and `NoDigest`,
+  as `BeaconError` wraps a schedule error (ADR 0053). No panic, no variant
+  added to `ScheduleError`, no digest of zeroes. The arm has a test
+  through the step that writes the digest, given a snapshot with a key of
+  31 bytes, since `build_snapshot` itself cannot be brought to it. ADR
+  0054 records the signature as a correction to DESIGN 11.4. What the
+  follower emits when a build fails is WP17's, and the note on that group
+  says so: DESIGN 11.7, step 4.4, has no answer for it. Nothing of WP13
+  is built here.
+- **F97 (LOW, a test that cannot fail)** — the property
+  `insertion_order_does_not_change_the_digest` compared the digests of
+  two snapshots filled in different orders, and then the test's own
+  writing of the layout with itself. A snapshot's maps and sets keep no
+  insertion order, so the two snapshots are equal values and any function
+  gives them one digest; the second comparison did not reach the code
+  under test. Checked with eight single changes in a copy of the source
+  outside the checkout (a digest of zeroes; the node entries, a node's
+  topics, the topic entries and a topic's publishers each written
+  descending; the retention dropped; the node count written as the topic
+  count; the layout cut after the deployment): the property passed all
+  eight. Nothing was unprotected, since
+  `the_digest_is_sha256_over_the_layout` and the vectors fail under each.
+  **Resolution**: the property compares the digest of the snapshot filled
+  in the second order with SHA-256 over the layout as the tests write it
+  from the first order, and says in its comment why it does not compare
+  the two digests. It fails under each of the eight changes. W12-5 and
+  T047 say what the property was and is.
+- **F98 (LOW, a citation the CIP does not bear)** — the documentation of
+  `RegistrySnapshot::node_keys` gave "an entry that is withdrawing is
+  still a registered identity until its output is spent" as the CIP's,
+  under "The topic registry". That section says that on an open topic the
+  publisher key must match a node identity key recorded in the node
+  registry at the epoch's agreed snapshot, and nothing about a withdrawing
+  entry; the CIP speaks of withdrawing entries only where it excludes them
+  from topology derivation and where it sets the claim. That a
+  withdrawing entry's key still counts is the design's reading (DESIGN
+  10.1; its feedback item 20). **Resolution**: the comment cites the
+  section for what it says and gives the rest as this implementation's
+  reading. The file's other CIP citations were read against their
+  sections again and stand.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1080 tests pass in the library, as before (no test
+was added or removed), and the six of the pin with their recorded digests.
+
+## Addendum 18 — 2026-12-06 (WP13 review findings F99–F111)
+
+WP13 was built in the same lane as WP12, and its review numbered these
+findings F77 to F89 and this addendum 14: the commits of that lane use
+those numbers. They are F99 to F111 and addendum 18 since the merge of the
+lanes, each finding twenty-two higher.
+
+The review of WP13 made seventeen findings, two of them major. Several say
+the same thing, and they are thirteen. Each was checked against the code,
+DESIGN 11.3 to 11.5, `docs/contract-requirements.md` and the CIP ("Identity
+and keys", "The node registry", "The topic registry", "Lifecycle and the
+registration cutoff"). All thirteen are confirmed, F111 in part, and all are
+resolved. Four change what the registry index answers: F106, F107, F108 and
+F109. They are corrections to DESIGN 11.3, recorded in ADR 0054 as
+differences 19 to 22. Nothing reads a chain yet, so no node behaved
+differently for them. The record of the decisions is ADR 0054, which is
+amended.
+
+Single changes were tried in a copy of the crate outside the checkout,
+with a target directory of its own; the copy is deleted.
+
+- **F99 (MEDIUM, reported once as major and once as minor; test coverage,
+  and a record that said more than was run)** — the place a node lineage
+  starts is the transaction's position and the output's index, and no
+  example held the index. With `index: 0` there, only
+  `the_view_is_what_the_rules_say` failed, and only in some runs (the
+  reviewers counted 7 of 14 and 7 of 10). The topic side had its example
+  since `251743b`. ADR 0054 and T050 said that each of 137 single changes
+  fails a test, which was true of one run of each. Checked: the code is
+  right. **Resolution**:
+  `a_continued_registration_keeps_its_place_among_the_outputs_of_its_transaction`
+  registers a key twice in one transaction, continues the lower output
+  from a transaction with a greater identifier and expects it to stay the
+  entry; it fails under the change in every run. ADR 0054 ("What the list
+  did not show") and T050 say what the 137 were a record of. The case
+  count of the property is not raised: the example holds the rule, and the
+  test that the histories reach their cases now counts five more.
+- **F100 (LOW, test coverage; reported twice)** — `replace` removes a
+  parameter output held under a reference that is given again as an
+  entry, and nothing held that; the other direction had a test. Without
+  the removal the entry could never be spent, since `spend` stops at the
+  parameter output. **Resolution**:
+  `an_entry_under_a_reference_given_twice_leaves_no_parameter_output_there`.
+- **F101 (LOW, test coverage; reported three times)** — two behaviours of
+  `MemoryChain` inside one block had no test: a transaction that spends an
+  output created earlier in its own block at a watched credential is
+  returned, and a transaction's index counts those before it that took no
+  effect. The index properties cannot see either, since one chain feeds
+  both sides of each. This is the file whose tests were not written
+  first. **Resolution**: three examples (the spend within a block; an
+  output a later transaction of the block creates is not one an earlier
+  spent; the index after two that took no effect) and an assertion of the
+  position in `a_rollback_keeps_what_the_remaining_blocks_did`. The
+  module documentation states which index it is and that a source over a
+  ledger gives the ledger's; ADR 0054, difference 18; the note on WP37.
+- **F102 (LOW, a test that cannot fail for what it names)** —
+  `an_index_rebuilt_after_a_rollback_is_a_fresh_one` compared two indexes
+  each built from nothing over a chain. The index that had read the
+  replaced blocks was dropped, so the property repeated `MemoryChain`'s
+  rollback property through the index. **Resolution**: the property, now
+  `an_index_after_a_rollback_is_a_fresh_one`, also keeps a copy of the
+  reader's index at the fork, lets the reader read the blocks that are
+  then replaced, and reads the replacing blocks into the copy; both the
+  copy and the index built again have to equal a fresh one, in the view,
+  the unread count, the watched set and the number of node outputs. Its
+  comment says which comparison is the source's and which the index's.
+  It fails when the copies of an index share the unread count, and when
+  the test goes on with the index that read the replaced blocks.
+- **F103 (LOW, underspecification)** — `MemoryChain` took the trait's
+  default for `ensure_block_after`, so the call left no trace, and PLAN's
+  test for WP17 ("`ensure_block_after` is called once the wall clock is
+  past the cutoff") could not be written against it. DESIGN 11.5 calls it
+  "the same model" as the devnet chain, which appends a tick; the
+  difference was not in ADR 0054. **Resolution**: `MemoryChain` keeps the
+  slot of every call (`block_requests()`) and makes no block, since its
+  blocks are scripted by the test that holds it. ADR 0054, difference 17;
+  the notes on WP16 and WP17.
+- **F104 (LOW, inconsistency with the CIP; docs)** — requirement T3 of
+  `docs/contract-requirements.md` said `ends_at` "is not changed
+  afterwards". The CIP lets the owner move the end later or cancel it with
+  notice ("Ending the topic", rule 5), and appendix B, R-B3, applies the
+  notice to all three. **Resolution**: T3 is worded as P4 is: set, moved
+  later or cleared only with notice, for a move of both epochs, never
+  brought forward.
+- **F105 (LOW, test coverage)** — every `build_snapshot` test gave every
+  topic the retention 3, so a snapshot with a fixed retention passed.
+  **Resolution**: the two topics of
+  `a_view_becomes_the_snapshot_of_its_entries` have retentions 3 and 7.
+- **F106 (MEDIUM, reported as major; inconsistency with the CIP, and a gap
+  in DESIGN 11.3)** — rule N did not read a node entry's state. A
+  registration written as withdrawing with `claimable_from` 0, signed by
+  its operator and holding the deposit, was an entry: its key was in
+  `node_keys()` and so a publisher on every open topic, and under the
+  claim rule its deposit could be taken back in the next block. The CIP
+  has the retirement validator compute `claimable_from` "when the entry
+  becomes withdrawing" and gives the delay as what limits how fast capital
+  is reused for identities; no validator runs at creation. Checked: the
+  design has the same gap, so the code followed it, and a test asserted
+  the outcome. **Resolution**: a node lineage records whether it started
+  active, a continuation inherits it, and an output is valid only if it
+  did. Tests first:
+  `a_registration_that_says_it_is_withdrawing_is_not_an_entry` and
+  `a_changed_operator_does_not_make_an_entry_of_one_registered_withdrawing`
+  failed against the rule as it was; the test of a withdrawing entry
+  retires by a continuation. ADR 0054, rule N and difference 20;
+  `docs/contract-requirements.md`, sections 3, 4 (N4) and 5.
+- **F107 (LOW, robustness against a planted output)** — when a transaction
+  spent two node outputs with one key, the continuation took its place
+  and the operator's authorisation from the first in precedence, valid or
+  not. An unsigned copy of a registration, paid to the registry ahead of
+  it, was that first, and an operator who spent both lost the entry. For
+  topics the same merge lost the topic for good. **Resolution**: the
+  first in precedence among the valid ones is continued, and the first of
+  all if none was valid; it gives no earlier place than continuing the
+  valid output alone. For topics the case is gone with F108. Tests first:
+  `a_continuation_of_two_outputs_continues_the_earlier_registered_that_was_valid`
+  (which also holds the place, by a rival registered in between) and
+  `a_continuation_of_two_outputs_that_were_no_entries_continues_the_earlier`.
+  ADR 0054, difference 19; contract requirement C2.
+- **F108 (LOW, an unbounded index at an attacker's choice)** — the index
+  held every output at a registry whose datum decodes. A topic output
+  whose identifier was not derived can never be an entry and neither can
+  what continues it, yet each was held until spent and made `apply`
+  report the real topic's policy again. **Resolution**: such an output is
+  read as nothing and counted in `unread()`. A transaction that spends it
+  spends nothing of the registry, so an output with its identifier is
+  held to the derivation. The view differs from the design's rule in two
+  cases, both of a copy planted before the topic was created (the second
+  was left out here at first; F112): a creating transaction that also
+  spends the copy now creates the topic, and a transaction that spends
+  an output of the topic with the copy now continues that output, which
+  is the topic case of F107. Node outputs that are no entries are
+  still held, because a continuation can make an entry of one;
+  `node_outputs()` gives their number for a status view, and the note on
+  WP17 says that the index is cloned with them. ADR 0054, differences 9
+  and 21.
+- **F109 (LOW, a report that fails open)** — `Applied::policies` left out
+  a touched topic that had no entry after the transaction. An entry spent
+  after an epoch's cutoff with nothing valid in its place was passed over
+  in silence, and the epoch would have kept its snapshot's publishers.
+  **Resolution**: each touched topic is listed with `Some(policy)` or
+  `None`. What the follower observes for `None` is WP17's; the note on
+  that group gives a restricted policy with no keys as the reading that
+  does not fail open. ADR 0054, difference 22.
+- **F110 (NIT, work done before a cheap test)** — on a deployment with a
+  token the datum of every output at the parameter script was decoded
+  before the token was looked for. **Resolution**: the token test comes
+  first. No test outcome changes.
+- **F111 (LOW, docs) — confirmed in part** — ADR 0054 did not say that a
+  registration proof does not expire and names no deployment, so that an
+  operator a key once signed for can register the key again and, the
+  earliest registration being the entry, cannot be displaced by the key's
+  holder. The fact itself was on record (F28; ADR 0050, "Consequences";
+  the note on WP39, which carries it as CIP feedback beside the 35 items
+  of DESIGN 20), so DESIGN 20 is not edited. What was missing is what the
+  reader's rules make of it. **Resolution**: ADR 0054, "Consequences";
+  `docs/contract-requirements.md`, sections 5 and 7 (a key whose earlier
+  operator is no longer trusted is replaced, not registered again); the
+  note on WP39 names both remedies.
+
+Nineteen single changes were run against the tests as they now are, and
+each failed one: the five of the review (F99, F100, the two of F101, F105),
+three to the active start of a lineage, three to which spent node output
+is continued, five to which topic outputs are held, continued and
+reported as touched, and one each to the report of a topic without an
+entry, to the count of node outputs and to the note of a block request.
+The design's merge rule failed the example and passed the generated
+property in its run; that case occurs in about 5 of 256 generated
+histories, and the examples hold it.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1185 tests pass in the library (1173 before), and the
+six of the pin with their recorded digests.
+
+## Addendum 19 — 2026-12-06 (the check of the WP13 fixes: F112–F113)
+
+Numbered F90 and F91, and addendum 15, in the lane that built WP13: the
+commits of that lane use those numbers. They are F112 and F113 and
+addendum 19 since the merge of the lanes, each finding twenty-two higher.
+
+The check of the fixes for F99–F111 made two findings, both of the
+records and not of the code. Each was checked against the code, DESIGN
+11.3, appendix E 7.2 and the CIP ("Lifecycle and the registration
+cutoff", steps 2 to 4). Both are confirmed and resolved. No rule of the
+reader changes.
+
+- **F112 (MINOR, docs; a record that said more than is so)** — ADR 0054,
+  difference 21, said that the topic rule as built and the rule of DESIGN
+  11.3 agree "in every other case" than a creating transaction that also
+  spends a planted copy, and F108 above called that "the one case". There
+  is a second, which F107 names: a transaction that spends an output of a
+  topic together with an underived copy paid to the registry before the
+  topic was created. Under DESIGN 11.3, step 1, the copy is the smallest
+  lineage root among those spent, the new output takes its place and its
+  flag, and the topic is left without that output: without an entry, if
+  it had one output. As built the copy is not held and the new output
+  continues the topic's. Checked: the code is right and the change is
+  for the better; the two sentences said too much. A copy paid after the
+  topic was created stands behind every output of the topic and took
+  nothing from one under either rule, so the two cases are all.
+  **Resolution**: difference 21 and F108 name both cases and say why
+  there is no third. No example held the second case, so one was added:
+  `a_topic_output_spent_with_one_planted_before_the_topic_is_continued`
+  spends the upper of a topic's two outputs with the copy, in both
+  orders of the inputs, and expects the new output behind the lower and,
+  once the lower is spent, as the entry. It passes against the code as
+  it is. Three single changes were run against it, the file restored
+  after each, and each failed it: an underived output held as an output
+  of the topic (the new output took the copy's place and was the entry
+  at once), no output continuing a spent one, and the design's rule as
+  DESIGN 11.3 has it, under which the topic had no entry at the end. ADR
+  0054, difference 21 and "How the tests were shown to be able to fail".
+- **F113 (MINOR, docs; a gap in the contract requirements that the
+  wording for F106 rests on, and that was there before it)** — rule N as
+  amended for F106 leaves every withdrawing state after registration to
+  the validator, and the reader reads no `claimable_from`. Requirement N2
+  of `docs/contract-requirements.md` listed what an update preserves
+  (`node_id`, `proof`, `registered_epoch`, `deposit`, `operator`) without
+  the state, and N4 said only that a withdrawing entry does not become
+  active again. A validator written to N1 to N6 as they stood could let
+  an update of a withdrawing entry lower `claimable_from`, or let an
+  update write an active entry as withdrawing with an epoch of its
+  choosing, and the deposit could then be claimed under N5 before the
+  delay had passed. Checked: confirmed. The CIP has the retirement
+  validator compute the epoch "when the entry becomes withdrawing" (step
+  4, rule 2) and its update (step 2) changes the topics and the
+  endpoints only; appendix E 7.2, C-N3, has the same list as N2 had, and
+  C-N6 only "`Withdrawing → Active` is not a transition". **Resolution**:
+  N2 says that an update leaves the state unchanged, for an active entry
+  and for a withdrawing one with its `claimable_from`, and why; N4 says
+  that nothing that continues a withdrawing entry changes the epoch.
+  ADR 0054 says so under difference 20, under "What each rule shuts
+  out" and under "What the reader does not check, and so relies on",
+  where the omission in appendix E is recorded; the design document is
+  not edited.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1186 tests pass in the library (1185 before), and the
+six of the pin with their recorded digests.
+
+## Addendum 20 — 2026-12-06 (WP16 review findings F114–F120)
+
+WP16 was built in the same lane as WP12 and WP13, and its review numbered
+these findings F92 to F98 and this addendum 16: the commits of that lane
+use those numbers. They are F114 to F120 and addendum 20 since the merge
+of the lanes, each finding twenty-two higher.
+
+The review of WP16 made nine findings, which are seven: two were each
+reported twice. Each was checked against the code, DESIGN 11.5, appendix
+B 2.7 and the constitution. All seven are confirmed and all are resolved.
+Three change what the file chain does: F114, F115 and F117. The chain is
+read by no node yet, so no node behaved differently for them. The
+package has no ADR; the record of the decisions is `deviations.md`,
+W16-5 to W16-7 and W16-10.
+
+Single changes were tried in a copy of the crate outside the checkout,
+with a target directory of its own; the copy is deleted.
+
+- **F114 (MAJOR, reported twice; a lock that two writers could hold)** — a
+  writer that found `chain.lock` older than ten seconds looked at its age
+  and then removed the file by its path: two steps. A second writer that
+  had seen the same lock left behind could remove the lock the first had
+  just taken, and both then appended as if each held the lock. The
+  reviewers saw more than one tick for one `ensure_block_after` and a
+  height from `submit` that was another writer's line, in 1 to 10 of 300
+  to 400 rounds of eight writers; no writer was held up, so this was not
+  the limit the module stated. It is the ordinary case after a writer is
+  stopped, since every node of a devnet asks for a block at the same
+  cutoff. Checked: confirmed by reading; the design says only that such
+  a lock "is stale". **Resolution**: a lock left behind is removed by
+  the writer that holds a second file, `chain.lock.break`, created with
+  `create_new`; that writer looks at the lock's age again, removes the
+  lock, removes the second file, and then tries for the lock like every
+  other. A writer that finds the second file there leaves the lock
+  alone. Tests: an example in which another writer is at the lock
+  (`a_lock_another_writer_is_removing_is_left_to_that_writer`), the
+  second look (`a_lock_is_looked_at_again_before_it_is_removed`), that
+  the writer holds the lock afterwards
+  (`a_writer_that_removed_a_lock_left_behind_holds_the_lock`), and eight
+  writers and eight processes asked for a block that find one lock left
+  behind together, 100 rounds each. Against the first behaviour put back
+  the example fails in every run and one of the two tests in threads in
+  seven runs of nine. Two limits remain and are stated in the
+  module's documentation and in W16-6: a writer held up for ten seconds
+  or longer inside its append, as before; and a `chain.lock.break` left
+  by a writer that stopped in the few system calls it holds it for,
+  which no writer removes, after which writers give up with an error
+  that names the file until it is removed by hand. Removing that file by
+  its age would be the same two steps again; a devnet that stops and
+  says why was chosen over one in which two writers hold the lock.
+- **F115 (MINOR; the lock of another writer removed)** — a writer let go
+  by removing whatever was at the lock's path. A writer whose lock had
+  been taken for left behind so removed the next writer's lock, and a
+  third writer could come in. Checked: confirmed; the reviewer's probe
+  is now `a_writer_removes_no_lock_but_its_own`. **Resolution**: a lock
+  file holds a token of its writer (the process, a count within it, the
+  time), and a writer removes the lock file only if it still holds that
+  token. To read the token and to remove the file are again two steps;
+  what is left is the instant between them, for a writer already held
+  up for ten seconds, and W16-6 and the module say so.
+- **F116 (MINOR, reported twice; tests whose outcome rested on real time,
+  and rules with no test that can fail)** — the lock read the system
+  clock, measured its wait with `Instant` and slept, none of which a
+  test could replace. `a_lock_that_stays_held_is_given_up_on` held only
+  if two calls ended within five seconds;
+  `a_process_that_waited_for_the_lock_looks_again` and
+  `a_writer_waits_for_the_lock_and_writes_after_its_holder` ordered
+  their events with sleeps of 100 ms and 60 ms, and the first passed
+  without reaching the second look if its thread was late;
+  `the_waiting_times_are_the_design_s` compared the constants with
+  themselves. Four single changes passed all tests: `>= stale` as `>`, a
+  lock dated ahead taken for left behind, the sleep removed, every
+  failure to create the lock file retried. W16-6 and W16-10 said that no
+  lock test asserts on elapsed time, which was true only of assertions
+  that name a duration. Checked: confirmed against the constitution
+  ("time-sensitive logic uses an injected clock"). **Resolution**: the
+  lock takes its time from `LockClock` (the time a file's age is
+  measured against, the time waited, the pause), the operating system's
+  in a chain that is opened and a scripted one in the tests, on which
+  time passes only in a pause and the test says what another process
+  does meanwhile. The three waiting times, the two boundaries, the
+  lock dated ahead, the failure that is not waited out, the holder that
+  lets go while a writer waits and the second look are each a test with
+  no thread and no sleep, and each of the four changes now fails one.
+  `ensure_block_after` is not split in two as the review proposed: the
+  pause is the place where the test lets the other writer append, and
+  the test then covers the two halves together. Two changes to the
+  operating system's clock still pass, because what they change is how
+  long a writer really waits (W16-10).
+- **F117 (MINOR; `init` that could leave half a devnet)** — `genesis.toml`
+  was created under its name before its content was written, and the
+  log after it. A failure in between, or a process stopped there, left
+  an empty or partial genesis, or a genesis without a log, which `init`
+  refused for good and `open` could not read; a concurrent `open` could
+  read the genesis while it was empty. Checked: confirmed.
+  **Resolution**: the genesis is written and flushed under another
+  name, the log is created with `create_new`, and the genesis is then
+  renamed; a call that fails removes what it created. Of several calls
+  at once the one that created the log makes the devnet. Tests:
+  `an_init_that_fails_leaves_nothing_behind`,
+  `of_several_inits_at_once_one_makes_the_devnet`, and the listing of
+  the directory in two tests that were there. What remains is a process
+  stopped between creating the log and the renaming, which leaves an
+  empty log and the file under the other name to remove by hand (W16-7,
+  and the documentation of `init`).
+- **F118 (MINOR; a claim no test held)** — that each line is written
+  whole when the lock orders nobody rested on "one `write_all`", and the
+  only test with several writers ran under a working lock, where an
+  append in two writes also leaves whole lines. Checked: confirmed; the
+  change passed all tests. **Resolution**:
+  `writers_the_lock_does_not_order_still_write_whole_lines`, in which
+  every lock file is taken for left behind at once. It fails under the
+  change in every run made. It allows a line with nothing in it between
+  records: a writer that reads the log while another's line is half
+  written ends that line itself, as it would an unfinished one.
+- **F119 (MINOR, docs, reported twice)** — W16-10 described the pinned
+  transaction as having three outputs and two signers. It has two
+  outputs, one with a token and a datum and one with neither, and one
+  signer; a reviewer recomputed the identifier and the block hash from
+  the code's vector and both are the pinned ones. **Resolution**: the
+  sentence is corrected.
+- **F120 (MINOR, docs)** — W16-5 cited ADR 0054, difference 16, for a
+  repeated identifier taking no effect on `MemoryChain`; that is
+  difference 13. And that `block_at` and `transactions` answer
+  `ChainError::Unavailable` above the tip was in no entry, while the
+  note for WP17 in `tasks.md` cited W16-1 for it. **Resolution**: the
+  citation is corrected; W16-5 states the answers above the tip, with
+  ADR 0054, difference 15, and the note for WP17 cites it.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1266 tests pass in the library (1254 before), and the
+six of the pin with their recorded digests.
+
+## Addendum 21 — 2026-12-06 (the check of the WP16 fixes: F121–F122)
+
+Numbered F99 and F100, and addendum 17, in the lane that built WP16: the
+commits of that lane use those numbers. They are F121 and F122 and
+addendum 21 since the merge of the lanes, each finding twenty-two higher.
+
+The check of the fixes for F114–F120 made two findings, one of a rule that
+no test held and one of the module's documentation. Each was checked
+against the code and DESIGN 11.5. Both are confirmed and resolved. No
+code of the file chain changes.
+
+- **F121 (MINOR; a rule no test held)** — a writer that has its turn at
+  a lock left behind removes `chain.lock.break` whether or not it could
+  remove the lock file (`Lock::remove_left_behind`), and answers the
+  failure. With the failure answered before the turn's file is removed,
+  all 80 tests of the file passed in each of the reviewer's three runs,
+  and in the one made here. Under that
+  change a lock file that cannot be removed leaves `chain.lock.break`
+  behind, which no writer removes (W16-6, the second limit): every
+  writer gives up until the file is removed by hand. W16-10 named three
+  single changes that pass, and this was a fourth. Checked: confirmed,
+  and two more of the same place found with it, which also passed the
+  80: the failure not answered (the writer goes on as if the lock were
+  removed), and the failure answered as another writer's turn, which is
+  then waited out. **Resolution**: a test,
+  `a_turn_is_ended_when_the_lock_left_behind_cannot_be_removed`, on Unix
+  only. At the lock's place is a directory last written ten seconds ago:
+  it is there to `create_new`, is left behind by its age, and is not
+  removed as a file is. The turn answers `ChainError::Io` and leaves no
+  `chain.lock.break`; a writer that comes for the lock has that answer
+  with no pause and writes nothing; once the directory is out of the way
+  a lock left behind is removed like any other. The kind of the error is
+  not asserted, since it differs between systems. The code is as it was
+  and the test passes against it. Each of the three changes was made in
+  the file, run against the 81 tests and the file restored (compared
+  with a copy kept outside the checkout, since deleted): each fails the
+  new test and no other. One change of the place passes still, a failure
+  to remove `chain.lock.break` that is not answered: the writer created
+  that file in the same call, and a test has no place between the two to
+  put anything in the way of its removal. W16-6 states the rule and
+  W16-10 the changes; the module's documentation states the rule under
+  "Appending".
+- **F122 (MINOR, docs)** — the head of the module's documentation said
+  that the directory has two files and two more that are there only for
+  a moment. Since F117 `init` writes the genesis under
+  `genesis.toml.<process>-<count>.new` before it names it, which was
+  said in the documentation of `init` and in W16-7 only. Checked:
+  confirmed. **Resolution**: the list has the file, as the third that is
+  there only for a moment, and says where to read what a stopped process
+  leaves of each.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1267 tests pass in the library (1266 before), and the
+six of the pin with their recorded digests.
