@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::peer::PeerId;
 use crate::profile::ProfileError;
+use crate::wire::WireError;
 
 /// Failure modes returned by the TOML file loaders of the in-memory
 /// registries ([`InMemorySubscriptionRegistry::from_file`](crate::InMemorySubscriptionRegistry::from_file),
@@ -55,6 +56,12 @@ pub enum NetworkError {
     /// Two peers attempted to register the same id on the same network.
     #[error("peer id {0} is already registered on this network")]
     DuplicateRegistration(PeerId),
+
+    /// The message has no encoding a network that sends bytes could give
+    /// it: it is a value of the prototype profile, or its payload is above
+    /// the limit.
+    #[error("message has no wire encoding: {0}")]
+    NotEncodable(WireError),
 }
 
 /// Failure modes from [`Node`](crate::Node) construction and sends.

@@ -39,9 +39,20 @@
 //! The bytes come from a peer. Every length is compared with the bytes
 //! that are present before anything is copied; nothing is allocated whose
 //! size the input states; and no input makes [`decode`] panic.
+//!
+//! The values of the core and the values of this module meet in one place,
+//! the crate's own module `wire::convert`.
 
 use crate::cip::message::{self, DecodedMessage, MessageDecodeError};
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "core values and wire values meet where a network sends and receives over sessions"
+    )
+)]
+pub(crate) mod convert;
 pub mod link;
 
 pub use link::LinkControl;
@@ -152,8 +163,9 @@ impl From<MessageDecodeError> for WireError {
 /// The body of one message kind.
 ///
 /// Adding a kind is a type that implements this, a variant of
-/// [`WireMessage`], and one arm each in [`encode`] and [`decode`]. No byte
-/// of an existing kind changes.
+/// [`WireMessage`], one arm each in [`encode`] and [`decode`], and one in
+/// each direction of the conversion from and to the values of the core. No
+/// byte of an existing kind changes.
 pub trait WireBody: Sized {
     /// The kind number that precedes the body.
     const KIND: u64;
@@ -176,7 +188,8 @@ impl WireBody for DecodedMessage {
     const CLASS: FrameClass = FrameClass::Data;
 
     /// The payload is written whatever its length;
-    /// [`decode_body`](Self::decode_body) is where the limit is applied.
+    /// [`decode_body`](Self::decode_body) and the conversion from a value
+    /// of the core are where the limit is applied.
     fn encode_body(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&message::encode_cbor(&self.fields(), &self.signature));
     }
@@ -232,7 +245,8 @@ pub enum Decoded {
 ///
 /// Every value has an encoding. Whether [`decode`] accepts it back is
 /// another matter: a payload above [`MAX_MESSAGE_PAYLOAD`] is written and
-/// would be refused.
+/// would be refused. The conversion from a value of the core does not
+/// build such a value.
 #[must_use]
 pub fn encode(message: &WireMessage) -> Vec<u8> {
     match message {

@@ -27,7 +27,8 @@ const FIELDS: usize = 5;
 /// A link handshake message as the wire holds it.
 ///
 /// The emitter is 32 bytes that were not checked to be a key, and the
-/// signature 64 bytes that were not verified. Neither is done here.
+/// signature 64 bytes that were not verified: the conversion to a value
+/// of the core parses the first, and the core verifies the second.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkControl {
     /// The raw 32-byte identity key of the node that emitted the message.
