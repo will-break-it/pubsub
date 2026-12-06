@@ -14,8 +14,8 @@ use crate::chain::{
     build_snapshot, encode_node, encode_parameters, encode_topic, Authority, BeaconSource,
     BlockRef, ChainError, ChainSource, ChainTx, CipRules, ClockAnchor, Credential, DatumPolicy,
     DeploymentConfig, Endpoint, Hash28, HostAddr, MemoryChain, MemoryOutput, MemoryTx, NetworkKind,
-    NodeDatum, NodeEntryState, OutputRef, ParametersDatum, RegistryIndex, RegistryRules, Slot,
-    SnapshotError, TopicDatum, TopicEntryState, ViewError,
+    NodeDatum, NodeEntryState, OutputRef, ParametersDatum, PendingChange, RegistryIndex,
+    RegistryRules, Slot, SnapshotError, TopicDatum, TopicEntryState, ViewError,
 };
 use crate::cip::registration::sign_proof;
 use crate::cip::topic_id;
@@ -2759,6 +2759,140 @@ fn an_epoch_the_wall_clock_has_left_that_cannot_be_read_any_more_is_let_go() {
             inputs(&world.source, 4),
         ],
     );
+}
+
+/// The parameters of the tests with a change announced: from epoch 4 on
+/// an epoch lasts 50 slots.
+fn announced() -> ParametersDatum {
+    ParametersDatum {
+        pending: Some(PendingChange {
+            t_epoch: 50,
+            effective_from: EpochIndex::new(4),
+        }),
+        ..parameters()
+    }
+}
+
+/// The parameters of [`announced`] once the change is in force: the
+/// schedule is anchored at epoch 4, which starts at slot 1100, and says
+/// nothing of epoch 3.
+fn promoted() -> ParametersDatum {
+    ParametersDatum {
+        anchor_epoch: EpochIndex::new(4),
+        anchor_slot: Slot(1100),
+        t_epoch: 50,
+        ..parameters()
+    }
+}
+
+/// A follower that was given epochs 3 and 4 under [`announced`], and then
+/// read, in block 3, the parameters of [`promoted`]. Returns the inputs of
+/// the two epochs with it.
+fn given_before_the_schedule_was_anchored_anew() -> (World, Seen, Seen) {
+    let mut world = World::new(0, 1);
+    world.block(900, vec![genesis_with(&announced())]);
+    world.block(986, Vec::new());
+    let outputs = world.poll_at(1050);
+    assert_eq!(epochs_given(&outputs), vec![3]);
+    let third = outputs.last().expect("the inputs").clone();
+
+    world.block(1101, vec![tx(0xd2).spends(0xd0, 0).parameters(&promoted())]);
+    let outputs = world.poll_at(1102);
+    assert_eq!(epochs_given(&outputs), vec![4]);
+    let fourth = outputs.last().expect("the inputs").clone();
+    assert!(
+        matches!(
+            fourth,
+            Seen::Inputs {
+                start: 1100,
+                end: 1150,
+                ..
+            }
+        ),
+        "{fourth:?}"
+    );
+    (world, third, fourth)
+}
+
+#[test]
+fn an_epoch_the_schedule_no_longer_places_is_measured_at_the_cutoff_it_was_read_at() {
+    let (mut world, third, fourth) = given_before_the_schedule_was_anchored_anew();
+
+    // Block 3 is replaced by one with the same transaction, a slot later.
+    // The parameters at the horizon place no epoch before the fourth, and
+    // the registries at slot 985, where the snapshot of epoch 3 was read,
+    // are what they were: nothing a node in epoch 3 derived has changed,
+    // and the follower does not say that it has.
+    world.source.chain().rollback_to(2);
+    let b3 = world.block(1102, vec![tx(0xd2).spends(0xd0, 0).parameters(&promoted())]);
+    assert_eq!(
+        world.poll(),
+        vec![rolled_back(3), healthy(b3), third, fourth],
+    );
+    assert_eq!(world.poll(), vec![healthy(b3)]);
+
+    // Epoch 3 is narrowed again by what the chain confirms.
+    let b4 = world.block(1110, vec![policy_change(0x40, (0xd0, 1), listing(&[1]))]);
+    let to_one = topic_one_narrowed(&[restricted_to(&[1])]);
+    assert_eq!(
+        world.poll(),
+        vec![
+            healthy(b4),
+            Seen::Tip {
+                horizon: b4,
+                narrowings: vec![(3, to_one.clone()), (4, to_one)],
+            },
+        ],
+    );
+}
+
+#[test]
+fn an_epoch_the_schedule_no_longer_places_has_diverged_if_its_cutoff_reads_otherwise() {
+    // The registries at slot 985 are other ones: node 3 registered before
+    // the cutoff of epoch 3.
+    let (mut world, third, _) = given_before_the_schedule_was_anchored_anew();
+    world.source.chain().rollback_to(1);
+    world.block(
+        950,
+        vec![tx(0x30)
+            .signed()
+            .node(&registration(3, vec![endpoint(3, 3003)]))],
+    );
+    world.block(986, Vec::new());
+    world.block(1102, vec![tx(0xd2).spends(0xd0, 0).parameters(&promoted())]);
+    let outputs = world.poll();
+    let Seen::Inputs { snapshot, .. } = &third else {
+        panic!("{third:?}");
+    };
+    let rebuilt = Seen::Inputs {
+        epoch: 3,
+        start: 1000,
+        end: 1100,
+        eta: eta_of(3),
+        snapshot: snapshot_at(&world.source, 985),
+        narrowings: Narrowings::new(),
+    };
+    assert_ne!(*snapshot, snapshot_at(&world.source, 985));
+    let from_third = outputs
+        .iter()
+        .position(|seen| *seen == diverged(3))
+        .expect("epoch 3 has diverged");
+    assert_eq!(
+        outputs[from_third..from_third + 3],
+        [diverged(3), Seen::Keys(keys(&[1, 2, 3])), rebuilt],
+    );
+
+    // The registries at slot 985 cannot be read: the deployment is made
+    // after it, with the schedule anchored at epoch 4 from the start. That
+    // epoch 3 has diverged is said once, and the epoch is let go.
+    let (mut world, _, _) = given_before_the_schedule_was_anchored_anew();
+    world.source.chain().rollback_to(0);
+    world.block(990, vec![genesis_with(&promoted())]);
+    let b2 = world.block(1090, Vec::new());
+    let outputs = world.poll();
+    assert_eq!(outputs[..3], [rolled_back(3), healthy(b2), diverged(3)]);
+    assert_eq!(epochs_given(&outputs), vec![4]);
+    assert!(!world.poll().contains(&diverged(3)));
 }
 
 /// The narrowing of topic one after these policy states, as the map of an

@@ -105,6 +105,12 @@
 //! is to be prepared for it, and the epochs after it are read as by a
 //! follower that never gave it.
 //!
+//! The parameters at the horizon may no longer place an epoch the wall
+//! clock has left: a schedule is anchored at a later epoch once an
+//! announced change is in force, and says nothing of the epochs before.
+//! Such an epoch is looked at again at the cutoff its snapshot was read
+//! at, where the parameters have to place it as they did.
+//!
 //! While the parameters cannot be read at the horizon, no epoch is looked
 //! at again: there is no schedule to find its cutoff by.
 //!
@@ -670,7 +676,7 @@ impl FollowerCore {
             .map(|epoch| (epoch, true))
             .chain(ahead.map(|epoch| (epoch, false)));
         for (epoch, left) in epochs {
-            let status = match self.look_at(source, &pass, epoch, out)? {
+            let status = match self.look_at(source, &pass, epoch, left, out)? {
                 Looked::Done => continue,
                 Looked::Waiting => break,
                 Looked::Refused(status) => status,
@@ -699,17 +705,19 @@ impl FollowerCore {
 
     /// Looks at one epoch: gives its inputs if they can be derived now and
     /// were not given, or not since the chain was last read from its
-    /// start.
+    /// start. `left` says that the wall clock has left the epoch.
     fn look_at(
         &mut self,
         source: &mut dyn ChainSource,
         pass: &Pass,
         epoch: EpochIndex,
+        left: bool,
         out: &mut Vec<FollowerOutput>,
     ) -> Result<Looked, Interrupted> {
+        let mut read_at = None;
         match self.epochs.get(&epoch) {
             Some(followed) if followed.live.is_some() => return Ok(Looked::Done),
-            Some(_) => {}
+            Some(followed) => read_at = Some(followed.snapshot.cutoff),
             None => {
                 // The follower has read or given a later epoch: the clock
                 // it is told has gone back, and the node is past this one.
@@ -725,13 +733,23 @@ impl FollowerCore {
         }
 
         let parameters = &pass.parameters;
-        let Ok(cutoff) = cutoff_slot(
+        let placed = cutoff_slot(
             &pass.schedule,
             &parameters.beacon,
             parameters.cutoff_margin,
             epoch,
-        ) else {
-            return Ok(Looked::Refused(ChainStatus::ScheduleInconsistent { epoch }));
+        );
+        let cutoff = match (placed, read_at) {
+            (Ok(cutoff), _) => cutoff,
+            // The schedule at the horizon says nothing of an epoch that is
+            // over: it is anchored at a later one since. That is no
+            // change to what the epoch was derived from. The registries
+            // are read where its snapshot was read, and have to place the
+            // epoch there as they did.
+            (Err(_), Some(read_at)) if left => read_at,
+            (Err(_), _) => {
+                return Ok(Looked::Refused(ChainStatus::ScheduleInconsistent { epoch }));
+            }
         };
         if pass.horizon.slot <= cutoff {
             // Not final. Once the wall clock is past the cutoff a source
