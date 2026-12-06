@@ -969,7 +969,11 @@ it.
       by a continuation; of several spent node outputs with one key the
       valid one is continued; a topic output that derives nothing is not
       held; and `apply` reports a topic left without an entry. 105 unit
-      tests now (64, 33 and 8), seven of them properties.
+      tests then (64, 33 and 8), seven of them properties. After the
+      check of those fixes (Addendum 15, F90 and F91): one example more,
+      for an output of a topic spent with a copy planted before the
+      topic, which is the second case in which the topic rule differs
+      from the design's; 106 unit tests now (65, 33 and 8).
 - [x] T051 [US4] Implement. Scope: DESIGN 11.1 (`ChainSource`), 11.3, 11.4
       (`build_snapshot`), 11.5 (`MemoryChain`); App B 2.5, 2.6. First version
       of `docs/contract-requirements.md`: the validator rules the reader
@@ -1013,6 +1017,8 @@ it.
       corrections are in ADR 0054; `deviations.md` has no entry for this
       package. After the review: all three pass at each of its commits;
       1185 tests in the library, the six pin tests with their recorded
+      digests. After the check of the review's fixes: all three pass;
+      1186 tests in the library, the six pin tests with their recorded
       digests.
 
 ---
@@ -1719,6 +1725,14 @@ equality (`min_notice = lead + cutoff_margin`, DESIGN 16.1).
 ## WP29 — Devnet tooling
 
 **Story**: US6 · **Depends on**: WP16, WP25 · **Size**: M · **ADR**: 0061
+
+**Note (from WP13)**: a devnet has no validators, so its builders are what
+keeps to `docs/contract-requirements.md`. `register_node` writes an active
+entry (ADR 0054, difference 20). `update_node` leaves the state of the
+entry as it is, active or withdrawing with its `claimable_from` (N2;
+`analysis.md`, F91). The reader reads no `claimable_from`, so the property
+of T104 that compares the ledger scan with the index's view does not see a
+builder that changes it; that takes a test of the builder.
 
 - [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`

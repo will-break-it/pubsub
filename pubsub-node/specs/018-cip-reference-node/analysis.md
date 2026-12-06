@@ -1337,9 +1337,12 @@ with a target directory of its own; the copy is deleted.
   report the real topic's policy again. **Resolution**: such an output is
   read as nothing and counted in `unread()`. A transaction that spends it
   spends nothing of the registry, so an output with its identifier is
-  held to the derivation; the one case in which the view differs from the
-  design's rule is a creating transaction that also spends a planted
-  copy, which now creates the topic. Node outputs that are no entries are
+  held to the derivation. The view differs from the design's rule in two
+  cases, both of a copy planted before the topic was created (the second
+  was left out here at first; F90): a creating transaction that also
+  spends the copy now creates the topic, and a transaction that spends
+  an output of the topic with the copy now continues that output, which
+  is the topic case of F85. Node outputs that are no entries are
   still held, because a continuation can make an entry of one;
   `node_outputs()` gives their number for a status view, and the note on
   WP17 says that the index is cloned with them. ADR 0054, differences 9
@@ -1380,4 +1383,66 @@ histories, and the examples hold it.
 
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1185 tests pass in the library (1173 before), and the
+six of the pin with their recorded digests.
+
+## Addendum 15 — 2026-12-06 (the check of the WP13 fixes: F90–F91)
+
+The check of the fixes for F77–F89 made two findings, both of the
+records and not of the code. Each was checked against the code, DESIGN
+11.3, appendix E 7.2 and the CIP ("Lifecycle and the registration
+cutoff", steps 2 to 4). Both are confirmed and resolved. No rule of the
+reader changes.
+
+- **F90 (MINOR, docs; a record that said more than is so)** — ADR 0054,
+  difference 21, said that the topic rule as built and the rule of DESIGN
+  11.3 agree "in every other case" than a creating transaction that also
+  spends a planted copy, and F86 above called that "the one case". There
+  is a second, which F85 names: a transaction that spends an output of a
+  topic together with an underived copy paid to the registry before the
+  topic was created. Under DESIGN 11.3, step 1, the copy is the smallest
+  lineage root among those spent, the new output takes its place and its
+  flag, and the topic is left without that output: without an entry, if
+  it had one output. As built the copy is not held and the new output
+  continues the topic's. Checked: the code is right and the change is
+  for the better; the two sentences said too much. A copy paid after the
+  topic was created stands behind every output of the topic and took
+  nothing from one under either rule, so the two cases are all.
+  **Resolution**: difference 21 and F86 name both cases and say why
+  there is no third. No example held the second case, so one was added:
+  `a_topic_output_spent_with_one_planted_before_the_topic_is_continued`
+  spends the upper of a topic's two outputs with the copy, in both
+  orders of the inputs, and expects the new output behind the lower and,
+  once the lower is spent, as the entry. It passes against the code as
+  it is. Three single changes were run against it, the file restored
+  after each, and each failed it: an underived output held as an output
+  of the topic (the new output took the copy's place and was the entry
+  at once), no output continuing a spent one, and the design's rule as
+  DESIGN 11.3 has it, under which the topic had no entry at the end. ADR
+  0054, difference 21 and "How the tests were shown to be able to fail".
+- **F91 (MINOR, docs; a gap in the contract requirements that the
+  wording for F84 rests on, and that was there before it)** — rule N as
+  amended for F84 leaves every withdrawing state after registration to
+  the validator, and the reader reads no `claimable_from`. Requirement N2
+  of `docs/contract-requirements.md` listed what an update preserves
+  (`node_id`, `proof`, `registered_epoch`, `deposit`, `operator`) without
+  the state, and N4 said only that a withdrawing entry does not become
+  active again. A validator written to N1 to N6 as they stood could let
+  an update of a withdrawing entry lower `claimable_from`, or let an
+  update write an active entry as withdrawing with an epoch of its
+  choosing, and the deposit could then be claimed under N5 before the
+  delay had passed. Checked: confirmed. The CIP has the retirement
+  validator compute the epoch "when the entry becomes withdrawing" (step
+  4, rule 2) and its update (step 2) changes the topics and the
+  endpoints only; appendix E 7.2, C-N3, has the same list as N2 had, and
+  C-N6 only "`Withdrawing → Active` is not a transition". **Resolution**:
+  N2 says that an update leaves the state unchanged, for an active entry
+  and for a withdrawing one with its `claimable_from`, and why; N4 says
+  that nothing that continues a withdrawing entry changes the epoch.
+  ADR 0054 says so under difference 20, under "What each rule shuts
+  out" and under "What the reader does not check, and so relies on",
+  where the omission in appendix E is recorded; the design document is
+  not edited.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1186 tests pass in the library (1185 before), and the
 six of the pin with their recorded digests.

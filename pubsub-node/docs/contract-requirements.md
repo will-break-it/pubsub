@@ -216,12 +216,17 @@ a validator computing a cutoff.
   *The reader inherits the operator's authorisation across a
   continuation. If anyone could spend an entry, anyone could rewrite its
   topics and endpoints, or end it.*
-- **N2. An update preserves the identity.** `node_id`, `proof`,
-  `registered_epoch` and `deposit` are unchanged, and so is `operator`
-  unless the update changes it, in which case the new operator signs as
-  well and `proof` is the node key's proof for the new operator. *The
-  reader checks the proof and the new operator's signature again on such
-  an output; it does not check that the old operator agreed.*
+- **N2. An update preserves the identity and the state.** `node_id`,
+  `proof`, `registered_epoch` and `deposit` are unchanged, and so is
+  `operator` unless the update changes it, in which case the new operator
+  signs as well and `proof` is the node key's proof for the new operator.
+  The state is unchanged: an active entry stays active, since it becomes
+  withdrawing only by retirement (N4), and a withdrawing entry stays
+  withdrawing with the `claimable_from` it has. *The reader checks the
+  proof and the new operator's signature again on such an output; it does
+  not check that the old operator agreed. It reads no `claimable_from`:
+  an update that could set or lower it would let the deposit be claimed
+  before the withdrawal delay has passed (N5).*
 - **N3. The deposit stays locked** (CIP, step 1 "Registration", rule 3). The
   continuing output holds at least `datum.deposit` lovelace, and
   `datum.deposit` is at least `Parameters.deposit`, read from the
@@ -231,10 +236,12 @@ a validator computing a cutoff.
   sets the state to withdrawing with `claimable_from` computed as the CIP
   states it, from `Parameters.withdrawal_delay` and, with `min_notice`,
   the last epoch whose snapshot may still include the node as active. A
-  withdrawing entry does not become active again. *The reader holds a
+  withdrawing entry does not become active again, and nothing that
+  continues it changes its `claimable_from` (N2). *The reader holds a
   registration to the active state (section 3) and reads no
   `claimable_from`. For an entry that retires, that the epoch is the
-  CIP's is the validator's alone.*
+  CIP's, when it retires and for as long as its output stands, is the
+  validator's alone.*
 - **N5. The claim.** The output of a withdrawing entry is spent without a
   continuation only by the operator and only in a transaction whose lower
   validity bound is at or after the start of epoch `claimable_from`. *The

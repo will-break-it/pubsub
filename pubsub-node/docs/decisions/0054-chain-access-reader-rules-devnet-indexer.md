@@ -1,6 +1,6 @@
 # ADR 0054: Chain access: source trait, reader rules, devnet file chain, indexer reader
 
-**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 14): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below.
+**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 14): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below. The check of those changes (Addendum 15) corrected what difference 21 says of the cases that change, and what the validator is relied on for once an entry is withdrawing.
 **Date**: 2026-12-06
 **Feature**: 018-cip-reference-node (work package WP13; the devnet file chain is built by WP16, the follower by WP17, the indexer reader by WP37, which amends this record)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 11.1 to 11.5, 19 and 21; `design/epochs-chain.md` decisions D5 and D12 to D18, sections 2.5 to 2.7 and 7
@@ -351,7 +351,11 @@ Addendum 14). Differences 19 to 21 are corrections to the rules of DESIGN
     the withdrawal delay limit "how quickly capital can be reused for new
     identities" ("The node registry"). The state is read where a lineage
     starts and the answer inherited, like the operator's authorisation:
-    retiring spends the entry, and the validator answers for that.
+    retiring spends the entry, and the validator answers for that. It
+    answers as well for every later update of the entry, which has to
+    leave the state as it is: the reader reads no `claimable_from`, so an
+    update that could lower it would undo the delay
+    (`docs/contract-requirements.md`, N2 and N4).
 21. **A topic output whose identifier was not derived is not held.**
     DESIGN 11.3, step 4, tracks every output at the topic registry whose
     datum decodes and records `derivation_ok`, which a continuation
@@ -363,12 +367,23 @@ Addendum 14). Differences 19 to 21 are corrections to the rules of DESIGN
     nothing and counted in `unread()`. Because it is not held, a
     transaction that spends it and creates an output with its identifier
     starts a lineage, which counts only if that transaction derives the
-    identifier. One case changes, for the better: a creating transaction
-    that also spends a planted copy creates the topic, where under the
-    design's rule its output continued the copy and the topic could never
-    exist. The views of the two rules agree in every other case, since an
-    identifier is derived from one output reference and that reference is
-    spent once.
+    identifier. Two cases change, both for the better, and both are of a
+    copy that someone paid the registry before the topic was created. A
+    creating transaction that also spends the copy creates the topic,
+    where under the design's rule its output continued the copy and the
+    topic could never exist. And a transaction that spends an output of
+    the topic together with the copy continues the topic's output, where
+    under the design's rule the copy was the smallest lineage root among
+    those spent, the new output took its place and its flag, and the
+    topic lost that output for good: the entry, in the common case of a
+    topic with one output, and then the topic. The views of the two rules
+    agree in every other case. A copy paid after the topic was created
+    stands behind every output of the topic, so under the design's rule
+    too it took nothing from one it was spent with. And where a
+    transaction spends no output of the topic, the rules differ only if
+    it spends a copy and derives the identifier, which is the first
+    case; that can happen once, since an identifier is derived from one
+    output reference and that reference is spent once.
 22. **`Applied` reports a touched topic that is left without an entry**,
     with `None` in place of a policy. As first built it listed only the
     topics that had an entry after the transaction. A topic's entry can
@@ -462,6 +477,13 @@ valid or not) failed the example and passed the generated property in
 that run: a valid and an invalid output of one key continued as one
 occurs in about 5 of 256 generated histories.
 
+The check of those changes added one example, for the second case of
+difference 21: an output of a topic spent with a copy planted before the
+topic. Three changes were run against it, one at a time, and each
+failed it: an underived output held as an output of the topic, no output
+continuing a spent one, and the design's rule as DESIGN 11.3 has it,
+under which the topic is left with no entry.
+
 A record of this kind is of the runs that were made. A change that fails
 only a generated property can pass another run; where the review found
 one, it now has an example.
@@ -494,7 +516,8 @@ transaction anyone could submit tries it.
   is withdrawing, with an epoch of its own choosing to claim from, is no
   entry and stays none however it is continued. An entry becomes
   withdrawing only by being spent, where the validator computes that
-  epoch.
+  epoch. That an update of the withdrawing entry does not change the
+  epoch afterwards is the validator's too.
 - *A second entry for a key.* The first in precedence is the entry. A
   later registration of the same key changes nothing, whatever it states,
   and an output that is no entry does not take the place of one.
@@ -517,7 +540,11 @@ check, because spending an entry runs the validator. The validators have
 to enforce what `docs/contract-requirements.md` lists: that only the
 operator spends a node entry and only the owner a topic entry, that the
 parameter fields named in rule P never change and the token stays with
-the output, the notice periods, and the withdrawal delay. Until contracts
+the output, the notice periods, and the withdrawal delay: that
+`claimable_from` is computed at retirement, that no update changes the
+state of an entry, and that the claim waits for that epoch. Appendix E,
+7.2 (C-N3) lists what an update leaves unchanged without the state;
+requirement N2 has it. Until contracts
 exist that do, a deployment on a Cardano network has these on trust. On a
 devnet there are no validators at all, and the tools that write the chain
 keep to the rules.
