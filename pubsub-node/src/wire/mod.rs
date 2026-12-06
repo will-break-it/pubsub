@@ -799,10 +799,10 @@ pub(crate) mod tests {
         assert_eq!(decode(&expected), Ok(link(link_vector())));
     }
 
-    /// The link message of the design's appendix (transport-wire.md,
-    /// appendix A): the same fields, with the signature the design computed
-    /// over the CIP's draft input, `pubsub/link/v2`. The codec does not
-    /// look inside a signature, so the bytes around it are the same.
+    // The link message of the design's appendix (transport-wire.md,
+    // appendix A): the same fields, with the signature the design computed
+    // over the CIP's draft input, `pubsub/link/v2`. The codec does not
+    // look inside a signature, so the bytes around it are the same.
     #[test]
     fn the_link_vector_of_the_design() {
         let draft_preimage = unhex(
