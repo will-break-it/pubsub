@@ -341,9 +341,13 @@ differences from what `DESIGN.md` lists, for WP14:
   three steps for an epoch change, a peer leaving and a peer joining.
 - `src/state/tests/cip_message.rs` and `epoch_context.rs` enter their
   epoch by an install. The message tests install a snapshot with no
-  entries and then write the topics, retentions and node keys of each
-  case, as before: a snapshot cannot state a topic with no retention,
-  which some of those tests need.
+  entries and then write the topics, retentions, node keys and links of
+  each case, as before: a snapshot cannot state a topic with no retention,
+  which some of those tests need. Two of them still move to a later epoch
+  by writing the index, with the topics and links as they are: they hold
+  what the store counts from the epoch's index, and an install would
+  replace what the test wrote. The install's own effect on the message
+  path has its tests in `cip_epoch.rs`.
 
 ## Consequences
 
