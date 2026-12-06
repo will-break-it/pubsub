@@ -1488,6 +1488,98 @@ fn inputs_wait_for_the_randomness() {
 }
 
 #[test]
+fn the_randomness_is_that_of_the_slot_the_epoch_starts_at() {
+    // Epoch 12 starts at slot 2900, in ledger epoch 12, and ends at slot
+    // 3000, where ledger epoch 13 starts. Its randomness is derived from
+    // the nonce of the ledger epoch it starts in, and the nonce of the
+    // next, which the chain does not have, is not asked for.
+    let mut world = World::with(
+        Source::new(NetworkKind::Cardano { magic: 2 }),
+        config(0, 0),
+        Arc::new(CipRules),
+    );
+    world.block(900, vec![genesis_with(&ledger_parameters())]);
+    world.block(1821, Vec::new());
+    let nonce = [0x77; 32];
+    world.source.chain().set_ledger_nonce(12, nonce);
+
+    let outputs = world.poll_at(2900);
+    assert_eq!(epochs_given(&outputs), vec![12]);
+    let Some(Seen::Inputs {
+        start, end, eta, ..
+    }) = outputs.last()
+    else {
+        panic!("{outputs:?}");
+    };
+    assert_eq!((*start, *end), (2900, 3000));
+    assert_eq!(
+        *eta,
+        derive_eta_ledger(&PARAMS, &nonce, EpochIndex::new(12))
+    );
+    let asked = world.source.asked();
+    assert!(asked.contains(&Asked::Nonce(12)), "{asked:?}");
+    assert!(!asked.contains(&Asked::Nonce(13)), "{asked:?}");
+}
+
+#[test]
+fn the_beacon_keeps_the_nonces_it_has_read_also_when_the_chain_is_read_again() {
+    let mut world = on_a_ledger();
+    world.source.chain().set_ledger_nonce(12, [0x77; 32]);
+    assert_eq!(epochs_given(&world.poll_at(2050)), vec![3, 4]);
+    assert!(world.source.asked().contains(&Asked::Nonce(12)));
+
+    // Epoch 5 starts in the same ledger epoch, whose nonce the beacon has.
+    assert_eq!(epochs_given(&world.poll_at(2100)), vec![5]);
+    assert!(!world.source.asked().contains(&Asked::Nonce(12)));
+
+    // A ledger epoch's nonce does not change with the blocks after it was
+    // determined: the chain is read again, and the nonce is not.
+    world.source.chain().rollback_to(1);
+    world.block(1822, Vec::new());
+    assert_eq!(epochs_given(&world.poll()), vec![3, 4, 5]);
+    assert!(!world.source.asked().contains(&Asked::Nonce(12)));
+}
+
+#[test]
+fn a_beacon_whose_ledger_epochs_have_no_number_for_the_epoch_makes_it_inconsistent() {
+    // The descriptor's first ledger epoch has the last number but one that
+    // 64 bits hold. Epoch 3 starts two ledger epochs later, in one that
+    // has no number: the cutoff can be computed, and the beacon has no
+    // randomness to give.
+    let numbered_out = ParametersDatum {
+        beacon: BeaconSource::LedgerEpochNonce {
+            zero_epoch: u64::MAX - 1,
+            zero_slot: 0,
+            epoch_length: 1000,
+            stabilisation_window: 100,
+        },
+        ..ledger_parameters()
+    };
+    let mut world = World::with(
+        Source::new(NetworkKind::Cardano { magic: 2 }),
+        config(0, 1),
+        Arc::new(CipRules),
+    );
+    world.block(900, vec![genesis_with(&numbered_out)]);
+    let b2 = world.block(1821, Vec::new());
+    assert_eq!(
+        world.poll_at(2050),
+        vec![
+            Seen::Addresses(genesis_addresses()),
+            healthy(b2),
+            inconsistent(3)
+        ],
+    );
+    assert_eq!(world.poll(), vec![healthy(b2), inconsistent(3)]);
+    // No nonce was asked for.
+    assert!(!world
+        .source
+        .asked()
+        .iter()
+        .any(|asked| matches!(asked, Asked::Nonce(_))));
+}
+
+#[test]
 fn epochs_that_share_a_cutoff_share_one_snapshot() {
     let mut world = on_a_ledger();
     world.source.chain().set_ledger_nonce(12, [0x77; 32]);
@@ -3315,6 +3407,62 @@ proptest! {
         latest_narrowings(&mut at_once, &fresh.poll_told(1050));
         prop_assert_eq!(at_once, BTreeMap::from([(3, expected)]));
     }
+}
+
+#[test]
+fn after_a_rollback_to_a_chain_with_no_deployment_no_epoch_is_looked_at_again() {
+    let (mut world, _) = given_epoch_three();
+
+    // The chain that takes the place has no deployment. The parameters
+    // read from the chain before are not those of this one: there is no
+    // schedule, nothing is said of epoch 3, and the status names the
+    // epoch after it.
+    world.source.chain().rollback_to(0);
+    world.block(901, Vec::new());
+    let b2 = world.block(987, Vec::new());
+    assert_eq!(
+        world.poll(),
+        vec![rolled_back(2), healthy(b2), unreadable(4)]
+    );
+    assert_eq!(world.poll(), vec![healthy(b2), unreadable(4)]);
+}
+
+#[test]
+fn after_an_epoch_that_is_over_is_let_go_the_poll_goes_on_to_those_ahead() {
+    let (mut world, _) = given_epoch_three();
+    let b2 = world.source.chain().tip().expect("a tip");
+    assert_eq!(world.poll_at(1150), vec![healthy(b2)]);
+
+    // The deployment is made after the cutoff of epoch 3 and before that
+    // of epoch 4, which is final. Epoch 3 is let go, and in the same poll
+    // epoch 4 is given.
+    world.source.chain().rollback_to(0);
+    world.block(990, vec![genesis()]);
+    let b2 = world.block(1090, Vec::new());
+    assert_eq!(
+        world.poll(),
+        vec![
+            rolled_back(2),
+            healthy(b2),
+            diverged(3),
+            inputs(&world.source, 4),
+        ],
+    );
+}
+
+#[test]
+fn after_a_rollback_an_epoch_behind_those_given_before_is_passed_over() {
+    let mut world = World::deployed();
+    world.block(1290, Vec::new());
+    assert_eq!(epochs_given(&world.poll_at(1250)), vec![5, 6]);
+
+    // The chain is read again, and the clock the follower is told is in
+    // epoch 4. The follower gave later epochs before: the node is past
+    // epoch 4, which is not given now for the first time. Epoch 5 is given
+    // again.
+    world.source.chain().rollback_to(1);
+    world.block(1291, Vec::new());
+    assert_eq!(epochs_given(&world.poll_told(1150)), vec![5]);
 }
 
 #[test]
