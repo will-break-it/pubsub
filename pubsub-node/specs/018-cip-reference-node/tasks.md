@@ -1750,6 +1750,18 @@ resolve again.
 
 **Story**: US6 · **Depends on**: WP18, WP24 · **Size**: M · **ADR**: 0060
 
+**Note (from WP37)**: "plain HTTP only to loopback" is
+`chain::koios::check_base_url`, which exists with the `indexer` feature and
+answers `KoiosConfigError` (`Scheme`, `NotLoopback`, `Form`). It is stricter
+than the sentence: over `http://` only a loopback address written out
+passes, so `http://localhost:…` is refused, and an address with user
+information, a query or a fragment is refused over either scheme (ADR 0054,
+difference 31). `KoiosClient::new` holds the address to the same check, the
+token to the characters a header can carry and every limit to being above
+zero, and answers the same error. The `indexer` feature enables
+`serde_json` beside `ureq` until this package makes `serde_json`
+unconditional (ADR 0054, difference 38).
+
 - [ ] T091 [US6] Tests first, failing for the right reason before T092: golden
       files parse to the expected `NodeConfig`; an unknown key anywhere is
       rejected; each validation rule (indexer needs magic and token; plain
@@ -2307,7 +2319,7 @@ transaction's `tx_index` is the ledger's index of it in its block; the
 index asks only that positions increase along the chain (ADR 0054,
 difference 18).
 
-- [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
+- [x] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
       loopback port serving fixtures), failing for the right reason before
       T131: tip, block at a height, genesis to `ClockAnchor`; transactions
       paged and ordered by height then index; inline datum bytes; required
@@ -2315,21 +2327,39 @@ difference 18).
       to `Malformed` or `Unavailable`; the URL policy; the bearer token
       header; the same registry history served by the stub and by
       `MemoryChain` gives the same snapshot digest.
-- [ ] T131 [US8] Implement. Scope: DESIGN 11.8, 18; App B 2.8. First step,
+- [x] T131 [US8] Implement. Scope: DESIGN 11.8, 18; App B 2.8. First step,
       before any code: check each endpoint and field of DESIGN 11.8 against
       the Koios API documentation, correct the table and the fixtures, and
       check that `ureq` with `tls` builds; record the outcome in ADR 0054.
       Files: `Cargo.toml`, `Cargo.lock`, `src/chain/koios.rs`,
       `src/chain/mod.rs`, `tests/fixtures/koios/*.json`,
       `tests/koios_reader.rs`, `docs/decisions/0054-…md`.
-- [ ] T132 [US8] Amend ADR 0054 with the verified endpoint list, the corrected
+- [x] T132 [US8] Amend ADR 0054 with the verified endpoint list, the corrected
       field table and the outcome of the TLS build check.
-- [ ] T133 [US8] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T133 [US8] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: behind a feature that is off by
       default. Record any correction to the design in this package's ADR, or
       in `deviations.md` if it has none; `git status` clean.
+
+**Note**: as built (ADR 0054, "The indexer reader, as built", differences
+23 to 38; `deviations.md`, WP37). **The first step could not be done**: the
+Koios documentation is served by the Koios instances, which this machine
+cannot reach. The reader is built against the design's table as corrected
+from three second-hand sources, and every endpoint and field is marked
+unverified in ADR 0054, in the documentation of `src/chain/koios.rs` and in
+`tests/fixtures/koios/README.md`. Of the three things a source is trusted
+for, none comes from `tx_info`: the inputs, the required signers and
+whether the scripts passed are read from the transaction's own bytes
+(`tx_cbor`), whose body has to hash to the identifier. T132's "verified
+endpoint list" is therefore a list of what is relied on and what each line
+rests on. **The first run against an instance has to confirm it and record
+the fixtures again**; until then nothing says that a node reads a Cardano
+network. T130's order was not kept: the reader was written before its
+tests. The tests were shown to fail afterwards, against bodies that
+answer nothing and against 95 single changes (ADR 0054, "How the tests
+were shown to be able to fail").
 
 ---
 
@@ -2337,6 +2367,22 @@ difference 18).
 
 **Story**: US8 · **Depends on**: WP17, WP28, WP37 · **Size**: M · **ADR**:
 0063
+
+**Note (from WP37)**: the values a beacon descriptor is compared with are in
+`chain::koios::KoiosGenesis`, which `KoiosClient::genesis()` answers and
+keeps: the network magic, the system start, the slot length, the length of
+a ledger epoch, the security parameter and the active slot coefficient as
+an exact fraction (`Fraction::numerator`, `denominator`), so that
+`ceil(4·k / f)` is integer arithmetic. The client refuses an instance of
+another network magic itself, at its first question. It does not read the
+tip's `epoch_no` and `epoch_slot`, which appendix B 2.8 compares with the
+descriptor: reading them is this package's, with the comparison.
+`KoiosClient` is `Clone`, and a clone shares the genesis: one can be the
+chain source and another the nonce source. `CrossChecked` compares the full
+`transactions` result of two instances; the reader gives a transaction's
+inputs and signers in the order of its body and its outputs by index, so
+two instances that hold the same chain answer the same value. Every
+endpoint the reader uses is unverified (ADR 0054).
 
 **Note**: `BeaconError::DescriptorMismatch` is declared and nothing produces
 it yet: comparing the beacon descriptor with the network's genesis is this

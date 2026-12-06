@@ -1,6 +1,6 @@
 # ADR 0054: Chain access: source trait, reader rules, devnet file chain, indexer reader
 
-**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 18): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below. The check of those changes (Addendum 19) corrected what difference 21 says of the cases that change, and what the validator is relied on for once an entry is withdrawing.
+**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 18): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below. The check of those changes (Addendum 19) corrected what difference 21 says of the cases that change, and what the validator is relied on for once an entry is withdrawing. **Amended on 2026-12-06 by WP37**: the indexer reader as built, with the endpoints and fields it relies on, what each rests on, and that none of them could be checked against the interface's own documentation or an instance ("The indexer reader, as built"); differences 23 to 38.
 **Date**: 2026-12-06
 **Feature**: 018-cip-reference-node (work package WP13; the devnet file chain is built by WP16, the follower by WP17, the indexer reader by WP37, which amends this record)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 11.1 to 11.5, 19 and 21; `design/epochs-chain.md` decisions D5 and D12 to D18, sections 2.5 to 2.7 and 7
@@ -218,8 +218,115 @@ These are decided here and built later.
 - **Cardano networks (WP37).** A reader over the Koios HTTP interface,
   compiled only with the `indexer` feature, which adds `ureq`. Its
   endpoints, and whether they expose required signers, could not be
-  verified from the environment the design was written in. WP37 verifies
-  them and amends this record.
+  verified from the environment the design was written in. WP37 was to
+  verify them and amend this record. It built the reader and could not
+  verify them either: the next section is the amendment.
+
+### The indexer reader, as built
+
+`chain::koios::KoiosClient` is a `ChainSource` and an
+`epoch::LedgerNonceSource` over a Koios instance, behind the `indexer`
+feature.
+
+**Nothing below is verified.** The package was to begin by checking every
+endpoint and field against the Koios documentation. That documentation is
+served by the Koios instances themselves, and the machine the package was
+built on has no route to them, so it was not read. Three things were read
+in its place on 2026-12-06, all second hand:
+
+- (L) the change log of the Koios query layer, up to version 1.3.2;
+- (C) the request and response types of a published client library,
+  `koios-sdk` 0.1.1, as its source is rendered on docs.rs;
+- (S) a copy of specification version 1.1.0 kept by a third party, which
+  lacks the endpoints added later and does not render the response of
+  `tx_info`.
+
+Where they speak they agree with the table, and they corrected the
+design's table in two places (differences 23 and 27). No request was made
+to an instance, and no test makes one: every test runs against a stub on
+a loopback port, which answers what the table says an instance answers.
+**The first run against an instance has to confirm every line, and record
+the fixtures under `tests/fixtures/koios/` again.**
+
+| Use | Request | Fields read | Rests on | Not confirmed by anything read |
+| --- | --- | --- | --- | --- |
+| tip | `GET /tip` | `hash`, `abs_slot`, `block_time`, `block_height` or, before 1.3.2, `block_no` | S for the fields; L for the renaming in 1.3.2 | |
+| block at a height | `GET /blocks?block_height=eq.{h}&select=hash,abs_slot,block_height&limit=1` | `hash`, `abs_slot`, `block_height` | S for the fields, `limit`, and that answers take filters and `select` | that this filter and this `select` are taken as written |
+| network | `GET /genesis` | `networkmagic`, `systemstart`, `slotlength`, `epochlength`, `securityparam`, `activeslotcoeff` | S: all strings but `systemstart`, a number | |
+| transactions at a credential | `POST /credential_txs?order=block_height.asc,tx_hash.asc&block_height=lte.{upto}&offset={n}&limit={page}`, body `_payment_credentials`, `_after_block_height` | `tx_hash`, `block_height` | C for the body's names and the row's fields; S for `offset` and `limit` and a limit of 1000 rows | that a transaction which only spends from a credential is listed; whether `_after_block_height` includes that height; that an order and a filter apply to this endpoint |
+| outputs and position | `POST /tx_info`, body `_tx_hashes`, `_inputs`, `_assets` and `_scripts` true, `_metadata`, `_withdrawals`, `_certs`, `_bytecode` and `_governance` false | `tx_hash`, `block_height`, `absolute_slot`, `tx_block_index`, `outputs[]`: `payment_addr.cred`, `tx_index`, `value`, `inline_datum.bytes`, `asset_list[]`: `policy_id`, `asset_name`, `quantity` | C for the body's names and the row's fields; L for the list of flags | which flags an output and its inline datum depend on; that `cred` is `null` for a Byron address; what the row of a transaction whose scripts failed holds |
+| inputs, required signers, validity | `POST /tx_cbor`, body `_tx_hashes` | `tx_hash`, `cbor` | L: the endpoint, from 1.2.0; C for the body's name and the row's fields | that the bytes are the transaction as the chain holds it, so that its body hashes to its identifier |
+| ledger epoch nonce | `GET /epoch_params?_epoch_no={E}` | `epoch_no`, `nonce` | S for the parameter and the fields; L: only ledger epochs up to the current one are answered | that the nonce is the one the ledger derives leaders from |
+| token | header `Authorization: Bearer {token}` | | L, S | |
+
+**What is taken from where.** The reader's rules take three things from
+a source on trust ("The source"). `tx_info` has no required signers
+(C), so the transaction's own bytes are fetched, as the design foresaw,
+and all three are read from them: the inputs are field 0 of the body, the
+required signers field 14, and the flag beside the body says whether the
+scripts passed. Collateral inputs (field 13) and reference inputs (field
+18) are other fields and are passed over. The Blake2b-256 hash of the
+body's bytes has to be the identifier asked for. A transaction whose
+scripts failed is not returned. Its collateral return, which the ledger
+does create, is not read as an output either: every reader leaves it out
+alike, and an output at a registry that no reader holds is an output that
+is no entry. Outputs and the place in the block come from `tx_info`.
+
+**What a response can do.** A body is read up to `max_body_bytes` (32
+MiB) and no further, whatever length it states. JSON is read into types
+that hold the fields of the table: a hash is of its length, a number is a
+JSON number or its digits and fits 64 bits, a field the table names has
+to be there even where it may be `null`. A transaction's CBOR is at most
+256 KiB (`MAX_TX_CBOR_LEN`), sixteen times what the protocol parameters
+allow a transaction today; a longer one is malformed. An inline datum
+longer than 16 KiB (`MAX_DATUM_LEN`, the devnet chain's limit, sized in
+`deviations.md` W16-4 from what a decoded datum holds) is given as no
+datum: the output is then read as nothing by every node alike, where
+refusing the answer would let one transaction stop every reader if a
+network ever carried such a datum. The reader holds raw datums only; the
+index decodes one at a time. A range holds at most `max_range_txs`
+(100,000) transactions. The words of an error are bounded: what the JSON
+parser says of an answer is cut at 160 characters, and what it repeats of
+a value it refused is within those, written with escapes.
+
+**Errors.** `Malformed`: an answer that is not as the table says, or over
+a limit, or of another network. `Unavailable`: no answer, an error
+status, a redirect, an answer cut short, a height with no block, a range
+above the tip, and answers to two requests that do not fit together (a
+transaction listed and then missing, or at another height), since the
+instance's chain can change between two requests and asking again reads
+it as it then is. A request is made again, up to five times with a wait
+that doubles from half a second, after no answer, an answer cut short,
+status 429 and status 500 and above. A malformed answer and any other
+status are not asked for again.
+
+**The address and the token.** `check_base_url` is the policy of DESIGN
+11.8, for the configuration to call: `https://`, or `http://` to a
+loopback address. A loopback address is one written out, `127.0.0.0/8`
+or `[::1]`; a name is not taken for one, `localhost` included, since what
+a name resolves to is not the node's to decide. User information, a query
+and a fragment are refused, so that no secret is written into an address
+and the endpoints are appended to a plain path. Redirects are not
+followed, an `https://` address makes the client refuse any other scheme,
+and no proxy is taken from the environment. The token is sent as a bearer
+token with every request, is held to the characters a header can carry,
+and is not shown by `Debug`.
+
+**The network.** The first question asks `/genesis` and keeps the answer
+(`KoiosClient::genesis`, a `KoiosGenesis`). An instance that states
+another network magic than the configured one is refused there, and every
+other question asks this one first, so nothing is read from the chain of
+another network. The check of a beacon descriptor against the genesis is
+WP38's; the values it needs are in `KoiosGenesis`.
+
+**The TLS build.** `ureq` 2.12.1 with its `tls` feature (rustls 0.23,
+ring 0.17, webpki-roots) builds here, on x86-64 Linux with Rust 1.97. The
+`native-tls` fallback of DESIGN 18 is not needed. The crate's minimum
+Rust version is 1.85 and no 1.85 toolchain is installed here, so the
+build was not run with it; the lock file was resolved so that every new
+entry declares a minimum of 1.83 or less (`idna_adapter` 1.2.1 and the
+`icu` crates at 2.1, where the latest need 1.86 and 1.88). No test makes
+a TLS connection: the stub is reached over `http://` on loopback.
 
 ### Datums
 
@@ -396,6 +503,81 @@ Addendum 18). Differences 19 to 21 are corrections to the rules of DESIGN
     observes for `None` is WP17's to state; a restricted policy that
     lists nobody is the reading that does not fail open.
 
+The next sixteen are WP37's, of the indexer reader against DESIGN 11.8,
+18 and appendix B 2.8.
+
+23. **Required signers come from the transaction's bytes.** DESIGN 11.8
+    left open whether `tx_info` has them. It has not (C), so `tx_cbor`
+    is asked and field 14 of the body read, the design's fallback.
+24. **So do the inputs.** DESIGN 11.8 takes them from `tx_info`. The
+    body is fetched anyway, is bound to the identifier by its hash, and
+    its field 0 is by the ledger's definition the ordinary spending
+    inputs, which is one of the three things taken on trust. `tx_info`'s
+    `inputs` are not read.
+25. **A transaction whose scripts failed is left out by the flag in its
+    bytes**, with its collateral return. The design does not say how an
+    indexer's answer tells such a transaction; what `tx_info` holds for
+    one could not be read anywhere.
+26. **The body has to hash to the identifier asked for.** Not in the
+    design. Without it the bytes of one transaction could stand under the
+    identifier of another by a fault of the instance, and nothing would
+    notice.
+27. **The tip's height** is `block_height` from version 1.3.2 and
+    `block_no` before (L). Appendix B has the two the other way round.
+    Both are read.
+28. **The list of transactions.** Appendix B asks with
+    `_after_block_height` at `after + 1` and discards rows above `upto`.
+    Built: asked with `after`, and rows at or below it discarded, which
+    is right whether the instance includes that height or not; rows above
+    `upto` filtered by the instance as well as here; the rows asked for
+    in ascending order, so that a block added while the pages are read
+    moves no row to another page (the function's own order is understood
+    to be latest first); and pages asked for until one is empty, since an
+    instance may give fewer rows than asked for and a short page is then
+    not the last.
+29. **`_inputs` and `_scripts` are asked true.** Appendix B asks
+    `_scripts` false. Which flag an output's inline datum depends on
+    could not be read; a datum silently left out would read every entry
+    as nothing. `_bytecode` stays false.
+30. **`KoiosClient::new` answers `KoiosConfigError`**, not the
+    `ChainError` of DESIGN 11.8: no `ChainError` says that an address was
+    refused. `KoiosConfig` has `page_size` as in DESIGN 11.8 and, beyond
+    it, `tx_batch`, `max_body_bytes` (appendix B), `max_range_txs`,
+    `attempts` and `backoff`; `KoiosConfig::new` gives the defaults.
+    `KoiosClient` is `Clone` (appendix B), since the follower takes the
+    chain source and the nonce source as two values.
+31. **The address policy is stricter than its sentence** in DESIGN 11.8:
+    a loopback address written out, no name, no user information, query
+    or fragment, no redirects, no proxy from the environment.
+32. **The network is checked by the client, at its first question.**
+    Appendix B has the follower check it at construction. A client that
+    can be asked before anyone checked could read another network's
+    chain.
+33. **The bounds**: 16 KiB for an inline datum, given as none beyond it;
+    256 KiB for a transaction's bytes; `max_range_txs`. The design has
+    the body's limit only.
+34. **Which error.** DESIGN 11.8 has "anything unexpected is
+    `Malformed`". Answers that do not fit together are `Unavailable`, as
+    is a redirect. The attempts and their waits are appendix B's; DESIGN
+    11.8 is silent.
+35. **A range above the tip is refused**, as by the other sources
+    (difference 15). It costs a request for the tip with every range.
+36. **A row of `epoch_params` without a nonce is a ledger epoch that has
+    not begun**, like no row. A row of another ledger epoch, or more than
+    one row, is malformed.
+37. **The stub is in `tests/koios_reader.rs`**, the file PLAN names;
+    appendix B has `tests/common/mock_koios.rs` over an
+    `Arc<Mutex<MemoryChain>>`. A `MemoryChain` does not show its blocks,
+    so the stub has a ledger of its own that a test writes together with
+    the chain in memory, with the same block hashes. Appendix B's tests
+    of a moving tip and of rollbacks are the follower's and are not in
+    PLAN's list for this package.
+38. **The `indexer` feature enables `serde_json` as well as `ureq`.**
+    DESIGN 18 has `indexer = ["dep:ureq"]` beside a `serde_json` that is
+    no longer optional. That change is ADR 0060's and is not made yet
+    (ADR 0037 still holds), and the reader reads JSON. `ureq` has the
+    features DESIGN 18 lists.
+
 ### How the tests were shown to be able to fail
 
 The tests of the index were written before its bodies and run against
@@ -487,6 +669,78 @@ under which the topic is left with no entry.
 A record of this kind is of the runs that were made. A change that fails
 only a generated property can pass another run; where the review found
 one, it now has an example.
+
+**The indexer reader (WP37).** Its tests were not written first: the
+reader was written, then its tests, 33 in the module and 55 in
+`tests/koios_reader.rs`. They were shown to fail afterwards, in a copy
+outside the checkout, since deleted.
+
+Against a reader whose bodies answer nothing (no address refused, no
+answer parsed, no transaction decoded, every question unavailable or
+empty) 74 of the 88 fail. The 14 that pass ask for a refusal, for an
+absence or for no more than an answer: a height without a block, a ledger
+epoch that has not begun, a source that cannot be reached, a redirect, an
+answer cut short, a transaction whose scripts failed, a range with
+nothing in it, the configured network, the two tests of constants, and
+four generated properties (no part of a transaction is one; no bytes, no
+answer and no damaged answer make the reader do more than answer). Each
+of the 14 fails under one of the changes below.
+
+Then 95 single changes, one at a time, each against the 88 tests. Each
+drops or weakens one thing: a rule of the address policy; the token sent,
+checked or shown; the network check and where it stands; a redirect
+followed; which failures are tried again and how often; a bound (the
+body, a page, a range, a transaction's bytes, a datum, a token's name,
+the words of an error) removed or moved by one; an edge of the range; the
+order asked for and the order given; a field of the body read from
+another place; the hash, the flag, the count of items or what follows
+them unchecked; a row that is missing, unasked for or given twice taken;
+a field that has to be there made optional; which error; and, for the
+properties that only ask for an answer, a refusal turned into a panic.
+
+- Ten passed every test when first run, and three failed generated
+  properties only. Of the ten: a body longer than the limit was refused
+  only after all of it was read. A row listed and then in neither answer
+  was taken for a transaction that failed its scripts. A row that was not
+  asked for was passed over when the other answer had the listed one
+  alone, in either answer. A transaction's stated count of items was not
+  held to. An error repeated a string the JSON parser refused at its full
+  length. A transaction of more than 256 KiB with a body that hashes to
+  its identifier was read. A page with more rows than asked for was
+  taken. A transaction listed at two heights was read at the later-listed
+  one where the content agreed with it. A limit of 31 bytes for a token's
+  name was not told from the limit of 32. Of the three: a panic at a transaction's bytes or a
+  token's name that are not hexadecimal, a transaction read without its
+  last item, and a panic at a first item that is no body. A test or a
+  case was added for each: `an_answer_over_the_limit_is_not_read_to_its_end`,
+  `a_listed_transaction_that_neither_answer_holds_is_unavailable`, two
+  stubs in `a_transaction_that_was_not_asked_for_or_is_given_twice_is_malformed`,
+  cases in `what_is_not_one_transaction_is_refused`,
+  `an_error_does_not_grow_with_the_answer` and
+  `a_transaction_longer_than_the_limit_is_malformed`,
+  `a_page_with_more_rows_than_asked_for_is_malformed`,
+  `a_transaction_listed_at_two_heights_is_unavailable`,
+  `a_token_name_is_read_up_to_its_length_on_the_ledger`, and two cases in
+  `content_that_is_not_as_the_interface_states_it_is_malformed`. At the
+  error's words this record was wrong as well: it said an error repeats
+  nothing of an answer but numbers, and says now what is so.
+- Two changes as first written showed nothing and were written again. A
+  short page taken for the last was not applied to the code as it is
+  formatted. Field 13 read beside field 0 shows only in a body that has
+  collateral and no inputs, or states its collateral before its inputs,
+  and no test writes either; it is now field 13 read in place of field
+  0. Both fail.
+- With the tests as they are now, each of the 95 fails at least one test,
+  and none fails generated properties alone. The first 78 were run
+  together after the tests for the ten were added. The last 17 were
+  written to reach the tests that pass against empty bodies and the
+  properties that only ask for an answer; they were run once, and the
+  three that failed properties only once more after their cases were
+  added.
+
+No test reaches an instance, so none of this says that the reader reads
+a Cardano network: it says the reader does what the table above says an
+instance answers.
 
 ## Consequences
 
