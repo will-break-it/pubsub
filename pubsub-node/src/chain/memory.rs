@@ -18,6 +18,13 @@
 //! - A transaction one of whose inputs an earlier transaction has spent
 //!   does not take effect, and neither does one with the identifier of an
 //!   earlier transaction. It stays in its block and is never returned.
+//! - A transaction's index is its place in its block as the block was
+//!   pushed, from 0, counting the transactions before it that took no
+//!   effect. A reader may rely on the order of the indices and on nothing
+//!   else: a source over a ledger gives the ledger's index.
+//! - A transaction spends an output at a credential if an earlier
+//!   transaction that took effect created the output there, in an earlier
+//!   block or earlier in the same one.
 //! - Nothing else is checked. A transaction may spend an output that no
 //!   transaction created, its identifier is whatever it was given, and
 //!   whoever it names as a required signer is taken to have signed. No
@@ -783,6 +790,82 @@ mod tests {
         assert_eq!(found[1].position.height, 3);
     }
 
+    /// The output is created and spent in one block: the spending
+    /// transaction is returned although it pays nothing to the credential.
+    #[test]
+    fn a_transaction_is_returned_if_it_spends_an_output_of_its_own_block() {
+        let mut chain = chain();
+        chain.push_block(
+            Slot(1),
+            vec![
+                tx(1, &[], vec![pays(WATCHED, 1)]),
+                tx(2, &[out(1, 0)], vec![pays(ELSEWHERE, 2)]),
+            ],
+        );
+
+        let found = all(&mut chain, &[WATCHED]);
+        assert_eq!(hashes(&found), [1, 2]);
+        assert_eq!(
+            found[1].position,
+            TxPosition {
+                height: 1,
+                tx_index: 1,
+            },
+        );
+        assert_eq!(found[1].inputs, [out(1, 0)]);
+        assert_eq!(found[1].outputs, []);
+    }
+
+    /// An output a later transaction of the block creates is not one an
+    /// earlier transaction spent, whatever reference the earlier one names.
+    #[test]
+    fn a_transaction_does_not_spend_what_a_later_one_of_its_block_creates() {
+        let mut chain = chain();
+        chain.push_block(
+            Slot(1),
+            vec![
+                tx(2, &[out(1, 0)], vec![pays(ELSEWHERE, 2)]),
+                tx(1, &[], vec![pays(WATCHED, 1)]),
+            ],
+        );
+        assert_eq!(hashes(&all(&mut chain, &[WATCHED])), [1]);
+    }
+
+    /// A transaction's index is its place in the block as pushed: the
+    /// transactions before it that took no effect are counted.
+    #[test]
+    fn a_transaction_s_index_counts_those_that_took_no_effect() {
+        let mut chain = chain();
+        chain.push_block(
+            Slot(1),
+            vec![
+                tx(1, &[out(9, 0)], vec![pays(WATCHED, 1)]),
+                // Spends what transaction 1 spent.
+                tx(2, &[out(9, 0)], vec![pays(WATCHED, 2)]),
+                // Has the identifier of transaction 1.
+                tx(1, &[], vec![pays(WATCHED, 3)]),
+                tx(4, &[], vec![pays(WATCHED, 4)]),
+            ],
+        );
+
+        let found = all(&mut chain, &[WATCHED]);
+        assert_eq!(hashes(&found), [1, 4]);
+        let positions: Vec<TxPosition> = found.iter().map(|tx| tx.position).collect();
+        assert_eq!(
+            positions,
+            [
+                TxPosition {
+                    height: 1,
+                    tx_index: 0,
+                },
+                TxPosition {
+                    height: 1,
+                    tx_index: 3,
+                },
+            ],
+        );
+    }
+
     #[test]
     fn transactions_come_in_the_order_of_the_chain_and_within_the_range() {
         let mut chain = chain();
@@ -980,7 +1063,16 @@ mod tests {
                 tx(4, &[out(1, 0)], vec![pays(ELSEWHERE, 4)]),
             ],
         );
-        assert_eq!(hashes(&all(&mut chain, &[WATCHED])), [1, 4]);
+        let found = all(&mut chain, &[WATCHED]);
+        assert_eq!(hashes(&found), [1, 4]);
+        // The two before it took no effect and are counted.
+        assert_eq!(
+            found[1].position,
+            TxPosition {
+                height: 2,
+                tx_index: 2,
+            },
+        );
     }
 
     /// Blocks beyond a confirmed height can be replaced: the heights up to

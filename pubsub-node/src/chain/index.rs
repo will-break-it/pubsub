@@ -1649,6 +1649,36 @@ mod tests {
         assert_eq!(reader.node(1), Some(upper));
     }
 
+    /// One transaction registers a key twice, each with all a registration
+    /// needs. The lower output is the entry. Spent and made again by a
+    /// transaction with a greater identifier, it keeps its place ahead of
+    /// the other: an entry's place is the transaction that registered it
+    /// and its output there.
+    #[test]
+    fn a_continued_registration_keeps_its_place_among_the_outputs_of_its_transaction() {
+        let mut reader = Reader::deployed();
+        let lower = registration(1, Credential::Key(ALICE));
+        let upper = registration(1, Credential::Key(BOB));
+        reader.apply(
+            tx(1)
+                .signed_by(ALICE)
+                .signed_by(BOB)
+                .node(&lower)
+                .node(&upper),
+        );
+        assert_eq!(reader.node(1), Some(lower.clone()));
+
+        let changed = NodeDatum {
+            topics: BTreeSet::from([[0x72; 32]]),
+            ..lower
+        };
+        reader.apply(tx(2).spends(1, 0).node(&changed));
+        assert_eq!(reader.node(1), Some(changed));
+
+        reader.apply(tx(3).spends(2, 0));
+        assert_eq!(reader.node(1), Some(upper));
+    }
+
     /// When a transaction spends two outputs under one key, an output that
     /// continues them stands where the earlier registered of the two stood
     /// and is as authorised as that one was, in whatever order the
@@ -2156,6 +2186,26 @@ mod tests {
 
         reader.apply(tx(3).spends(1, 0));
         assert_eq!(reader.index.view(), Err(ViewError::ParameterAbsent));
+    }
+
+    /// And when what comes last is an entry under the reference of a
+    /// parameter output: the parameter output is gone, and spending the
+    /// reference spends the entry.
+    #[test]
+    fn an_entry_under_a_reference_given_twice_leaves_no_parameter_output_there() {
+        let mut reader = Reader::deployed();
+        let entry = registration(1, Credential::Key(ALICE));
+        reader.apply(tx(0xd0).signed_by(ALICE).node(&entry));
+        assert_eq!(reader.index.view(), Err(ViewError::ParameterAbsent));
+
+        // With a parameter output made again the entry is read, and there
+        // is one parameter output, not two.
+        reader.apply(tx(1).parameters(&parameters()));
+        assert_eq!(reader.node(1), Some(entry));
+
+        reader.apply(tx(2).spends(0xd0, 0));
+        assert_eq!(reader.node(1), None);
+        assert_eq!(reader.view().parameters, parameters());
     }
 
     /// The same for two outputs of one transaction that carry one index.

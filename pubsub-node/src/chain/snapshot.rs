@@ -1586,13 +1586,17 @@ mod tests {
             ],
             vec![
                 topic_datum(t1, DatumPolicy::Open, TopicEntryState::Live),
-                topic_datum(
-                    t2,
-                    DatumPolicy::Restricted([node_id(1), not_a_key, [0x09; 32]].into()),
-                    TopicEntryState::Ending {
-                        ends_at: EpochIndex::new(12),
-                    },
-                ),
+                // Each topic's retention is its own.
+                TopicDatum {
+                    retention: 7,
+                    ..topic_datum(
+                        t2,
+                        DatumPolicy::Restricted([node_id(1), not_a_key, [0x09; 32]].into()),
+                        TopicEntryState::Ending {
+                            ends_at: EpochIndex::new(12),
+                        },
+                    )
+                },
             ],
         );
         let snapshot = build_snapshot(&view, deployment(), Slot(4321)).expect("a snapshot");
@@ -1611,7 +1615,7 @@ mod tests {
                     topic(t2),
                     topic_record(
                         restricted(&[node_id(1), not_a_key, [0x09; 32]]),
-                        3,
+                        7,
                         Some(12),
                     ),
                 ),
