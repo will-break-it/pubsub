@@ -1259,9 +1259,10 @@ fn fanout(
         .collect()
 }
 
-/// Check 4 of the message path, with the duplicate's fast path before the
-/// verifier: the message has a form in the node's profile, and its signature
-/// verifies over that form. Returns the message's hash under the profile.
+/// The message has a form in the node's profile and its signature verifies
+/// over that form; a held copy with the very same signature is a duplicate
+/// before the verifier is asked. Returns the message's hash under the
+/// profile.
 ///
 /// The bytes the publisher signed are built once and serve both the hash
 /// and the signature.
