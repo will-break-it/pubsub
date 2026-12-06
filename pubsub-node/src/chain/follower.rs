@@ -687,11 +687,17 @@ impl FollowerCore {
             .into_iter()
             .map(|epoch| (epoch, true))
             .chain(ahead.map(|epoch| (epoch, false)));
+        let mut let_go = false;
+        let mut ended = Ok(());
         for (epoch, left) in epochs {
-            let status = match self.look_at(source, &pass, epoch, left, out)? {
-                Looked::Done => continue,
-                Looked::Waiting => break,
-                Looked::Refused(status) => status,
+            let status = match self.look_at(source, &pass, epoch, left, out) {
+                Ok(Looked::Done) => continue,
+                Ok(Looked::Waiting) => break,
+                Ok(Looked::Refused(status)) => status,
+                Err(interrupted) => {
+                    ended = Err(interrupted);
+                    break;
+                }
             };
             let diverged = FollowerOutput::Status(ChainStatus::SnapshotDiverged { epoch });
             if left {
@@ -699,6 +705,7 @@ impl FollowerCore {
                 // and the epoch is over: that is said once, and the epochs
                 // after it are read as by a follower that never gave it.
                 self.epochs.remove(&epoch);
+                let_go = true;
                 out.push(diverged);
                 continue;
             }
@@ -710,9 +717,14 @@ impl FollowerCore {
             }
             break;
         }
-        // An epoch that was let go may have taken keys with it.
-        self.give_snapshot_keys(out);
-        Ok(())
+        if let_go {
+            // An epoch that was let go may have taken keys with it. The
+            // keys are given after the epochs ahead were looked at, so
+            // that a key of one of their snapshots is not taken back in
+            // between, and also when the source ended the pass.
+            self.give_snapshot_keys(out);
+        }
+        ended
     }
 
     /// Looks at one epoch: gives its inputs if they can be derived now and
@@ -941,7 +953,9 @@ impl FollowerCore {
     }
 
     /// Gives the node keys of the snapshots of the epochs followed, if
-    /// they are not as last given.
+    /// they are not as last given. Called where the epochs followed
+    /// change, and not at every poll: the union is made over every key of
+    /// every snapshot.
     fn give_snapshot_keys(&mut self, out: &mut Vec<FollowerOutput>) {
         let keys: BTreeSet<PublicKey> = self
             .epochs

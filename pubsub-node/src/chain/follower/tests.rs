@@ -3451,6 +3451,33 @@ fn after_an_epoch_that_is_over_is_let_go_the_poll_goes_on_to_those_ahead() {
 }
 
 #[test]
+fn the_keys_of_an_epoch_let_go_are_taken_back_though_the_source_ends_the_poll() {
+    let (mut world, _) = given_epoch_three();
+    let b2 = world.source.chain().tip().expect("a tip");
+    assert_eq!(world.poll_at(1150), vec![healthy(b2)]);
+
+    // Epoch 3 cannot be read any more. The cutoff of epoch 4 is not final
+    // and the wall clock is past it, so the follower asks for a block,
+    // and the source does not answer.
+    world.source.chain().rollback_to(0);
+    world.block(990, vec![genesis()]);
+    let b2 = world.block(995, Vec::new());
+    world.source.fail(Question::BlockAfter, Fault::Away);
+    let outputs = world.poll();
+    assert_eq!(
+        outputs[..4],
+        [
+            rolled_back(2),
+            healthy(b2),
+            diverged(3),
+            Seen::Keys(BTreeSet::new()),
+        ],
+    );
+    assert!(is_unavailable(&outputs[4]));
+    assert_eq!(outputs.len(), 5);
+}
+
+#[test]
 fn after_a_rollback_an_epoch_behind_those_given_before_is_passed_over() {
     let mut world = World::deployed();
     world.block(1290, Vec::new());
