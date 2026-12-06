@@ -21,17 +21,22 @@
 //! - [`snapshot`]: the snapshot an epoch is derived from, built from the
 //!   registries at its cutoff; the snapshot's digest; and the fold of the
 //!   policy states confirmed after the cutoff into the epoch's narrowings.
-//! - [`address_book`]: what the chain reader last read about who is
-//!   registered and where each node can be reached, held where the
-//!   transport can ask.
+//! - [`follower`]: what turns a source into the inputs of epochs, poll by
+//!   poll: the confirmed horizon, the registries at each registration
+//!   cutoff, the narrowings, the endpoints, and what is said when the
+//!   chain cannot be read or its confirmed history changes.
+//! - [`address_book`]: what the follower last read about who is registered
+//!   and where each node can be reached, held where the transport can ask.
 //!
 //! Nothing here knows the node's state, and only [`devnet`] performs I/O:
 //! it reads and writes the files of a devnet's chain. The rest is values
-//! and functions over them.
+//! and functions over them; the follower asks its questions of whatever
+//! source it is handed and keeps no time of its own.
 
 pub mod address_book;
 pub mod datum;
 pub mod devnet;
+pub mod follower;
 pub mod index;
 pub mod memory;
 pub mod plutus_data;
@@ -46,6 +51,7 @@ pub use datum::{
     NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
 };
 pub use devnet::{devnet_tx_hash, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability};
+pub use follower::{FollowerConfig, FollowerCore, FollowerOutput};
 pub use index::{
     Applied, CipRules, DeploymentConfig, OutOfOrder, RegistryIndex, RegistryRules, RegistryView,
     ViewError,
