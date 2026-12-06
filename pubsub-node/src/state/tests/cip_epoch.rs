@@ -137,13 +137,47 @@ fn a_prototype_state_is_always_in_its_epoch() {
     assert_eq!(state.epoch_status().index, None);
 }
 
+/// A state in no epoch that holds all the same what a dial pass reads: it
+/// is ready, subscribed to the topic, and knows the topic's members, the
+/// nodes 1 to 3 beside itself. It holds a link with node 1 and was refused
+/// by node 2, the two picks a pass remembers as selections without asking,
+/// so that a pass would leave a trace of each member even where it could
+/// build no request.
+///
+/// No event leaves a node of the CIP profile so before its first install:
+/// the fields are written here, as the message tests write theirs.
+fn idle_with_members() -> NodeState {
+    let mut state = idle();
+    state
+        .registered_topics
+        .insert(topic_t(), TopicEntry::from_policy(PublicationPolicy::Open));
+    state.subscriptions.insert(topic_t());
+    state.candidates.insert(topic_t(), Arc::new(ids(0..=3)));
+    state.synced = true;
+    state.upstream.insert(link_key(1), LinkState::Active);
+    state.downstream.insert(link_key(1), LinkState::Active);
+    state.refused_dials.insert((topic_t(), id(2)));
+    state
+}
+
 // No dialling when idle: neither the slot clock nor a heartbeat makes a
-// node that has installed no epoch send anything, and only the clock's
-// slot changes.
+// node that is in no epoch dial, although it is ready and its selection has
+// members to pick. It sends nothing, begins no dial and remembers no pick,
+// and only the clock's slot changes.
 #[test]
 fn an_idle_node_dials_nobody() {
-    let mut state = idle();
+    let mut state = idle_with_members();
+    assert_eq!(state.epoch_context(), None);
+    assert!(state.is_synced());
+    // The control: there is somebody to dial. The node's own selection
+    // picks the three members.
+    assert_eq!(
+        state.connection_strategy.expected_links(&state.view()),
+        BTreeSet::from([1, 2, 3].map(|n| (id(n), topic_t())))
+    );
     let before = snapshot(&state);
+    let links = (state.upstream.clone(), state.downstream.clone());
+
     for slot in 0..60 {
         assert!(apply(&mut state, tick(slot)).is_empty(), "slot {slot}");
         assert!(
@@ -151,14 +185,18 @@ fn an_idle_node_dials_nobody() {
             "slot {slot}"
         );
     }
-    assert_eq!(state.epoch_status().now, Slot(59));
+    assert_eq!(
+        (state.upstream.clone(), state.downstream.clone()),
+        links,
+        "no dial was begun"
+    );
+    assert!(state.selected.is_empty(), "no pick was remembered");
     assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
+    assert_eq!(state.epoch_context(), None);
 
-    // Apart from the slot, nothing changed.
-    let mut fresh = idle();
-    apply(&mut fresh, tick(59));
-    assert_eq!(snapshot(&state), snapshot(&fresh));
+    // Apart from the clock's slot, nothing changed.
     assert_ne!(snapshot(&state), before, "the clock's slot is the state's");
+    assert_eq!(snapshot(&state), before.with_clock_at(Slot(59)));
 }
 
 // The clock never goes back: the state keeps the greatest slot it was
@@ -665,13 +703,10 @@ fn inputs_whose_index_is_not_above_the_current_one_are_dropped() {
     }
 }
 
-// Randomness of no bytes is refused as well. The inputs cannot carry it:
-// the type of the field has no such value.
-#[test]
-fn randomness_of_no_bytes_is_not_a_value() {
-    assert_eq!(EpochRandomness::from_bytes(&[]), None);
-    assert!(EpochRandomness::from_bytes(&[0]).is_some());
-}
+// Randomness of no bytes is refused as well, where the bytes become a
+// value: the type of the inputs' field has none of no bytes, and the test
+// of that is with the type (`randomness_rejects_zero_and_sixty_five_bytes`,
+// `src/epoch/context.rs`).
 
 // ---- which prepared epoch is installed, and when ---------------------------
 
@@ -719,6 +754,18 @@ fn of_two_prepared_epochs_that_have_started_the_later_is_installed() {
         "the members of epoch 2"
     );
     assert_eq!(state.epoch_status().start_slot, Some(cip_epoch_start(2)));
+
+    // Epoch 1 was let go with that install. At the next tick it would be
+    // the one prepared epoch that has started: the node installs nothing
+    // and is still in epoch 2.
+    let effects = apply(&mut state, tick(cip_epoch_start(2).0 + 41));
+    assert_eq!(index_of(&state), Some(2));
+    assert_eq!(state.epoch_status().start_slot, Some(cip_epoch_start(2)));
+    assert_eq!(
+        dialled(&state, &effects),
+        ids(1..=2),
+        "the dial pass due at that slot is of epoch 2"
+    );
 
     // Epoch 3 is still prepared, and is installed in its turn.
     let effects = apply(&mut state, tick(cip_epoch_start(3).0));

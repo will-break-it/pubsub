@@ -491,6 +491,15 @@ pub(super) fn snapshot(state: &NodeState) -> Snapshot {
     }
 }
 
+impl Snapshot {
+    /// This snapshot with the slot clock at `slot` and nothing else
+    /// changed: what a state shows that only the clock moved.
+    pub(super) fn with_clock_at(mut self, slot: Slot) -> Self {
+        self.epoch_status.now = slot;
+        self
+    }
+}
+
 /// The peers admitted on the topic in this epoch.
 pub(super) fn admitted(state: &NodeState) -> BTreeSet<PeerId> {
     state.admitted.get(&topic_t()).cloned().unwrap_or_default()
@@ -1461,6 +1470,37 @@ fn a_request_before_the_first_epoch_is_installed_is_dropped_silently() {
     let effects = apply(&mut state, request(1));
     assert!(is_reply(&state, &effects, 1, Act::Accepted));
     assert!(is_linked(&state, 1));
+}
+
+// Checks 1a and 1c come before the epoch, also at a node that is in none.
+// Before its first install a node reports a message that another peer than
+// its emitter delivered, and a message whose signature does not verify, as
+// it does in an epoch, and changes nothing. Only a message that passes
+// both is dropped for the epoch, unreported (the test above).
+#[test]
+fn a_node_in_no_epoch_reports_a_forwarded_message_and_a_bad_signature() {
+    for act in ACTS {
+        let mut state = cip_state(NODE, strategies(Some(0), None, None));
+        assert_eq!(state.epoch_context(), None);
+        let before = snapshot(&state);
+
+        // 1a: a valid message of node 2, delivered by node 1.
+        let forwarded = delivered(1, link_message(2, act.action(), &Binding::valid()));
+        let effects = apply(&mut state, forwarded);
+        assert!(is_violation_by(&effects, 1), "{act:?}, forwarded");
+
+        // 1c: a message of node 1 with a signature that covers nothing.
+        let mut unsigned = link_message(1, act.action(), &Binding::valid());
+        unsigned.signature = Signature::new(vec![0; 64]);
+        let effects = apply(&mut state, delivered(1, unsigned));
+        assert!(is_violation_by(&effects, 1), "{act:?}, signature");
+
+        assert_eq!(snapshot(&state), before, "{act:?}");
+
+        // The control: the same message validly signed is not reported.
+        assert!(apply(&mut state, valid(1, act)).is_empty(), "{act:?}");
+        assert_eq!(snapshot(&state), before, "{act:?}");
+    }
 }
 
 /// Whether the pair (node, `n`) passes the CIP's gate at `buckets` under
