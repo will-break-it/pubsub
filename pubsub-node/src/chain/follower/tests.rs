@@ -2761,47 +2761,380 @@ fn an_epoch_the_wall_clock_has_left_that_cannot_be_read_any_more_is_let_go() {
     );
 }
 
+/// The narrowing of topic one after these policy states, as the map of an
+/// epoch.
+fn topic_one_narrowed(policies: &[PublicationPolicy]) -> Narrowings {
+    Narrowings::from([(topic(topic_one()), narrowed(policies))])
+}
+
+/// The transaction `id` that spends the output `spent` of topic one's
+/// entry and puts the entry again with `policy`.
+fn policy_change(id: u8, spent: (u8, u32), policy: DatumPolicy) -> Tx {
+    tx(id)
+        .spends(spent.0, spent.1)
+        .topic(&topic_datum(topic_one(), policy))
+}
+
+/// The inputs `given` with other narrowings.
+fn renarrowed(given: &Seen, narrowings: Narrowings) -> Seen {
+    let Seen::Inputs {
+        epoch,
+        start,
+        end,
+        eta,
+        snapshot,
+        ..
+    } = given.clone()
+    else {
+        panic!("{given:?}");
+    };
+    Seen::Inputs {
+        epoch,
+        start,
+        end,
+        eta,
+        snapshot,
+        narrowings,
+    }
+}
+
 #[test]
 fn after_a_rollback_the_narrowings_are_those_of_the_chain_as_it_is() {
     let (mut world, given) = given_epoch_three();
-    world.block(
-        1020,
-        vec![tx(0x40)
-            .spends(0xd0, 1)
-            .topic(&topic_datum(topic_one(), listing(&[1])))],
-    );
+    world.block(1020, vec![policy_change(0x40, (0xd0, 1), listing(&[1]))]);
     assert!(matches!(world.poll().last(), Some(Seen::Tip { .. })));
 
     // The block with the change of policy is replaced by one that opens
-    // the topic anew.
+    // the topic anew. The inputs are given again with the narrowings of
+    // the chain as it is. A node that is in the epoch does not take inputs
+    // for it a second time, so the narrowings are given in a view of the
+    // tip as well: that is where such a node takes them from.
     world.source.chain().rollback_to(2);
     let b3 = world.block(
         1021,
-        vec![tx(0x41)
-            .spends(0xd0, 1)
-            .topic(&topic_datum(topic_one(), DatumPolicy::Open))],
+        vec![policy_change(0x41, (0xd0, 1), DatumPolicy::Open)],
     );
-    let Seen::Inputs { snapshot, .. } = given else {
-        panic!("{given:?}");
-    };
+    let open = topic_one_narrowed(&[PublicationPolicy::Open]);
     assert_eq!(
         world.poll(),
         vec![
             rolled_back(3),
             healthy(b3),
-            Seen::Inputs {
-                epoch: 3,
-                start: 1000,
-                end: 1100,
-                eta: eta_of(3),
-                snapshot,
-                narrowings: Narrowings::from([(
-                    topic(topic_one()),
-                    narrowed(&[PublicationPolicy::Open]),
-                )]),
+            renarrowed(&given, open.clone()),
+            Seen::Tip {
+                horizon: b3,
+                narrowings: vec![(3, open)],
             },
         ],
     );
+    // Once.
+    assert_eq!(world.poll(), vec![healthy(b3)]);
+}
+
+#[test]
+fn a_revocation_confirmed_by_the_chain_that_took_the_place_reaches_an_epoch_given_before() {
+    // Epoch 3 was given with no narrowing, and the wall clock is in it.
+    let (mut world, given) = given_epoch_three();
+
+    // Block 2 is replaced by one that restricts topic one to node 1, after
+    // the cutoff of epoch 3: the snapshot is the one given, and node 2 is
+    // revoked.
+    world.source.chain().rollback_to(1);
+    let b2 = world.block(987, vec![policy_change(0x40, (0xd0, 1), listing(&[1]))]);
+    let to_one = topic_one_narrowed(&[restricted_to(&[1])]);
+    assert_eq!(
+        world.poll(),
+        vec![
+            rolled_back(2),
+            healthy(b2),
+            renarrowed(&given, to_one.clone()),
+            Seen::Tip {
+                horizon: b2,
+                narrowings: vec![(3, to_one.clone())],
+            },
+        ],
+    );
+    assert!(!to_one[&topic(topic_one())].permits(&key(2), &keys(&[1, 2])));
+
+    // Said once, and the epoch is narrowed from there as any other.
+    assert_eq!(world.poll(), vec![healthy(b2)]);
+    let b3 = world.block(990, vec![policy_change(0x41, (0x40, 0), listing(&[]))]);
+    assert_eq!(
+        world.poll(),
+        vec![
+            healthy(b3),
+            Seen::Tip {
+                horizon: b3,
+                narrowings: vec![(
+                    3,
+                    topic_one_narrowed(&[restricted_to(&[1]), restricted_to(&[])]),
+                )],
+            },
+        ],
+    );
+}
+
+#[test]
+fn a_narrowing_the_chain_no_longer_confirms_is_taken_back_from_an_epoch_given_before() {
+    let (mut world, given) = given_epoch_three();
+    let b3 = world.block(1020, vec![policy_change(0x40, (0xd0, 1), listing(&[1]))]);
+    let to_one = topic_one_narrowed(&[restricted_to(&[1])]);
+    assert_eq!(
+        world.poll(),
+        vec![
+            healthy(b3),
+            Seen::Tip {
+                horizon: b3,
+                narrowings: vec![(3, to_one)],
+            },
+        ],
+    );
+
+    // The block with the restriction is replaced by one with nothing in
+    // it: on the chain as it is, nothing narrows the epoch.
+    world.source.chain().rollback_to(2);
+    let b3 = world.block(1021, Vec::new());
+    assert_eq!(
+        world.poll(),
+        vec![
+            rolled_back(3),
+            healthy(b3),
+            given,
+            Seen::Tip {
+                horizon: b3,
+                narrowings: vec![(3, Narrowings::new())],
+            },
+        ],
+    );
+    assert_eq!(world.poll(), vec![healthy(b3)]);
+}
+
+#[test]
+fn narrowings_that_a_rollback_leaves_as_last_given_are_in_no_view_of_the_tip() {
+    let (mut world, given) = given_epoch_three();
+    world.block(1020, vec![policy_change(0x40, (0xd0, 1), listing(&[1]))]);
+    assert!(matches!(world.poll().last(), Some(Seen::Tip { .. })));
+
+    // The same change of policy is in the block that takes the place, one
+    // slot later. What was last given for the epoch, in a view of the tip,
+    // is what the chain confirms now.
+    world.source.chain().rollback_to(2);
+    let b3 = world.block(1021, vec![policy_change(0x40, (0xd0, 1), listing(&[1]))]);
+    let to_one = topic_one_narrowed(&[restricted_to(&[1])]);
+    assert_eq!(
+        world.poll(),
+        vec![rolled_back(3), healthy(b3), renarrowed(&given, to_one)],
+    );
+    assert_eq!(world.poll(), vec![healthy(b3)]);
+}
+
+#[test]
+fn one_view_of_the_tip_follows_the_inputs_given_again_and_names_every_epoch() {
+    let mut world = World::deployed();
+    world.block(1090, Vec::new());
+    let outputs = world.poll_at(1050);
+    assert_eq!(epochs_given(&outputs), vec![3, 4]);
+    let [.., third, fourth] = outputs.as_slice() else {
+        panic!("{outputs:?}");
+    };
+
+    // The chain that takes the place confirms a restriction after the
+    // cutoffs of both epochs.
+    world.source.chain().rollback_to(1);
+    world.block(1089, Vec::new());
+    let b3 = world.block(1091, vec![policy_change(0x40, (0xd0, 1), listing(&[1]))]);
+    let to_one = topic_one_narrowed(&[restricted_to(&[1])]);
+    assert_eq!(
+        world.poll(),
+        vec![
+            rolled_back(2),
+            healthy(b3),
+            renarrowed(third, to_one.clone()),
+            renarrowed(fourth, to_one.clone()),
+            Seen::Tip {
+                horizon: b3,
+                narrowings: vec![(3, to_one.clone()), (4, to_one)],
+            },
+        ],
+    );
+}
+
+#[test]
+fn an_epoch_given_again_is_in_a_view_of_the_tip_though_a_later_one_ends_the_poll() {
+    let mut world = on_a_ledger();
+    world.source.chain().set_ledger_nonce(12, [0x77; 32]);
+    assert_eq!(epochs_given(&world.poll_at(2050)), vec![3, 4]);
+
+    // The chain that takes the place restricts topic one after the cutoff
+    // of both epochs. The beacon has the nonce of ledger epoch 12, and
+    // the block the follower asks for after a cutoff cannot be asked for.
+    world.source.chain().rollback_to(1);
+    let b2 = world.block(1822, vec![policy_change(0x40, (0xd0, 1), listing(&[1]))]);
+    // The wall clock goes on into epoch 13, whose cutoff, slot 2820, the
+    // chain has not passed: epoch 13 is of the window and the follower
+    // asks for a block, after it has looked at epochs 3 and 4 again.
+    world.source.fail(Question::BlockAfter, Fault::Away);
+    let outputs = world.poll_at(3000);
+    let to_one = topic_one_narrowed(&[restricted_to(&[1])]);
+    assert_eq!(epochs_given(&outputs), vec![3, 4]);
+    let [.., Seen::Tip {
+        horizon,
+        narrowings,
+    }, unavailable] = outputs.as_slice()
+    else {
+        panic!("{outputs:?}");
+    };
+    assert_eq!(*horizon, b2);
+    assert_eq!(narrowings, &vec![(3, to_one.clone()), (4, to_one)]);
+    assert!(is_unavailable(unavailable));
+}
+
+/// One turn of a history in which confirmed blocks are replaced.
+#[derive(Clone, Debug)]
+enum Turn {
+    /// A block with one change of a topic's entry.
+    Change(Change),
+    /// The blocks above the tip less this many go, and none of the first
+    /// three: the snapshot of epoch 3 stays as it is.
+    Replace { blocks: u64 },
+}
+
+fn any_turns() -> impl Strategy<Value = Vec<Turn>> {
+    let change = (0_u64..40, any::<bool>(), any_policy(), any::<bool>()).prop_map(
+        |(gap, second, policy, poll)| {
+            Turn::Change(Change {
+                gap,
+                second,
+                policy,
+                poll,
+            })
+        },
+    );
+    proptest::collection::vec(
+        prop_oneof![
+            4 => change,
+            1 => (1_u64..4).prop_map(|blocks| Turn::Replace { blocks }),
+        ],
+        0..16,
+    )
+}
+
+/// The chain of a generated history as it stands after one of its blocks.
+#[derive(Clone, Debug)]
+struct Standing {
+    slot: u64,
+    /// Where each topic's entry is, while it has one.
+    entries: [Option<(u8, u32)>; 2],
+    /// The policy state the block confirmed, and for which topic.
+    confirmed: Option<(usize, PublicationPolicy)>,
+}
+
+proptest! {
+    // Each case reads its chain again from the start after every block
+    // that is replaced.
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// A node that is in epoch 3 takes the inputs of that epoch once and
+    /// its narrowings from the views of the tip from then on. Over a
+    /// history in which confirmed blocks after the epoch's cutoff are
+    /// replaced, what such a node holds at the end is what the chain as it
+    /// is confirms after the cutoff, and what a follower that reads that
+    /// chain for the first time gives with the inputs.
+    #[test]
+    fn a_node_in_an_epoch_holds_the_narrowings_of_the_chain_as_it_is(turns in any_turns()) {
+        let mut world = World::new(0, 0);
+        world.block(900, vec![genesis()]);
+        world.block(900, vec![tx(0xd1)
+            .spends(0x02, 0)
+            .topic(&topic_datum(topic_two(), DatumPolicy::Open))]);
+        world.block(986, Vec::new());
+        let ids = [topic_one(), topic_two()];
+
+        // What the node holds for epoch 3.
+        let mut held = None;
+        let mut take = |outputs: Vec<Seen>| -> Result<(), TestCaseError> {
+            for output in outputs {
+                match output {
+                    Seen::Inputs { epoch, narrowings, .. } => {
+                        prop_assert_eq!(epoch, 3);
+                        // Inputs for the epoch the node is in are dropped.
+                        held.get_or_insert(narrowings);
+                    }
+                    Seen::Tip { narrowings, .. } => {
+                        for (epoch, narrowings) in narrowings {
+                            prop_assert_eq!(epoch, 3);
+                            prop_assert!(held.is_some(), "a view of the tip before the inputs");
+                            held = Some(narrowings);
+                        }
+                    }
+                    Seen::Status(ChainStatus::Healthy { .. } | ChainStatus::DeepRollback { .. })
+                    | Seen::Addresses(_)
+                    | Seen::Keys(_) => {}
+                    Seen::Status(other) => prop_assert!(false, "{other:?}"),
+                }
+            }
+            Ok(())
+        };
+        take(world.poll_told(1050))?;
+
+        // The chain after each block above the third.
+        let mut chain = vec![Standing {
+            slot: 986,
+            entries: [Some((0xd0, 1)), Some((0xd1, 0))],
+            confirmed: None,
+        }];
+        for (turn, id) in turns.iter().zip(0x60_u8..) {
+            match turn {
+                Turn::Change(change) => {
+                    let last = chain.last().expect("the third block").clone();
+                    let slot = last.slot + change.gap;
+                    let which = usize::from(change.second);
+                    let mut entries = last.entries;
+                    let (txs, confirmed) = match entries[which] {
+                        Some((spent, index)) => {
+                            let mut next = tx(id).spends(spent, index);
+                            if let Some(policy) = &change.policy {
+                                next = next.topic(&topic_datum(ids[which], policy.clone()));
+                            }
+                            entries[which] = change.policy.as_ref().map(|_| (id, 0));
+                            let observed = match &change.policy {
+                                Some(policy) => crate::chain::publication_policy(policy),
+                                None => PublicationPolicy::Restricted(BTreeSet::new()),
+                            };
+                            (vec![next], Some((which, observed)))
+                        }
+                        None => (Vec::new(), None),
+                    };
+                    world.block(slot, txs);
+                    chain.push(Standing { slot, entries, confirmed });
+                    if change.poll {
+                        take(world.poll_told(1050))?;
+                    }
+                }
+                Turn::Replace { blocks } => {
+                    let keep = chain.len().saturating_sub(usize::try_from(*blocks).expect("a few")).max(1);
+                    chain.truncate(keep);
+                    world.source.chain().rollback_to(2 + u64::try_from(keep).expect("a few"));
+                }
+            }
+        }
+        // A last block, in a slot of its own so that it is no block that
+        // was there before.
+        let last = chain.last().expect("the third block").slot;
+        world.block(last + 41, Vec::new());
+        take(world.poll_told(1050))?;
+
+        let mut expected = Narrowings::new();
+        for (which, observed) in chain.iter().filter_map(|standing| standing.confirmed.as_ref()) {
+            expected.entry(topic(ids[*which])).or_default().observe(observed);
+        }
+        prop_assert_eq!(held.as_ref(), Some(&expected));
+
+        let mut fresh = world.second(0, 0);
+        let mut at_once = BTreeMap::new();
+        latest_narrowings(&mut at_once, &fresh.poll_told(1050));
+        prop_assert_eq!(at_once, BTreeMap::from([(3, expected)]));
+    }
 }
 
 #[test]

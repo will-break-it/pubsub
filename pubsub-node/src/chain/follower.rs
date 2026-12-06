@@ -91,6 +91,14 @@
 //! - no snapshot, with one of the statuses above: that status and
 //!   `SnapshotDiverged`, at every poll.
 //!
+//! The inputs given again carry the epoch's narrowings on the chain as it
+//! is now. A node that is in the epoch takes no inputs for it a second
+//! time, and takes narrowings from a view of the tip only. So if those
+//! narrowings are not the ones last given for the epoch, they are given in
+//! a [`FollowerOutput::Tip`] as well, after the inputs of that poll: a
+//! revocation that only the chain as it is now confirms reaches the node,
+//! and a narrowing that chain does not confirm is taken back.
+//!
 //! That goes for the epochs the wall clock has left as well, since a node
 //! may still be in one of them. Of such an epoch that has no snapshot any
 //! more, `SnapshotDiverged` is said once and the epoch is let go: nothing
@@ -177,7 +185,8 @@ pub enum FollowerOutput {
     /// The inputs of an epoch.
     Inputs(Box<EpochInputs>),
     /// The narrowings of the epochs given, after a policy state that
-    /// changed one of them was confirmed.
+    /// changed one of them was confirmed, or after an epoch was given
+    /// again with other narrowings than were last given for it.
     Tip(Box<TipView>),
     /// How the reading goes.
     Status(ChainStatus),
@@ -254,15 +263,15 @@ struct Followed {
     /// The snapshot and the randomness as last given.
     snapshot: Arc<RegistrySnapshot>,
     eta: EpochRandomness,
-    /// The epoch's narrowings. `None` from the moment the chain is read
-    /// again from its start until the epoch has been looked at again.
-    live: Option<Live>,
-}
-
-struct Live {
-    accumulator: NarrowingAccumulator,
-    /// The narrowings as last given.
+    /// The narrowings as last given, with the inputs or in a view of the
+    /// tip. They are kept while the chain is read again from its start: a
+    /// node that is in the epoch holds these, and takes others only from a
+    /// view of the tip.
     given: Arc<Narrowings>,
+    /// What narrows the epoch on the chain as read. `None` from the moment
+    /// the chain is read again from its start until the epoch has been
+    /// looked at again.
+    live: Option<NarrowingAccumulator>,
 }
 
 /// What a poll needs of the horizon to prepare epochs.
@@ -433,14 +442,20 @@ impl FollowerCore {
         let horizon = self.ingest(source, target, out)?;
         out.push(FollowerOutput::Status(ChainStatus::Healthy { horizon }));
         self.give_tip_view(horizon, out);
-        self.prepare(source, wall_slot, horizon, out)
+        let prepared = self.prepare(source, wall_slot, horizon, out);
+        // An epoch given again after the chain was read from its start may
+        // have other narrowings than were last given for it. A node that
+        // is in the epoch takes no inputs for it, so they are given in a
+        // view of the tip, after the inputs and whatever ended the pass.
+        self.give_tip_view(horizon, out);
+        prepared
     }
 
     /// Forgets everything read from the chain, to read it again from its
     /// start. What was given stays as the measure of what is read then:
-    /// the epochs with their snapshots and randomness, the addresses and
-    /// the snapshot keys. The beacon stays too, with the nonces it has
-    /// read.
+    /// the epochs with their snapshots, randomness and narrowings, the
+    /// addresses and the snapshot keys. The beacon stays too, with the
+    /// nonces it has read.
     fn forget(&mut self) {
         self.horizon = None;
         self.index = RegistryIndex::new(self.config.deployment.clone(), Arc::clone(&self.rules));
@@ -552,7 +567,7 @@ impl FollowerCore {
         for followed in self.epochs.values_mut() {
             if let Some(live) = &mut followed.live {
                 for (topic, policy) in ingested.iter().flat_map(|read| &read.observed) {
-                    live.accumulator.observe(topic, policy);
+                    live.observe(topic, policy);
                 }
             }
         }
@@ -574,7 +589,9 @@ impl FollowerCore {
     }
 
     /// Gives the narrowings of every epoch followed, if those of one of
-    /// them are not as last given.
+    /// them are not as last given. An epoch that has not been looked at
+    /// again since the chain was last read from its start is left out:
+    /// what narrows it on the chain as it is has not been read.
     fn give_tip_view(&mut self, horizon: BlockRef, out: &mut Vec<FollowerOutput>) {
         let mut changed = false;
         let mut narrowings = Vec::new();
@@ -582,12 +599,12 @@ impl FollowerCore {
             let Some(live) = &mut followed.live else {
                 continue;
             };
-            let current = live.accumulator.current();
+            let current = live.current();
             // An accumulator that observed nothing hands out the map it
             // handed out before.
-            if !Arc::ptr_eq(&current, &live.given) && *current != *live.given {
+            if !Arc::ptr_eq(&current, &followed.given) && *current != *followed.given {
                 changed = true;
-                live.given = Arc::clone(&current);
+                followed.given = Arc::clone(&current);
             }
             narrowings.push((*epoch, current));
         }
@@ -850,23 +867,25 @@ impl FollowerCore {
             accumulator.observe(topic, policy);
         }
         let narrowings = accumulator.current();
-        let followed = Followed {
-            snapshot: Arc::clone(&ready.snapshot),
-            eta: ready.eta,
-            live: Some(Live {
-                accumulator,
-                given: Arc::clone(&narrowings),
-            }),
-        };
-        let before = self.epochs.insert(epoch, followed);
-        let same = |before: &Followed| {
-            (before.snapshot.digest, before.eta) == (ready.snapshot.digest, ready.eta)
-        };
-        if before.is_some_and(|before| !same(&before)) {
+        let before = self.epochs.remove(&epoch);
+        let diverged = before.as_ref().is_some_and(|before| {
+            (before.snapshot.digest, before.eta) != (ready.snapshot.digest, ready.eta)
+        });
+        if diverged {
             out.push(FollowerOutput::Status(ChainStatus::SnapshotDiverged {
                 epoch,
             }));
         }
+        let followed = Followed {
+            snapshot: Arc::clone(&ready.snapshot),
+            eta: ready.eta,
+            // Of an epoch given before, the narrowings last given stay the
+            // measure: a node that is in the epoch does not take the
+            // inputs, and is given what differs in a view of the tip.
+            given: before.map_or_else(|| Arc::clone(&narrowings), |before| before.given),
+            live: Some(accumulator),
+        };
+        self.epochs.insert(epoch, followed);
 
         let kept = usize::try_from(
             self.config
