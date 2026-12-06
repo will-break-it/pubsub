@@ -64,7 +64,9 @@
 //!   after an epoch's cutoff into what they leave permitted. Beside them,
 //!   and the one part that reads and writes files: the chain of a devnet
 //!   ([`chain::DevnetChain`]), a log that every process of the devnet reads
-//!   by the same rules and any of them may append to.
+//!   by the same rules and any of them may append to. And the address
+//!   book ([`chain::AddressBook`]), where the transport asks what the
+//!   chain reader last read about its peers.
 //! - [`PeerDirectory`] — the two questions the transport has about a peer
 //!   before it spends anything on it: where the registry says the peer can
 //!   be reached, and whether it is registered at all.

@@ -21,11 +21,15 @@
 //! - [`snapshot`]: the snapshot an epoch is derived from, built from the
 //!   registries at its cutoff; the snapshot's digest; and the fold of the
 //!   policy states confirmed after the cutoff into the epoch's narrowings.
+//! - [`address_book`]: what the chain reader last read about who is
+//!   registered and where each node can be reached, held where the
+//!   transport can ask.
 //!
 //! Nothing here knows the node's state, and only [`devnet`] performs I/O:
 //! it reads and writes the files of a devnet's chain. The rest is values
 //! and functions over them.
 
+pub mod address_book;
 pub mod datum;
 pub mod devnet;
 pub mod index;
@@ -35,6 +39,7 @@ pub mod snapshot;
 pub mod source;
 pub mod types;
 
+pub use address_book::AddressBook;
 pub use datum::{
     decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
     Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,
