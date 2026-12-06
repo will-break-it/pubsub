@@ -61,7 +61,10 @@
 //!   make it do; the three datums (the parameters, a node registration, a
 //!   topic registration) decoded against their layouts; and the digest of a
 //!   registry snapshot, with the fold of the publication policies confirmed
-//!   after an epoch's cutoff into what they leave permitted.
+//!   after an epoch's cutoff into what they leave permitted. Beside them,
+//!   and the one part that reads and writes files: the chain of a devnet
+//!   ([`chain::DevnetChain`]), a log that every process of the devnet reads
+//!   by the same rules and any of them may append to.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness

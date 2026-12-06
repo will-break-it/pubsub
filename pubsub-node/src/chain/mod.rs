@@ -14,15 +14,20 @@
 //! - [`source`]: the questions the reader asks of whatever the chain is read
 //!   from, and the error such a source answers with.
 //! - [`memory`]: a chain held in memory, written by calls, with rollbacks.
+//! - [`devnet`]: a devnet's chain, kept in a file that every process of
+//!   the devnet reads by the same rules and any of them may append to.
 //! - [`index`]: the registries as the chain's transactions leave them, and
 //!   the rules by which an output at a registry counts as an entry.
 //! - [`snapshot`]: the snapshot an epoch is derived from, built from the
 //!   registries at its cutoff; the snapshot's digest; and the fold of the
 //!   policy states confirmed after the cutoff into the epoch's narrowings.
 //!
-//! Nothing here performs I/O or knows the node's state.
+//! Nothing here knows the node's state, and only [`devnet`] performs I/O:
+//! it reads and writes the files of a devnet's chain. The rest is values
+//! and functions over them.
 
 pub mod datum;
+pub mod devnet;
 pub mod index;
 pub mod memory;
 pub mod plutus_data;
@@ -35,6 +40,7 @@ pub use datum::{
     Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,
     NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
 };
+pub use devnet::{devnet_tx_hash, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability};
 pub use index::{
     Applied, CipRules, DeploymentConfig, OutOfOrder, RegistryIndex, RegistryRules, RegistryView,
     ViewError,
