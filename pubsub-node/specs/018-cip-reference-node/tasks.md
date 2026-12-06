@@ -1133,7 +1133,7 @@ its pass, which therefore asks every pick it has a message for. The tests
 of `src/state/tests/cip_link.rs` that write `state.epoch.index` reach their
 index by installs from then on.
 
-- [ ] T054 [US4] Tests first (through `apply`), failing for the right reason
+- [x] T054 [US4] Tests first (through `apply`), failing for the right reason
       before T055: install clears links, admissions and refusals and sets
       topics, registered nodes, subscriptions (own active entry ∩ live topics)
       and candidates, then dials; inputs dropped for a wrong deployment, empty
@@ -1146,31 +1146,105 @@ index by installs from then on.
       interleaving of ticks and inputs the current index never decreases and
       equals the greatest prepared index whose start has passed; a prototype
       state ignores the new events.
-- [ ] T055 [US4] Implement. Scope: DESIGN 6.2 (`SlotTick`, `EpochInputs`),
+      Done: 33 tests in `src/state/tests/cip_epoch.rs`, through `apply`, on
+      states built by `into_cip` with Ed25519 keys; the fixtures for a
+      snapshot, the inputs of an epoch and an install are in
+      `src/state/tests/mod.rs` (`cip_snapshot`, `cip_inputs`,
+      `cip_install`). Against handlers of the two events that do nothing,
+      28 of the 33 fail; the five that pass hold that something does not
+      happen, or are the test of the randomness type, and each of the
+      first four fails under a single change of the list in ADR 0052,
+      "Tests". Empty randomness has no test through `apply`: the type of
+      the field has no such value (`randomness_of_no_bytes_is_not_a_value`).
+      Beyond the list: the clock keeps the greatest slot; a topic that ends
+      is dropped at its last boundary; inputs for a prepared index replace
+      the ones kept; a pass is made once and the next gap counted from it;
+      the configured interval, and zero read as one; what an install gives
+      the message path (the node keys of an open topic, the retention
+      counted from the epoch's index, `NotParticipating` for a state in no
+      epoch); a link message of the epoch before an install, for each of
+      the four actions; a `Registered` event with no publishers for a topic
+      the snapshot restricts to nobody; the streams do not bring an idle
+      state into an epoch. 61 single changes were made, one at a time, to
+      the engine, to the arms of `apply`, to `into_cip` and to the dial
+      pass: 59 fail a test, and the two that pass change nothing a test
+      could see (ADR 0052, "Tests"). One test was strengthened by that
+      round (an interval of zero).
+      The tests of earlier packages that fed a CIP-profile state by the
+      registry streams, by `Event::Epoch` or by writing `state.epoch.index`
+      are on installs: `cip_link.rs` (with a test dial strategy whose picks
+      the test sets), `cip_message.rs`, `epoch_context.rs` (ADR 0052, "What
+      changed in the tests of earlier packages").
+- [x] T055 [US4] Implement. Scope: DESIGN 6.2 (`SlotTick`, `EpochInputs`),
       9.1, 9.2, 9.3, 9.4, 6.5 (`epoch_context` gated by phase,
       `epoch_status`), `CipParts.epoch`; App B 2.11. In `Snapshots` mode the
       four stream events are ignored; in `Streams` mode the new ones are.
       Files: `src/event.rs`, `src/state.rs`, `src/state/epoch.rs`,
       `src/state/tests/cip_epoch.rs`,
       `docs/decisions/0052-epoch-engine-phases-degraded-mode.md`.
-- [ ] T056 [US4] Write ADR 0052 (Epoch engine: prepared inputs, phases and
+      Found, each with its reason in ADR 0052 ("Where the design documents
+      differ, and what was built"): no check for empty randomness, which
+      the type excludes; the install clears `selected` beside the sets of
+      DESIGN 9.4; the retries are a count of passes (`dial_passes`) and not
+      a step value, which cannot tell the ladder from an interval of 16 or
+      less; an interval of zero is read as one slot; `EpochConfig` is
+      comparable and its default is `Hold`, 30, 1; the recovery hooks of
+      DESIGN 9.3 and 9.4 step 9 are not called, since they do not exist;
+      the guard of the dial pass is the gate on `epoch_context`, unchanged;
+      the readiness check of a link Request (ADR 0051) is removed, since
+      check 2 answers it. Not built here, as the plan divides the engine:
+      rule 2 of `advance` with `Overrun` and `Stopped`, the narrowings, the
+      chain status and the tip view (WP15). Until then a node whose epoch
+      ended with nothing prepared stays `Running`, `EpochStatus` has
+      `overrun_slots` and `chain` at `None`, and the inputs' narrowings are
+      carried and not read. Files beyond the plan's list: `src/lib.rs` (the
+      three public types and a line of documentation),
+      `src/state/link.rs`, `src/topic_registry/topic_entry.rs` (two lint
+      allowances gone), `src/state/tests/mod.rs`, `cip_link.rs`,
+      `cip_message.rs` and `epoch_context.rs`, and
+      `docs/decisions/0051-link-preimage-v3-and-admission-set.md` (a line
+      that names ADR 0052). No dependency, `Cargo.lock` unchanged.
+- [x] T056 [US4] Write ADR 0052 (Epoch engine: prepared inputs, phases and
       degraded mode) in
       `docs/decisions/0052-epoch-engine-phases-degraded-mode.md`, in the
       existing ADR format, with the decision summarised in DESIGN 19, and add
-      it to `docs/decisions/README.md`.
-- [ ] T057 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      it to `docs/decisions/README.md`. Done. The record states the whole
+      decision, degraded mode and the narrowing at the tip included, and
+      says which of the two packages builds what; WP15 adds what it finds
+      to the same record.
+- [x] T057 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: adds arms to `apply` and a
       guard in `handle_heartbeat`. If the pin fails, check that the guard is
       inactive in `Streams` mode. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: all three pass at each of the package's commits; 1436 tests in
+      the library with all features (1406 before), the 12 of the allocation
+      test and the six pin tests with their recorded digests.
 
 ---
 
 ## WP15 — Core epoch engine II: tip narrowing, chain status, degraded mode
 
 **Story**: US4 · **Depends on**: WP14 · **Size**: M · **ADR**: none (0052)
+
+**Note (from WP14)**: ADR 0052 states the decision for both packages and
+lists, under "What each of the two packages builds", what is left: rule 2
+of `advance` (it goes between the install and the dial pass), the phases
+`Overrun` and `Stopped`, the two events, the narrowings and
+`RevokedAtTip`. `EpochState` has no `narrowings`, `unreadable` or `chain`
+field yet. `EpochStatus` has all its fields, with `overrun_slots` and
+`chain` at `None`. `install_epoch` takes the inputs apart by name and
+binds `narrowings` to nothing: that is the place where a prepared epoch's
+narrowing comes into force. The retries are counted in `dial_passes`, not
+stepped. `EpochState::in_epoch` is the one place that says which phases
+are in an epoch, and `epoch_context` reads it, so a stopped node needs no
+check of its own anywhere else: its dial pass, its link handler and its
+acceptance point refuse already. Clearing the links of a stopped node is
+this package's. The fixtures `cip_snapshot`, `cip_inputs`, `cip_install`,
+`tick` and `prepared` are in `src/state/tests/mod.rs`; `state_under` in
+`cip_epoch.rs` builds a state with a given `EpochConfig`.
 
 - [ ] T058 [US4] Tests first, failing for the right reason before T059:
       `Overrun` at the end slot when nothing is prepared; `Stopped` after
@@ -1399,6 +1473,19 @@ and F40).
 **Note (from WP11)**: `SlotClock::new` returns a `Result`: an anchor with a
 slot length of zero is refused (`ClockError::ZeroSlotLength`). `slot_ticker`
 is not built; it goes into `src/epoch/clock.rs` beside the clocks (ADR 0053).
+
+**Note (from WP14)**: a CIP-profile state ignores `MembershipUpdate`,
+`TopicRegistryUpdate`, `Synced` and `Epoch`, and is ready from its first
+install; `Node::from_parts` starts no registry indexer for it. The engine
+needs a `SlotTick` for each slot and the `EpochInputs` of an epoch before
+its first slot; inputs that come late are installed when they come, and
+the state keeps four prepared epochs at most (ADR 0052). `Event::Heartbeat`
+still makes a dial pass in a CIP-profile state that is in an epoch, and
+is not counted among the engine's retries: the shell of the CIP profile
+has no need to send it. `CipParts.epoch` takes an `EpochConfig`, whose default
+is `Hold`, 30 slots, one epoch length; a `redial_interval_slots` of zero
+is read as one by the engine, and the configuration (WP25) may refuse it
+earlier.
 
 **Note (from WP09)**: under `DeliveryRecord::Both`, the default of
 `RecoveryConfig`, every message a CIP-profile state accepts is appended to
@@ -1789,6 +1876,11 @@ resolve again.
 **Story**: US6 · **Depends on**: WP18 · **Size**: M · **ADR**: none (0060,
 0062)
 
+**Note (from WP14)**: `NodeState::epoch_status` carries a lint expectation
+(`dead_code` outside the tests) that names the status view as its reader.
+The expectation fails the build once the view reads the function, and goes
+then.
+
 **Note (from WP09)**: a publication the store does not record is delivered
 to the node's application and sent on no link (`deviations.md`, W09-9).
 Step 10 of DESIGN 8.4 then answers `Accepted` with `forwarded_to: 0`, the
@@ -2024,6 +2116,13 @@ shorter copy made earlier.
 ## WP31 — Stream tracker, chain checks, gap reporting
 
 **Story**: US7 · **Depends on**: WP15 · **Size**: M · **ADR**: none (0058)
+
+**Note (from WP14)**: the engine does not call `recovery::on_tick` (DESIGN
+9.3) or `recovery::on_epoch_installed` (DESIGN 9.4, step 9), which do not
+exist. The first goes after `advance` in `handle_slot_tick`
+(`src/state/epoch.rs`), the second at the end of `install_epoch`, which
+knows the index installed and, from `EpochState.current` before it is
+replaced, the one before (ADR 0052).
 
 **Note (from WP09)**: the acceptance point (`src/state/recovery.rs`) decides
 from the store's slot alone, and the store forgets a slot with its last
