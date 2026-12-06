@@ -1161,7 +1161,7 @@ block of one. The views compared are those of the rules as corrected after
 the review of WP13 (ADR 0054, differences 19 to 21): the devnet tools that
 write registrations write them active.
 
-- [ ] T061 [US4] Tests first, failing for the right reason before T062: the
+- [x] T061 [US4] Tests first, failing for the right reason before T062: the
       block-hash vector; a `devnet_tx_hash` vector computed and pinned here; a
       partial last line is ignored until completed; effective slots never
       decrease; a double spend is skipped but counted as a block; a
@@ -1171,10 +1171,10 @@ write registrations write them active.
       existing genesis; property: a random history read through the file
       equals the same history in `MemoryChain`, and two readers of one file
       agree block by block.
-- [ ] T062 [US4] Implement. Scope: DESIGN 11.5 (file format with `signers`,
+- [x] T062 [US4] Implement. Scope: DESIGN 11.5 (file format with `signers`,
       lock, `Durability`); App B 2.7. Files: `src/chain/devnet.rs`,
       `src/chain/mod.rs`.
-- [ ] T063 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T063 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
@@ -1254,6 +1254,16 @@ an address in a spelling that some resolvers read as one (`127.0.0.1`,
 `0x7f.1`, `2130706433`). The address book passes on
 what the datum says; the address policy is the dialler's, on each resolved
 socket address (App C 2.6, step 3).
+
+**Note (from WP16)**: the file chain answers as `MemoryChain` does where
+the two can be compared (`deviations.md`, W16-1): a height or a range above
+its tip is `ChainError::Unavailable`. It reads the log again on every
+question, so a tip is never older than the call. A devnet whose `chain.log`
+is away answers every question with `ChainError::Io` of kind `NotFound`
+(W16-7). `ensure_block_after` appends a tick only when the clock the chain
+was opened with reads a slot after the one asked for, and under the lock
+only if no other process appended such a block meanwhile (W16-6); with a
+clock that follows the log it never appends.
 
 - [ ] T064 [US4] Tests first (MemoryChain and ManualClock; no timers), failing
       for the right reason before T065: inputs are emitted only when the
@@ -1734,6 +1744,26 @@ entry as it is, active or withdrawing with its `claimable_from` (N2;
 of T104 that compares the ledger scan with the index's view does not see a
 builder that changes it; that takes a test of the builder.
 
+**Note (from WP16)**: what the builders and the commands get from
+`DevnetChain` (`deviations.md`, W16-2 to W16-7). `submit` writes the record
+at the slot of the clock the chain was opened with and returns the height
+of its line, whether or not the transaction takes effect; `took_effect`
+says which. Skipped are a double spend, a record that misstates its
+identifier, and a transaction with the identifier of an earlier one that
+took effect: the same inputs, outputs and signers submitted twice take
+effect once. `submit` refuses, with `ChainError::Io` of kind `InvalidInput`
+and nothing written, a transaction whose line would be longer than
+`MAX_LINE_LEN` or that has a datum longer than `MAX_DATUM_LEN` (16 KiB).
+`init` refuses a directory that has a `genesis.toml` or a `chain.log`.
+`tick` as appendix E has it, `ensure_block_after(tip.slot)` on a chain
+opened with a manual clock, appends one tick, or none if another process
+appended a block after that slot between the two looks: the slot it
+returns is read from the tip afterwards. A chain opened with a clock fixed
+at 0, as `LogClock` holds one, appends nothing when it is read. For ADR
+0061: the devnet verifies no signature and runs no script; a line that is
+not a record is a block with nothing in it; the lock is a file and orders
+only the writers that keep to it.
+
 - [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`
       validates; every genesis entry is in the epoch 0 snapshot (cutoff `s0 +
@@ -1769,6 +1799,13 @@ builder that changes it; that takes a test of the builder.
 **Note**: the 40 s bound is measured at the end of the package and recorded in
 `analysis.md`; it is not a test assertion, because no assertion may depend on
 wall-clock time (`analysis.md`, C1).
+
+**Note (from WP16)**: for `degraded_hold`. While `chain.log` is renamed
+away every question to the chain is `ChainError::Io` of kind `NotFound`, and
+no append creates a new log (`deviations.md`, W16-7). A reader that finds
+the log shorter than it last read it answers `ChainError::Malformed` for as
+long as it is, so the harness puts back the file it took away and not a
+shorter copy made earlier.
 
 - [ ] T108 [US6] Tests first (separate processes, chain-log clock, no sleeps),
       failing for the right reason before T109: five processes form the full
@@ -1914,6 +1951,10 @@ wall-clock time (`analysis.md`, C1).
 
 **Story**: US7 · **Depends on**: WP28, WP33 · **Size**: M · **ADR**: none
 (0059)
+
+**Note (from WP16)**: `Durability` is defined in `src/chain/devnet.rs` and
+public as `pubsub_node::chain::Durability` (`deviations.md`, W16-8). This
+package uses it from there or moves it to where both can reach it.
 
 - [ ] T124 [US7] Tests first, failing for the right reason before T125: the
       48-byte cursor vector; a torn segment tail is truncated; a corrupt

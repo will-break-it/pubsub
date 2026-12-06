@@ -1076,3 +1076,404 @@ crate root has no new alias, as after WP11.
   As it was it passed all eight. As it is it fails all eight. The
   ascending order was held before by `the_digest_is_sha256_over_the_layout`
   and the vectors, so the 104 changes above each failed a test then too.
+
+## WP16 — Devnet file chain
+
+Starting commit `8451444`. New code only (`src/chain/devnet.rs`); nothing the
+prototype profile or the experiments run was touched, the pin digests are
+unedited, and no dependency was added. The file format, the block hash, the
+identifier of a transaction and the waiting times of the lock are the
+design's. What follows is where the design is silent, where its two
+documents differ, and three places where what it says was not built as
+written (W16-1, W16-2, W16-5).
+
+### W16-1 — the chain's model is the module's own, not a `MemoryChain`
+
+- **Design**: `DevnetChain { /* dir, genesis, read offset, MemoryChain */ }`
+  (appendix B 2.7); "`MemoryChain` (tests, and inside `DevnetChain`)"
+  (DESIGN 3.1); "`MemoryChain` is the same model without a file" (DESIGN
+  11.5).
+- **Built**: `DevnetChain` holds a model of its own (`Ledger` in
+  `src/chain/devnet.rs`): for each line the block's slot and hash, and for
+  a transaction that took effect its content and the credentials of what
+  it spent; beside them the outputs spent, the outputs created and the
+  identifiers applied. `MemoryChain` is not used outside the tests.
+- **Why**:
+  - A block's hash on the file chain is over the parent's hash and the
+    line. `MemoryChain` computes its own, over the parent's hash and the
+    block's content (ADR 0054, difference 14), and has no way to be given
+    one. The design's vector is of the first kind.
+  - `took_effect(height)` has to say whether the line's transaction took
+    effect. `MemoryChain` does not say which of the transactions pushed to
+    it did.
+  - A line that is not a record has no `MemoryTx`, and a record that
+    misstates its identifier has one whose identifier `MemoryChain` would
+    take as given.
+  - Changing `MemoryChain` to carry these is a change to
+    `src/chain/memory.rs`, which is WP13's and outside this package's
+    files, for behaviour only the file chain has.
+  - The property of the plan compares the file chain with `MemoryChain`.
+    With one inside the other it would compare a model with itself in
+    everything but the parsing. As built, the two are written
+    independently and the property is a check of both.
+- **What agrees**: heights, slots, which transactions took effect, the
+  transactions answered for any watched set and range, and the views a
+  `RegistryIndex` builds from them. The property holds this over generated
+  histories (W16-10). Hashes differ, as ADR 0054 says.
+
+### W16-2 — a line that is not a record is a block with nothing in it
+
+- **Design**: "a line is at most 256 KiB" (DESIGN 11.5); the plan's test
+  list has "an over-long line is rejected". Neither says what a reader
+  does with a line of the file that is longer, or with one that is not
+  hexadecimal, or whose bytes are not a record.
+- **Built**: such a line is a block, with no transaction, at the slot of
+  the block before it. Its hash is over the parent's hash and the line as
+  it stands, whatever its length. A writer does not write one:
+  `submit` refuses a transaction whose record a reader would not accept
+  (the line is longer than `MAX_LINE_LEN`, or a datum is longer than
+  `MAX_DATUM_LEN`) with `ChainError::Io` of kind `InvalidInput`, and
+  nothing is written. "Rejected" is therefore two things: refused on
+  writing, and without effect on reading.
+- **Why a block and not an error**: line *n* is block *n* in every
+  process. A reader that stopped at a line it cannot read would stop every
+  process of the devnet for good, since the log is never rewritten, and
+  one stray write would do it. A reader that left the line out would give
+  the lines after it other heights than their writers were told. Every
+  process reads the same bytes by the same rule, so all still agree on
+  every block and hash.
+- **Why the slot of the block before**: a line that is not a record states
+  no slot. Nothing is read out of a line that failed any part of the
+  check: a line that is a record but for one item gives no slot either.
+- **A line longer than the limit is never held.** It is hashed as it is
+  read and its content dropped once it passes the limit, so a line of any
+  length costs a reader the memory of the limit. The length of a line is
+  checked before its hexadecimal form is decoded, and nothing is sized
+  from a count or a length the bytes state.
+
+### W16-3 — one record has one line
+
+- **Design**: "the lowercase hex of one CBOR value with definite lengths".
+  It does not say whether an integer may be written longer than it has to
+  be, whether upper case is read, nor how an output's `index` relates to
+  its place.
+- **Built**: a line is a record only if it is, character for character,
+  the line the module writes for the record it reads as: lowercase, every
+  integer and every length in its shortest form, definite lengths, nothing
+  after the value. An output's `index` is its place in the list, from 0,
+  and a line whose outputs are numbered otherwise is not a record. An
+  input's index fits 32 bits, as `OutputRef::index` does. Every other line
+  is a block with nothing in it (W16-2).
+- **Why**: the identifier of a transaction is over the CBOR of its content
+  "as a record writes it", and a block's hash is over the line. If two
+  lines read as one record, two readers written to the design could
+  disagree on whether the second form's identifier matches, and a
+  transaction could be written a second time under another hash. With one
+  form, what a reader accepts is exactly what a writer produces, and the
+  check is one comparison after the lenient decoding the library does.
+- **`DevnetOutput` has no index field** (appendix B 2.7 gives it none):
+  the place is the index. `OutputRef`, not appendix B's `OutRef`, is the
+  type of an input: it is the one `src/chain/types.rs` has.
+
+### W16-4 — the limit of an inline datum
+
+- **Design**: none. `tasks.md` leaves the bound to this package: the datum
+  reader bounds nesting and the number of values and not the length of its
+  input (W10-3).
+- **Built**: `MAX_DATUM_LEN` = 16 KiB. A record with a longer datum is not
+  a record (W16-2), on reading and on writing. The datum is measured where
+  it lies in the decoded line, before it is copied.
+- **Sized from**: a decoded datum holds about 128 bytes for each byte of a
+  small input (W10-3), so about 2 MiB at the limit. The index decodes one
+  datum at a time. Without a limit of its own a datum could be the 128 KiB
+  a line's limit leaves, and reach the most a decoded datum holds at all
+  (12.8 MB and its byte strings). A transaction of a Cardano network is
+  itself at most 16 KiB by the protocol parameters in force, so no datum
+  such a network carries is refused.
+- **What a reader holds** is stated in the module's documentation: 48
+  bytes for a line with no transaction in effect, and for one that took
+  effect its content and the references of what it spent and created.
+  That grows with the file, which only whoever can write the devnet's
+  directory can grow.
+
+### W16-5 — which transactions take effect
+
+- **Design**: a transaction spending an already spent input is skipped; a
+  transaction whose `tx_hash` does not match its content is skipped.
+- **Built**, in addition: **a transaction with the identifier of an earlier
+  one that took effect is skipped.** `tasks.md` left this to the package.
+  Under the two rules of the design a record with no input, written a
+  second time whole, would take effect twice and create the same output
+  references twice. `MemoryChain` gives no effect to such a transaction
+  (ADR 0054, difference 16), and the file chain now does the same; the
+  property compares the two on generated histories that write records a
+  second time. Only a transaction that took effect counts: one that was
+  skipped because its record misstated its identifier takes effect when a
+  later record states it rightly.
+- **A record that misstates its identifier is still a record.** Its slot
+  counts for the block and for every block after it (rule 3 of the
+  module), and its transaction is skipped. The design says "skipped" of
+  the transaction, and the record is well-formed. A line that is not a
+  record states no slot (W16-2); the two cases are told apart by whether
+  the line is a record's line, not by whether its transaction takes
+  effect.
+- **A transaction may spend an output that no transaction created.** The
+  devnet has no genesis outputs and runs no script; the double-spend rule
+  is about outputs spent, and an output never created can be spent once.
+  The credentials a transaction "touches" by spending are those of the
+  outputs earlier transactions created, as on `MemoryChain`.
+- **`took_effect(0)` is false**, and a height above the tip is
+  `ChainError::Unavailable`.
+
+### W16-6 — appending
+
+- **An unfinished last line.** The design has a final line without its
+  `"\n"` as "not yet a record". A writer that stopped inside its write
+  leaves one, and it would never become one: the next writer's line would
+  be joined to it. **Built**: a writer that finds the file ending in an
+  unfinished line writes `"\n"`, its own line and `"\n"` in the one write.
+  The unfinished line is then a block (a record if it happens to be one
+  whole, otherwise by W16-2) and the writer's line is the block after it:
+  the height `submit` returns is the tip's plus two.
+- **The lock's time is the operating system's.** The age of a lock file is
+  its modification time against the system clock, and the waiting is real
+  time. The `WallClock` a chain is opened with says which slot a writer is
+  in and nothing else: with a manual clock or a clock driven by the log, a
+  lock's age read from that clock would never pass, or pass at once. The
+  three times are in one value (`LOCK_TIMING`), which a test compares with
+  the design's, and the tests in which a writer gives up run with a
+  shorter one. No test asserts on elapsed time. That a writer waits is
+  shown by the order of the lines: the holder of the lock writes its line
+  and lets the lock go, and the waiting writer's line is the second. That
+  a lock left behind is removed is shown by the append succeeding where
+  nobody else removes the file. The tests give a lock file its age by
+  setting its modification time.
+- **What the lock gives.** It orders the writers that keep to it. A writer
+  held up for more than ten seconds inside its append can find its lock
+  removed as left behind, and its line written beside another writer's.
+  Each line is still written whole, by one write to a file opened for
+  appending, and every reader reads the file the same way, so the chain
+  stays one chain; what can be lost is the height a writer was told. The
+  module's documentation says so. A lock whose time lies in the future, or
+  cannot be read, is not taken for left behind.
+- **`ensure_block_after` looks twice.** It reads the log and returns if
+  the chain has a block after the slot or the writer's slot is not after
+  it; then it takes the lock, reads again, and returns without writing if
+  another process appended such a block meanwhile. Without the second look
+  several processes asked at the same moment would each append a tick,
+  which the plan's test forbids ("appends at most one tick").
+- **A tick carries the writer's slot**, not the slot asked for plus one
+  (appendix B 2.7). A writer whose clock reads a time before the genesis's
+  start writes at slot 0.
+- **`Durability::Sync`** flushes the log's data after the write
+  (`sync_data`). `init` flushes the genesis whatever the durability: it is
+  written once.
+
+### W16-7 — `init`, `open`, and a log that is away
+
+- **`init`** creates the directory if it is not there, then
+  `genesis.toml`, then an empty `chain.log`. It refuses, and writes
+  neither file, when the directory has a `genesis.toml` (the plan's test)
+  **or a `chain.log`**: a log without a genesis is the rest of a devnet,
+  and a new genesis beside it would give its lines other times. It also
+  refuses a slot length of 0 and a number above 2^63 − 1, which a TOML
+  file cannot hold. The refusals are `ChainError::Io` (`AlreadyExists`,
+  `InvalidInput`).
+- **`open`** reads the genesis (at most 4096 bytes; `format = 1`, the two
+  numbers, no other key; a slot length of 0 is refused by the slot clock)
+  and the log once. Anything else in the genesis is
+  `ChainError::Malformed`; a directory with no genesis or no log is
+  `ChainError::Io` of kind `NotFound`, with the path in the message.
+- **A log that is away is an error, on reading and on writing.** No append
+  creates `chain.log`. The devnet scenario in which the chain becomes
+  unavailable (`degraded_hold`, appendix E) moves the file away and
+  expects the source to answer with errors until it is back; a writer
+  that created a new log would start a second chain under the first
+  one's genesis.
+- **A log shorter than it was when last read is `ChainError::Malformed`.**
+  A log replaced by another of at least the same length is not noticed:
+  the reader continues at its offset. The module's documentation states
+  it. The log is read again from that offset, by its path, on every
+  question (`tip`, `block_at`, `transactions`, `took_effect`), which is
+  a handful of system calls when nothing was appended.
+- **The clock anchor** is slot 0 at the genesis's `system_start_unix_ms`
+  with its slot length.
+
+### W16-8 — where the design documents differ, and which was followed
+
+Where `DESIGN.md` and appendix B differ, `DESIGN.md` wins.
+
+- `open(dir, clock, durability)` and `Durability` are DESIGN 11.5's;
+  appendix B 2.7 has `open(dir, clock)` and always `sync_data`.
+  `Durability` is defined in `src/chain/devnet.rs` and re-exported from
+  `pubsub_node::chain`. DESIGN 14.9 uses the same type for recovery
+  persistence; WP35 takes it from here or moves it, and this package
+  leaves that to it.
+- A transaction has `signers`, and its identifier is over `[inputs,
+  outputs, signers]` (DESIGN 11.5); appendix B 2.7 has neither.
+- A transaction whose identifier does not match is skipped (DESIGN 11.5);
+  appendix B 2.7 does not have the rule.
+- The tests are unit tests in `src/chain/devnet.rs`, the file the plan
+  lists. Appendix B names `tests/chain_devnet.rs` and a variant that
+  spawns the writers as child processes. The writers are threads, each
+  with its own `DevnetChain` on the directory: a handle shares nothing
+  with another but the files, so a thread with its own handle is what a
+  process is to the lock and the log, and a child process needs a binary
+  that a later package builds (WP29's `devnet tx`).
+- ADR 0061, which DESIGN 11.5 says states the devnet's lack of signatures,
+  is WP29's and does not exist yet. The module's documentation states it.
+
+### W16-9 — files changed beyond the plan's list
+
+The plan lists `src/chain/devnet.rs` and `src/chain/mod.rs`. Also changed:
+`src/lib.rs`, documentation only (the `chain` entry of the crate's module
+list names the devnet chain as the one part of `chain` that reads and
+writes files). `src/chain/mod.rs` said "Nothing here performs I/O"; it now
+says that only `devnet` does. Public under `pubsub_node::chain`:
+`DevnetChain`, `DevnetGenesis`, `DevnetTx`, `DevnetOutput`,
+`devnet_tx_hash`, `Durability`; under `pubsub_node::chain::devnet` also
+`MAX_LINE_LEN` and `MAX_DATUM_LEN`. The crate root has no new alias.
+
+### W16-10 — tests first, tests beyond the plan's list, and what was shown to fail
+
+- **First.** The tests were written before the bodies and run against
+  bodies that answer nothing: an identifier of zeroes, an empty line, a
+  reader that refuses every line, `init` and `open` that fail, a chain
+  with no block. Of the 65 tests of that run 62 failed. The three that
+  passed need nothing of such bodies: no line with a count larger than
+  its bytes is read (nothing is read); a record made from a transaction
+  states the identifier the transaction has (both are the zeroes); what
+  reads as a record has that line (nothing reads). Each fails under at
+  least one of the single changes below. Two tests were split in two
+  afterwards for their length and one was added (below): 68.
+- **The plan's list, and the test for each**: the block-hash vector
+  (`the_first_block_s_hash_is_the_design_s_vector`, and line by line in
+  `line_n_is_block_n_and_its_hash_is_over_the_block_before_and_the_line`);
+  the `devnet_tx_hash` vector, pinned here
+  (`a_transaction_s_identifier_is_the_pinned_vector`: two inputs, three
+  outputs with a token, a datum and neither, two signers; its identifier
+  `7c6b5e51…d2a9`, its line and its block hash, computed outside the crate;
+  and the transaction with nothing in it, `258de03b…ebb6`); a partial
+  last line (`a_last_line_without_its_end_is_not_yet_a_block`); slots
+  (`slots_never_decrease`, and as a property); a double spend
+  (`a_double_spend_is_skipped_and_its_line_is_a_block`); a misstated
+  identifier
+  (`a_transaction_whose_identifier_is_not_its_content_s_is_skipped`); an
+  over-long line (`a_line_longer_than_the_limit_is_a_block_with_nothing_in_it`
+  on reading, `a_transaction_too_long_for_a_line_is_not_written` on
+  writing, `a_line_at_the_limit_is_read_and_a_longer_one_is_not` at the
+  limit); writers (`several_writers_write_whole_lines`: four writers,
+  each its own handle, twelve lines each; every line is a record and each
+  writer was told the height its line has); a stale lock
+  (`a_lock_left_behind_is_removed`); one tick at most
+  (`asked_for_a_block_the_chain_appends_one_tick_at_the_writer_s_slot`,
+  `of_two_processes_asked_for_one_block_one_appends`,
+  `of_many_processes_asked_at_once_one_appends`,
+  `a_process_that_waited_for_the_lock_looks_again`); `init`
+  (`init_refuses_an_existing_genesis`); the two properties
+  (`a_history_read_through_the_file_is_the_history_in_memory`,
+  `two_readers_of_one_file_agree_block_by_block`).
+- **The first property.** A generated history is a sequence of lines:
+  ticks, records of transactions, records that misstate their identifier,
+  records written a second time, double spends, lines that are no record,
+  with slots that go back as well as forward. The transactions pay to and
+  spend at the registries of a generated deployment, with node and topic
+  datums among them, so that the views are not empty. The history is
+  written through two handles in turn and read by a third opened
+  afterwards; the same history is pushed to a `MemoryChain`, a record as
+  a block of one transaction and every other line as an empty block.
+  Compared are the heights, the slot of every block, which lines took
+  effect (against the test's own model of the rules as well), the
+  transactions answered for six watched sets over generated ranges, and
+  the views, the unread outputs and the node outputs of a `RegistryIndex`
+  fed from each. Hashes are not compared (ADR 0054, difference 14).
+- **The second property.** The bytes of a generated log are written in
+  generated pieces, which cut lines anywhere. One reader follows the file
+  after every piece and one opens it at the end. The follower never has a
+  block for part of a line, both have the same block at every height, and
+  the hashes and slots are those of the reading rules written a second
+  time in the test.
+- **That the generator reaches the cases** is a test of its own
+  (`the_generated_histories_reach_the_cases`): of a fixed run of 256
+  histories at least 64 have a line that is no record, 128 a slot below
+  the one before, 64 a misstated identifier, 80 a record written again,
+  96 a double spend, 48 a transaction that only spends at a registry, 64
+  a node entry in the view, 56 a topic entry and 24 no view at all. The
+  run has 112, 234, 116, 158, 175, 107, 136, 113 and 57.
+- **Beyond the list**: the record reader over lines that are almost
+  records, each with the reason it is refused for (named cases over the
+  tick's and the pinned transaction's line: a byte more or less, each
+  count and each length off by one, each integer in a longer form, upper
+  case, indefinite lengths, a count far beyond the bytes); every record
+  read back from its line, every line that reads written back the same,
+  and any one character of a line changed, as properties; every part of
+  a transaction in its identifier (18 changes to the pinned one); a datum
+  and a line exactly at their limits and one beyond; the log split at its
+  line ends whatever the size of the reads; a line hashed whole and kept
+  to its limit; `init` and `open` over each refusal of W16-7; a
+  transaction written a second time; what a transaction touches by
+  spending, and that it spends only what was created before it; ranges;
+  a writer's slot, before the genesis's start too; a writer that counts
+  other writers' lines; a submitted double spend; an unfinished line
+  ended by the next writer; `Durability::Sync` writing the same bytes;
+  the lock held, let go, left behind, and let go when the append fails;
+  a writer with nothing to append taking no lock; a log that is away and
+  one that became shorter; the chain as a `dyn ChainSource`.
+- **Shown to fail**, one change at a time in a copy of the source outside
+  the checkout, each run against the 68 tests of the file with the
+  shrinking of failed properties switched off: 101 changes. 99 fail at
+  least one test. They are: the tag dropped from the identifier and the
+  identifier over four items; an input's two items exchanged, an output
+  numbered 0, no datum written as an empty one, the signers reversed, a
+  quantity not written; the format and the kind renumbered; each check of
+  the record reader dropped or moved by one (the line's length, the one
+  form, the format, the bytes after the value, the count of a tick's and
+  of a transaction's items, an output's place, the datum's length); both
+  limits changed; the slot not the greatest so far, and 0 for a line that
+  is no record; each of the three conditions of taking effect dropped,
+  "all inputs unspent" as "any"; what a transaction applied, spent,
+  created and spent where, each not recorded; a range without its lower
+  end, without its upper end, of the wrong length; every output answered,
+  spending not seen, every transaction answered; each field of an
+  answered transaction emptied or changed; the hash without the parent
+  and without the line; an unfinished line not reported; the kept line's
+  limit moved and dropped; a line's length without its end; the lock
+  never given up on, given up on at once, never and always taken for left
+  behind, not removed, not exclusive; each of the three waiting times
+  changed; the genesis's format, length and anchor not checked or
+  changed; `init` without each of its refusals, overwriting a genesis,
+  making no log, making no directory; `open` without reading; a
+  transaction stamped with slot 0; `took_effect` at height 0, without
+  reading, true of every block; a shorter log accepted, the offset not
+  kept, the log read from its start each time; the record not checked
+  before it is written; an append without the lock and without reading
+  under it; an unfinished line not ended, a line without its end, the
+  height of a line after an unfinished one; `tip`, `block_at` and
+  `transactions` without reading; a range above the tip answered;
+  `ensure_block_after` without its first look, without reading first,
+  with a writer behind the slot, with each comparison moved by one,
+  without the second look, without the lock, at the slot after the one
+  asked for; height 0 not a block; a block looked up one off; another
+  network; another anchor.
+- **The two that pass.** An append that is not flushed under
+  `Durability::Sync`: what the flush changes is what is on the disk after
+  the machine stops, which no test of this crate can see. An append that
+  would create the log: it reads the log first, under the lock, and that
+  fails when the log is away, so the write is reached only if the log is
+  taken away between the two; the test that the lock is let go when the
+  append fails is what holds the behaviour that can be seen.
+- **What the round changed.** A tick that states four items and has
+  three, and a transaction that states five and has four, were refused
+  for being written another way and not for their count: two changes to
+  the counts passed. Both lines are now among the cases, with the reason.
+  `ensure_block_after` without its first look, and without reading
+  before it, passed: either way the second look under the lock gives the
+  same file. The difference is that the lock is taken, so a test was
+  added in which the lock is held and a writer that has nothing to
+  append is not kept waiting
+  (`asked_for_a_block_it_need_not_append_a_writer_does_not_take_the_lock`).
+  Three changes as first written did not compile or matched no text;
+  each was replaced by the change it was meant to be and then failed
+  tests. The 101 were run again after these additions and after the lock
+  tests were rewritten without elapsed time (W16-6); the counts above
+  are of that run.
