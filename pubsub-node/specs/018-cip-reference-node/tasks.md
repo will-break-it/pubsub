@@ -1192,6 +1192,13 @@ changes to the lock and to `init` were run against them, of which 31 fail a
 test (W16-10). All three gates pass at each commit of the round, the pin
 with its recorded digests.
 
+**Note**: after the check of those fixes (`analysis.md`, Addendum 17, F99
+and F100). No code changed. The file has 81 tests: new is the rule that a
+writer that cannot remove a lock left behind ends its turn all the same,
+which three single changes passed without (W16-10). The module's
+documentation lists the file `init` writes the genesis under among those
+that are there only for a moment.
+
 ---
 
 ## WP17 — Follower and address book

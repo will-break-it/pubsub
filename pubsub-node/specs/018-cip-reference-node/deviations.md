@@ -1089,7 +1089,9 @@ written (W16-1, W16-2, W16-5). The review of the package (`analysis.md`,
 Addendum 16, F92 to F98) changed how a lock left behind is removed, what
 a writer removes when it lets go, where the lock's time comes from and
 how `init` writes; W16-6, W16-7 and W16-10 say what is built now and what
-was built first.
+was built first. The check of those fixes (Addendum 17, F99 and F100) changed
+no code: it added one test, for a rule of the lock that none held, and the
+fifth file to the list in the module's documentation (W16-6, W16-10).
 
 ### W16-1 — the chain's model is the module's own, not a `MemoryChain`
 
@@ -1283,8 +1285,13 @@ was built first.
   again and removes the lock file; then it removes `chain.lock.break` and
   tries for the lock like every other writer. A writer that finds
   `chain.lock.break` there leaves the lock alone and tries again after
-  its pause. The directory so has a fourth file for a moment, which
-  DESIGN 11.5 does not list.
+  its pause. A writer that cannot remove the lock file (a failure other
+  than that the file is gone) removes `chain.lock.break` all the same and
+  answers `ChainError::Io`: a turn that stayed open for such a failure
+  would stop every writer after it, by the second limit below (F99). The
+  directory so has a fourth file for a moment, which DESIGN 11.5 does not
+  list, and a fifth while `init` runs (W16-7). The module's documentation
+  lists the five in one place (F100).
 - **A lock file holds its writer's token** (the process, a count within
   it, and the time), and a writer lets go by removing the lock file only
   if it still holds that token. As first built it removed whatever was at
@@ -1608,3 +1615,28 @@ says that only `devnet` does. Public under `pubsub_node::chain`:
   clock counted a writer's rounds (no pause; no token written and a lock
   taken for another's, after which no lock is let go and writers in
   threads wait without end); with the count they fail.
+- **After the check of the fixes** (`analysis.md`, Addendum 17, F99). The
+  34 changes had none to what a writer does when it cannot remove a lock
+  left behind, and no test held it. Three such changes passed the 80
+  tests, so "the three that pass" above were six: the turn not ended when
+  the removal fails (the failure answered before `chain.lock.break` is
+  removed); the failure not answered, the writer going on as if the lock
+  were removed; the failure answered as a turn another writer has, and
+  so waited out. The first is the one that matters: it leaves
+  `chain.lock.break` behind, after which no writer removes a lock left
+  behind (W16-6, the second limit). The file has 81 tests. New is
+  `a_turn_is_ended_when_the_lock_left_behind_cannot_be_removed` (Unix
+  only): at the lock's place is a directory last written ten seconds
+  ago, which is there to `create_new`, is left behind by its age and is
+  not removed as a file is. The writer's turn answers `ChainError::Io`
+  and leaves no `chain.lock.break`; a writer that comes for the lock has
+  that answer with no pause and writes nothing; and once the directory
+  is out of the way a lock left behind is removed like any other. The
+  code is unchanged and the test passes against it. Each of the three
+  changes was made in the file, run against the 81 tests and the file
+  restored and compared with a copy kept outside the checkout: each
+  fails the new test and no other, the first at the file of the turn
+  and the other two at the answer. A fourth change passes still: a
+  failure to remove `chain.lock.break` not answered. The writer created
+  that file a moment before, in the same call, and a test has no place
+  between the two to put anything in the way of its removal.

@@ -1574,3 +1574,54 @@ with a target directory of its own; the copy is deleted.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1266 tests pass in the library (1254 before), and the
 six of the pin with their recorded digests.
+
+## Addendum 17 — 2026-12-06 (the check of the WP16 fixes: F99–F100)
+
+The check of the fixes for F92–F98 made two findings, one of a rule that
+no test held and one of the module's documentation. Each was checked
+against the code and DESIGN 11.5. Both are confirmed and resolved. No
+code of the file chain changes.
+
+- **F99 (MINOR; a rule no test held)** — a writer that has its turn at
+  a lock left behind removes `chain.lock.break` whether or not it could
+  remove the lock file (`Lock::remove_left_behind`), and answers the
+  failure. With the failure answered before the turn's file is removed,
+  all 80 tests of the file passed in each of the reviewer's three runs,
+  and in the one made here. Under that
+  change a lock file that cannot be removed leaves `chain.lock.break`
+  behind, which no writer removes (W16-6, the second limit): every
+  writer gives up until the file is removed by hand. W16-10 named three
+  single changes that pass, and this was a fourth. Checked: confirmed,
+  and two more of the same place found with it, which also passed the
+  80: the failure not answered (the writer goes on as if the lock were
+  removed), and the failure answered as another writer's turn, which is
+  then waited out. **Resolution**: a test,
+  `a_turn_is_ended_when_the_lock_left_behind_cannot_be_removed`, on Unix
+  only. At the lock's place is a directory last written ten seconds ago:
+  it is there to `create_new`, is left behind by its age, and is not
+  removed as a file is. The turn answers `ChainError::Io` and leaves no
+  `chain.lock.break`; a writer that comes for the lock has that answer
+  with no pause and writes nothing; once the directory is out of the way
+  a lock left behind is removed like any other. The kind of the error is
+  not asserted, since it differs between systems. The code is as it was
+  and the test passes against it. Each of the three changes was made in
+  the file, run against the 81 tests and the file restored (compared
+  with a copy kept outside the checkout, since deleted): each fails the
+  new test and no other. One change of the place passes still, a failure
+  to remove `chain.lock.break` that is not answered: the writer created
+  that file in the same call, and a test has no place between the two to
+  put anything in the way of its removal. W16-6 states the rule and
+  W16-10 the changes; the module's documentation states the rule under
+  "Appending".
+- **F100 (MINOR, docs)** — the head of the module's documentation said
+  that the directory has two files and two more that are there only for
+  a moment. Since F95 `init` writes the genesis under
+  `genesis.toml.<process>-<count>.new` before it names it, which was
+  said in the documentation of `init` and in W16-7 only. Checked:
+  confirmed. **Resolution**: the list has the file, as the third that is
+  there only for a moment, and says where to read what a stopped process
+  leaves of each.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1267 tests pass in the library (1266 before), and the
+six of the pin with their recorded digests.
