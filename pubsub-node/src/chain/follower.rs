@@ -421,9 +421,7 @@ impl FollowerCore {
         let tip = source.tip()?;
         let target = tip.height.saturating_sub(self.config.confirmation_depth);
 
-        // Height 0 is the chain before any block, which no rollback
-        // replaces.
-        if let Some(read) = self.horizon.filter(|read| read.height > 0) {
+        if let Some(read) = self.horizon {
             if tip.height < read.height || source.block_at(read.height)?.hash != read.hash {
                 self.forget();
                 out.push(FollowerOutput::Status(ChainStatus::DeepRollback {

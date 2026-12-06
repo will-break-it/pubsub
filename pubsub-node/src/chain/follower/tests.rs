@@ -760,8 +760,9 @@ fn a_poll_that_finds_no_new_block_reads_nothing_again() {
     );
     world.source.asked();
 
+    // It asks for the tip, and whether the block it read is still there.
     assert_eq!(world.poll(), vec![healthy(b1)]);
-    assert_eq!(world.source.fetches(), Vec::new());
+    assert_eq!(world.source.asked(), vec![Asked::Tip, Asked::BlockAt(1)]);
 }
 
 #[test]
@@ -1063,6 +1064,30 @@ fn a_block_of_another_height_than_asked_for_is_refused() {
     }));
     refuses_the_answer(&mut world);
     reads_the_block_once_the_source_recovers(&mut world, b2);
+}
+
+#[test]
+fn a_horizon_with_nothing_in_it_in_a_slot_before_the_last_is_refused() {
+    let mut world = World::deployed();
+    let b1 = world.source.chain().tip().expect("a tip");
+    assert_eq!(
+        world.poll_at(950),
+        vec![Seen::Addresses(genesis_addresses()), healthy(b1)],
+    );
+    // No transaction is there to be in the wrong slot: the block is.
+    let b2 = world.block(910, Vec::new());
+    world.source.script().rewrite_block = Some(Box::new(|mut block| {
+        if block.height == 2 {
+            block.slot = Slot(899);
+        }
+        block
+    }));
+    let outputs = world.poll();
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert!(is_unavailable(&outputs[0]), "{outputs:?}");
+
+    world.source.recover();
+    assert_eq!(world.poll(), vec![healthy(b2)]);
 }
 
 #[test]
@@ -1857,6 +1882,74 @@ fn an_epoch_behind_those_already_read_is_passed_over() {
     assert_eq!(world.poll_told(1150), vec![healthy(b2)]);
     assert_eq!(world.poll_told(1050), vec![healthy(b2)]);
     assert_eq!(world.poll(), vec![healthy(b2)]);
+}
+
+#[test]
+fn an_epoch_behind_one_that_was_read_and_not_given_is_passed_over() {
+    let mut world = World::deployed();
+    // At the cutoff of epoch 5 there are two parameter outputs; one is
+    // spent right after it.
+    world.block(1150, vec![tx(0xd5).parameters(&parameters())]);
+    let b3 = world.block(1190, vec![tx(0xd6).spends(0xd5, 0)]);
+    assert_eq!(
+        world.poll_at(1250),
+        vec![
+            Seen::Addresses(genesis_addresses()),
+            healthy(b3),
+            unreadable(5)
+        ],
+    );
+
+    // The node's clock is put back into epoch 4. The registries were read
+    // at the cutoff of epoch 5 and those at the cutoff of epoch 4 are no
+    // longer held: nothing is said of epoch 4.
+    assert_eq!(world.poll_told(1150), vec![healthy(b3), unreadable(5)]);
+}
+
+#[test]
+fn a_cutoff_that_moved_back_is_not_read_from_the_registries_of_a_later_slot() {
+    let mut world = World::deployed();
+    // Node 3 registers in slot 990, after the cutoff of epoch 3.
+    world.block(
+        990,
+        vec![tx(0x30)
+            .signed()
+            .node(&registration(3, vec![endpoint(3, 3003)]))],
+    );
+    // The schedule is anchored ten slots later, which puts the cutoff of
+    // epoch 3 at 995. The parameters at 995 are still the first.
+    let later = ParametersDatum {
+        anchor_slot: Slot(1010),
+        ..parameters()
+    };
+    world.block(996, vec![tx(0xd5).spends(0xd0, 0).parameters(&later)]);
+    assert_eq!(world.poll_at(1050).last(), Some(&inconsistent(3)));
+
+    // The schedule is put back: the cutoff of epoch 3 is 985 again, and
+    // the registries the follower holds are those of slot 995, with node
+    // 3 in them. It gives no snapshot of them for 985.
+    let b4 = world.block(
+        1020,
+        vec![tx(0xd6).spends(0xd5, 0).parameters(&parameters())],
+    );
+    assert_eq!(world.poll(), vec![healthy(b4), inconsistent(3)]);
+
+    // A follower that never read at 995 gives the epoch, without node 3.
+    let mut fresh = world.second(0, 1);
+    let given = inputs(&world.source, 3);
+    let Seen::Inputs { snapshot, .. } = &given else {
+        panic!("{given:?}");
+    };
+    assert_eq!(
+        snapshot.node_keys().cloned().collect::<BTreeSet<_>>(),
+        keys(&[1, 2])
+    );
+    assert_eq!(fresh.poll_told(1050).last(), Some(&given));
+
+    // The epoch after it is prepared by both.
+    world.block(1090, Vec::new());
+    assert_eq!(epochs_given(&world.poll_at(1100)), vec![4]);
+    assert_eq!(epochs_given(&fresh.poll_told(1100)), vec![4]);
 }
 
 // ---- the snapshot keys ------------------------------------------------------------------
