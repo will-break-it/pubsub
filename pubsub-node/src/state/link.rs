@@ -27,18 +27,18 @@
 //! it. A failure of 1b or 2 is not reported: a message of another epoch is
 //! what an honest peer sends while the two nodes are in different epochs.
 //!
-//! A `Request` is then dropped unless the node is ready, its registry
-//! snapshots folded. A ready node puts it to the acceptance strategy, which
-//! checks membership (3), answers a link already held (4), verifies the gate
-//! (5) and compares the admissions spent with the budget (6), and to the
+//! A `Request` is then put to the acceptance strategy, which checks
+//! membership (3), answers a link already held (4), verifies the gate (5)
+//! and compares the admissions spent with the budget (6), and to the
 //! admission set and the node's own selections of the epoch, which decide
-//! what an admission is ([`request`]).
+//! what an admission is ([`request`]). A node that is in no epoch, as
+//! before its first install, has dropped the request at check 2.
 
 use std::sync::Arc;
 
 use super::handlers::{
-    accepted_reply, drop_rejected_dial, gate_synced, log_unsolicited, reject_over_capacity,
-    remove_terminated, silent_refusal, symmetric,
+    accepted_reply, drop_rejected_dial, log_unsolicited, reject_over_capacity, remove_terminated,
+    silent_refusal, symmetric,
 };
 use super::{DropCause, Effect, NodeState};
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
@@ -155,9 +155,10 @@ pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) ->
 
 /// A verified `Request` of the node's epoch: checks 3 to 6.
 ///
-/// A node that has not yet folded its registry snapshots drops the request
-/// without a reply: its view of the topic is partial, and membership, the
-/// gate and the budget are all read from that view.
+/// The node is ready: a request passes check 2 only at a node that is in
+/// an epoch, and a node is in one from an install, which fixes the topic's
+/// members, the randomness of the gate and the budget together. There is
+/// no partial view of a topic to answer from.
 ///
 /// The acceptance strategy decides membership (3), re-accepts a link
 /// already held (4), verifies the gate (5) and compares the admissions
@@ -188,9 +189,6 @@ pub(super) fn handle(state: &mut NodeState, from: &PeerId, link: LinkMessage) ->
 /// Nothing but a change of epoch removes a peer from the set: the budget is
 /// counted as granted and is not restored when a link is closed.
 fn request(state: &mut NodeState, emitter: PeerId, topic: TopicId) -> Vec<Effect> {
-    if !gate_synced(state, &emitter, &topic) {
-        return Vec::new();
-    }
     let key = LinkKey::new(topic.clone(), emitter.clone(), LinkKind::Relay);
     let crossing = state.upstream.get(&key) == Some(&LinkState::AwaitingAccept);
     let selected = state.selected.contains(&(topic.clone(), emitter.clone()));
