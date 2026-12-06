@@ -92,7 +92,8 @@ pub enum FrameClass {
 /// `field` names the part of the message the error is about. For a
 /// dissemination message, which [`cip::message`](crate::cip::message)
 /// decodes, every failure of structure is [`BadType`](Self::BadType) with
-/// the field `message`.
+/// the field `message`, and one that is longer than the longest there is
+/// is [`TooLarge`](Self::TooLarge) with that field.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WireError {
     /// The input ends inside an item, or a byte string announces more
@@ -195,7 +196,20 @@ impl WireBody for DecodedMessage {
     }
 
     /// The CIP's decoder, which accepts the deterministic form only.
+    ///
+    /// A body longer than the longest message there is, which that decoder
+    /// answers as malformed without reading it, is
+    /// [`TooLarge`](WireError::TooLarge) here: a payload over the limit is
+    /// then too large however far over it is, and not only where the
+    /// decoder gets as far as the payload.
     fn decode_body(body: &[u8]) -> Result<Self, WireError> {
+        if body.len() > message::MAX_ENCODED_LEN {
+            return Err(WireError::TooLarge {
+                field: "message",
+                limit: message::MAX_ENCODED_LEN,
+                got: body.len(),
+            });
+        }
         Ok(message::decode_cbor(body)?)
     }
 }
@@ -1280,6 +1294,68 @@ pub(crate) mod tests {
                 got: 65_537,
             }),
         );
+    }
+
+    /// A payload over the limit is too large whatever the widths of the
+    /// integers before it, and however far over it is. Where the message
+    /// is no longer than the longest there is, the CIP's decoder meets the
+    /// payload and names it; a longer one is refused by its length.
+    #[test]
+    fn an_oversize_payload_is_too_large_at_every_width_and_length() {
+        let shortest = |len| DecodedMessage {
+            sequence: 0,
+            timestamp_ms: 0,
+            ..message_with_payload_len(len)
+        };
+        let payload = |got| WireError::TooLarge {
+            field: "payload",
+            limit: 65_536,
+            got,
+        };
+        let message = |got| WireError::TooLarge {
+            field: "message",
+            limit: 65_728,
+            got,
+        };
+        let cases = [
+            // The longest body the CIP's decoder reads, and one byte more.
+            (shortest(65_552), 65_728, payload(65_552)),
+            (shortest(65_553), 65_729, message(65_729)),
+            // One byte over the limit behind integers of nine bytes.
+            (message_with_payload_len(65_537), 65_729, message(65_729)),
+            (shortest(70_000), 70_176, message(70_176)),
+            (message_with_payload_len(70_000), 70_192, message(70_192)),
+        ];
+        for (over, body_len, expected) in cases {
+            let bytes = encode(&WireMessage::Dissemination(over));
+            assert_eq!(bytes.len(), 2 + body_len);
+            assert_eq!(decode(&bytes), Err(expected), "a body of {body_len} bytes");
+        }
+    }
+
+    /// A body longer than the longest published message is refused by its
+    /// length, whatever it holds: the largest message with a byte behind
+    /// it, and bytes that are no message at all.
+    #[test]
+    fn a_dissemination_body_longer_than_the_longest_message_is_too_large() {
+        assert_eq!(cip::message::MAX_ENCODED_LEN, 65_728);
+        let too_large = Err(WireError::TooLarge {
+            field: "message",
+            limit: 65_728,
+            got: 65_729,
+        });
+        let mut bytes = encode(&WireMessage::Dissemination(message_with_payload_len(
+            MAX_MESSAGE_PAYLOAD,
+        )));
+        bytes.push(0x00);
+        assert_eq!(decode(&bytes), too_large);
+
+        let mut garbage = header(0);
+        garbage.resize(2 + 65_729, 0xff);
+        assert_eq!(decode(&garbage), too_large);
+        // One byte less is read, and is not a message.
+        garbage.pop();
+        assert_eq!(decode(&garbage), Err(BAD_MESSAGE));
     }
 
     #[test]
