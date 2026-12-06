@@ -1420,3 +1420,137 @@ Each of the six new tests fails under at least two of them
 The gates pass at each of the two commits of tests and code; 1,105 tests
 pass in the library (1,099 before: six more in `cip_message.rs`), and the
 six of the pin with their recorded digests.
+
+## Addendum 15 — 2026-12-06 (WP19 review findings F86–F92)
+
+Numbered in the lane that built WP19, from the last number this lane's
+ledger holds, like addenda 13 and 14.
+
+The review of WP19 made eight findings: three majors, which say one thing
+and a second, and five minors; they are seven. Each was checked against the
+code, DESIGN 5.1, 8.1, 8.2, 12 and 13.3, appendix C 2.3.2 and ADR 0055, and
+measured or reproduced by a test before anything was changed. All seven are
+confirmed. None is a fault a peer could reach: the module has no caller,
+and what a peer's bytes can make the decoder allocate was bounded by the
+input and a constant at the reviewed commit. F86 and F87 are a wrong figure
+and a missing bound in the tests and the record; F88 and F92 change the
+code; F89 and F90 are a test and a comment; F91 is recorded and left to
+the packages that give the conversion its caller. The record is ADR 0055,
+"What the review of the package changed".
+
+- **F86 (HIGH, test coverage and inconsistency; reported three times)** —
+  the bound the package asserts in place of the plan's "never allocate more
+  than the input length" was the input and 17 bytes in one request. It is
+  18. Measured with the counting allocator of the test: a published
+  message with sequence number 0, timestamp 0 and an empty payload is 174
+  bytes and its largest request 192; with all three at 23, 197 and 215;
+  with a payload of 24 bytes the excess is 17, and it falls by one for
+  each byte a head grows. The cause: `cip::message::encode_cbor` reserves
+  the 192 bytes around a payload at their widest for every message, the
+  shortest message has 172, and the two bytes of the envelope are not
+  encoded again. The comment on the constant described exactly this
+  arithmetic and wrote 17 under it. The tests passed because they did not
+  reach the case: the fixed messages had a sequence number of 42 and a
+  timestamp of nine bytes, and the property drew both integers from all
+  of `u64`. The same figure stood in ADR 0055, in T070 and in the message
+  of commit `0b6c5d7`. **Resolution**: the constant is taken from
+  `MAX_ENCODED_LEN − MAX_PAYLOAD_LEN` and the length of the shortest
+  message, and held at 18 by a test; the shortest message with payloads of
+  0, 5 and 23 bytes and the message with all three values at 23 are fixed
+  cases that assert the excess exactly, with the cases where it is 17, 16
+  and −2; the property draws the sequence number, the timestamp and the
+  epoch over the five widths of a head and payloads over three. With the
+  old figure five of the eleven tests fail, the property among them. ADR
+  0055 and T070 are corrected.
+- **F87 (HIGH, test coverage; part of the third report of F86)** — the one
+  assertion made for every result, the input and the reserve, is false for
+  a short input that the CIP decoder refuses for an item's type: `82 00 87
+  00` and `82 00 87 5f` cost one request for the text of the CBOR
+  library's error, more than 4 + 18 bytes. The property could reach such
+  an input only by drawing kind 0, then `87`, then fewer than thirteen
+  bytes, so it passed, and could have failed on a correct tree.
+  **Resolution**: the bound for every result is the larger of the input
+  and the reserve, and the 32 bytes of the text; each arm then asserts its
+  own. The two inputs are fixed cases, with a message that is whole but
+  for the type of its last item (the text does not grow with the input)
+  and truncations, which cost nothing; the property has a branch for `82
+  00 87` and up to fifteen bytes of any kind. Without the second bound the
+  property fails.
+- **F88 (MEDIUM, inconsistency with the design)** — a payload over the
+  limit was `TooLarge` only while the whole body was within 65,728 bytes.
+  Measured: 65,537 bytes of payload behind two integers of one byte is
+  `TooLarge`, behind two of nine bytes `BadType`; with integers of one
+  byte 65,552 is `TooLarge` and 65,553 `BadType`. The cause:
+  `cip::message::decode_cbor` refuses an input longer than
+  `MAX_ENCODED_LEN` as malformed before it reads it. Appendix C 2.3.2 rule
+  4 and ADR 0055 say `TooLarge`; the two tests that held it used a
+  sequence number and a timestamp of 0. **Resolution**: the answer is made
+  uniform. `DecodedMessage::decode_body` answers a body longer than
+  `MAX_ENCODED_LEN` with `TooLarge { field: "message", limit: 65,728 }`
+  before the CIP decoder is called; a payload over the limit is then
+  `TooLarge` at every length, with the field `payload` where the decoder
+  reaches it. Any other body over that length has the same answer. Two
+  unit tests hold both sides of the boundary and the largest message with
+  a byte behind it; they failed before the change.
+- **F89 (LOW, test coverage)** — in the test of an accepted message
+  `assert!(usage.total >= len)` stood under "the payload itself is copied
+  once"; it cannot fail for any decoder that encodes once, and the name
+  said "no more than its own bytes" beside an allowance of four requests
+  of the input and the reserve. **Resolution**: the measurement is
+  compared as a whole with what the lengths give (three requests and one
+  for a payload that is not empty; the largest 192 and the payload; the
+  sum twice that, the payload and the body), for ten payload lengths at
+  three widths of the integers, and for every accepted message of the
+  property. The test is two, named for what they assert. With a second
+  copy of the payload in the CIP decoder they fail.
+- **F90 (LOW, constitution)** — a documentation comment on a test named
+  the design's appendix by file and section. **Resolution**: an ordinary
+  comment.
+- **F91 (MEDIUM, underspecification)** — `from_wire` parses the publisher
+  key of every published message, about 8 µs of work on the curve, before
+  any check of the core: before the link is looked up (DESIGN 8.1, step
+  0) and before the duplicate fast path (8.2), which exists so that a
+  repeated copy costs no such work. Measured again here in a release
+  build: `decode` 0.2 to 0.3 µs, `parse_public_key` 7.7 µs,
+  `Ed25519Verifier::verify` 48 to 52 µs. **Resolution**: not changed,
+  recorded. DESIGN 5.1 names wire frames among the places where
+  `parse_public_key` is the only way bytes become a publisher key, and
+  DESIGN 13.3 makes a failure of `from_wire` a violation of the session,
+  so the parse belongs where the frame is read; leaving the key unparsed,
+  as the review's first proposal has it, would follow appendix A against
+  DESIGN.md. The data limit of a session bounds the cost at about 2 ms a
+  second for each session. ADR 0055 has the figures and the order for
+  WP21 and WP22.
+- **F92 (MEDIUM, inconsistency)** — `to_wire` looked at the length of a
+  key only, so for 32 bytes that are not a key, and for the mock key of an
+  alias of 25 bytes, it built a message that the peer's `from_wire`
+  refuses with `BadValue`, a violation that closes the session and cools
+  the sender off; the module and ADR 0055 said a mock key has no
+  encoding, and the property defined a value of the CIP profile by the
+  length. No path of the core hands over such a message today.
+  **Resolution**: for the emitter of a link message the conversion asks
+  `parse_public_key`, and the answer is `NotEncodable`; a property holds
+  that a link message has an encoding exactly when its emitter is a valid
+  key, its topic an identifier and its signature 64 bytes, and that what
+  has one is accepted back. For the publisher the length stays the only
+  check: the core verifies before it hands a message to a network, the
+  verifier parses the key, and a second parse for every copy sent would
+  cost a sixth of a verification each. The module, ADR 0055 and the
+  property say so, and a test holds that such a message is written and
+  that the peer refuses it.
+
+Shown to fail, one change at a time in a copy of the source outside the
+checkout, against the tests of `wire` and `tests/wire_allocation.rs`:
+eight changes to the code (four to the check of a body's length, the
+emitter checked for its length only, a second copy of the payload in the
+CIP decoder, the CIP encoder's reserve one byte larger, the buffer of the
+envelope's comparison 19 bytes larger), each failing at least two tests;
+and two to the tests (the reserve at 17; no bound for the text of an
+error), each failing the property.
+
+The gates pass at each of the four commits of code and tests, each checked
+in a copy of its tree before it was made; 1,170 tests pass in the library
+(1,164 before: two more in `wire` for the body's length and four in
+`wire::convert` for the keys on the way out), the 11 of
+`tests/wire_allocation.rs` (7 before), and the six of the pin with their
+recorded digests.

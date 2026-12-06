@@ -119,6 +119,18 @@ the field `message`, a payload over the limit `TooLarge`, a non-shortest
 form `NonCanonical`. So a published message that is cut short or followed
 by bytes is `BadType`, not `Truncated` or `TrailingBytes`.
 
+One answer for a published message is this module's own. A body longer
+than the longest published message there is (`cip::message::MAX_ENCODED_LEN`,
+65,728 bytes) is `TooLarge` with the field `message`, before the CIP
+decoder is called. That decoder answers such an input as malformed without
+reading it, so on its own it names a payload over the limit only while the
+whole body is within 65,728 bytes: up to 65,552 bytes of payload behind two
+integers of one byte, and not even 65,537 behind two of nine bytes. With
+the check here a payload over the limit is `TooLarge` at every length,
+with the field `payload` where the decoder reaches it and `message` where
+the body is too long to be read. Any other body over that length, the
+largest message with a byte behind it for one, has the same answer.
+
 What a refusal means for the session is decided where the bytes are read
 (DESIGN 13.3): the frame's tag verified, so the peer wrote the bytes, and a
 body that fails `decode` is a violation by that peer. An unknown kind is
@@ -189,21 +201,40 @@ built.
   allocator counts the requests of the thread that decodes. An input
   refused by the envelope or by the link body costs nothing. A link message
   that is accepted costs one request of its body's length (137 to 145
-  bytes), for the comparison. A published message costs at most four
-  requests, none larger than the input plus 17 bytes: the CIP decoder
-  encodes what it read to compare and copies the payload, and the envelope
-  encodes the body once more. The 17 bytes are what `cip::message` reserves
-  for two integers and a payload length at their widest. A published
+  bytes), for the comparison. A published message that is accepted costs
+  four requests, three if its payload is empty, none larger than the input
+  plus 18 bytes: the CIP decoder encodes what it read to compare and copies
+  the payload, once, and the envelope encodes the body once more, through
+  the CIP's encoder, into a buffer of the body's length. A published
   message that is refused for its structure costs nothing or one request of
   at most 32 bytes.
 
-That last figure is something the measurement found. `cip::message` says of
+Where the 18 bytes come from: the encoder of `cip::message` reserves, for
+every message it writes, the bytes around a payload at their widest, 192,
+with both integers in nine bytes and the payload's length in five. The
+shortest message has one byte for each of the three, 172 around its
+payload, and the two bytes of the envelope are input that is not encoded
+again: 192 − 172 − 2. So the largest request is 192 bytes and the payload,
+whatever the message. It exceeds the input by 18 bytes when both integers
+and the payload's length are below 24, by less for each head that is
+wider, and is two bytes short of the input when all three are at their
+widest. The test takes the figure from the constants of `cip::message` and
+from the length of the shortest message, and holds it at 18.
+
+The 32 bytes are something the measurement found. `cip::message` says of
 its reader that nothing is allocated there; `minicbor` builds its error
 for an item of the wrong type with a short fixed text, held in a `String`.
 The size does not depend on the input, so the property that matters holds.
+It is a bound of its own and not within the other: `82 00 87 00`, four
+bytes, costs one request of 32 bytes, the text "expected bytes (definite
+length)", which is the longest of the texts the CIP decoder's calls can
+produce.
+
 The plan's wording for the test is "never allocate more than the input
-length"; what holds and is asserted is "never more than the input length
-and 17 bytes in one request, at most four requests".
+length". What holds and is asserted: no request is larger than the input's
+length and 18 bytes, or than 32 bytes where that is more; there are at
+most four; and a message that is accepted costs exactly the requests named
+above, so a second copy of a payload would be seen.
 
 ### Where core values and wire values meet
 
@@ -212,13 +243,16 @@ and 17 bytes in one request, at most four requests".
 - `to_wire(&Message) -> Result<WireMessage, WireError>`. Only a value of the
   CIP profile has an encoding: a message on a topic that is a 32-byte
   identifier, under a 32-byte publisher key, with an opaque payload and a
-  64-byte signature; and that profile's link message with a 32-byte emitter
-  key, an identifier topic and a 64-byte signature. A named topic, a mock
-  key, a mock signature, a `Ping` payload and the three connection messages
-  of the prototype are `NotEncodable`, with a text that says which. A
-  payload above the limit is `TooLarge`: no peer would accept it. So no
-  byte of the prototype profile reaches a socket, and `encode` never has to
-  fail.
+  64-byte signature; and that profile's link message with an emitter that
+  `parse_public_key` accepts, an identifier topic and a 64-byte signature.
+  A named topic, a mock signature, a `Ping` payload, a publisher key of
+  another length than 32 bytes, a mock identity as emitter and the three
+  connection messages of the prototype are `NotEncodable`, with a text
+  that says which. A payload above the limit is `TooLarge`: no peer would
+  accept it. So `encode` never has to fail, no link message of the
+  prototype profile reaches a socket, and a published message does only if
+  it has the whole form of the CIP profile around a key that is not one
+  (see "What the review of the package changed").
 - `from_wire(WireMessage) -> Result<Message, WireError>`. The emitter of a
   link message and the publisher of a published message become values of
   the core only through `parse_public_key` (ADR 0050); bytes it refuses are
@@ -309,8 +343,9 @@ reproduced. Beyond that:
   key. An honest peer never forwards a message under a key that is not
   one: it verified the signature first, and verification refuses such a
   key. So the refusal is rightly a violation by the peer that sent it.
-  `to_wire` checks the length of a key only; a node of the CIP profile
-  holds no key that did not pass the parser.
+  `to_wire` checks the length of the publisher key only, and parses the
+  emitter of a link message (see "What the review of the package
+  changed").
 - **`to_wire` answers `TooLarge` for a payload above the limit**, where the
   design names `NotEncodable` for the values of the prototype only.
   `encode` cannot fail, so the conversion is where a message that no peer
@@ -334,6 +369,81 @@ reproduced. Beyond that:
   dissemination vector, which appendix C 4.2 also names, belongs to the
   frame layer's tests; that layer treats a payload as opaque bytes and is
   pinned with the link message (ADR 0057).
+
+### What the review of the package changed
+
+The review made eight findings, which are seven (`analysis.md`, F86 to
+F92). All are confirmed.
+
+- **The reserve is 18 bytes, not 17** (F86), and **the text of an error is
+  a bound of its own** (F87). Both are in "What a peer's bytes can make the
+  decoder do" above, which said 17 and stated one bound for every result.
+  The message of commit `0b6c5d7` says 17 as well. Nothing in the decoder
+  changed: what a peer can make it allocate is bounded by the input and a
+  constant, as before. The tests were wrong, and passed because they could
+  not reach the cases: the fixed messages had a sequence number of two
+  bytes and a timestamp of nine, the property drew both integers from all
+  of `u64`, where one below 24 next to never occurs, and no input was a
+  short one that the CIP decoder refuses for an item's type. The integers
+  are now drawn over the five widths of a head, the shortest message and
+  the two inputs of four bytes are fixed cases, and the property has a
+  branch for the first bytes of a published message followed by a few of
+  any kind.
+- **A payload over the limit is `TooLarge` at every length** (F88), by the
+  check of the body's length described under "The strict decoder". It was
+  `BadType` for most such payloads, against appendix C 2.3.2 rule 4 and
+  against this record. The outcome for the session is the same, a
+  refusal; the cause given is now the one the rule names.
+- **What an accepted message costs is asserted exactly** (F89). The test
+  held `total >= len`, which no decoder that encodes once can fail, under
+  a comment that said the payload is copied once. It now compares the
+  whole measurement with the three figures a message's length and its
+  payload's length give, for each of ten payload lengths at three widths
+  of the integers and for every accepted message of the property.
+- **A link message is encodable only if its emitter is a valid key** (F92).
+  `to_wire` looked at the length of both keys only, so it built, for 32
+  bytes that are not a key and for the mock key of a 25-byte alias, a
+  message that the peer's `from_wire` refuses, which is a violation that
+  closes the session and starts a cool-off for the sender. For the emitter
+  the conversion now asks `parse_public_key`, as `from_wire` does: link
+  messages are few, and the emitter is the node's identity. For the
+  publisher the length stays the only check, and the documentation and
+  this record no longer say otherwise. The core hands a message to a
+  network after `authenticate` verified its signature, for a publication
+  of its own as for one it forwards, and the verifier parses the key; a
+  message under a key that is not one cannot get there. Parsing the key
+  once more in the conversion would cost what is measured below for every
+  copy sent, a sixth of a verification each, for a case the core excludes.
+  If a later package hands the conversion a message that was not
+  verified, the peer refuses it; the test
+  `a_publisher_key_is_checked_for_its_length_only_on_the_way_out` holds
+  both halves of that sentence.
+- **What `from_wire` costs, and where** (F91). Measured in a release build
+  on the machine that built the package, for a published message of 174
+  bytes: `decode` 0.2 to 0.3 µs; `parse_public_key` 7.7 µs;
+  `Ed25519Verifier::verify` 48 to 52 µs, which parses the key again. So
+  reading a frame into a value of the core costs about 8 µs where reading
+  its bytes costs a quarter of one, and most of it is the decompression of
+  the publisher key. DESIGN 13.3 makes a message that fails `from_wire` a
+  violation of the session, so the conversion runs where the frame is
+  read: before step 0 of DESIGN 8.1, which drops a message from a peer
+  without a link after a lookup, and before the duplicate fast path of
+  8.2, which exists so that a repeated copy costs a hash and no operation
+  on the curve. With the parse in the conversion every copy costs one
+  decompression, the copies of a message the node already holds included.
+  A peer with a session and no link can make a node spend it: the data
+  limit of a session (appendix C 2.7.4: 256 frames a second, 2,048 at once)
+  bounds that at about 2 ms of processor time per second and session. The
+  parse stays, because DESIGN 5.1 names wire frames among the places where
+  `parse_public_key` is the only way bytes become a publisher key, and
+  appendix A, which leaves the key to the verifier, gives way to it. It is
+  recorded for WP21 and WP22, which give the conversion its caller and
+  decide in which order a frame meets the session's checks: if the cost
+  shows under load, the remedy is theirs (a key that was parsed once need
+  not be parsed again), and it would be a correction to DESIGN 5.1 to
+  record there.
+- **A documentation comment named a section of the design** (F90). It is
+  an ordinary comment now.
 
 ## Consequences
 
@@ -377,6 +487,19 @@ reproduced. Beyond that:
   conversion. Every one fails at least one test; twelve fail exactly one.
   A list of changes is a sample and not a proof: it says that these 57
   mistakes would be seen, and nothing about a mistake that is not on it.
+  The review showed what was not on it: no change to the buffer the CIP's
+  encoder reserves was among them, and none could have failed.
+- After the review, single changes were again made one at a time in a copy
+  outside the checkout, to what the review changed and to what it found
+  unheld. Eight to the code: the check of a body's length made `>=`,
+  removed, and given another `got` and another `limit`; the emitter
+  checked for its length only; a second copy of the payload in the CIP
+  decoder; the CIP encoder's reserve one byte larger; the buffer of the
+  envelope's comparison 19 bytes larger. Every one fails at least two
+  tests. Two to the tests: with the reserve at 17, five of the eleven
+  tests of the allocation test fail, the property among them; without the
+  bound for the text of an error the property fails. At the reviewed
+  commit the tests passed with the reserve at 17 and with one bound.
 
 ## Alternatives considered
 

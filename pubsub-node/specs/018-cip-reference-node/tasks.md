@@ -1216,6 +1216,21 @@ each an entry in that list.
 
 **Story**: US5 · **Depends on**: WP09 · **Size**: M · **ADR**: 0055
 
+**Note**: after the review of this package (`analysis.md`, F86 to F92; ADR
+0055, "What the review of the package changed") the code differs from the
+texts of T070 to T073 below in these ways. The bound on what reading any
+bytes allocates is the input's length and 18 bytes in one request, not 17,
+and the text of an error, at most 32 bytes, is a bound of its own for a
+short input; T070 is corrected in place. A dissemination body longer than
+the longest message is `TooLarge`, so a payload over the limit is
+`TooLarge` at every length. A link message whose emitter is not a valid
+key is `NotEncodable`; the publisher key of a published message is checked
+for its length only on the way out, and the record says why. What
+`from_wire` costs for each frame, and that it is spent before the checks of
+the core, is recorded for WP21 and WP22. The counts of T073 are those of
+the package as it was built: after the review `src/wire/` has 65 unit
+tests and `tests/wire_allocation.rs` 11.
+
 - [x] T070 [US5] Tests first, failing for the right reason before T071: exact
       bytes of a link control message (139 bytes for a small epoch); the
       188-byte dissemination message of the CIP vector; property round trips;
@@ -1232,8 +1247,10 @@ each an entry in that list.
       tests the instrument. The last line of the list is held as a bound
       that can be measured and not as written: reading any bytes makes at
       most four requests to the allocator, each of at most the length of
-      the input plus 17 bytes, and a refusal by the CIP decoder may carry a
-      text of at most 32 bytes (ADR 0055). After T071, single changes were
+      the input plus 18 bytes, or of at most the 32 bytes of the text a
+      refusal by the CIP decoder may carry, where that is more (ADR 0055;
+      this line said 17 bytes and gave the text no bound of its own until
+      the review, F86 and F87). After T071, single changes were
       made to the code, one at a time in a copy outside the checkout: 57 of
       them, 32 to the envelope, 9 to the link body and 16 to the
       conversion; every one fails a test. The three vectors, the lengths by
