@@ -1,11 +1,13 @@
 //! The devnet chain: a chain kept in a file that any process may extend.
 //!
-//! A devnet has no ledger node. Its chain is a directory of three files:
+//! A devnet has no ledger node. Its chain is a directory of two files, and
+//! two more that are there only for a moment:
 //!
 //! ```text
-//! <dir>/genesis.toml   format = 1, system_start_unix_ms, slot_length_ms; written once
-//! <dir>/chain.log      only ever appended to; one record on each line
-//! <dir>/chain.lock     there only while a process is appending
+//! <dir>/genesis.toml       format = 1, system_start_unix_ms, slot_length_ms; written once
+//! <dir>/chain.log          only ever appended to; one record on each line
+//! <dir>/chain.lock         there only while a process is appending
+//! <dir>/chain.lock.break   there only while a process removes a lock left behind
 //! ```
 //!
 //! [`DevnetChain`] reads the directory as a [`ChainSource`] and appends to
@@ -66,19 +68,38 @@
 //! # Appending
 //!
 //! A writer takes the lock by creating `chain.lock`, which fails while the
-//! file exists. It tries again every 10 ms and gives up after 5 s; a lock
-//! file last written more than 10 s ago was left behind by a writer that is
-//! gone, and is removed. Holding the lock the writer reads the lines it has
-//! not read yet, appends its line with its `"\n"` in one write, flushes the
-//! file to the disk if the chain was opened with [`Durability::Sync`], and
-//! removes the lock. If the file ends in an unfinished line, which a writer
-//! leaves behind that stopped inside its write, the next writer ends that
-//! line in the same write, and the unfinished line is a block by rule 4.
+//! file exists, and writes a token into it that no other writer has. It
+//! tries again every 10 ms and gives up once it has waited 5 s. Holding the
+//! lock the writer reads the lines it has not read yet, appends its line
+//! with its `"\n"` in one write, flushes the file to the disk if the chain
+//! was opened with [`Durability::Sync`], and removes the lock file if that
+//! still holds its token. If the log ends in an unfinished line, which a
+//! writer leaves behind that stopped inside its write, the next writer ends
+//! that line in the same write, and the unfinished line is a block by
+//! rule 4.
+//!
+//! A lock file last written 10 s ago or longer was left behind by a writer
+//! that is gone. A writer that finds one creates `chain.lock.break`, which
+//! fails while that file exists, looks at the lock file's age again,
+//! removes the lock file, removes `chain.lock.break`, and then tries for
+//! the lock like every other writer. Of several writers that find the same
+//! lock left behind, one removes it, and none removes the lock another has
+//! taken since.
 //!
 //! The lock orders the writers that keep to it. It is a file, and it is
-//! as strong as one: a writer held up for longer than 10 s inside its
-//! append can find its lock removed and its line written beside another
-//! writer's. Each line is still written whole.
+//! as strong as one. It has two limits.
+//!
+//! - A writer held up for 10 s or longer inside its append is taken for
+//!   gone. Its lock is removed, its line can be written beside another
+//!   writer's, and the height it is told can be another line's. If it
+//!   lets go in the instant in which its lock is being removed, the lock
+//!   of the writer that comes next can be removed with it. Each line is
+//!   still written whole, by one write to a file opened for appending.
+//! - A writer that stops between creating `chain.lock.break` and removing
+//!   it leaves that file behind, and no writer removes it. From then on a
+//!   lock left behind stays, and writers give up with
+//!   [`ChainError::Unavailable`], until `chain.lock.break` is removed by
+//!   hand. Nothing is written out of order meanwhile.
 //!
 //! The age of a lock is read from the file system and the operating
 //! system's clock, and the waiting is real time. The clock a chain is
@@ -110,6 +131,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -146,6 +168,11 @@ pub const MAX_DATUM_LEN: usize = 16 * 1024;
 const GENESIS_FILE: &str = "genesis.toml";
 const LOG_FILE: &str = "chain.log";
 const LOCK_FILE: &str = "chain.lock";
+const BREAK_FILE: &str = "chain.lock.break";
+
+/// The most bytes of a lock file that are read. A writer's token is under
+/// eighty.
+const MAX_TOKEN_LEN: u64 = 128;
 
 /// The format a `genesis.toml` states, and the only one read.
 const GENESIS_FORMAT: u64 = 1;
@@ -734,57 +761,206 @@ const LOCK_TIMING: LockTiming = LockTiming {
     stale: Duration::from_secs(10),
 };
 
-/// The lock, held. Dropping it removes the lock file.
+/// The time the lock goes by. A chain is opened with the operating
+/// system's ([`OsLockClock`]); a test gives its own, so that no outcome
+/// of a test rests on how long anything took.
+trait LockClock: Send + Sync + 'static {
+    /// The time a lock file's modification time is compared with.
+    fn now(&self) -> SystemTime;
+
+    /// A time that never goes back, counted from a moment of the clock's
+    /// choosing. How long a writer has waited is the difference of two
+    /// readings.
+    fn monotonic(&self) -> Duration;
+
+    /// Waits for `time`.
+    fn pause(&self, time: Duration);
+}
+
+/// The operating system's clock, and waiting in real time.
+struct OsLockClock {
+    /// When the chain was opened.
+    origin: Instant,
+}
+
+impl LockClock for OsLockClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    fn pause(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+/// Counts what this process has named, so that no two names are the same.
+static NAMED: AtomicU64 = AtomicU64::new(0);
+
+/// A name no other writer on this machine has at the same time: the
+/// process and a count within it.
+fn own_name() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NAMED.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Whether the file at `path` was last written at least `stale` ago. A
+/// file that is gone, or whose time cannot be read or lies in the future,
+/// is not taken for left behind.
+fn left_behind(path: &Path, stale: Duration, clock: &dyn LockClock) -> bool {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|written| clock.now().duration_since(written).ok())
+        .is_some_and(|age| age >= stale)
+}
+
+/// Creates the file at `path`, which fails while there is one. `None` if
+/// there is one.
+fn create_new(path: &Path) -> Result<Option<File>, ChainError> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(at(path, &error)),
+    }
+}
+
+/// Removes the file at `path`. That it is gone already is no error.
+fn remove(path: &Path) -> Result<(), ChainError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(at(path, &error)),
+    }
+}
+
+/// The lock, held. Dropping it removes the lock file, if that is still
+/// the one this writer made.
 struct Lock {
     path: PathBuf,
+    /// What this writer wrote into its lock file, and no other writer
+    /// into theirs.
+    token: String,
 }
 
 impl Lock {
-    /// Takes the lock at `path`, waiting for a writer that holds it and
-    /// removing a lock file that was left behind.
-    fn take(path: PathBuf, timing: LockTiming) -> Result<Self, ChainError> {
-        let started = Instant::now();
+    /// Takes the lock of the devnet in `dir`, waiting for a writer that
+    /// holds it and removing a lock file that was left behind.
+    fn take(dir: &Path, timing: LockTiming, clock: &dyn LockClock) -> Result<Self, ChainError> {
+        let path = dir.join(LOCK_FILE);
+        let breaking = dir.join(BREAK_FILE);
+        let started = clock.monotonic();
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(at(&path, &error)),
+            if let Some(lock) = Self::create(&path, clock)? {
+                return Ok(lock);
             }
-            if started.elapsed() >= timing.give_up {
-                return Err(ChainError::Unavailable(format!(
-                    "another writer holds {}",
-                    path.display()
-                )));
+            if clock.monotonic().saturating_sub(started) >= timing.give_up {
+                return Err(Self::not_taken(&path, &breaking, timing, clock));
             }
-            if Self::left_behind(&path, timing.stale) {
-                match fs::remove_file(&path) {
-                    Ok(()) => continue,
-                    // Another writer removed it first.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(at(&path, &error)),
-                }
+            if left_behind(&path, timing.stale, clock)
+                && Self::remove_left_behind(&path, &breaking, timing, clock)?
+            {
+                // The lock is taken like any other, at once: whoever
+                // creates the file first has it.
+                continue;
             }
-            std::thread::sleep(timing.retry);
+            clock.pause(timing.retry);
         }
     }
 
-    /// Whether the lock file at `path` was last written at least `stale`
-    /// ago. A file that is gone, or whose time cannot be read or lies in
-    /// the future, is not taken for left behind.
-    fn left_behind(path: &Path, stale: Duration) -> bool {
-        fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|written| SystemTime::now().duration_since(written).ok())
-            .is_some_and(|age| age >= stale)
+    /// Creates the lock file with a token of this writer's in it. `None`
+    /// while there is a lock file.
+    fn create(path: &Path, clock: &dyn LockClock) -> Result<Option<Self>, ChainError> {
+        let Some(mut file) = create_new(path)? else {
+            return Ok(None);
+        };
+        let written = clock
+            .now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let token = format!("{}-{written}", own_name());
+        if let Err(error) = file.write_all(token.as_bytes()) {
+            // The file was made here a moment ago: it is this writer's
+            // to remove.
+            let _ = fs::remove_file(path);
+            return Err(at(path, &error));
+        }
+        Ok(Some(Self {
+            path: path.to_path_buf(),
+            token,
+        }))
+    }
+
+    /// Removes the lock file at `path` if it was left behind, holding the
+    /// file at `breaking` meanwhile, which only one writer creates at a
+    /// time. Returns `false`, with nothing done, if another writer holds
+    /// that file.
+    ///
+    /// The lock's age is looked at again once the file is held: a writer
+    /// that saw a lock left behind may come here after another writer
+    /// removed that lock and took a new one, which is not to be removed.
+    fn remove_left_behind(
+        path: &Path,
+        breaking: &Path,
+        timing: LockTiming,
+        clock: &dyn LockClock,
+    ) -> Result<bool, ChainError> {
+        if create_new(breaking)?.is_none() {
+            return Ok(false);
+        }
+        let removed = if left_behind(path, timing.stale, clock) {
+            remove(path)
+        } else {
+            Ok(())
+        };
+        // Let go whether or not the lock could be removed.
+        let let_go = remove(breaking);
+        removed.and(let_go).map(|()| true)
+    }
+
+    /// Why a writer that gave up has no lock.
+    fn not_taken(
+        path: &Path,
+        breaking: &Path,
+        timing: LockTiming,
+        clock: &dyn LockClock,
+    ) -> ChainError {
+        let left = |file: &Path| left_behind(file, timing.stale, clock);
+        ChainError::Unavailable(if left(path) && left(breaking) {
+            format!(
+                "a writer that is gone left {} behind, and no writer removes it; \
+                 once it is removed by hand, the next writer removes {}",
+                breaking.display(),
+                path.display()
+            )
+        } else {
+            format!("another writer holds {}", path.display())
+        })
+    }
+
+    /// Whether the lock file is still the one this writer made.
+    fn is_own(&self) -> bool {
+        let mut found = Vec::new();
+        File::open(&self.path)
+            .and_then(|file| file.take(MAX_TOKEN_LEN).read_to_end(&mut found))
+            .is_ok_and(|_| found == self.token.as_bytes())
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        // If the file is gone, another writer took the lock for left
-        // behind; there is nothing to undo.
-        let _ = fs::remove_file(&self.path);
+        // A writer held up for so long that its lock was taken for left
+        // behind finds no file, or another writer's: neither is its to
+        // remove.
+        if self.is_own() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -853,6 +1029,7 @@ pub struct DevnetChain {
     clock: Arc<dyn WallClock>,
     durability: Durability,
     lock_timing: LockTiming,
+    lock_clock: Arc<dyn LockClock>,
     /// How many bytes of the log the ledger holds the lines of. The file
     /// has a `"\n"` just before this offset, or the offset is 0.
     offset: u64,
@@ -920,6 +1097,9 @@ impl DevnetChain {
             clock,
             durability,
             lock_timing: LOCK_TIMING,
+            lock_clock: Arc::new(OsLockClock {
+                origin: Instant::now(),
+            }),
             offset: 0,
             ledger: Ledger::default(),
         };
@@ -1006,7 +1186,7 @@ impl DevnetChain {
     }
 
     fn lock(&self) -> Result<Lock, ChainError> {
-        Lock::take(self.dir.join(LOCK_FILE), self.lock_timing)
+        Lock::take(&self.dir, self.lock_timing, self.lock_clock.as_ref())
     }
 
     /// Writes `line` and its `"\n"` at the end of the log in one write,
@@ -1041,11 +1221,18 @@ impl DevnetChain {
             .saturating_add(1))
     }
 
-    /// Other waiting times for the lock, for tests that would otherwise
-    /// wait the five seconds out.
+    /// Other waiting times for the lock.
     #[cfg(test)]
     fn with_lock_timing(mut self, timing: LockTiming) -> Self {
         self.lock_timing = timing;
+        self
+    }
+
+    /// Another clock for the lock: a test's, on which time passes as the
+    /// test says.
+    #[cfg(test)]
+    fn with_lock_clock(mut self, clock: Arc<dyn LockClock>) -> Self {
+        self.lock_clock = clock;
         self
     }
 }
@@ -1127,17 +1314,18 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, BufReader, Write};
-    use std::path::Path;
-    use std::sync::Arc;
-    use std::time::{Duration, SystemTime};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::time::{Duration, Instant, SystemTime};
 
     use proptest::prelude::*;
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     use super::{
-        devnet_tx_hash, next_line, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability,
-        LockTiming, Next, NotARecord, Record, LOCK_TIMING, MAX_DATUM_LEN, MAX_LINE_LEN,
+        count, devnet_tx_hash, left_behind, next_line, DevnetChain, DevnetGenesis, DevnetOutput,
+        DevnetTx, Durability, Lock, LockClock, LockTiming, Next, NotARecord, OsLockClock, Record,
+        LOCK_TIMING, MAX_DATUM_LEN, MAX_LINE_LEN,
     };
     use crate::chain::{
         encode_node, encode_parameters, encode_topic, Authority, BeaconSource, BlockRef,
@@ -2972,110 +3160,503 @@ mod tests {
         assert!(!has_lock(dir.path()));
     }
 
+    // ---- the lock ----
+
+    /// The lock's clock in the hands of a test. Time passes only while a
+    /// writer pauses, by the length of the pause, and the test says what
+    /// another process does during a pause. Nothing a test with this clock
+    /// asserts rests on how long anything took.
+    struct ScriptedClock {
+        script: Mutex<Script>,
+    }
+
+    struct Script {
+        now: SystemTime,
+        waited: Duration,
+        /// Whether time passes in a pause. If not, a pause gives way to
+        /// the other threads and is counted, not noted.
+        passes: bool,
+        /// How often the time waited was read, and how often a writer
+        /// gave way: a writer that goes round without end fails its test
+        /// and does not hold it up.
+        rounds: u64,
+        /// The pauses so far.
+        pauses: Vec<Duration>,
+        /// What another process does during the pause of that number,
+        /// counted from 0.
+        meanwhile: BTreeMap<usize, Box<dyn FnOnce() + Send>>,
+    }
+
+    /// The time the lock files of these tests are written at. It is whole
+    /// seconds, which every file system keeps, and long before any time
+    /// the operating system gives a file: a lock file a test leaves at its
+    /// own time is ahead of every scripted clock.
+    fn script_start() -> SystemTime {
+        SystemTime::UNIX_EPOCH + secs(1_000_000_000)
+    }
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    fn ms(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
+    }
+
+    impl ScriptedClock {
+        fn with(age: Duration, passes: bool) -> Arc<Self> {
+            Arc::new(Self {
+                script: Mutex::new(Script {
+                    now: script_start() + age,
+                    waited: Duration::ZERO,
+                    passes,
+                    rounds: 0,
+                    pauses: Vec::new(),
+                    meanwhile: BTreeMap::new(),
+                }),
+            })
+        }
+
+        /// A clock that reads `age` after [`script_start`]: to it, a lock
+        /// file written then is `age` old.
+        fn after(age: Duration) -> Arc<Self> {
+            Self::with(age, true)
+        }
+
+        /// Such a clock on which no time passes, for writers in threads:
+        /// none of them gives up, and no lock becomes older.
+        fn standing_after(age: Duration) -> Arc<Self> {
+            Self::with(age, false)
+        }
+
+        fn script(&self) -> std::sync::MutexGuard<'_, Script> {
+            self.script.lock().expect("no test panics with the script")
+        }
+
+        /// What another process does during pause `number`, from 0.
+        fn during_pause(&self, number: usize, what: impl FnOnce() + Send + 'static) {
+            self.script().meanwhile.insert(number, Box::new(what));
+        }
+
+        fn pauses(&self) -> Vec<Duration> {
+            self.script().pauses.clone()
+        }
+    }
+
+    impl LockClock for ScriptedClock {
+        fn now(&self) -> SystemTime {
+            self.script().now
+        }
+
+        fn monotonic(&self) -> Duration {
+            let mut script = self.script();
+            if script.passes {
+                // A writer reads the time once when it comes and once
+                // each time it goes round, and gives up after 500 pauses.
+                script.rounds += 1;
+                assert!(
+                    script.rounds < 10_000,
+                    "a writer that goes round without end"
+                );
+            }
+            script.waited
+        }
+
+        fn pause(&self, time: Duration) {
+            let meanwhile = {
+                let mut script = self.script();
+                if !script.passes {
+                    // Writers in threads give way a few thousand times
+                    // while one of them appends.
+                    script.rounds += 1;
+                    assert!(script.rounds < 10_000_000, "a lock that is not let go");
+                    drop(script);
+                    std::thread::yield_now();
+                    return;
+                }
+                let number = script.pauses.len();
+                script.pauses.push(time);
+                script.now += time;
+                script.waited += time;
+                script.meanwhile.remove(&number)
+            };
+            if let Some(what) = meanwhile {
+                what();
+            }
+        }
+    }
+
+    /// The devnet in `dir`, opened by a process whose clock reads `slot`
+    /// and whose lock goes by `clock`.
+    fn open_with(dir: &Path, slot: u64, clock: &Arc<ScriptedClock>) -> DevnetChain {
+        open_at(dir, slot).with_lock_clock(clock.clone())
+    }
+
+    /// Leaves a lock file in `dir` that was last written at `written`,
+    /// with no token in it.
+    fn leave_lock_at(dir: &Path, written: SystemTime) {
+        let lock = File::create(dir.join("chain.lock")).expect("a lock file");
+        lock.set_modified(written)
+            .expect("the lock file's time is set");
+    }
+
+    /// Leaves a lock file in `dir` that was last written at
+    /// [`script_start`].
+    fn leave_lock(dir: &Path) {
+        leave_lock_at(dir, script_start());
+    }
+
+    fn lock_path(dir: &Path) -> PathBuf {
+        dir.join("chain.lock")
+    }
+
+    fn break_path(dir: &Path) -> PathBuf {
+        dir.join("chain.lock.break")
+    }
+
+    /// The design's waiting times: a writer tries again every 10 ms and
+    /// gives up once it has waited 5 s.
+    #[test]
+    fn a_writer_tries_every_10_ms_and_gives_up_after_5_s() {
+        // Held: written this moment, and five seconds ago, which is ten
+        // seconds ago only once the writer has given up.
+        for age in [Duration::ZERO, secs(5)] {
+            let dir = devnet();
+            let clock = ScriptedClock::after(age);
+            leave_lock(dir.path());
+            let mut chain = open_with(dir.path(), 3, &clock);
+
+            let refused = chain.submit(gift(1));
+            assert!(is_unavailable(&refused), "{refused:?}");
+            assert_eq!(clock.pauses(), vec![ms(10); 500]);
+
+            // Nothing was written, and the lock is not this writer's to
+            // remove.
+            assert_eq!(log_of(dir.path()), "");
+            assert!(has_lock(dir.path()));
+            assert!(!break_path(dir.path()).exists());
+            // Reading needs no lock.
+            assert_eq!(chain.tip().expect("a tip"), START);
+        }
+
+        // A block on request is given up on as a transaction is.
+        let dir = devnet();
+        let clock = ScriptedClock::after(Duration::ZERO);
+        leave_lock(dir.path());
+        let mut chain = open_with(dir.path(), 3, &clock);
+        let refused = chain.ensure_block_after(Slot(0));
+        assert!(is_unavailable(&refused), "{refused:?}");
+        assert_eq!(clock.pauses(), vec![ms(10); 500]);
+        assert_eq!(log_of(dir.path()), "");
+
+        // Once the lock is let go the writer writes, with no pause.
+        fs::remove_file(lock_path(dir.path())).expect("the lock is let go");
+        assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
+        assert_eq!(clock.pauses().len(), 500);
+    }
+
+    /// The design's third time: a lock file last written 10 s ago is
+    /// left behind, and one written less than 10 s ago is not.
+    #[test]
+    fn a_lock_left_behind_is_removed() {
+        // Ten seconds old when the writer comes: removed at once. Nobody
+        // else removes the file.
+        let dir = devnet();
+        let clock = ScriptedClock::after(secs(10));
+        leave_lock(dir.path());
+        let mut chain = open_with(dir.path(), 0, &clock);
+        assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
+        assert_eq!(clock.pauses(), []);
+        assert!(!has_lock(dir.path()));
+        assert!(!break_path(dir.path()).exists());
+        assert_eq!(effects(&mut chain), [true]);
+
+        // A millisecond less: held. It is ten seconds old after the
+        // writer's first pause.
+        let dir = devnet();
+        let clock = ScriptedClock::after(ms(9_999));
+        leave_lock(dir.path());
+        let mut chain = open_with(dir.path(), 4, &clock);
+        chain.ensure_block_after(Slot(0)).expect("a tick");
+        assert_eq!(clock.pauses(), [ms(10)]);
+        assert!(!has_lock(dir.path()));
+        assert_eq!(slots(&mut chain), [4]);
+
+        // Five seconds and 10 ms old when the writer comes: ten seconds
+        // old at its last try before it would give up.
+        let dir = devnet();
+        let clock = ScriptedClock::after(ms(5_010));
+        leave_lock(dir.path());
+        let mut chain = open_with(dir.path(), 0, &clock);
+        assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
+        assert_eq!(clock.pauses(), vec![ms(10); 499]);
+        assert!(!has_lock(dir.path()));
+    }
+
+    /// A writer that removed a lock left behind holds the lock like any
+    /// other: the file is there, with the writer's token, until the writer
+    /// lets go.
+    #[test]
+    fn a_writer_that_removed_a_lock_left_behind_holds_the_lock() {
+        let dir = devnet();
+        let clock = ScriptedClock::after(secs(10));
+        leave_lock(dir.path());
+        let lock = Lock::take(dir.path(), LOCK_TIMING, clock.as_ref()).expect("the lock");
+        assert!(!lock.token.is_empty());
+        assert_eq!(
+            fs::read(lock_path(dir.path())).expect("a lock file"),
+            lock.token.as_bytes()
+        );
+        assert!(!break_path(dir.path()).exists());
+        drop(lock);
+        assert!(!has_lock(dir.path()));
+    }
+
+    #[test]
+    fn a_lock_dated_ahead_is_not_left_behind() {
+        let dir = devnet();
+        let clock = ScriptedClock::after(Duration::ZERO);
+        leave_lock_at(dir.path(), script_start() + secs(3600));
+        let mut chain = open_with(dir.path(), 3, &clock);
+        let refused = chain.submit(gift(1));
+        assert!(is_unavailable(&refused), "{refused:?}");
+        assert_eq!(clock.pauses().len(), 500);
+        assert!(has_lock(dir.path()));
+        assert_eq!(log_of(dir.path()), "");
+    }
+
+    /// Of several writers that find one lock left behind, one removes it.
+    /// A writer that finds another at it leaves the lock alone, and waits
+    /// for the lock that other writer then takes.
+    #[test]
+    fn a_lock_another_writer_is_removing_is_left_to_that_writer() {
+        let dir = devnet();
+        let clock = ScriptedClock::after(secs(11));
+        leave_lock(dir.path());
+        // Another writer found the lock first and is about to remove it.
+        File::create(break_path(dir.path())).expect("the other writer's turn");
+
+        let (lock, breaking) = (lock_path(dir.path()), break_path(dir.path()));
+        clock.during_pause(0, move || {
+            // This writer has left the lock where it was. The other
+            // removes it, takes the lock and ends its turn.
+            assert_eq!(fs::read(&lock).expect("the lock left behind"), b"");
+            fs::remove_file(&lock).expect("the lock left behind is removed");
+            fs::write(&lock, "another writer's").expect("the other writer's lock");
+            fs::remove_file(&breaking).expect("the other writer's turn ends");
+        });
+        let (log, lock) = (dir.path().join("chain.log"), lock_path(dir.path()));
+        clock.during_pause(1, move || {
+            // This writer has not removed the other's lock in place of
+            // the one it saw. The other writes its line and lets go.
+            assert_eq!(
+                fs::read(&lock).expect("the other writer's lock"),
+                b"another writer's"
+            );
+            fs::write(log, format!("{}\n", tick(7).line())).expect("the other writer's line");
+            fs::remove_file(&lock).expect("the lock is let go");
+        });
+
+        let mut chain = open_with(dir.path(), 9, &clock);
+        assert_eq!(chain.submit(gift(1)).expect("a line"), 2);
+        assert_eq!(clock.pauses(), [ms(10); 2]);
+        assert!(!has_lock(dir.path()));
+        assert!(!break_path(dir.path()).exists());
+        assert_eq!(slots(&mut chain), [7, 9]);
+        assert_eq!(effects(&mut chain), [false, true]);
+    }
+
+    /// A writer that saw a lock left behind may come to remove it after
+    /// another writer removed it and took the lock. The lock's age is
+    /// looked at again in the writer's turn.
+    #[test]
+    fn a_lock_is_looked_at_again_before_it_is_removed() {
+        let dir = devnet();
+        let clock = ScriptedClock::after(secs(11));
+        let (lock, breaking) = (lock_path(dir.path()), break_path(dir.path()));
+        let remove_left_behind =
+            || Lock::remove_left_behind(&lock, &breaking, LOCK_TIMING, clock.as_ref());
+
+        // A lock taken a second ago, and one ten seconds old less a
+        // second: the writer had its turn and removed nothing.
+        for age in [secs(1), secs(9)] {
+            leave_lock_at(dir.path(), script_start() + secs(11) - age);
+            assert!(remove_left_behind().expect("a turn"));
+            assert!(has_lock(dir.path()));
+            assert!(!breaking.exists());
+        }
+
+        // A lock left behind while another writer has its turn: no turn,
+        // and nothing removed.
+        leave_lock(dir.path());
+        File::create(&breaking).expect("another writer's turn");
+        assert!(!remove_left_behind().expect("no turn"));
+        assert!(has_lock(dir.path()));
+        assert!(breaking.exists());
+
+        // A lock left behind, in the writer's turn: removed, and the turn
+        // ended.
+        fs::remove_file(&breaking).expect("the other writer's turn ends");
+        assert!(remove_left_behind().expect("a turn"));
+        assert!(!has_lock(dir.path()));
+        assert!(!breaking.exists());
+
+        // No lock, since another writer removed it: a turn, and the lock
+        // is free to take.
+        assert!(remove_left_behind().expect("a turn"));
+        assert!(!has_lock(dir.path()));
+        assert!(!breaking.exists());
+    }
+
+    /// A writer held up until its lock was taken for left behind lets go
+    /// of nothing: the file at the lock's place is another writer's.
+    #[test]
+    fn a_writer_removes_no_lock_but_its_own() {
+        let dir = devnet();
+        let clock = ScriptedClock::after(Duration::ZERO);
+        let take = || Lock::take(dir.path(), LOCK_TIMING, clock.as_ref()).expect("the lock");
+        let held = || fs::read(lock_path(dir.path())).expect("a lock file");
+
+        let held_up = take();
+        assert_eq!(held(), held_up.token.as_bytes());
+        // The writer is held up until its lock is ten seconds old, and the
+        // next writer takes the lock.
+        OpenOptions::new()
+            .write(true)
+            .open(lock_path(dir.path()))
+            .and_then(|lock| lock.set_modified(script_start() - secs(10)))
+            .expect("the lock file's time is set");
+        let next = take();
+        assert_ne!(next.token, held_up.token);
+        assert_eq!(held(), next.token.as_bytes());
+        assert_eq!(clock.pauses(), []);
+
+        // The first writer comes round and lets go. The lock is still the
+        // second writer's.
+        drop(held_up);
+        assert_eq!(held(), next.token.as_bytes());
+        drop(next);
+        assert!(!has_lock(dir.path()));
+
+        // A writer whose lock file is gone removes nothing either, and a
+        // lock is taken after it as after any other.
+        let gone = take();
+        fs::remove_file(lock_path(dir.path())).expect("the lock is removed");
+        leave_lock_at(dir.path(), script_start());
+        drop(gone);
+        assert_eq!(held(), b"");
+    }
+
+    /// A writer that stopped in its turn to remove a lock leaves the file
+    /// of its turn behind. No writer removes that one: writers give up
+    /// until it is removed by hand.
+    #[test]
+    fn a_turn_that_was_not_ended_is_not_ended_by_another_writer() {
+        let dir = devnet();
+        let clock = ScriptedClock::after(secs(3600));
+        leave_lock(dir.path());
+        File::create(break_path(dir.path()))
+            .and_then(|breaking| breaking.set_modified(script_start()))
+            .expect("a turn left behind");
+
+        let mut chain = open_with(dir.path(), 3, &clock);
+        let refused = chain.submit(gift(1));
+        assert!(is_unavailable(&refused), "{refused:?}");
+        assert_eq!(clock.pauses().len(), 500);
+        assert!(has_lock(dir.path()));
+        assert!(break_path(dir.path()).exists());
+        assert_eq!(log_of(dir.path()), "");
+
+        // With that file removed, the lock left behind is removed like
+        // any other.
+        fs::remove_file(break_path(dir.path())).expect("removed by hand");
+        assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
+        assert!(!has_lock(dir.path()));
+        assert!(!break_path(dir.path()).exists());
+    }
+
+    /// Only a lock that is held is waited for. Any other failure to
+    /// create the lock file is the answer.
+    #[test]
+    fn a_lock_that_cannot_be_created_is_an_error_at_once() {
+        let parent = tempfile::tempdir().expect("a temporary directory");
+        let dir = parent.path().join("chain");
+        DevnetChain::init(&dir, &GENESIS).expect("a new devnet");
+        let clock = ScriptedClock::after(Duration::ZERO);
+        let mut chain = open_with(&dir, 3, &clock);
+
+        fs::rename(&dir, parent.path().join("away")).expect("moved away");
+        let failed = chain.submit(gift(1));
+        assert!(is_io(&failed, io::ErrorKind::NotFound), "{failed:?}");
+        let failed = Lock::take(&dir, LOCK_TIMING, clock.as_ref()).map(|_| ());
+        assert!(is_io(&failed, io::ErrorKind::NotFound), "{failed:?}");
+        assert_eq!(clock.pauses(), []);
+    }
+
+    /// A chain is opened with the operating system's clock for its lock.
+    /// The lock files here are dated an hour to either side of it, and no
+    /// writer waits.
+    #[test]
+    fn a_chain_s_lock_goes_by_the_operating_system_s_clock() {
+        let dir = devnet();
+        let hour = secs(3600);
+        leave_lock_at(dir.path(), SystemTime::now() - hour);
+        let mut chain = open(dir.path());
+        assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
+        assert!(!has_lock(dir.path()));
+
+        // A lock dated ahead of that clock is not left behind, whatever
+        // age that takes.
+        leave_lock_at(dir.path(), SystemTime::now() + hour);
+        let clock = OsLockClock {
+            origin: Instant::now(),
+        };
+        for stale in [LOCK_TIMING.stale, Duration::ZERO] {
+            assert!(!left_behind(&lock_path(dir.path()), stale, &clock));
+        }
+    }
+
     /// Whether the chain has a block after the slot is looked at again
     /// under the lock: a process that waited for the lock while another
     /// appended the block appends none.
     #[test]
     fn a_process_that_waited_for_the_lock_looks_again() {
         let dir = devnet();
-        leave_lock(dir.path(), Duration::ZERO);
-        let mut waiting = open_at(dir.path(), 9);
-        let asked = std::thread::spawn(move || waiting.ensure_block_after(Slot(3)));
-        // The process has seen a chain with no block and waits for the
-        // lock. Meanwhile the holder appends a block and lets go.
-        std::thread::sleep(Duration::from_millis(100));
-        write_lines(dir.path(), &[&tick(8).line()]);
-        fs::remove_file(dir.path().join("chain.lock")).expect("the lock is let go");
-        asked.join().expect("the thread ends").expect("asked");
+        let clock = ScriptedClock::after(Duration::ZERO);
+        leave_lock(dir.path());
+        // The process sees a chain with no block and waits for the lock.
+        // Meanwhile the holder appends a block and lets go.
+        let (log, lock) = (dir.path().join("chain.log"), lock_path(dir.path()));
+        clock.during_pause(0, move || {
+            fs::write(log, format!("{}\n", tick(8).line())).expect("the holder's line");
+            fs::remove_file(lock).expect("the lock is let go");
+        });
+
+        let mut waiting = open_with(dir.path(), 9, &clock);
+        waiting.ensure_block_after(Slot(3)).expect("asked");
+        // It waited, so it had seen no block; and it appended none.
+        assert_eq!(clock.pauses(), [ms(10)]);
         assert_eq!(log_of(dir.path()), format!("{}\n", tick(8).line()));
         assert!(!has_lock(dir.path()));
-    }
-
-    // ---- the lock ----
-
-    /// Waiting times that let a test wait out a held lock.
-    const SHORT: LockTiming = LockTiming {
-        retry: Duration::from_millis(1),
-        give_up: Duration::from_millis(40),
-        stale: Duration::from_secs(10),
-    };
-
-    /// Leaves a lock file in `dir` that was last written `age` ago.
-    fn leave_lock(dir: &Path, age: Duration) {
-        let lock = File::create(dir.join("chain.lock")).expect("a lock file");
-        lock.set_modified(SystemTime::now() - age)
-            .expect("the lock file's time is set");
-    }
-
-    #[test]
-    fn the_waiting_times_are_the_design_s() {
-        assert_eq!(LOCK_TIMING.retry, Duration::from_millis(10));
-        assert_eq!(LOCK_TIMING.give_up, Duration::from_secs(5));
-        assert_eq!(LOCK_TIMING.stale, Duration::from_secs(10));
-    }
-
-    #[test]
-    fn a_lock_left_behind_is_removed() {
-        let dir = devnet();
-        leave_lock(dir.path(), Duration::from_secs(11));
-        // Nobody else removes the file: a writer that waited for it would
-        // give up.
-        let mut chain = open(dir.path()).with_lock_timing(SHORT);
-        assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
-        assert!(!has_lock(dir.path()));
-        assert_eq!(effects(&mut chain), [true]);
-
-        leave_lock(dir.path(), Duration::from_secs(3600));
-        open_at(dir.path(), 4)
-            .ensure_block_after(Slot(0))
-            .expect("a tick");
-        assert!(!has_lock(dir.path()));
-        assert_eq!(slots(&mut chain), [0, 4]);
-    }
-
-    #[test]
-    fn a_lock_that_stays_held_is_given_up_on() {
-        let dir = devnet();
-        // Held: written a moment ago, and five seconds ago.
-        for age in [Duration::ZERO, Duration::from_secs(5)] {
-            leave_lock(dir.path(), age);
-            let mut chain = open_at(dir.path(), 3).with_lock_timing(SHORT);
-
-            let refused = chain.submit(gift(1));
-            assert!(is_unavailable(&refused), "{refused:?}");
-            let refused = chain.ensure_block_after(Slot(0));
-            assert!(is_unavailable(&refused), "{refused:?}");
-
-            // Nothing was written, and the lock is not this writer's to
-            // remove.
-            assert_eq!(log_of(dir.path()), "");
-            assert!(has_lock(dir.path()));
-            // Reading needs no lock.
-            assert_eq!(chain.tip().expect("a tip"), START);
-        }
-
-        fs::remove_file(dir.path().join("chain.lock")).expect("the lock is let go");
-        let mut chain = open(dir.path()).with_lock_timing(SHORT);
-        assert_eq!(chain.submit(gift(1)).expect("a line"), 1);
     }
 
     #[test]
     fn a_writer_waits_for_the_lock_and_writes_after_its_holder() {
         let dir = devnet();
-        leave_lock(dir.path(), Duration::ZERO);
-        // The holder writes its line a while after the writer began to
-        // wait, and then lets the lock go.
-        let (log, lock) = (dir.path().join("chain.log"), dir.path().join("chain.lock"));
-        let holder = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
+        let clock = ScriptedClock::after(Duration::ZERO);
+        leave_lock(dir.path());
+        // The holder writes its line while the writer waits, and then
+        // lets the lock go.
+        let (log, lock) = (dir.path().join("chain.log"), lock_path(dir.path()));
+        clock.during_pause(2, move || {
             fs::write(log, format!("{}\n", tick(7).line())).expect("the holder's line");
             fs::remove_file(lock).expect("the lock is let go");
         });
 
-        // The writer's line is the second, whenever it began to wait.
-        let mut chain = open_at(dir.path(), 9);
+        // The writer's line is the second.
+        let mut chain = open_with(dir.path(), 9, &clock);
         assert_eq!(chain.submit(gift(1)).expect("a line"), 2);
-        holder.join().expect("the holder ends");
+        assert_eq!(clock.pauses(), [ms(10); 3]);
         assert!(!has_lock(dir.path()));
         assert_eq!(slots(&mut chain), [7, 9]);
         assert_eq!(effects(&mut chain), [false, true]);
@@ -3084,21 +3665,100 @@ mod tests {
     #[test]
     fn asked_for_a_block_it_need_not_append_a_writer_does_not_take_the_lock() {
         let dir = devnet();
-        let mut asked = open_at(dir.path(), 9).with_lock_timing(SHORT);
+        let clock = ScriptedClock::after(Duration::ZERO);
+        let mut asked = open_with(dir.path(), 9, &clock);
         // Another process appends a block at slot 5, and the lock is held.
         open_at(dir.path(), 5).submit(gift(1)).expect("a line");
-        leave_lock(dir.path(), Duration::ZERO);
+        leave_lock(dir.path());
 
         // The chain has a block after slot 4, and the writer's slot is not
         // after slot 9: neither waits for the lock.
         asked.ensure_block_after(Slot(4)).expect("nothing to do");
         asked.ensure_block_after(Slot(9)).expect("nothing to do");
+        assert_eq!(clock.pauses(), []);
         assert_eq!(slots(&mut asked), [5]);
         assert!(has_lock(dir.path()));
 
         // A block it has to append does.
         let refused = asked.ensure_block_after(Slot(5));
         assert!(is_unavailable(&refused), "{refused:?}");
+        assert_eq!(clock.pauses().len(), 500);
+    }
+
+    /// How often the tests with several writers at one lock left behind
+    /// are run. Which writer comes first is the scheduler's to say, so one
+    /// run shows little.
+    const ROUNDS: usize = 100;
+    /// How many writers come to the lock together in those tests.
+    const TOGETHER: u64 = 8;
+
+    /// The plan's "a stale lock is removed", with several writers that
+    /// find the lock together: each still holds the lock alone, so each
+    /// is told the height its own line has.
+    #[test]
+    fn writers_that_find_a_lock_left_behind_together_write_one_after_another() {
+        for _ in 0..ROUNDS {
+            let dir = devnet();
+            leave_lock(dir.path());
+            let clock = ScriptedClock::standing_after(secs(11));
+            let together = Arc::new(Barrier::new(usize::try_from(TOGETHER).expect("a few")));
+            let writers: Vec<_> = (0..TOGETHER)
+                .map(|writer| {
+                    let mut chain = open_with(dir.path(), writer, &clock);
+                    let together = together.clone();
+                    std::thread::spawn(move || {
+                        let tx = gift(writer);
+                        let id = devnet_tx_hash(&tx);
+                        together.wait();
+                        (chain.submit(tx).expect("a line"), id)
+                    })
+                })
+                .collect();
+            let written: Vec<(u64, Hash32)> = writers
+                .into_iter()
+                .map(|writer| writer.join().expect("the writer ends"))
+                .collect();
+
+            let mut chain = open(dir.path());
+            let heights: BTreeSet<u64> = written.iter().map(|(height, _)| *height).collect();
+            assert_eq!(heights, (1..=TOGETHER).collect());
+            for (height, id) in written {
+                let found = chain
+                    .transactions(&[WATCHED], height - 1, height)
+                    .expect("a range");
+                assert_eq!(hashes(&found), [id]);
+            }
+            assert!(!has_lock(dir.path()));
+            assert!(!break_path(dir.path()).exists());
+        }
+    }
+
+    /// And of several processes asked for a block that find the lock left
+    /// behind together, one appends.
+    #[test]
+    fn of_processes_that_find_a_lock_left_behind_together_one_appends_the_block() {
+        for _ in 0..ROUNDS {
+            let dir = devnet();
+            leave_lock(dir.path());
+            let clock = ScriptedClock::standing_after(secs(11));
+            let together = Arc::new(Barrier::new(usize::try_from(TOGETHER).expect("a few")));
+            let asked: Vec<_> = (0..TOGETHER)
+                .map(|_| {
+                    let mut chain = open_with(dir.path(), 9, &clock);
+                    let together = together.clone();
+                    std::thread::spawn(move || {
+                        together.wait();
+                        chain.ensure_block_after(Slot(3))
+                    })
+                })
+                .collect();
+            for thread in asked {
+                thread.join().expect("the thread ends").expect("asked");
+            }
+            assert_eq!(log_of(dir.path()), format!("{}\n", tick(9).line()));
+            assert!(!has_lock(dir.path()));
+            assert!(!break_path(dir.path()).exists());
+        }
     }
 
     #[test]
@@ -3155,6 +3815,53 @@ mod tests {
                 .transactions(&[WATCHED], height - 1, height)
                 .expect("a range");
             assert_eq!(hashes(&found), [id]);
+        }
+    }
+
+    /// What the lock does not give, the write does. Here every lock file
+    /// is taken for left behind as soon as it is seen, so the lock orders
+    /// nobody and the writers append at the same time: each line is still
+    /// whole.
+    #[test]
+    fn writers_the_lock_does_not_order_still_write_whole_lines() {
+        const WRITERS: u64 = 6;
+        const EACH: u64 = 20;
+        let no_order = LockTiming {
+            retry: Duration::ZERO,
+            give_up: LOCK_TIMING.give_up,
+            stale: Duration::ZERO,
+        };
+        for _ in 0..8 {
+            let dir = devnet();
+            let together = Arc::new(Barrier::new(usize::try_from(WRITERS).expect("a few")));
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|writer| {
+                    let mut chain = open_at(dir.path(), writer).with_lock_timing(no_order);
+                    let together = together.clone();
+                    std::thread::spawn(move || {
+                        together.wait();
+                        for n in 0..EACH {
+                            chain.submit(gift(writer * 100 + n)).expect("a line");
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().expect("the writer ends");
+            }
+
+            // Every submitted record is a line of its own, and the log
+            // ends with a line's end. A writer that read the log while
+            // another's line was half written ended that line itself, as
+            // it would one left unfinished: that leaves a line with
+            // nothing in it, which is no part of a record.
+            let log = log_of(dir.path());
+            assert!(log.ends_with('\n'));
+            let records: Vec<&str> = log.lines().filter(|line| !line.is_empty()).collect();
+            for line in &records {
+                assert!(Record::read(line.as_bytes()).is_ok(), "{line}");
+            }
+            assert_eq!(count(records.len()), WRITERS * EACH);
         }
     }
 
