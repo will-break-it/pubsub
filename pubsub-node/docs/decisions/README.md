@@ -59,6 +59,7 @@ its package.
 | [0049](0049-two-profiles-and-cip-encodings.md) | Two protocol profiles and the CIP encodings (amends ADR 0001: minimum Rust version 1.85) | Accepted |
 | [0050](0050-node-keys-key-files-text-forms.md) | Node keys, key files and text forms (amends ADR 0017: the string form of a 32-byte key) | Accepted |
 | [0051](0051-link-preimage-v3-and-admission-set.md) | Link handshake preimage v3 and the admission set | Accepted |
+| [0052](0052-epoch-engine-phases-degraded-mode.md) | Epoch engine: prepared inputs, phases and degraded mode (closes the known limit of ADR 0051) | Accepted |
 | [0053](0053-epoch-randomness-beacons.md) | Epoch randomness: deterministic test beacon and ledger epoch nonce | Accepted |
 | [0054](0054-chain-access-reader-rules-devnet-indexer.md) | Chain access: source trait, reader rules, devnet file chain, indexer reader | Accepted |
 | [0055](0055-wire-codec-envelope-and-kinds.md) | Wire codec: deterministic CBOR envelope and message kinds | Accepted |

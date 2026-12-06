@@ -4,6 +4,7 @@
 **Date**: 2026-12-04
 **Feature**: 018-cip-reference-node (work package WP07)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 4.6, 6.1, 6.6, 7.1 to 7.3, 7.5 and 19; `design/encodings-keys-profile.md` decisions D9 to D11, sections 3.6, 3.7 and 4; the CIP, "The serving cap" and "Link establishment"
+**Amended by**: ADR 0052 (an epoch of the CIP profile changes by an install, which clears the links as well as the three sets, and no longer by `Event::Epoch`. The known limit under "Consequences" is closed. The readiness check of a Request is removed, and the tests named below for a link or a dial carried over a change of epoch and for that check are replaced; see ADR 0052, "Where the design documents differ, and what was built" and "What changed in the tests of earlier packages")
 
 ## Context
 
