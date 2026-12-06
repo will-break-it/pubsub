@@ -2140,6 +2140,24 @@ mod tests {
         assert_eq!(reader.topic(id), None);
     }
 
+    /// The same when what comes last is a parameter output: the entry that
+    /// stood under the reference is gone.
+    #[test]
+    fn a_parameter_output_under_a_reference_given_twice_leaves_no_entry_there() {
+        let mut reader = Reader::deployed();
+        let entry = registration(1, Credential::Key(ALICE));
+        reader.apply(tx(1).signed_by(ALICE).node(&entry));
+        assert_eq!(reader.node(1), Some(entry));
+
+        reader.apply(tx(1).parameters(&parameters()));
+        assert_eq!(reader.index.view(), Err(ViewError::ParameterAmbiguous));
+        reader.apply(tx(2).spends(0xd0, 0));
+        assert_eq!(reader.node(1), None);
+
+        reader.apply(tx(3).spends(1, 0));
+        assert_eq!(reader.index.view(), Err(ViewError::ParameterAbsent));
+    }
+
     /// The same for two outputs of one transaction that carry one index.
     #[test]
     fn an_output_index_given_twice_holds_one_output() {

@@ -378,6 +378,7 @@ fn block_hash(parent: &Hash32, slot: Slot, txs: &[MemoryTx]) -> Hash32 {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use sha2::{Digest, Sha256};
 
     use super::{MemoryChain, MemoryOutput, MemoryTx};
     use crate::chain::{
@@ -585,6 +586,10 @@ mod tests {
                 Box::new(|tx| tx.outputs[0].tokens[0].name = vec![4]),
             ),
             (
+                "name of the same length",
+                Box::new(|tx| tx.outputs[0].tokens[0].name = vec![4, 6]),
+            ),
+            (
                 "quantity",
                 Box::new(|tx| tx.outputs[0].tokens[0].quantity = 7),
             ),
@@ -592,6 +597,10 @@ mod tests {
             (
                 "datum",
                 Box::new(|tx| tx.outputs[0].inline_datum = Some(vec![7])),
+            ),
+            (
+                "datum of the same length",
+                Box::new(|tx| tx.outputs[0].inline_datum = Some(vec![7, 9])),
             ),
             ("no datum", Box::new(|tx| tx.outputs[0].inline_datum = None)),
             (
@@ -618,6 +627,62 @@ mod tests {
             assert!(!seen.contains(&hash), "{what}");
             seen.push(hash);
         }
+    }
+
+    /// The hash is SHA-256 over the bytes written out here: the parent's
+    /// hash and the block's content, each count and each length as eight
+    /// bytes, an output with no datum marked by a zero byte and one with a
+    /// datum by a one.
+    #[test]
+    fn a_block_s_hash_is_sha256_over_its_content_written_out() {
+        let block = vec![MemoryTx {
+            tx_hash: id(1),
+            inputs: vec![out(9, 2)],
+            outputs: vec![
+                pays(WATCHED, 5),
+                MemoryOutput {
+                    payment: ELSEWHERE,
+                    lovelace: 6,
+                    tokens: vec![Token {
+                        policy: [3; 28],
+                        name: vec![4, 5],
+                        quantity: 7,
+                    }],
+                    inline_datum: Some(vec![8, 9, 10]),
+                },
+            ],
+            required_signers: vec![[11; 28]],
+        }];
+
+        let n = |count: u64| count.to_be_bytes();
+        let mut written = Vec::new();
+        written.extend([0; 32]); // the hash of the chain before any block
+        written.extend(n(77)); // the slot
+        written.extend(n(1)); // transactions
+        written.extend(id(1));
+        written.extend(n(1)); // inputs
+        written.extend(id(9));
+        written.extend(2_u32.to_be_bytes());
+        written.extend(n(2)); // outputs
+        written.extend(WATCHED);
+        written.extend(n(5));
+        written.extend(n(0)); // tokens
+        written.push(0); // no datum
+        written.extend(ELSEWHERE);
+        written.extend(n(6));
+        written.extend(n(1)); // tokens
+        written.extend([3; 28]);
+        written.extend(n(2));
+        written.extend([4, 5]);
+        written.extend(n(7));
+        written.push(1); // a datum
+        written.extend(n(3));
+        written.extend([8, 9, 10]);
+        written.extend(n(1)); // required signers
+        written.extend([11; 28]);
+        let expected: [u8; 32] = Sha256::digest(&written).into();
+
+        assert_eq!(chain().push_block(Slot(77), block).hash, expected);
     }
 
     /// The slot under the hash is the one the block was pushed with, so
