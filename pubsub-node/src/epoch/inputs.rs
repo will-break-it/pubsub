@@ -40,7 +40,8 @@ use crate::topic_registry::PublicationPolicy;
 /// The reader builds a snapshot from 32-byte keys and 32-byte topic
 /// identifiers. The fields are public and their types can hold other
 /// things (a key of another length, a topic identified by a name); a
-/// snapshot that holds one has no digest.
+/// snapshot that holds one has no digest
+/// ([`snapshot_digest`](crate::chain::snapshot_digest)).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegistrySnapshot {
     /// The deployment whose registries these are.
@@ -54,8 +55,9 @@ pub struct RegistrySnapshot {
     pub nodes: BTreeMap<PublicKey, NodeRecord>,
     /// The topic entries, by topic identifier.
     pub topics: BTreeMap<TopicId, TopicRecord>,
-    /// The digest of everything above. Two nodes that read the same
-    /// registries at the same cutoff hold the same digest.
+    /// The digest of everything above
+    /// ([`snapshot_digest`](crate::chain::snapshot_digest)). Two nodes that
+    /// read the same registries at the same cutoff hold the same digest.
     pub digest: [u8; 32],
 }
 

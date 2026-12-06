@@ -58,8 +58,10 @@
 //!   functions with no I/O: positions on the chain and the parts of a
 //!   transaction the registry reader looks at; Plutus Data, the value an
 //!   inline datum holds, with a decoder that bounds what untrusted bytes can
-//!   make it do; and the three datums (the parameters, a node registration,
-//!   a topic registration) decoded against their layouts.
+//!   make it do; the three datums (the parameters, a node registration, a
+//!   topic registration) decoded against their layouts; and the digest of a
+//!   registry snapshot, with the fold of the publication policies confirmed
+//!   after an epoch's cutoff into what they leave permitted.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
