@@ -3297,3 +3297,299 @@ to the reader.
   where a second version of a name came in with them (`syn`,
   `windows-sys`), the entries that depend on that name now state which.
   No 1.85 toolchain is installed here, so the build was not run with it.
+
+## WP21 — Network seam reshaping and `PeerDisconnected`
+
+Starting commit `4da4d46`. The package has no decision record of its own
+(ADR 0056 is written in WP24); what it decides is recorded here. The
+network module is split and its seam reshaped, `Node::start` and the
+executor gain one step each, and the state gains one event. `Node::new`,
+`NodeState::new` and the in-memory network keep their behaviour: the
+integration tests under `tests/` are unedited and pass, the experiments
+name neither the network nor the node, and the six pin tests pass with
+their recorded digests. No dependency changed.
+
+### W21-1 — the seam has the parts whose types exist
+
+- **Design** (13.5; App C 2.2): `NetworkSender` is an enum of `InMemory`
+  and `Tcp(tcp::TcpSender)` with four methods: `send`,
+  `attach_session_policy`, `report_violation`, `flush_and_close`.
+- **Built**: the enum with the variant `InMemory`, and `send` and
+  `report_violation`. In the test build it has a second variant, `Probe`,
+  a sender that keeps what it is asked (W21-7).
+- **Why**: each of the other three needs a type of a later package, and a
+  stand-in for it would be a stub. `TcpSender` is WP22's. The deadline of
+  `flush_and_close` is the transport's `shutdown_flush` (App C 2.7.6),
+  which comes with the transport's limits, and WP23 lists the method;
+  `Node::shutdown` awaits nothing new until then. `attach_session_policy`
+  takes a `SessionPolicy`, which DESIGN 3.2 places in
+  `network/directory.rs` and the plan in WP24. The notes at WP22, WP23 and
+  WP24 in `tasks.md` say what each finds.
+- **Also built as designed**: `Inbound`; `Network::register` declared as a
+  function that returns a `Send` future, with the allowance for `async fn`
+  in the trait and the note that asked for the change removed;
+  `NetworkHandle::inbound_window`; `NetworkError::Closed` and
+  `IdentityMismatch`, which nothing returns until WP22 (`NotEncodable` was
+  added by WP19). The in-memory network is in `network/in_memory.rs` with
+  its send body unchanged (`analysis.md`, I3).
+
+### W21-2 — the window: what a release is, and what the loop cannot tell
+
+- **Design** (13.5): "the event loop calls `release_one` exactly once after
+  applying each `Event::MessageReceived` that came from an
+  `Inbound::Frame`". App C 2.9: "after `apply` returns for an
+  `Event::MessageReceived`, call `InboundWindow::release_one` if a window
+  exists", and 2.2: `release_one` is a "no-op if nothing is outstanding (an
+  injected `Event::MessageReceived` did not pass through `admit`)".
+- **Built**: App C's mechanism. The loop looks at the kind of the event,
+  as it does for `Shutdown`, and releases once after `apply` returns for
+  every message event, before it executes the event's effects.
+- **What that leaves**: the queue carries no mark of where an event came
+  from, so the loop cannot tell a frame from a message event that was put
+  on the queue directly (`Node::events`). Such an event, applied while
+  frames hold places, gives one of those places back early; the release
+  for that frame then finds nothing taken. The places taken and the places
+  free always add up to the window's size, so the readers are never given
+  more than the window at once. What the queue can hold of frames beyond
+  the window is one for each event put on it directly. Only the node's
+  own application can do that; a peer's messages all come through a
+  reader. A test pins it
+  (`a_message_event_put_on_the_queue_directly_can_free_a_frame_s_place_early`).
+- **Not built**: a mark on the queued event. It would make the release
+  exact and would change the item of `EventQueue`'s channel, which the
+  tests of the slot ticker and of the follower loop read. The bound it
+  would tighten is one no peer can loosen.
+- **A window of no place** would admit nothing, ever; `InboundWindow::new`
+  reads zero as one, and a size above what the semaphore counts as that
+  maximum. The design is silent on both.
+- **Waiting readers** are given their places in the order they asked
+  (tokio's semaphore), which is the "FIFO-fair across sessions" of App C
+  2.7.4. A reader that stops waiting has taken nothing.
+- **What the window does not count**: `Inbound::PeerDisconnected`. The
+  network that says it has to bound how often by other means.
+
+### W21-3 — a session loss: what goes, what stays, and what is not told
+
+- **Design** (7.4): remove every upstream and downstream link with the
+  peer, on every topic, "without `Misbehaved` and without touching
+  `admitted` or `refused_dials`; tell recovery (`on_peer_disconnected`,
+  section 14.7)".
+- **Built** (`state::link::handle_peer_disconnected`): the links go, in
+  both maps and of every kind, a dial that is still pending among them.
+  Nothing is emitted at all: no report, and no notice to the peer, which
+  would have to open a session to be delivered. A state of the prototype
+  profile ignores the event, as 6.2 says.
+- **Also kept: the node's selections.** `selected` did not exist when the
+  design was written (it came with the review of WP07). A request from a
+  peer the node selected in the epoch spends nothing; were a session loss
+  to drop the selection, that peer's own request, arriving before the
+  node's next dial pass picks it again, would be charged to the budget or
+  refused for capacity.
+- **Why nothing the epoch fixed goes.** Whether a session ends is the
+  peer's to decide, and anyone on the path between the two nodes can end
+  it too: the event can be caused by a stranger, as often as it likes.
+  With the admission dropped, peers could take turns through one node's
+  budget within an epoch (ask, be admitted, drop the session, and the
+  place is free for the next), which is what "counted as granted and not
+  restored" (CIP, "Admission budget") rules out; and a peer whose session
+  a third party cut would have to be admitted a second time and could be
+  refused. With the refusal dropped, a peer that refused the node's dial
+  would be asked again in the same epoch after ending its session. Each
+  has a test, and each of the three was dropped in turn to see the tests
+  fail (W21-8).
+- **What the event gives a peer.** Nothing a `Terminated` for each link
+  does not: the same entries go, and the same sets stay. It differs in
+  that it covers every topic at once and needs no signature, and that is
+  the network's to answer for (W21-4).
+- **A pending dial goes with the session.** The request may or may not
+  have reached the peer. A reply that arrives over a later session
+  answers nothing the node holds and is dropped as unsolicited; the dial
+  pass that follows asks again and the peer's answer to that one
+  completes the link. Until then the peer may hold the link and the node
+  not, and the node drops what the peer forwards over it (no link, no
+  report).
+- **Recovery is not told.** `Recovery` has nothing about a peer to forget
+  until the requester of range recovery exists; `on_peer_disconnected` is
+  that package's, and the handler is where it will be called.
+- **No dial pass is made for it.** The links come back at the next pass
+  the engine has scheduled (30 slots apart at most by default) or at the
+  peer's request. A pass made at once would give a peer that cycles its
+  session a way to make the node sign and send on demand.
+- **The log.** One info record, `peer_disconnected`, with the peer and the
+  number of entries dropped, and none when nothing was dropped: a peer
+  that holds no link cannot fill the log by cycling its session.
+
+### W21-4 — what the core needs of the network that says a session ended
+
+For WP23, which builds the emission. The handler makes the event safe to
+say more often than needed, since everything it drops comes back free,
+and costly to leave out.
+
+- **Order**: after every frame of the session that ended and before any
+  frame of a later session with the same peer. Said late, it drops the
+  links the new session's handshake just formed.
+- **The peer named** is the one whose session the network held, never one
+  a frame names. The mailbox producer passes it on as given.
+- **A session replaced in the same direction.** The plan's test for WP23
+  has the event "delivered once when the last session ends and not on
+  replacement". If the peer had already seen the replaced session end,
+  because it lost the connection or restarted and dialled again before
+  this node noticed, the peer's core was told and dropped its links and
+  this node's is not told and keeps them. For the links this node
+  selected, it then holds `Active` entries the peer no longer has: the
+  dial pass does not ask again for a link it holds, the peer has no
+  reason to ask for a link it did not select, and until the epoch ends
+  the peer drops what this node forwards and forwards nothing back.
+  Nothing in the core repairs that. A collision is another matter: both
+  sessions are alive and neither core lost anything. This package does
+  not decide the rule; the note at WP23 states the case.
+
+### W21-5 — which reports reach the network, and whom they name
+
+- **Design** (7.2): the shell maps `Effect::Misbehaved` with the causes of
+  checks 1a and 1c to `report_violation(peer)`.
+- **Built**: the executor's arm for a report that
+  `Effect::is_handshake_violation` marks (`emitter_not_sender`,
+  `invalid_link_signature`) calls it once, after the `link_violation`
+  record. No other effect does. A link severed over a published message
+  with a bad signature is not reported: the peer may have forwarded in
+  good faith a message it could not know to be forged, and the core has
+  already given up the link.
+- **Whom**: the peer of the report, which `state::link` sets to the
+  identity the network delivered the message under, never to the emitter
+  the message names. A peer that forwards or forges a message in another
+  node's name is the one reported. Tests hold it at both ends: the
+  handshake's tests for the effect, and
+  `a_peer_that_breaks_the_link_handshake_is_reported_to_the_network` for
+  the call.
+- **An honest peer is not reported.** It sends link messages it built for
+  this node in its own deployment, and those verify whatever epoch the
+  two nodes are in: a message of another epoch fails check 2, which is
+  not a violation.
+- **The in-memory network** does nothing with a report
+  (`InMemorySender::report_violation`): it has no session to end.
+
+### W21-6 — where the design documents differ, and which was followed
+
+- App C 2.2 has `attach_link_view(LinkView)` on the sender; DESIGN 13.4
+  replaces it with `attach_session_policy`. Neither is built here (W21-1).
+- App C 2.9 offers `Event::PeerDisconnected` to the area that owns the
+  links, "if B takes it"; DESIGN 6.2 and 7.4 take it. Built.
+- App C 2.2 comments `PeerDisconnected` as "TCP only"; the `Inbound`
+  variant and the event say "a network that holds sessions".
+- DESIGN 13.5 and App C 2.9 on the release: W21-2.
+
+### W21-7 — files changed beyond the plan's list
+
+The plan lists `src/network/mod.rs`, `src/network/in_memory.rs`,
+`src/node.rs`, `src/event.rs`, `src/state.rs`, `src/state/link.rs` and
+`src/error.rs`. Also changed:
+
+- `src/network/probe.rs`, new, compiled for the tests only: a network of
+  one node whose other end is the test. The test delivers a frame as a
+  reader would (taking a place in the window when there is one) or says
+  that a session ended, and reads what the node sent and whom it
+  reported. Its sender is the `Probe` variant of `NetworkSender`. Without
+  it nothing could show that the loop releases, that the executor
+  reports, or that a session's end reaches the state through the shell:
+  the in-memory network has no window, takes no report and holds no
+  session.
+- `src/state/tests/cip_session_loss.rs`, new, and its line in
+  `src/state/tests/mod.rs`.
+- `src/state/tests/cip_link.rs`: the model of the interleaving property
+  gains two steps, the session loss of a peer and of an outsider, and
+  one fixture is made visible to the new file.
+- `src/node.rs`, existing tests: the helper `parts` of the `from_parts`
+  tests is generic over the network; one line of
+  `a_node_without_a_listener_discards_a_notification_and_goes_on` reads
+  the frame out of the `Inbound` its mailbox now holds. Nothing else of an
+  existing test changed.
+- `specs/018-cip-reference-node/tasks.md` and this file.
+
+### W21-8 — tests first, tests beyond the plan's list, and what was shown to fail
+
+- **First.** The tests of each part were run against a body that does
+  nothing before the body was kept. A handler that returns no effect and
+  drops nothing: 9 of the 15 tests of `cip_session_loss.rs` failed, and
+  the interleaving property of the handshake failed; the six that passed
+  hold a handler back from doing too much, and each fails under one of
+  the single changes below. A window whose `admit` and `release_one` are
+  empty: 7 of 7 failed. A loop that never releases: 2 of 5 failed; the
+  other three fail against a loop that releases too much. A producer
+  that drops the end of a session: its test failed. An executor that
+  reports nothing: both tests of the report failed. The window's type and
+  bodies were written before its tests and put aside for that run; the
+  other bodies did not exist when their tests were written.
+- **The plan's list, and the test for each.** The in-memory network's
+  existing tests: `tests/*.rs`, unedited. `InboundWindow`:
+  `admit_waits_when_every_place_is_taken`,
+  `release_one_gives_back_one_place_for_each_frame`,
+  `release_one_with_no_place_taken_does_nothing`, and through the loop
+  `the_loop_gives_a_place_back_for_each_frame_it_applies` and
+  `a_message_event_put_on_the_queue_directly_frees_no_place`. Through
+  `apply`:
+  `a_session_loss_removes_the_peers_links_in_both_directions_on_every_topic`
+  (two topics; a dialled, an admitted and a pending peer),
+  `a_session_loss_reports_nobody_and_sends_nothing`,
+  `a_session_loss_keeps_the_admissions_the_refusals_and_the_selections`,
+  `the_next_dial_pass_asks_again_for_the_links_the_node_selected` and
+  `the_dial_pass_the_slot_clock_brings_asks_again`,
+  `a_peer_that_lost_its_session_is_granted_again_without_spending` (with
+  the budget full, and another peer refused in between),
+  `a_prototype_state_ignores_a_session_loss`.
+- **Beyond the list.** Through `apply`:
+  `peers_that_drop_their_sessions_do_not_free_the_budget_for_others`,
+  `a_selected_peer_that_lost_its_session_is_not_charged_for_asking_again`,
+  `a_peer_that_refused_the_dial_is_not_asked_again_after_a_session_loss`,
+  `an_answer_to_a_dial_dropped_with_the_session_changes_nothing`,
+  `a_session_loss_of_a_peer_the_node_holds_no_link_with_changes_nothing`,
+  `a_node_in_no_epoch_is_not_changed_by_a_session_loss`,
+  `the_next_epoch_starts_from_nothing_after_a_session_loss`, the property
+  `one_peer_cycling_request_and_session_loss_spends_one_admission`, and
+  the two steps of `any_interleaving_keeps_the_admissions_within_the_budget`.
+  The window: `a_reader_that_stops_waiting_takes_no_place`,
+  `places_are_given_in_the_order_they_were_asked_for`,
+  `a_window_of_no_place_is_a_window_of_one`, the property
+  `the_places_taken_and_free_add_up_to_the_window`. The seam: a check
+  that does not compile unless a registration, and a node built over a
+  network that is not named, are `Send`. The shell (`src/node.rs`):
+  `the_mailbox_producer_turns_frames_and_session_ends_into_events_in_order`;
+  `the_loop_gives_no_place_back_for_an_event_that_is_no_message`,
+  `a_message_event_put_on_the_queue_directly_can_free_a_frame_s_place_early`,
+  `a_network_without_a_window_is_served_as_before`;
+  `a_session_that_ends_takes_the_links_with_its_peer_until_the_next_dial_pass`,
+  `a_peer_whose_session_ended_is_accepted_again_when_it_asks`;
+  `the_executor_reports_a_handshake_violation_to_the_network_and_nothing_else`,
+  `the_in_memory_network_does_nothing_with_a_report`,
+  `a_peer_that_breaks_the_link_handshake_is_reported_to_the_network`,
+  `a_peer_is_not_reported_for_what_is_no_violation_of_the_handshake`.
+  34 tests in all; 1,860 pass where 1,826 did.
+- **Shown to fail.** Single changes, each made in the checkout, run
+  against the tests and undone; 31, and each fails a test or does not
+  compile. The handler (16): the admission forgotten, with and without
+  its count; the refusal forgotten; the selection forgotten; the count
+  refunded; the upstream map left, and the downstream map; a pending
+  dial kept; one topic only; every peer's links; a report emitted; a
+  `Terminated` sent; a dial pass made at once; an epoch required; the
+  prototype state acting; the CIP state ignoring. The window, the loop and the producer (10): a release for
+  every event, none, two, one for the end of a session only; a release
+  that does not look at the count; an `admit` that does not count; a
+  permit given back when the reader returns; a window of zero left as
+  zero; the end of a session dropped by the producer, or passed on with
+  another peer. The report (4): every `Misbehaved` reported; the node
+  itself reported; two reports for one; the report naming another peer
+  than the one that delivered. The trait (1): with `async fn register`
+  the check of `Send` does not compile. The window's and the shell's
+  tests were run 50 times without a failure.
+
+### W21-9 — the experiments and the seam
+
+The instruction for the package says the prototype's network seam is
+used by the experiments. It is not: no file under `src/experiments/`, nor
+`src/bin/experiments.rs`, nor either experiments test names `Network`,
+`NetworkHandle`, `InMemoryNetwork` or `Node`; the driver calls `apply` and
+executes `Effect::Send` itself (DESIGN 13.5; App C 3). What the
+experiments do share with this package is `apply` and `Event`: the new
+event is one the driver never makes, a prototype state ignores it, and no
+`Effect` was added. The pin passes with its recorded digests, and nothing
+under `tests/` changed.

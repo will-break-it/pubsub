@@ -1895,27 +1895,56 @@ network of their own for each refusal. The harness of the in-process tests
 is `tests/common/cip.rs` (`World`): it builds its nodes over
 `InMemoryNetwork` and is where a second network kind would be chosen.
 
-- [ ] T078 [US5] Tests first, failing for the right reason before T079: the
+**Note (as built)**: the package has no decision record; what it decides
+is in `deviations.md` (W21-1 to W21-9). In short: the seam is as DESIGN 13.5
+has it, with the parts that need a type of a later package left to that
+package (the `Tcp` sender to WP22, `flush_and_close` to WP23,
+`attach_session_policy` to WP24); a lost session takes the links with its
+peer and nothing the epoch fixed, the node's own selections included;
+recovery is not told yet; and the event loop releases a place of the
+window for every message event it applies.
+
+- [x] T078 [US5] Tests first, failing for the right reason before T079: the
       in-memory network's existing tests pass unchanged; `InboundWindow`:
       `admit` waits at capacity, `release_one` once per frame, no underflow
       for injected events; through `apply`: `PeerDisconnected` removes the
       peer's links in both directions on every topic, emits no `Misbehaved`,
       keeps `admitted`, the next dial pass re-requests, and the peer's own
       re-request is granted without spending; a prototype state ignores the
-      event.
-- [ ] T079 [US5] Implement. Scope: DESIGN 13.5, 6.2 (`PeerDisconnected`), 7.4;
+      event. Done, and which test is which, what was added beyond the list
+      and what each was shown to fail against is in `deviations.md`, W21-8.
+      Against bodies that do nothing: of the 15 tests of the session loss
+      through `apply` (`src/state/tests/cip_session_loss.rs`) 9 failed, and
+      the six that passed are the ones that hold a handler back from doing
+      too much, each of which a single change to the handler fails; the
+      interleaving property of the link handshake, which gained the session
+      loss as a step, failed; of the 7 tests of the window 7 failed; of the 5
+      tests of the event loop's releases 2 failed and the other three fail
+      against a loop that releases too much; the test of the mailbox
+      producer failed; both tests of the report failed. The integration
+      tests under `tests/` are unedited and pass. One line of one existing
+      unit test changed: the executor's test in `src/node.rs` reads the frame
+      out of the `Inbound` its mailbox now holds.
+- [x] T079 [US5] Implement. Scope: DESIGN 13.5, 6.2 (`PeerDisconnected`), 7.4;
       App C 2.2, 2.9. `Inbound`, the `NetworkSender` enum, `InboundWindow`,
       the mailbox producer's mapping, the shell's mapping of link-signature
       misbehaviour to `report_violation`. Files: `src/network/mod.rs`,
       `src/network/in_memory.rs`, `src/node.rs`, `src/event.rs`,
-      `src/state.rs`, `src/state/link.rs`, `src/error.rs`.
-- [ ] T080 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `src/state.rs`, `src/state/link.rs`, `src/error.rs`. Also changed:
+      `src/network/probe.rs` (new, tests only), `src/state/tests/mod.rs`,
+      `src/state/tests/cip_link.rs` and `src/state/tests/cip_session_loss.rs`
+      (new). `Cargo.toml` and `Cargo.lock` are unchanged.
+- [x] T080 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: `network` and `node.rs` are
       refactored; the experiments use neither. Run the pin and the existing
       integration tests. Record any correction to the design in this package's
-      ADR, or in `deviations.md` if it has none; `git status` clean.
+      ADR, or in `deviations.md` if it has none; `git status` clean. Done:
+      1,860 tests pass, 34 of them new (1,664 in the library, 1,630 before);
+      the six pin tests pass with their recorded digests and nothing under
+      `tests/` changed; no file under `src/experiments/` or
+      `src/bin/experiments.rs` names the network or the node.
 
 ---
 
@@ -1953,6 +1982,29 @@ read lock and wait on nothing else. Before the first poll of the follower
 the book holds nothing and nobody is registered; while the chain cannot be
 read the book stays as last written (`deviations.md`, W17-10).
 
+**Note (from WP21)**: what this package finds built in `src/network/mod.rs`
+(`deviations.md`, W21-1, W21-2). `NetworkSender` is an enum with the
+variant `InMemory` and, in the test build, `Probe`; the `Tcp` variant is
+added here with `TcpSender`, and each method of the enum (`send`,
+`report_violation`) gains its arm. `NetworkHandle::new(id, sender, mailbox,
+window)` is private to `network` and so reachable from `network::tcp`; the
+mailbox takes `Inbound`, and `Inbound::PeerDisconnected` is not said by any
+network yet. `InboundWindow::new` and `admit` have no caller outside the
+tests. Four attributes expect dead code until a network that reads sockets
+exists and have to go when it does: on `mod tcp`, on
+`Inbound::PeerDisconnected`, on `InboundWindow::new` and on
+`InboundWindow::admit` (and the one in `wire::convert`, from WP19).
+`NetworkError::Closed` and `IdentityMismatch` exist and nothing returns
+them. A reader takes its place in the window before it puts a frame in the
+mailbox, one `admit` for one `Inbound::Frame`; the event loop gives one
+place back for each message event it applies. `Inbound::PeerDisconnected`
+takes no place, so the network has to bound how often it says it by other
+means (a session costs a handshake). `report_violation(peer)` is called by
+the executor with the identity the network delivered the offending message
+under; what the TCP sender does with it is this package's and WP24's (the
+cool-off). The test network `network::probe` gives a test the other end of
+one node's handle, with a window or without.
+
 - [ ] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
       link and dissemination messages; a different deployment yields no
@@ -1982,6 +2034,37 @@ read the book stays as last written (`deviations.md`, W17-10).
 
 **Story**: US5 · **Depends on**: WP22 · **Size**: M · **ADR**: none (0056)
 
+**Note (from WP21)**: what the core does with `Event::PeerDisconnected`,
+and what it needs of the network that says it (`deviations.md`, W21-3,
+W21-4). The core drops every link with the peer, a pending dial among
+them, keeps the admission, the refusal and its own selection, and emits
+nothing; the links come back by the handshake, at the node's next dial
+pass (30 slots apart at most by default) and at the peer's own request,
+both free. So the event is safe to say more often than needed and costly
+to leave out. Three things follow for this package.
+
+1. **Order.** `Inbound::PeerDisconnected(P)` has to reach the mailbox after
+   every frame of the session that ended and before any frame of a later
+   session with `P`: said late, it drops the links the new session's
+   handshake just formed.
+2. **A session replaced in the same direction.** The plan's test says the
+   event is "delivered once when the last session ends and not on
+   replacement". When the session that is replaced is one the peer had
+   already seen end (it lost the connection, or restarted, and dialled
+   again before this node noticed), the peer's core was told and dropped
+   its links, and this node's core, not told, keeps them: for the links
+   this node selected it holds `Active` entries the peer no longer has,
+   the dial pass does not ask again for a link it holds, and the peer
+   drops what this node forwards to it until the epoch ends. The
+   plan's rule is right for a collision, where both sessions are alive and
+   neither side lost anything, and leaves this case open. Saying the event
+   on such a replacement heals it within one dial pass and costs a
+   handshake of messages; whether to is this package's decision, and the
+   record of it belongs in ADR 0056.
+3. **`flush_and_close`.** `NetworkSender` has no such method yet and
+   `Node::shutdown` awaits nothing after its loop: the deadline is a limit
+   of the transport (`shutdown_flush`), which this package brings.
+
 - [ ] T084 [US5] Tests first, failing for the right reason before T085: a
       simultaneous open from both sides ends with exactly one session, the one
       initiated by the smaller key, and no queued message is lost; **a forged
@@ -2009,6 +2092,20 @@ read the book stays as last written (`deviations.md`, W17-10).
 ## WP24 — TCP network III: limits, admission policy, eviction, backoff
 
 **Story**: US5 · **Depends on**: WP23 · **Size**: M · **ADR**: 0056
+
+**Note (from WP21)**: `NetworkSender::attach_session_policy` is not built:
+it takes a `SessionPolicy`, which is this package's (`deviations.md`,
+W21-1). The window's size is a limit of the transport (`inbound_window`,
+1,024 by default); `InboundWindow::new` takes any size, reads zero as one,
+and its places add up to the size whatever the loop releases. A message
+event that the node's application puts on the queue directly frees a place
+a frame holds, one for each such event, so what the queue holds of frames
+is the window and those (W21-2). After a session loss the core holds no
+pending dial with the peer until its next dial pass, so the first clause
+of `session_admissible` ("a pending or active dial to the peer") does not
+hold for a peer that reconnects in between; the second clause (a candidate
+that passes the gate) is the one that can admit it, and the truth table
+of this package should have that row.
 
 - [ ] T087 [US5] Tests first, failing for the right reason before T088: a full
       pending table evicts the oldest and the newest proceeds; a third pending
