@@ -1657,6 +1657,12 @@ the note on WP15). In short:
   an unknown epoch, or the current one of a stopped node, it is stored
   only (corrected after the review of WP15).
   Only `ParameterUnreadable` and `ScheduleInconsistent` run `advance`.
+- **W15-6** — `ParameterUnreadable` or `ScheduleInconsistent` naming an
+  epoch lets go the prepared epochs from that one on, with their
+  narrowings, so the node does not derive a topology for an epoch the
+  reader cannot read (CIP l.645; a gap in DESIGN 9.5); `unreadable` keeps
+  the greatest epoch named, so a report of an earlier epoch does not
+  undo one of a later (corrected after the review of WP15).
 - **W15-5** — `recovery::on_authorisation_changed` (DESIGN 9.6) is not
   called: it does not exist yet, and comes with the package that builds
   recovery in the state.

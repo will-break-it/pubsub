@@ -1722,12 +1722,25 @@ fn parameter_unreadable_and_schedule_inconsistent_stop_the_node_at_the_end_of_it
         );
     }
 
+    // A report of the current epoch after one of the next does not undo
+    // the first: the node still stops at its end.
+    for (next, current) in unreadable(1).into_iter().zip(unreadable(0)) {
+        let what = format!("{next:?} then {current:?}");
+        let mut state = linked_under(holding(5));
+        apply(&mut state, chain(next));
+        apply(&mut state, chain(current));
+        apply(&mut state, tick(END));
+        is_stopped_at(&state, END, &what);
+    }
+
     // A later epoch than the next: the next one, prepared, is installed
-    // and run, and the node stops at its end.
+    // and run, and the node stops at its end. The epoch named, prepared
+    // before the status, is let go and not installed.
     for status in unreadable(2) {
         let what = format!("{status:?} of the epoch after the next");
         let mut state = linked_under(holding(5));
         apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+        apply(&mut state, prepared(cip_inputs(2, topic_snapshot(3))));
         apply(&mut state, chain(status));
         apply(&mut state, tick(END));
         assert_eq!(phase_of(&state), EpochPhase::Running, "{what}");
@@ -1741,6 +1754,48 @@ fn parameter_unreadable_and_schedule_inconsistent_stop_the_node_at_the_end_of_it
             "{what}"
         );
         assert!(holds_no_link(&state), "{what}");
+    }
+}
+
+// When the reader says that a prepared epoch cannot be prepared, the
+// inputs held for it, and for every later epoch, were built before the
+// reader re-checked the epoch, and are let go: the node does not derive a
+// topology for an epoch whose parameters the reader cannot read. It stops
+// at the end of its own epoch. Inputs the reader sends for the epoch after
+// the status are kept and installed.
+#[test]
+fn an_unreadable_status_lets_the_prepared_epochs_from_the_one_named_go() {
+    for status in unreadable(1) {
+        let what = format!("{status:?}");
+        let mut state = linked_under(holding(5));
+        apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+        apply(&mut state, prepared(cip_inputs(2, topic_snapshot(3))));
+        apply(&mut state, tick(50));
+        apply(&mut state, chain(status.clone()));
+        assert_eq!(narrowed_epochs(&state), [0], "{what}");
+
+        apply(&mut state, tick(END));
+        is_stopped_at(&state, END, &what);
+        apply(&mut state, tick(2 * END));
+        is_stopped_at(&state, END, &what);
+
+        // Sent again after the status, the inputs are installed in their
+        // turn, and the node is no longer bound to stop.
+        let mut state = linked_under(holding(5));
+        apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+        apply(&mut state, tick(50));
+        apply(&mut state, chain(status));
+        apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+        apply(&mut state, tick(END));
+        assert_eq!(index_of(&state), Some(1), "{what}");
+        apply(&mut state, tick(2 * END));
+        assert_eq!(
+            phase_of(&state),
+            EpochPhase::Overrun {
+                since: Slot(2 * END)
+            },
+            "{what}"
+        );
     }
 }
 

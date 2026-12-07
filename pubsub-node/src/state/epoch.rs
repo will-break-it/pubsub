@@ -175,8 +175,9 @@ pub(crate) struct EpochState {
     /// How many dial passes of the epoch were scheduled: the place in
     /// [`DIAL_RETRY_GAPS`] of the gap that follows the next one.
     dial_passes: usize,
-    /// The epoch the chain reader last said cannot be prepared, its
-    /// parameters being unreadable or its schedule inconsistent.
+    /// The greatest epoch the chain reader said cannot be prepared, its
+    /// parameters being unreadable or its schedule inconsistent, since an
+    /// install that reached it.
     unreadable: Option<EpochIndex>,
     /// What the chain reader last said of itself.
     chain: Option<ChainStatus>,
@@ -700,7 +701,13 @@ pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effe
 ///   inconsistent: the epoch cannot be prepared, and the node does not
 ///   hold its own epoch past its end waiting for it. It finishes the epoch
 ///   it is in and stops at its end; if that end has passed already, it
-///   stops now ([`advance`]).
+///   stops now ([`advance`]). The greatest epoch so named is the one
+///   remembered, so a report of an earlier epoch does not undo one of a
+///   later. The inputs held for the epoch named and every later one are
+///   let go: the reader built them before it checked that epoch again,
+///   and stops its pass at the epoch it cannot read. Inputs it sends after
+///   the status are kept and installed as any, and the install forgets an
+///   unreadable epoch it reaches.
 /// - The snapshot of the epoch the node is in has changed: the history the
 ///   node's topology was derived from is not the confirmed one, and the
 ///   node stops at once.
@@ -716,7 +723,20 @@ pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) ->
     let effects = match &status {
         ChainStatus::ParameterUnreadable { epoch }
         | ChainStatus::ScheduleInconsistent { epoch } => {
-            state.epoch_state.unreadable = Some(*epoch);
+            let engine = &mut state.epoch_state;
+            let epoch = *epoch;
+            engine.unreadable = Some(engine.unreadable.map_or(epoch, |held| held.max(epoch)));
+            let dropped = engine.prepared.split_off(&epoch);
+            for index in dropped.keys() {
+                engine.narrowings.remove(index);
+                tracing::warn!(
+                    target: "pubsub_node::node",
+                    event = "epoch_inputs_dropped",
+                    cause = "next_epoch_unreadable",
+                    self_id = %state.self_id,
+                    epoch = %index,
+                );
+            }
             advance(state)
         }
         ChainStatus::SnapshotDiverged { epoch } => {

@@ -1436,7 +1436,9 @@ sending the cumulative map of each epoch. Inputs sent again for a prepared
 epoch replace the narrowings held for it, a view's among them, so rebuilt
 inputs carry the narrowings as of their build. `ParameterUnreadable` or
 `ScheduleInconsistent` naming an epoch later than the node's stops it at
-the end of its epoch, whatever the policy; `SnapshotDiverged` stops it at
+the end of its epoch, whatever the policy, and lets go the prepared
+epochs from the one named on (WP17 sends them again once it has checked
+them); the greatest epoch so named is kept; `SnapshotDiverged` stops it at
 once when it names the epoch the node is in, lets a prepared epoch it
 names go (the follower sends no rebuilt inputs after it, so WP17 need not
 send any), and is only reported otherwise; the other three statuses are only reported (ADR 0052, "Where

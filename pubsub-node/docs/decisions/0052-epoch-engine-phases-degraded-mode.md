@@ -427,6 +427,28 @@ differences from what `DESIGN.md` lists, for WP14:
   `ParameterUnreadable` or `ScheduleInconsistent` that arrives while the
   node holds an ended epoch stops it at once; the other statuses are
   stored and change nothing else, so a status never makes a dial pass.
+- **An unreadable status lets go the prepared epochs from the one it
+  names.** DESIGN 9.5 only sets `unreadable`, and rule 1 of `advance`
+  installs a prepared epoch before rule 2 reads it, so a status naming an
+  epoch already prepared did not keep the node from deriving and running
+  that epoch, which CIP l.645 forbids ("MUST NOT derive a topology for
+  the epoch"). The follower re-checks pushed epochs after a rollback
+  (DESIGN 11.7 step 4) and stops its pass at the epoch it cannot read, so
+  the inputs held for that epoch and every later one were built before
+  the check and are not checked again until the reader sends them anew.
+  They are let go with their narrowings; inputs sent after the status are
+  kept, and their install clears `unreadable` (9.4 step 6). This is a gap
+  in the design, raised with its owner here. Test:
+  `an_unreadable_status_lets_the_prepared_epochs_from_the_one_named_go`,
+  and the case of the epoch after the next in
+  `parameter_unreadable_and_schedule_inconsistent_stop_the_node_at_the_end_of_its_epoch`.
+- **`unreadable` keeps the greatest epoch named.** DESIGN 9.5 writes
+  `unreadable = Some(epoch)`, so a report of the current epoch, which the
+  follower can make when it re-checks after a rollback, erased one of the
+  next and the node held an epoch it should stop at the end of. The
+  engine keeps the greater of the two; only an install that reaches the
+  epoch clears it. Test: the two-status sequence in
+  `parameter_unreadable_and_schedule_inconsistent_stop_the_node_at_the_end_of_its_epoch`.
 - **The recovery hook of DESIGN 9.6 is not called.**
   `recovery::on_authorisation_changed` does not exist yet; the package
   that builds recovery in the state adds the call with the other two.
