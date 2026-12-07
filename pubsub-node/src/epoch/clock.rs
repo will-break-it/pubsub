@@ -11,9 +11,11 @@
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::chain::{ClockAnchor, Slot};
+use crate::event::{Event, EventQueue};
 
 /// A source of the current time.
 pub trait WallClock: Send + Sync + 'static {
@@ -150,15 +152,72 @@ impl SlotClock {
     }
 }
 
+/// How often the slot ticker reads the wall clock unless it is told
+/// otherwise: ten times a second.
+pub const DEFAULT_TICK_PERIOD: Duration = Duration::from_millis(100);
+
+/// The shortest period the slot ticker reads the wall clock at. A shorter
+/// one is read as this one: a ticker with no period would never wait.
+pub const SHORTEST_TICK_PERIOD: Duration = Duration::from_millis(1);
+
+/// Tells a node the slot: pushes [`Event::SlotTick`] onto `queue` when the
+/// slot `wall` is in, by `clock`, is later than the last one told.
+///
+/// The ticker reads `wall` every `min_period` and never more often, so a
+/// slot is told at most that long after it began. It tells the slot it
+/// starts in at once. Each slot is told once at most, and only a slot
+/// after the one told last: a slot shorter than the period, or a clock
+/// that jumps over many slots, is told as the one slot the clock is in
+/// then, and a clock that is set back tells nothing until it is past the
+/// last slot told.
+///
+/// The period is how often the clock is looked at, and not a time to the
+/// next slot worked out from the clock: a wall clock need not move as the
+/// runtime's timers do (a devnet's may be its chain log, a test's is set
+/// by hand).
+///
+/// The future never completes. It is a producer of a node
+/// ([`Node::spawn_producer`](crate::Node::spawn_producer)), which ends it
+/// when the node goes.
+pub async fn slot_ticker(
+    queue: EventQueue,
+    clock: SlotClock,
+    wall: Arc<dyn WallClock>,
+    min_period: Duration,
+) {
+    let period = min_period.max(SHORTEST_TICK_PERIOD);
+    let mut told = None;
+    loop {
+        let now = clock.slot_at(wall.now_unix_ms());
+        if let Some(slot) = next_tick(told, now) {
+            queue.push(Event::SlotTick { slot });
+            told = Some(slot);
+        }
+        tokio::time::sleep(period).await;
+    }
+}
+
+/// The slot to tell when the clock reads `now` and `told` was told last,
+/// if there is one to tell: `now`, unless a slot at or after it was told.
+fn next_tick(told: Option<Slot>, now: Slot) -> Option<Slot> {
+    told.is_none_or(|told| now > told).then_some(now)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
     use proptest::prelude::*;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
-    use super::{unix_ms_of, whole_ms, ClockError, ManualClock, SlotClock, WallClock};
+    use super::{
+        next_tick, slot_ticker, unix_ms_of, whole_ms, ClockError, ManualClock, SlotClock,
+        WallClock, DEFAULT_TICK_PERIOD, SHORTEST_TICK_PERIOD,
+    };
     use crate::chain::{ClockAnchor, Slot};
+    use crate::event::{Event, EventQueue};
 
     fn slot_clock(slot: u64, unix_ms: u64, slot_length_ms: u64) -> SlotClock {
         SlotClock::new(ClockAnchor {
@@ -486,6 +545,274 @@ mod tests {
             let clock = slot_clock(anchored, unix_ms, slot_length_ms);
             let (earlier, later) = (a.min(b), a.max(b));
             prop_assert!(clock.slot_at(earlier) <= clock.slot_at(later));
+        }
+    }
+
+    // ---- the slot ticker ------------------------------------------------------
+    //
+    // The runtime's clock is paused: a wait ends when every task is waiting,
+    // at once, so "after 250 ms" is exact and no test waits in real time.
+    // The wall clock is a `ManualClock` and moves only where a test moves
+    // it.
+
+    /// The wall clock of the ticker tests: slot 0 begins at 10 000 ms and
+    /// slots last one second.
+    const SLOT_ZERO_MS: u64 = 10_000;
+
+    fn ticker_clock() -> SlotClock {
+        slot_clock(0, SLOT_ZERO_MS, 1_000)
+    }
+
+    /// A ticker over `wall` with this period, and the end of its queue a
+    /// node would read.
+    fn ticking(wall: Arc<dyn WallClock>, period: Duration) -> Ticking {
+        let (tx, rx) = unbounded_channel();
+        let task = tokio::spawn(slot_ticker(
+            EventQueue::new(tx),
+            ticker_clock(),
+            wall,
+            period,
+        ));
+        Ticking { rx, task }
+    }
+
+    /// Lets the tasks that are ready run: a ticker whose wait ended at the
+    /// same moment as the test's own is one.
+    async fn settle() {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    struct Ticking {
+        rx: UnboundedReceiver<Event>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Ticking {
+        /// Lets `ms` milliseconds of the runtime's time pass, and returns
+        /// the slots told meanwhile, in order: up to and including what
+        /// the ticker does at the last of those milliseconds.
+        async fn after(&mut self, ms: u64) -> Vec<u64> {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            settle().await;
+            let mut told = Vec::new();
+            while let Ok(event) = self.rx.try_recv() {
+                match event {
+                    Event::SlotTick { slot } => told.push(slot.0),
+                    other => panic!("the ticker pushed {other:?}"),
+                }
+            }
+            told
+        }
+    }
+
+    impl Drop for Ticking {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// A wall clock that counts how often it is read.
+    struct Counted {
+        clock: ManualClock,
+        reads: AtomicU64,
+    }
+
+    impl Counted {
+        fn new(unix_ms: u64) -> Self {
+            Self {
+                clock: ManualClock::new(unix_ms),
+                reads: AtomicU64::new(0),
+            }
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl WallClock for Counted {
+        fn now_unix_ms(&self) -> u64 {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.clock.now_unix_ms()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ticker_tells_the_slot_it_starts_in_at_once() {
+        // In the middle of slot 7.
+        let wall = Arc::new(ManualClock::new(SLOT_ZERO_MS + 7_500));
+        let mut ticking = ticking(wall, Duration::from_millis(100));
+        assert_eq!(ticking.after(0).await, vec![7]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ticker_tells_each_slot_once() {
+        let wall = Arc::new(ManualClock::new(SLOT_ZERO_MS));
+        let mut ticking = ticking(wall.clone(), Duration::from_millis(100));
+        assert_eq!(ticking.after(0).await, vec![0]);
+        // The clock moves within the slot, and is read many times.
+        wall.advance(400);
+        assert_eq!(ticking.after(1_000).await, Vec::<u64>::new());
+        wall.advance(599);
+        assert_eq!(ticking.after(1_000).await, Vec::<u64>::new());
+        // The first millisecond of slot 1.
+        wall.advance(1);
+        assert_eq!(ticking.after(100).await, vec![1]);
+        assert_eq!(ticking.after(1_000).await, Vec::<u64>::new());
+        wall.advance(1_000);
+        assert_eq!(ticking.after(100).await, vec![2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slot_is_told_within_one_period_of_its_beginning() {
+        let wall = Arc::new(ManualClock::new(SLOT_ZERO_MS));
+        let mut ticking = ticking(wall.clone(), Duration::from_millis(100));
+        assert_eq!(ticking.after(0).await, vec![0]);
+        // The ticker read the clock at 0 ms and reads it next at 100 ms.
+        ticking.after(30).await;
+        wall.advance(1_000);
+        assert_eq!(ticking.after(69).await, Vec::<u64>::new());
+        assert_eq!(ticking.after(1).await, vec![1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_jump_over_many_slots_is_one_tick_of_the_slot_reached() {
+        let wall = Arc::new(ManualClock::new(SLOT_ZERO_MS));
+        let mut ticking = ticking(wall.clone(), Duration::from_millis(100));
+        assert_eq!(ticking.after(0).await, vec![0]);
+        wall.advance(40_000);
+        assert_eq!(ticking.after(100).await, vec![40]);
+        assert_eq!(ticking.after(1_000).await, Vec::<u64>::new());
+    }
+
+    // Slots of 10 ms under a period of 100 ms: the slots between two
+    // readings are not told one by one.
+    #[tokio::test(start_paused = true)]
+    async fn slots_shorter_than_the_period_are_told_as_the_one_the_clock_is_in() {
+        let wall = Arc::new(ManualClock::new(0));
+        let (tx, mut rx) = unbounded_channel();
+        let task = tokio::spawn(slot_ticker(
+            EventQueue::new(tx),
+            slot_clock(0, 0, 10),
+            wall.clone(),
+            Duration::from_millis(100),
+        ));
+        let mut told = Vec::new();
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            settle().await;
+            wall.advance(100);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        settle().await;
+        while let Ok(Event::SlotTick { slot }) = rx.try_recv() {
+            told.push(slot.0);
+        }
+        task.abort();
+        assert_eq!(told, vec![0, 10, 20, 30, 40, 50]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_set_back_tells_nothing_until_it_is_past_the_last_slot_told() {
+        /// A clock a test sets to any time.
+        struct Set(AtomicU64);
+        impl WallClock for Set {
+            fn now_unix_ms(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let wall = Arc::new(Set(AtomicU64::new(SLOT_ZERO_MS + 5_000)));
+        let mut ticking = ticking(wall.clone(), Duration::from_millis(100));
+        assert_eq!(ticking.after(0).await, vec![5]);
+        // Back to slot 2, then forward slot by slot.
+        wall.0.store(SLOT_ZERO_MS + 2_000, Ordering::SeqCst);
+        assert_eq!(ticking.after(200).await, Vec::<u64>::new());
+        wall.0.store(SLOT_ZERO_MS + 4_000, Ordering::SeqCst);
+        assert_eq!(ticking.after(200).await, Vec::<u64>::new());
+        wall.0.store(SLOT_ZERO_MS + 5_999, Ordering::SeqCst);
+        assert_eq!(ticking.after(200).await, Vec::<u64>::new());
+        wall.0.store(SLOT_ZERO_MS + 6_000, Ordering::SeqCst);
+        assert_eq!(ticking.after(200).await, vec![6]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ticker_reads_the_clock_once_in_each_period() {
+        let wall = Arc::new(Counted::new(SLOT_ZERO_MS));
+        let mut ticking = ticking(wall.clone(), Duration::from_millis(100));
+        ticking.after(0).await;
+        assert_eq!(wall.reads(), 1);
+        ticking.after(99).await;
+        assert_eq!(wall.reads(), 1);
+        ticking.after(1).await;
+        assert_eq!(wall.reads(), 2);
+        ticking.after(1_000).await;
+        assert_eq!(wall.reads(), 12);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_period_is_the_one_the_ticker_is_given() {
+        let wall = Arc::new(Counted::new(SLOT_ZERO_MS));
+        let mut ticking = ticking(wall.clone(), Duration::from_millis(20));
+        ticking.after(1_000).await;
+        assert_eq!(wall.reads(), 51);
+    }
+
+    // A ticker with no period would read the clock without end and let no
+    // other task run.
+    #[tokio::test(start_paused = true)]
+    async fn a_period_of_nothing_is_read_as_the_shortest_period() {
+        assert_eq!(SHORTEST_TICK_PERIOD, Duration::from_millis(1));
+        let wall = Arc::new(Counted::new(SLOT_ZERO_MS));
+        let mut ticking = ticking(wall.clone(), Duration::ZERO);
+        ticking.after(50).await;
+        assert_eq!(wall.reads(), 51);
+    }
+
+    #[test]
+    fn the_default_period_is_a_tenth_of_a_second() {
+        assert_eq!(DEFAULT_TICK_PERIOD, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn the_first_reading_is_told_and_then_only_a_later_slot() {
+        assert_eq!(next_tick(None, Slot(0)), Some(Slot(0)));
+        assert_eq!(next_tick(None, Slot(9)), Some(Slot(9)));
+        assert_eq!(next_tick(Some(Slot(9)), Slot(9)), None);
+        assert_eq!(next_tick(Some(Slot(9)), Slot(8)), None);
+        assert_eq!(next_tick(Some(Slot(9)), Slot(10)), Some(Slot(10)));
+        assert_eq!(
+            next_tick(Some(Slot(9)), Slot(u64::MAX)),
+            Some(Slot(u64::MAX))
+        );
+        assert_eq!(next_tick(Some(Slot(u64::MAX)), Slot(u64::MAX)), None);
+    }
+
+    proptest! {
+        // Whatever the clock reads, in whatever order: the slots told
+        // increase, each is the slot the clock read when it was told, and
+        // after every reading the last slot told is the greatest slot the
+        // clock has read.
+        #[test]
+        fn the_slots_told_are_the_new_greatest_readings(
+            readings in proptest::collection::vec(any_u64(), 0..40),
+        ) {
+            let mut told = None;
+            let mut all = Vec::new();
+            let mut greatest = None;
+            for reading in readings {
+                let tick = next_tick(told, Slot(reading));
+                let is_new = greatest.is_none_or(|greatest| reading > greatest);
+                prop_assert_eq!(tick, is_new.then_some(Slot(reading)));
+                if let Some(slot) = tick {
+                    told = Some(slot);
+                    all.push(slot);
+                }
+                greatest = greatest.max(Some(reading));
+                prop_assert_eq!(told.map(|slot| slot.0), greatest);
+            }
+            prop_assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
         }
     }
 }

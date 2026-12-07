@@ -11,7 +11,8 @@
 //!   output states them, and the registration cutoff of an epoch.
 //! - [`beacon`]: the two sources of epoch randomness, the slot at which
 //!   each fixes an epoch's randomness, and the derivation of the randomness.
-//! - [`clock`]: the wall clock and the slot a time falls in.
+//! - [`clock`]: the wall clock, the slot a time falls in, and the ticker
+//!   that tells a node the slot.
 //! - [`inputs`]: the values the chain reader hands to the node's state: the
 //!   registry snapshot an epoch is derived from, the inputs of one epoch,
 //!   the narrowing of a topic's publication policy by what the chain has
@@ -32,7 +33,10 @@ pub use beacon::{
     derive_eta_ledger, Beacon, BeaconError, BeaconValue, DeterministicBeacon, LedgerNonceBeacon,
     LedgerNonceSource,
 };
-pub use clock::{ClockError, ManualClock, SlotClock, SystemClock, WallClock};
+pub use clock::{
+    slot_ticker, ClockError, ManualClock, SlotClock, SystemClock, WallClock, DEFAULT_TICK_PERIOD,
+    SHORTEST_TICK_PERIOD,
+};
 pub use context::{EpochContext, EpochIndex, EpochRandomness};
 pub use inputs::{
     ChainStatus, DegradedPolicy, EpochInputs, Narrowings, NodeRecord, RegistrySnapshot,
