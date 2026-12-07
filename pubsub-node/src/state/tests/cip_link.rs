@@ -498,6 +498,14 @@ impl Snapshot {
         self.epoch_status.now = slot;
         self
     }
+
+    /// This snapshot with the chain reader's status `status` and nothing
+    /// else changed: what a state shows that only stored what the reader
+    /// said of itself.
+    pub(super) fn with_chain(mut self, status: ChainStatus) -> Self {
+        self.epoch_status.chain = Some(status);
+        self
+    }
 }
 
 /// The peers admitted on the topic in this epoch.

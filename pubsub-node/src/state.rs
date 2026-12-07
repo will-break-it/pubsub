@@ -220,14 +220,8 @@ pub(crate) enum Standing {
     /// The topic is not registered, or its publication policy in the
     /// epoch's snapshot does not permit the key.
     NotInSnapshot,
-    /// The snapshot permits the key and the chain tip revoked it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no state reads the chain tip until the tip's narrowing of the policies is installed"
-        )
-    )]
+    /// The snapshot permits the key and the chain tip revoked it: a policy
+    /// state of the topic confirmed since the epoch's cutoff does not.
     RevokedAtTip,
 }
 
@@ -387,8 +381,9 @@ impl NodeState {
     }
 
     /// What the node reports of its epoch: the phase, the installed
-    /// epoch's index, slots and snapshot digest, and the slot the clock
-    /// last told. A node of the prototype profile reports the idle phase
+    /// epoch's index, slots and snapshot digest, the slot the clock last
+    /// told, for how many slots it has kept an ended epoch, and what the
+    /// chain reader last said of itself. A node of the prototype profile reports the idle phase
     /// and no epoch: its epoch is a nonce, not an installed one.
     #[cfg_attr(
         not(test),
@@ -410,6 +405,12 @@ impl NodeState {
     /// permits nobody. An open topic permits any key in the prototype
     /// profile, and in the CIP profile the identity keys of the nodes
     /// registered in the epoch's snapshot.
+    ///
+    /// In the CIP profile a key the snapshot's policy permits is revoked
+    /// ([`Standing::RevokedAtTip`]) if a policy state of the topic that the
+    /// chain confirmed since the epoch's cutoff does not permit it, as the
+    /// chain reader's narrowings for the epoch say. It stays revoked for
+    /// the rest of the epoch.
     #[cfg_attr(
         not(test),
         expect(
@@ -421,21 +422,29 @@ impl NodeState {
         self.registered_topics
             .get(topic)
             .map_or(Standing::NotInSnapshot, |entry| {
-                self.standing_under(entry, key)
+                self.standing_under(topic, entry, key)
             })
     }
 
     /// [`publisher_standing`](Self::publisher_standing) for a caller that
-    /// holds the topic's registry entry.
-    fn standing_under(&self, entry: &TopicEntry, key: &PublicKey) -> Standing {
+    /// holds the topic's registry entry, `topic`'s.
+    fn standing_under(&self, topic: &TopicId, entry: &TopicEntry, key: &PublicKey) -> Standing {
         let open = match self.profile {
             Profile::Prototype => OpenRule::AnyKey,
             Profile::Cip(_) => OpenRule::RegisteredNodes(&self.registered_nodes),
         };
-        if entry.policy().authorises(key, open) {
-            Standing::Authorised
+        if !entry.policy().authorises(key, open) {
+            return Standing::NotInSnapshot;
+        }
+        // The epoch engine keeps narrowings in the CIP profile only.
+        let revoked = self
+            .epoch_state
+            .narrowing(topic)
+            .is_some_and(|narrowing| !narrowing.permits(key, &self.registered_nodes));
+        if revoked {
+            Standing::RevokedAtTip
         } else {
-            Standing::NotInSnapshot
+            Standing::Authorised
         }
     }
 
@@ -815,6 +824,10 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
         (Event::EpochInputs(inputs), RegistryMode::Snapshots) => {
             epoch::handle_epoch_inputs(state, inputs)
         }
+        (Event::TipView(view), RegistryMode::Snapshots) => epoch::handle_tip_view(state, &view),
+        (Event::ChainStatus(status), RegistryMode::Snapshots) => {
+            epoch::handle_chain_status(state, status)
+        }
         (
             Event::MembershipUpdate(_)
             | Event::TopicRegistryUpdate(_)
@@ -822,7 +835,13 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
             | Event::Epoch { .. },
             RegistryMode::Snapshots,
         )
-        | (Event::SlotTick { .. } | Event::EpochInputs(_), RegistryMode::Streams) => {
+        | (
+            Event::SlotTick { .. }
+            | Event::EpochInputs(_)
+            | Event::TipView(_)
+            | Event::ChainStatus(_),
+            RegistryMode::Streams,
+        ) => {
             tracing::debug!(
                 target: "pubsub_node::node",
                 event = "event_ignored",
@@ -1335,7 +1354,7 @@ fn validate_dissemination(state: &NodeState, plain: &PlainMessage) -> Option<Dro
             Some(DropCause::TopicNotRegistered)
         }
         Some(entry) => state
-            .standing_under(entry, plain.publisher_id.as_public_key())
+            .standing_under(&plain.topic, entry, plain.publisher_id.as_public_key())
             .refusal(),
     }
 }

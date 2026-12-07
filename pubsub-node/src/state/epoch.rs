@@ -27,6 +27,19 @@
 //!   and answers nothing to a request that names it, so the pass is
 //!   repeated: 1, 2, 4, 8 and 16 slots apart, and then at a fixed
 //!   interval.
+//! - **What to do when the next epoch is not there.** At the end slot of
+//!   its epoch, with nothing to install, a node keeps the epoch's topology
+//!   for a bounded time (`Overrun`) and then stops (`Stopped`), or stops at
+//!   once under the policy that says so. It stops at the end of its epoch
+//!   whatever the policy when the chain reader says the next epoch's
+//!   parameters cannot be read, and at once when the snapshot of the epoch
+//!   it is in turns out to have changed ([`handle_chain_status`]). A
+//!   stopped node resumes with the next epoch it installs.
+//! - **Who may still publish.** A change of a topic's policy that the chain
+//!   confirms after the epoch's cutoff and that leaves a publisher out
+//!   revokes it at once. The chain reader sends what is left of each
+//!   policy ([`handle_tip_view`]), and the state reads it for the epoch it
+//!   is in ([`NodeState::publisher_standing`]).
 //!
 //! A state is in one of two **registry modes**. In the prototype profile
 //! the mode is *streams*: membership and topics come from the two registry
@@ -38,8 +51,9 @@
 //! ([`NodeState::into_cip`]).
 //!
 //! A node in snapshots mode is in an epoch only while its phase says so
-//! ([`EpochState::in_epoch`]). Before its first install it is in none: it
-//! dials nobody, answers no link message and accepts no message.
+//! ([`EpochState::in_epoch`]). Before its first install it is in none, and
+//! neither is it while stopped: it dials nobody, answers no link message
+//! and accepts no message.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -47,9 +61,11 @@ use std::sync::Arc;
 use super::{handle_heartbeat, Effect, NodeState};
 use crate::chain::Slot;
 use crate::epoch::{
-    ChainStatus, DegradedPolicy, EpochContext, EpochIndex, EpochInputs, RegistrySnapshot,
+    ChainStatus, DegradedPolicy, EpochContext, EpochIndex, EpochInputs, Narrowings,
+    RegistrySnapshot, TipNarrowing, TipView,
 };
 use crate::peer::PeerId;
+use crate::topic::TopicId;
 use crate::topic_registry::TopicEntry;
 
 /// How many prepared epochs a state keeps. Beyond it the ones with the
@@ -149,11 +165,21 @@ pub(crate) struct EpochState {
     /// index: every index is above the current one, and there are at most
     /// [`MAX_PREPARED`].
     prepared: BTreeMap<EpochIndex, Box<EpochInputs>>,
+    /// What is left of each topic's publication policy at the chain tip,
+    /// for the current epoch and the prepared ones, by index. A prepared
+    /// epoch's map comes with its inputs and is replaced by every tip view
+    /// that names the epoch; the current epoch's is in force.
+    narrowings: BTreeMap<EpochIndex, Arc<Narrowings>>,
     /// The slot from which the next dial pass of the epoch is due.
     next_dial: Slot,
     /// How many dial passes of the epoch were scheduled: the place in
     /// [`DIAL_RETRY_GAPS`] of the gap that follows the next one.
     dial_passes: usize,
+    /// The epoch the chain reader last said cannot be prepared, its
+    /// parameters being unreadable or its schedule inconsistent.
+    unreadable: Option<EpochIndex>,
+    /// What the chain reader last said of itself.
+    chain: Option<ChainStatus>,
 }
 
 /// What the node reports of its epoch.
@@ -223,8 +249,11 @@ impl EpochState {
             phase: EpochPhase::Idle,
             current: None,
             prepared: BTreeMap::new(),
+            narrowings: BTreeMap::new(),
             next_dial: Slot(0),
             dial_passes: 0,
+            unreadable: None,
+            chain: None,
         }
     }
 
@@ -255,9 +284,37 @@ impl EpochState {
             end_slot: current.map(|epoch| epoch.end_slot),
             snapshot_digest: current.map(|epoch| epoch.snapshot.digest),
             now: self.now,
-            overrun_slots: None,
-            chain: None,
+            overrun_slots: match self.phase {
+                EpochPhase::Overrun { since } => Some(self.now.0.saturating_sub(since.0)),
+                EpochPhase::Idle | EpochPhase::Running | EpochPhase::Stopped { .. } => None,
+            },
+            chain: self.chain.clone(),
         }
+    }
+
+    /// What is left at the chain tip of the publication policy of `topic`
+    /// in the epoch the node installed last; `None` if no policy state of
+    /// the topic was confirmed since the epoch's cutoff, and in a state
+    /// that installed no epoch.
+    pub(super) fn narrowing(&self, topic: &TopicId) -> Option<&TipNarrowing> {
+        let current = self.current.as_ref()?;
+        self.narrowings.get(&current.index)?.get(topic)
+    }
+
+    /// The epochs whose narrowings the engine holds, in ascending order.
+    #[cfg(test)]
+    pub(super) fn narrowed_epochs(&self) -> impl Iterator<Item = EpochIndex> + '_ {
+        self.narrowings.keys().copied()
+    }
+
+    /// Whether `index` is the epoch the node installed last or a prepared
+    /// one: the epochs whose narrowings the node keeps.
+    fn knows(&self, index: EpochIndex) -> bool {
+        self.prepared.contains_key(&index)
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|current| current.index == index)
     }
 
     /// The slots from the dial pass being scheduled to the one after it.
@@ -300,7 +357,8 @@ pub(super) fn handle_slot_tick(state: &mut NodeState, slot: Slot) -> Vec<Effect>
 ///
 /// A value that passes is kept as a prepared epoch, in place of an earlier
 /// one for the same index: the reader sends an epoch again when it has
-/// rebuilt it. Of more than [`MAX_PREPARED`] the smallest indexes are let
+/// rebuilt it. Its narrowings take the place of those held for the epoch,
+/// a tip view's among them. Of more than [`MAX_PREPARED`] the smallest indexes are let
 /// go. Then whatever is due is done ([`advance`]): an epoch whose first
 /// slot has come is installed at once.
 pub(super) fn handle_epoch_inputs(state: &mut NodeState, inputs: Box<EpochInputs>) -> Vec<Effect> {
@@ -317,6 +375,9 @@ pub(super) fn handle_epoch_inputs(state: &mut NodeState, inputs: Box<EpochInputs
     let engine = &mut state.epoch_state;
     let (index, start_slot) = (inputs.index, inputs.start_slot);
     let digest = hex::encode(inputs.snapshot.digest);
+    engine
+        .narrowings
+        .insert(index, Arc::clone(&inputs.narrowings));
     let replaced = engine.prepared.insert(index, inputs).is_some();
     tracing::info!(
         target: "pubsub_node::node",
@@ -329,6 +390,7 @@ pub(super) fn handle_epoch_inputs(state: &mut NodeState, inputs: Box<EpochInputs
     );
     while engine.prepared.len() > MAX_PREPARED {
         if let Some((index, _)) = engine.prepared.pop_first() {
+            engine.narrowings.remove(&index);
             tracing::warn!(
                 target: "pubsub_node::node",
                 event = "epoch_inputs_dropped",
@@ -362,10 +424,15 @@ fn refuse_inputs(state: &NodeState, inputs: &EpochInputs) -> Option<InputsRefusa
 /// 1. If the first slot of a prepared epoch has come, the one of them
 ///    with the greatest index is installed ([`install_epoch`]), and every
 ///    prepared epoch before it is let go: a node that was held up enters
-///    the epoch the clock says, not each one it missed.
-/// 2. Otherwise, in an epoch whose next dial pass is due, the pass is made
-///    and the one after it scheduled.
-/// 3. Otherwise nothing.
+///    the epoch the clock says, not each one it missed. This holds in
+///    every phase, so a stopped node resumes with the next epoch it can
+///    install.
+/// 2. Otherwise, if the node is in an epoch whose end slot has come, it
+///    cannot go on in it as before ([`overrun_or_stop`]): it keeps the
+///    epoch's topology for a bounded time, or stops.
+/// 3. Then, in an epoch whose next dial pass is due, the pass is made and
+///    the one after it scheduled.
+/// 4. Otherwise nothing.
 fn advance(state: &mut NodeState) -> Vec<Effect> {
     let engine = &mut state.epoch_state;
     let now = engine.now;
@@ -394,6 +461,8 @@ fn advance(state: &mut NodeState) -> Vec<Effect> {
             return install_epoch(state, *inputs);
         }
     }
+    overrun_or_stop(state);
+    let engine = &mut state.epoch_state;
     if engine.in_epoch() && now >= engine.next_dial {
         engine.schedule_next_dial();
         return handle_heartbeat(state);
@@ -420,20 +489,20 @@ fn advance(state: &mut NodeState) -> Vec<Effect> {
 /// 5. The members of each subscribed topic are the active entries that
 ///    list it, the node's own among them.
 /// 6. The epoch context is the epoch's index and randomness, and the node
-///    is in the epoch and ready.
+///    is in the epoch and ready. The epoch's narrowings of the policies at
+///    the chain tip are in force, and those of earlier epochs are let go.
 /// 7. The dial retries are scheduled from the current slot.
 /// 8. The first dial pass of the epoch is made; its requests are the
 ///    effects.
 fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
     // Taken apart by name, so that a part added later cannot be left out.
-    // The narrowings of the policies at the chain tip are not read here.
     let EpochInputs {
         index,
         start_slot,
         end_slot,
         eta,
         snapshot,
-        narrowings: _,
+        narrowings,
     } = inputs;
 
     state.upstream.clear();
@@ -502,9 +571,160 @@ fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
         end_slot,
         snapshot,
     });
+    // The epoch's narrowings come into force: those its inputs brought,
+    // or those of a tip view that named the epoch since. The narrowings of
+    // the epochs before it end here.
+    engine.narrowings.entry(index).or_insert(narrowings);
+    engine.narrowings = engine.narrowings.split_off(&index);
+    if engine.unreadable.is_some_and(|epoch| epoch <= index) {
+        engine.unreadable = None;
+    }
     engine.phase = EpochPhase::Running;
     engine.dial_passes = 0;
     engine.schedule_next_dial();
 
     handle_heartbeat(state)
+}
+
+/// Rule 2 of [`advance`]: what a node does when the end slot of its epoch
+/// has come and no next epoch could be installed.
+///
+/// It stops, clearing its links, if the chain reader said that a later
+/// epoch than its own cannot be prepared (its parameters are unreadable or
+/// its schedule inconsistent), if the policy is to stop, or if it has kept
+/// the ended epoch for `max_hold_epochs` epoch lengths. Otherwise a node
+/// that was running goes on in the ended epoch, under its index and with
+/// its topology, and reports how long it has done so.
+///
+/// Nothing changes before the end slot, nor for a node that is not in an
+/// epoch.
+fn overrun_or_stop(state: &mut NodeState) {
+    let engine = &mut state.epoch_state;
+    let (Some(config), Some(current)) = (engine.config.as_ref(), engine.current.as_ref()) else {
+        return;
+    };
+    let now = engine.now;
+    if !engine.in_epoch() || now < current.end_slot {
+        return;
+    }
+    // The slot from which the ended epoch is no longer kept. One that the
+    // slots cannot express is never reached.
+    let length = current.end_slot.0.saturating_sub(current.start_slot.0);
+    let hold_until = config
+        .max_hold_epochs
+        .checked_mul(length)
+        .and_then(|hold| current.end_slot.0.checked_add(hold));
+    let cause = if engine.unreadable.is_some_and(|epoch| epoch > current.index) {
+        Some("next_epoch_unreadable")
+    } else if config.degraded_policy == DegradedPolicy::Stop {
+        Some("stop_policy")
+    } else if hold_until.is_some_and(|until| now.0 >= until) {
+        Some("hold_expired")
+    } else {
+        None
+    };
+    match cause {
+        Some(cause) => stop(state, cause),
+        None => {
+            if engine.phase == EpochPhase::Running {
+                let since = current.end_slot;
+                engine.phase = EpochPhase::Overrun { since };
+                tracing::warn!(
+                    target: "pubsub_node::node",
+                    event = "epoch_overrun",
+                    self_id = %state.self_id,
+                    epoch = %current.index,
+                    end_slot = since.0,
+                    hold_until,
+                );
+            }
+        }
+    }
+}
+
+/// Stop taking part: the links in both directions are cleared and the
+/// node is in no epoch until it installs one. No peer is told, as at an
+/// install. What the node read from its epoch's snapshot is kept, and so
+/// is the epoch it reports.
+fn stop(state: &mut NodeState, cause: &'static str) {
+    state.upstream.clear();
+    state.downstream.clear();
+    let engine = &mut state.epoch_state;
+    engine.phase = EpochPhase::Stopped { since: engine.now };
+    tracing::warn!(
+        target: "pubsub_node::node",
+        event = "epoch_stopped",
+        cause,
+        self_id = %state.self_id,
+        epoch = ?engine.current.as_ref().map(|current| current.index.get()),
+        slot = engine.now.0,
+    );
+}
+
+/// Transition for the chain reader's tip view.
+///
+/// For each epoch the view names that is the node's or a prepared one,
+/// the view's narrowings take the place of those the node held, whole: a
+/// topic the view does not name is no longer narrowed. The reader
+/// accumulates every policy state it has confirmed since the epoch's
+/// cutoff, so a publisher it revoked stays revoked in every later view of
+/// the epoch. Narrowings for any other epoch are ignored and not kept.
+///
+/// The current epoch's narrowings are in force at once: a publisher they
+/// do not permit has the standing `RevokedAtTip` from here on
+/// ([`NodeState::publisher_standing`]).
+pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effect> {
+    let engine = &mut state.epoch_state;
+    let mut taken = 0_usize;
+    for (index, narrowings) in &view.narrowings {
+        if engine.knows(*index) {
+            engine.narrowings.insert(*index, Arc::clone(narrowings));
+            taken = taken.saturating_add(1);
+        }
+    }
+    tracing::debug!(
+        target: "pubsub_node::node",
+        event = "tip_view_taken",
+        self_id = %state.self_id,
+        horizon_height = view.horizon.height,
+        epochs = taken,
+        ignored = view.narrowings.len().saturating_sub(taken),
+    );
+    Vec::new()
+}
+
+/// Transition for the chain reader's status. It is kept for what the node
+/// reports ([`EpochStatus::chain`]). Beyond that:
+///
+/// - The parameters of an epoch are unreadable, or its schedule is
+///   inconsistent: the epoch cannot be prepared, and the node does not
+///   hold its own epoch past its end waiting for it. It finishes the epoch
+///   it is in and stops at its end; if that end has passed already, it
+///   stops now ([`advance`]).
+/// - The snapshot of the epoch the node is in has changed: the history the
+///   node's topology was derived from is not the confirmed one, and the
+///   node stops at once.
+/// - Anything else changes nothing: while no next epoch can be prepared
+///   the node holds its epoch past the end, for a bounded time.
+pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) -> Vec<Effect> {
+    let effects = match &status {
+        ChainStatus::ParameterUnreadable { epoch }
+        | ChainStatus::ScheduleInconsistent { epoch } => {
+            state.epoch_state.unreadable = Some(*epoch);
+            advance(state)
+        }
+        ChainStatus::SnapshotDiverged { epoch } => {
+            let engine = &state.epoch_state;
+            let current = engine.current.as_ref().map(|current| current.index);
+            if engine.in_epoch() && current == Some(*epoch) {
+                stop(state, "snapshot_diverged");
+            }
+            Vec::new()
+        }
+        ChainStatus::Healthy { .. }
+        | ChainStatus::Unavailable { .. }
+        | ChainStatus::DeepRollback { .. } => Vec::new(),
+    };
+    state.epoch_state.chain = Some(status);
+    effects
 }

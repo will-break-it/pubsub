@@ -11,7 +11,7 @@
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chain::Slot;
-use crate::epoch::EpochInputs;
+use crate::epoch::{ChainStatus, EpochInputs, TipView};
 use crate::message::{Message, SignedMessage};
 use crate::peer::PeerId;
 use crate::subscription_registry::MembershipEvent;
@@ -92,6 +92,20 @@ pub enum Event {
     /// the epoch's first slot and then installs it; a node of the prototype
     /// profile ignores the event.
     EpochInputs(Box<EpochInputs>),
+    /// What the chain reader has confirmed since the registration cutoffs
+    /// of the epochs it prepared: for each, what is left of every topic's
+    /// publication policy after the policy changes confirmed since. A node
+    /// of the CIP profile takes each epoch's narrowings in place of the
+    /// ones it held, for the epoch it is in and the ones it has prepared,
+    /// and refuses from then on a publisher they revoke; a node of the
+    /// prototype profile ignores the event.
+    TipView(Box<TipView>),
+    /// How the chain reader is doing, pushed when that changes. A node of
+    /// the CIP profile reports it, and stops at the end of its epoch when
+    /// the next epoch's parameters cannot be read, or at once when the
+    /// snapshot of the epoch it is in turns out to have changed; a node of
+    /// the prototype profile ignores the event.
+    ChainStatus(ChainStatus),
     /// The graceful-teardown trigger, pushed by
     /// [`Node::shutdown`](crate::Node::shutdown). The node notifies every
     /// connection counterpart, and this event doubles as the event loop's

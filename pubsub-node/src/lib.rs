@@ -99,7 +99,8 @@
 //! - [`EpochConfig`], [`EpochPhase`], [`EpochStatus`] — the epoch engine of
 //!   the CIP profile: its settings, where a node stands with respect to its
 //!   epochs, and what it reports of the epoch it installed. The engine is
-//!   fed by [`Event::SlotTick`] and [`Event::EpochInputs`].
+//!   fed by [`Event::SlotTick`] and [`Event::EpochInputs`], and by the
+//!   chain reader's [`Event::TipView`] and [`Event::ChainStatus`].
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
 

@@ -18,6 +18,7 @@ use super::cip_link::{
     valid_at, Act, Binding, ACTS,
 };
 use super::*;
+use crate::chain::BlockRef;
 use crate::epoch::DegradedPolicy;
 
 /// The node under test.
@@ -639,8 +640,10 @@ fn the_acceptance_point_refuses_a_state_that_is_in_no_epoch() {
 /// Hand `inputs` to a state in epoch 3 at the first slot of epoch 6, which
 /// would install any epoch of the fixtures up to 6 it kept, and require
 /// that it is dropped: nothing changes, then or when the clock moves on.
+/// The state keeps the topology of an epoch that ended for ten epoch
+/// lengths, so that it is still in epoch 3 throughout.
 fn is_dropped(inputs: EpochInputs, what: &str) {
-    let mut state = idle();
+    let mut state = state_under(holding(10), strategies(None, None, None));
     enters(&mut state, 3, 2);
     apply(&mut state, tick(cip_epoch_start(6).0));
     let before = snapshot(&state);
@@ -847,16 +850,33 @@ fn fed() -> impl Strategy<Value = Fed> {
 }
 
 /// What the engine must hold after each event, written apart from it: the
-/// slot, the index of the installed epoch, and the prepared epochs with
-/// their first slots.
-#[derive(Debug, Default)]
+/// slot, the installed epoch (its index, first slot and the slot after its
+/// last), the phase, and the prepared epochs with their first and end
+/// slots. The settings are the default ones: hold for one epoch length.
+#[derive(Debug)]
 struct Engine {
     now: u64,
-    current: Option<u64>,
-    prepared: Vec<(u64, u64)>,
+    current: Option<(u64, u64, u64)>,
+    phase: EpochPhase,
+    prepared: Vec<(u64, u64, u64)>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            now: 0,
+            current: None,
+            phase: EpochPhase::Idle,
+            prepared: Vec::new(),
+        }
+    }
 }
 
 impl Engine {
+    fn index(&self) -> Option<u64> {
+        self.current.map(|(index, _, _)| index)
+    }
+
     fn feed(&mut self, step: &Fed) {
         match *step {
             Fed::Tick(slot) => self.now = self.now.max(slot),
@@ -866,14 +886,17 @@ impl Engine {
                 len,
                 own_deployment,
             } => {
-                let ahead = self.current.is_none_or(|current| index > current);
-                if own_deployment && len > 0 && ahead {
-                    self.prepared.retain(|(kept, _)| *kept != index);
-                    self.prepared.push((index, start));
-                    self.prepared.sort_unstable();
-                    while self.prepared.len() > 4 {
-                        self.prepared.remove(0);
-                    }
+                let ahead = self.index().is_none_or(|current| index > current);
+                if !(own_deployment && len > 0 && ahead) {
+                    // Dropped: nothing is done, not even what the slot
+                    // makes due.
+                    return;
+                }
+                self.prepared.retain(|(kept, _, _)| *kept != index);
+                self.prepared.push((index, start, start + len));
+                self.prepared.sort_unstable();
+                while self.prepared.len() > 4 {
+                    self.prepared.remove(0);
                 }
             }
         }
@@ -881,12 +904,27 @@ impl Engine {
         let due = self
             .prepared
             .iter()
-            .filter(|(_, start)| *start <= self.now)
-            .map(|(index, _)| *index)
-            .max();
-        if let Some(index) = due {
-            self.current = Some(index);
-            self.prepared.retain(|(kept, _)| *kept > index);
+            .filter(|(_, start, _)| *start <= self.now)
+            .max()
+            .copied();
+        if let Some(epoch) = due {
+            self.current = Some(epoch);
+            self.phase = EpochPhase::Running;
+            self.prepared.retain(|(kept, _, _)| *kept > epoch.0);
+            return;
+        }
+        // Nothing to install: an epoch that ended is held for one epoch
+        // length, and then the node stops.
+        if let (Some((_, start, end)), EpochPhase::Running | EpochPhase::Overrun { .. }) =
+            (self.current, self.phase)
+        {
+            if self.now >= end + (end - start) {
+                self.phase = EpochPhase::Stopped {
+                    since: Slot(self.now),
+                };
+            } else if self.now >= end && self.phase == EpochPhase::Running {
+                self.phase = EpochPhase::Overrun { since: Slot(end) };
+            }
         }
     }
 }
@@ -921,16 +959,16 @@ proptest! {
 
             let status = state.epoch_status();
             let index = status.index.map(EpochIndex::get);
-            prop_assert_eq!(index, model.current, "after {:?}", step);
+            prop_assert_eq!(index, model.index(), "after {:?}", step);
             prop_assert!(index >= last, "the index went back after {:?}", step);
             last = index;
             prop_assert_eq!(status.now, Slot(model.now));
+            prop_assert_eq!(status.phase, model.phase, "after {:?}", step);
+            let in_epoch = matches!(model.phase, EpochPhase::Running | EpochPhase::Overrun { .. });
             prop_assert_eq!(
                 state.epoch_context().map(|context| context.index.get()),
-                model.current
+                model.index().filter(|_| in_epoch)
             );
-            let phase = if model.current.is_some() { EpochPhase::Running } else { EpochPhase::Idle };
-            prop_assert_eq!(status.phase, phase);
         }
     }
 }
@@ -1337,11 +1375,12 @@ fn the_registry_streams_do_not_bring_an_idle_cip_state_into_an_epoch() {
     assert_eq!(state.epoch_context(), None);
 }
 
-// A state fed by the registry streams ignores the slot clock and the
-// prepared epochs: neither changes it or has an effect, and the node's
-// epoch stays the one of its nonce.
+// A state fed by the registry streams ignores the slot clock, the
+// prepared epochs, the tip view and the chain reader's status: none
+// changes it or has an effect, and the node's epoch stays the one of its
+// nonce.
 #[test]
-fn a_prototype_state_ignores_the_slot_tick_and_the_prepared_epochs() {
+fn a_prototype_state_ignores_the_four_events_of_the_epoch_engine() {
     let mut state = node_state("self", HashSet::from([topic("t1")]));
     apply(&mut state, membership_joined("self", ["t1"]));
     apply(&mut state, membership_joined("b", ["t1"]));
@@ -1360,6 +1399,16 @@ fn a_prototype_state_ignores_the_slot_tick_and_the_prepared_epochs() {
         prepared(cip_inputs(0, topic_snapshot(2))),
         prepared(cip_inputs(1, elsewhere)),
         tick(u64::MAX),
+        tip_view([(0, revoking(topic_t(), 1..=2))]),
+        chain(ChainStatus::SnapshotDiverged {
+            epoch: EpochIndex::ZERO,
+        }),
+        chain(ChainStatus::ParameterUnreadable {
+            epoch: EpochIndex::new(1),
+        }),
+        chain(ChainStatus::Unavailable {
+            reason: "unreachable".to_owned(),
+        }),
     ];
     for event in events {
         assert!(apply(&mut state, event).is_empty());
@@ -1371,4 +1420,878 @@ fn a_prototype_state_ignores_the_slot_tick_and_the_prepared_epochs() {
     // The heartbeat is the prototype's dial tick as it was.
     let again = apply(&mut state, Event::Heartbeat);
     assert_eq!(request_sends(&again, "self").len(), 1);
+}
+
+// ---- degraded mode ---------------------------------------------------------
+//
+// The node's epoch is the fixtures' epoch 0, slots 0 to 99: its end slot,
+// the first slot of epoch 1, is `END`. Nothing is prepared after it unless
+// a test prepares it.
+
+/// The slot after the last of the fixtures' epoch 0.
+const END: u64 = 100;
+
+/// The engine settings that hold the topology of an ended epoch for
+/// `max_hold_epochs` epoch lengths.
+fn holding(max_hold_epochs: u64) -> EpochConfig {
+    EpochConfig {
+        degraded_policy: DegradedPolicy::Hold,
+        redial_interval_slots: 30,
+        max_hold_epochs,
+    }
+}
+
+/// The engine settings that stop the node at the end of its epoch when no
+/// next epoch can be installed.
+fn stopping() -> EpochConfig {
+    EpochConfig {
+        degraded_policy: DegradedPolicy::Stop,
+        ..EpochConfig::default()
+    }
+}
+
+/// The chain reader's status as it hands it to the state.
+fn chain(status: ChainStatus) -> Event {
+    Event::ChainStatus(status)
+}
+
+/// A state for the node under test under `config`, in epoch 0 on the topic
+/// with the peers 1 to 3, all of which it dialled: node 1 accepted, so the
+/// two hold their link; the dials of nodes 2 and 3 are pending.
+fn linked_under(config: EpochConfig) -> NodeState {
+    let mut state = state_under(config, strategies(None, None, None));
+    let dial = enters(&mut state, 0, 3);
+    assert_eq!(dialled(&state, &dial), ids(1..=3), "fixture");
+    assert!(apply(&mut state, accepted(1)).is_empty(), "fixture");
+    assert!(is_linked(&state, 1), "fixture");
+    state
+}
+
+/// The phase the node reports.
+fn phase_of(state: &NodeState) -> EpochPhase {
+    state.epoch_status().phase
+}
+
+/// Whether the node holds no link and no pending dial, in either
+/// direction.
+fn holds_no_link(state: &NodeState) -> bool {
+    state.upstream.is_empty() && state.downstream.is_empty()
+}
+
+/// Require that the node stopped at `since`: it is in no epoch, holds no
+/// link, and still reports the epoch it installed last. What it read from
+/// that epoch's snapshot (its subscriptions, the topic's members, its
+/// readiness) is kept.
+fn is_stopped_at(state: &NodeState, since: u64, what: &str) {
+    assert_eq!(
+        phase_of(state),
+        EpochPhase::Stopped { since: Slot(since) },
+        "{what}"
+    );
+    assert_eq!(state.epoch_context(), None, "{what}");
+    assert!(holds_no_link(state), "{what}");
+    assert_eq!(index_of(state), Some(0), "{what}");
+    assert!(state.subscriptions.contains(&topic_t()), "{what}");
+    assert_eq!(
+        state.candidates.get(&topic_t()),
+        Some(&Arc::new(ids(0..=3)))
+    );
+    assert!(state.is_synced(), "{what}");
+}
+
+// When the epoch's end slot comes and nothing is prepared, the node goes
+// to `Overrun` and keeps its epoch: the index, the link it holds, the dial
+// retries and the message path. The phase counts from the end slot also
+// when the clock jumps past it.
+#[test]
+fn overrun_at_the_end_slot_when_nothing_is_prepared() {
+    let mut state = linked_under(EpochConfig::default());
+    for slot in 1..END {
+        apply(&mut state, tick(slot));
+    }
+    assert_eq!(phase_of(&state), EpochPhase::Running);
+
+    assert!(apply(&mut state, tick(END)).is_empty());
+    assert_eq!(phase_of(&state), EpochPhase::Overrun { since: Slot(END) });
+    assert_eq!(state.epoch_context().map(|c| c.index.get()), Some(0));
+    assert!(is_linked(&state, 1));
+
+    // The retries of the epoch go on: the pass due 121 slots after the
+    // install asks the two peers whose dial is pending.
+    for slot in END + 1..END + 21 {
+        assert!(apply(&mut state, tick(slot)).is_empty(), "slot {slot}");
+    }
+    let effects = apply(&mut state, tick(END + 21));
+    assert_eq!(dialled(&state, &effects), ids(2..=3));
+
+    // The message path takes a message on the held link.
+    let (outcome, _) = receive_message(&mut state, id(1), published(1, topic_t(), 0));
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(phase_of(&state), EpochPhase::Overrun { since: Slot(END) });
+
+    // A clock that jumps past the end slot: the phase still counts from
+    // the end slot.
+    let mut state = linked_under(EpochConfig::default());
+    apply(&mut state, tick(50));
+    apply(&mut state, tick(END + 30));
+    assert_eq!(phase_of(&state), EpochPhase::Overrun { since: Slot(END) });
+}
+
+// Under the default policy the node keeps the topology of its ended epoch
+// for `max_hold_epochs` epoch lengths and then stops: it clears its links
+// and is in no epoch. With no epoch length to hold, it stops at the end
+// slot; a clock that jumps past the limit stops it at once; a hold that
+// the slots cannot express is held without end.
+#[test]
+fn stopped_after_max_hold_epochs() {
+    for hold in [1, 2, 3] {
+        let what = format!("held for {hold}");
+        let limit = END + hold * 100;
+        let mut state = linked_under(holding(hold));
+        apply(&mut state, tick(limit - 1));
+        assert_eq!(
+            phase_of(&state),
+            EpochPhase::Overrun { since: Slot(END) },
+            "{what}"
+        );
+        assert!(is_linked(&state, 1), "{what}");
+
+        assert!(apply(&mut state, tick(limit)).is_empty(), "{what}");
+        is_stopped_at(&state, limit, &what);
+    }
+
+    let mut state = linked_under(holding(0));
+    apply(&mut state, tick(END - 1));
+    assert_eq!(phase_of(&state), EpochPhase::Running);
+    assert!(apply(&mut state, tick(END)).is_empty());
+    is_stopped_at(&state, END, "held for none");
+
+    // From inside the epoch to beyond the limit in one tick: the node does
+    // not hold for a slot past the limit.
+    let mut state = linked_under(holding(1));
+    apply(&mut state, tick(50));
+    assert!(apply(&mut state, tick(END + 150)).is_empty());
+    is_stopped_at(&state, END + 150, "a jump past the limit");
+
+    let mut state = linked_under(holding(u64::MAX));
+    apply(&mut state, tick(u64::MAX));
+    assert_eq!(phase_of(&state), EpochPhase::Overrun { since: Slot(END) });
+}
+
+// Under the `Stop` policy the node stops at the end of its epoch when
+// nothing is prepared, and not before.
+#[test]
+fn the_stop_policy_stops_the_node_at_the_end_of_its_epoch() {
+    let mut state = linked_under(stopping());
+    apply(&mut state, tick(END - 1));
+    assert_eq!(phase_of(&state), EpochPhase::Running);
+    assert!(is_linked(&state, 1));
+
+    assert!(apply(&mut state, tick(END)).is_empty());
+    is_stopped_at(&state, END, "stop policy");
+
+    // The control: an epoch prepared in time is installed at the end slot,
+    // whatever the policy.
+    let mut state = linked_under(stopping());
+    apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+    let effects = apply(&mut state, tick(END));
+    assert_eq!(phase_of(&state), EpochPhase::Running);
+    assert_eq!(index_of(&state), Some(1));
+    assert_eq!(dialled(&state, &effects), ids(1..=3));
+}
+
+// A stopped node takes no part, although it is ready, subscribed and knows
+// the topic's members: neither the clock nor a heartbeat makes it dial, it
+// remembers no pick, it answers no link message of the epoch it was in,
+// and its acceptance point refuses.
+#[test]
+fn a_stopped_node_dials_nobody_and_answers_no_link_message() {
+    let mut state = linked_under(stopping());
+    apply(&mut state, tick(END));
+    is_stopped_at(&state, END, "fixture");
+    // The control: there is somebody to dial.
+    assert_eq!(
+        state.connection_strategy.expected_links(&state.view()),
+        BTreeSet::from([1, 2, 3].map(|n| (id(n), topic_t())))
+    );
+    let before = snapshot(&state);
+
+    for slot in END + 1..END + 61 {
+        assert!(apply(&mut state, tick(slot)).is_empty(), "slot {slot}");
+        assert!(
+            apply(&mut state, Event::Heartbeat).is_empty(),
+            "slot {slot}"
+        );
+    }
+    for act in ACTS {
+        assert!(apply(&mut state, valid_at(0, 1, act)).is_empty(), "{act:?}");
+    }
+    assert_eq!(snapshot(&state), before.with_clock_at(Slot(END + 60)));
+
+    let message = published(1, topic_t(), 0);
+    let hash = state
+        .profile
+        .message_hash(&message.plain)
+        .expect("a CIP form");
+    let mut effects = Vec::new();
+    let refused = accept(
+        &mut state,
+        &message,
+        hash,
+        Origin::Local,
+        DeliverySource::Publish,
+        &mut effects,
+    );
+    assert_eq!(refused, Err(AcceptRefusal::NotParticipating));
+    assert!(effects.is_empty());
+}
+
+/// The two statuses with which the chain reader says that the epoch
+/// `epoch` cannot be prepared.
+fn unreadable(epoch: u64) -> [ChainStatus; 2] {
+    let epoch = EpochIndex::new(epoch);
+    [
+        ChainStatus::ParameterUnreadable { epoch },
+        ChainStatus::ScheduleInconsistent { epoch },
+    ]
+}
+
+// When the reader says that the next epoch's parameters cannot be read, or
+// that its schedule is inconsistent, the node finishes its epoch and stops
+// at its end, under the policy that would otherwise hold. It is told the
+// status and stores it; until the end slot nothing else changes.
+#[test]
+fn parameter_unreadable_and_schedule_inconsistent_stop_the_node_at_the_end_of_its_epoch() {
+    for status in unreadable(1) {
+        let what = format!("{status:?}");
+        let mut state = linked_under(holding(5));
+        apply(&mut state, tick(50));
+        let before = snapshot(&state);
+        assert!(
+            apply(&mut state, chain(status.clone())).is_empty(),
+            "{what}"
+        );
+        assert_eq!(
+            snapshot(&state),
+            before.with_chain(status.clone()),
+            "{what}"
+        );
+
+        apply(&mut state, tick(END - 1));
+        assert_eq!(phase_of(&state), EpochPhase::Running, "{what}");
+        assert!(is_linked(&state, 1), "{what}");
+        assert!(apply(&mut state, tick(END)).is_empty(), "{what}");
+        is_stopped_at(&state, END, &what);
+        assert_eq!(state.epoch_status().chain, Some(status), "{what}");
+    }
+
+    // Told while the node holds an ended epoch, the status stops it at
+    // once.
+    for status in unreadable(1) {
+        let what = format!("{status:?} in overrun");
+        let mut state = linked_under(holding(5));
+        apply(&mut state, tick(END + 10));
+        assert!(matches!(phase_of(&state), EpochPhase::Overrun { .. }));
+        assert!(apply(&mut state, chain(status)).is_empty(), "{what}");
+        is_stopped_at(&state, END + 10, &what);
+    }
+
+    // The control: a status that names the epoch the node is in, or an
+    // earlier one, is not about the next epoch, and the node holds.
+    for status in unreadable(0) {
+        let what = format!("{status:?} of the current epoch");
+        let mut state = linked_under(holding(5));
+        apply(&mut state, chain(status));
+        apply(&mut state, tick(END));
+        assert_eq!(
+            phase_of(&state),
+            EpochPhase::Overrun { since: Slot(END) },
+            "{what}"
+        );
+    }
+
+    // A later epoch than the next: the next one, prepared, is installed
+    // and run, and the node stops at its end.
+    for status in unreadable(2) {
+        let what = format!("{status:?} of the epoch after the next");
+        let mut state = linked_under(holding(5));
+        apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+        apply(&mut state, chain(status));
+        apply(&mut state, tick(END));
+        assert_eq!(phase_of(&state), EpochPhase::Running, "{what}");
+        assert_eq!(index_of(&state), Some(1), "{what}");
+        apply(&mut state, tick(2 * END));
+        assert_eq!(
+            phase_of(&state),
+            EpochPhase::Stopped {
+                since: Slot(2 * END)
+            },
+            "{what}"
+        );
+        assert!(holds_no_link(&state), "{what}");
+    }
+}
+
+// When the reader says that the snapshot of the epoch the node is in has
+// changed, the node stops at once, in the middle of the epoch or while it
+// holds an ended one. Said of another epoch, the status is stored and
+// changes nothing else.
+#[test]
+fn snapshot_diverged_for_the_current_epoch_stops_the_node_at_once() {
+    let diverged = |epoch: u64| ChainStatus::SnapshotDiverged {
+        epoch: EpochIndex::new(epoch),
+    };
+    let mut state = linked_under(EpochConfig::default());
+    apply(&mut state, tick(40));
+    assert!(apply(&mut state, chain(diverged(0))).is_empty());
+    is_stopped_at(&state, 40, "running");
+    assert_eq!(state.epoch_status().chain, Some(diverged(0)));
+
+    let mut state = linked_under(EpochConfig::default());
+    apply(&mut state, tick(END + 7));
+    assert!(apply(&mut state, chain(diverged(0))).is_empty());
+    is_stopped_at(&state, END + 7, "in overrun");
+
+    // Told again, the node stays stopped from when it stopped.
+    apply(&mut state, tick(END + 9));
+    assert!(apply(&mut state, chain(diverged(0))).is_empty());
+    is_stopped_at(&state, END + 7, "told again");
+
+    for epoch in [1, 7] {
+        let mut state = linked_under(EpochConfig::default());
+        apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+        apply(&mut state, tick(40));
+        let before = snapshot(&state);
+        assert!(apply(&mut state, chain(diverged(epoch))).is_empty());
+        assert_eq!(snapshot(&state), before.with_chain(diverged(epoch)));
+    }
+
+    // A node in no epoch has no snapshot that could have changed.
+    let mut state = idle();
+    let before = snapshot(&state);
+    assert!(apply(&mut state, chain(diverged(0))).is_empty());
+    assert_eq!(snapshot(&state), before.with_chain(diverged(0)));
+}
+
+// The statuses that say how the reader is doing and nothing about an
+// epoch are stored, and change nothing else: in the epoch, while it is
+// held, and before the first.
+#[test]
+fn the_other_chain_statuses_are_stored_and_change_nothing_else() {
+    let statuses = [
+        ChainStatus::Healthy { horizon: horizon() },
+        ChainStatus::Unavailable {
+            reason: "connection refused".to_owned(),
+        },
+        ChainStatus::DeepRollback { height: 12 },
+    ];
+    for at in [None, Some(40), Some(END + 3)] {
+        for status in statuses.clone() {
+            let mut state = match at {
+                None => idle(),
+                Some(slot) => {
+                    let mut state = linked_under(EpochConfig::default());
+                    apply(&mut state, tick(slot));
+                    state
+                }
+            };
+            let before = snapshot(&state);
+            assert!(apply(&mut state, chain(status.clone())).is_empty());
+            assert_eq!(snapshot(&state), before.with_chain(status), "{at:?}");
+        }
+    }
+}
+
+// A stopped node resumes with the next epoch it can install, whatever
+// stopped it: it installs the epoch, dials its members and is in it.
+#[test]
+fn a_stopped_node_resumes_at_the_next_install() {
+    /// What brings a node in epoch 0 to stop.
+    type Stopping = fn(&mut NodeState);
+    let ways: [(&str, EpochConfig, Stopping); 4] = [
+        ("the stop policy", stopping(), |state| {
+            apply(state, tick(END));
+        }),
+        ("the hold expired", holding(1), |state| {
+            apply(state, tick(2 * END));
+        }),
+        ("the next epoch unreadable", holding(5), |state| {
+            apply(
+                state,
+                chain(ChainStatus::ParameterUnreadable {
+                    epoch: EpochIndex::new(1),
+                }),
+            );
+            apply(state, tick(END));
+        }),
+        ("the snapshot diverged", holding(5), |state| {
+            apply(state, tick(40));
+            apply(
+                state,
+                chain(ChainStatus::SnapshotDiverged {
+                    epoch: EpochIndex::ZERO,
+                }),
+            );
+        }),
+    ];
+    for (what, config, stop) in ways {
+        let mut state = linked_under(config);
+        stop(&mut state);
+        assert!(
+            matches!(phase_of(&state), EpochPhase::Stopped { .. }),
+            "{what}"
+        );
+
+        // Inputs of an epoch whose first slot has not come wait for it.
+        assert!(
+            apply(&mut state, prepared(cip_inputs(3, topic_snapshot(2)))).is_empty(),
+            "{what}"
+        );
+        assert!(
+            matches!(phase_of(&state), EpochPhase::Stopped { .. }),
+            "{what}"
+        );
+        let effects = apply(&mut state, tick(3 * END));
+        assert_eq!(phase_of(&state), EpochPhase::Running, "{what}");
+        assert_eq!(index_of(&state), Some(3), "{what}");
+        assert_eq!(
+            state.epoch_context().map(|c| c.index.get()),
+            Some(3),
+            "{what}"
+        );
+        assert_eq!(dialled(&state, &effects), ids(1..=2), "{what}");
+
+        // A link of the new epoch is made as in any epoch.
+        apply(&mut state, valid_at(3, 1, Act::Accepted));
+        assert!(is_linked(&state, 1), "{what}");
+    }
+
+    // Inputs that arrive after their first slot are installed on arrival.
+    let mut state = linked_under(stopping());
+    apply(&mut state, tick(END));
+    apply(&mut state, tick(2 * END + 30));
+    let effects = apply(&mut state, prepared(cip_inputs(2, topic_snapshot(3))));
+    assert_eq!(phase_of(&state), EpochPhase::Running);
+    assert_eq!(dialled(&state, &effects), ids(1..=3));
+}
+
+// What the node reports while its epoch runs, while it holds it, and once
+// it stopped: the slots it has held the ended epoch for, and the reader's
+// status as it last said it.
+#[test]
+fn epoch_status_reports_overrun_slots_and_the_chain_status() {
+    let mut state = linked_under(holding(1));
+    let digest = topic_snapshot(3).digest;
+    apply(&mut state, tick(50));
+    let running = EpochStatus {
+        phase: EpochPhase::Running,
+        index: Some(EpochIndex::ZERO),
+        start_slot: Some(Slot(0)),
+        end_slot: Some(Slot(END)),
+        snapshot_digest: Some(digest),
+        now: Slot(50),
+        overrun_slots: None,
+        chain: None,
+    };
+    assert_eq!(state.epoch_status(), running);
+
+    let healthy = ChainStatus::Healthy { horizon: horizon() };
+    apply(&mut state, chain(healthy.clone()));
+    let unavailable = ChainStatus::Unavailable {
+        reason: "timed out".to_owned(),
+    };
+    apply(&mut state, chain(unavailable.clone()));
+    assert_eq!(
+        state.epoch_status(),
+        EpochStatus {
+            chain: Some(unavailable.clone()),
+            ..running.clone()
+        },
+        "the last status replaces the one before"
+    );
+
+    for (slot, held) in [(END, 0), (END + 1, 1), (END + 37, 37), (2 * END - 1, 99)] {
+        apply(&mut state, tick(slot));
+        assert_eq!(
+            state.epoch_status(),
+            EpochStatus {
+                phase: EpochPhase::Overrun { since: Slot(END) },
+                now: Slot(slot),
+                overrun_slots: Some(held),
+                chain: Some(unavailable.clone()),
+                ..running.clone()
+            },
+            "slot {slot}"
+        );
+    }
+
+    apply(&mut state, tick(2 * END));
+    apply(&mut state, chain(healthy.clone()));
+    assert_eq!(
+        state.epoch_status(),
+        EpochStatus {
+            phase: EpochPhase::Stopped {
+                since: Slot(2 * END)
+            },
+            now: Slot(2 * END),
+            overrun_slots: None,
+            chain: Some(healthy),
+            ..running
+        }
+    );
+}
+
+// ---- the narrowing at the chain tip ----------------------------------------
+
+/// A confirmed block of the reader's, for a tip view or a status.
+fn horizon() -> BlockRef {
+    BlockRef {
+        height: 1,
+        slot: Slot(7),
+        hash: [0xb1; 32],
+    }
+}
+
+/// The chain reader's tip view that gives each listed epoch these
+/// narrowings.
+fn tip_view(epochs: impl IntoIterator<Item = (u64, Narrowings)>) -> Event {
+    Event::TipView(Box::new(TipView {
+        horizon: horizon(),
+        narrowings: epochs
+            .into_iter()
+            .map(|(index, narrowings)| (EpochIndex::new(index), Arc::new(narrowings)))
+            .collect(),
+    }))
+}
+
+/// A topic restricted to the nodes numbered `listed`.
+fn restricted(listed: impl IntoIterator<Item = u16>) -> PublicationPolicy {
+    PublicationPolicy::Restricted(listed.into_iter().map(key).collect())
+}
+
+/// The narrowing of a topic after the chain confirmed these policy states
+/// of it, as the reader accumulates it.
+fn narrowed_by(states: &[PublicationPolicy]) -> TipNarrowing {
+    let mut narrowing = TipNarrowing::default();
+    for policy in states {
+        narrowing.observe(policy);
+    }
+    narrowing
+}
+
+/// The narrowings in which `topic` was confirmed as restricted to the nodes
+/// numbered `listed`, and no other topic changed.
+fn revoking(topic: TopicId, listed: impl IntoIterator<Item = u16>) -> Narrowings {
+    Narrowings::from([(topic, narrowed_by(&[restricted(listed)]))])
+}
+
+/// The standing of each of the nodes numbered `keys` on `topic`.
+fn standings(
+    state: &NodeState,
+    topic: &TopicId,
+    keys: impl IntoIterator<Item = u16>,
+) -> Vec<Standing> {
+    keys.into_iter()
+        .map(|n| state.publisher_standing(topic, &key(n)))
+        .collect()
+}
+
+use Standing::{Authorised as Ok_, NotInSnapshot as Out, RevokedAtTip as Rev};
+
+/// The epochs whose narrowings the engine holds. What the reader can make
+/// a state hold is bounded: the narrowings of the current epoch and the
+/// prepared ones, and no others.
+fn narrowed_epochs(state: &NodeState) -> Vec<u64> {
+    state
+        .epoch_state
+        .narrowed_epochs()
+        .map(EpochIndex::get)
+        .collect()
+}
+
+/// The topic, open, and a second topic restricted to the nodes 1 and 2;
+/// the nodes 0 to 3 are active on both.
+fn two_topic_snapshot() -> RegistrySnapshot {
+    let u = other_topic(0x78);
+    let members: Vec<_> = (0..=3)
+        .map(|n| (id(n), cip_active([topic_t(), u.clone()])))
+        .collect();
+    cip_snapshot(
+        members,
+        [
+            (topic_t(), cip_open_topic()),
+            (u, topic_record(restricted([1, 2]), 1, None)),
+        ],
+    )
+}
+
+// A tip view takes the place of the narrowings the node held for the
+// epoch, whole: a topic the new view does not name is no longer narrowed.
+// The standing `RevokedAtTip` is for a key the snapshot authorises and the
+// narrowing does not permit; a key the snapshot does not authorise stays
+// `NotInSnapshot`.
+#[test]
+fn a_tip_view_replaces_narrowings_wholesale() {
+    let u = other_topic(0x78);
+    let mut state = idle_and_quiet();
+    cip_install(&mut state, 0, two_topic_snapshot());
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Ok_, Ok_, Out]);
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
+
+    let before = snapshot(&state);
+    assert!(apply(&mut state, tip_view([(0, revoking(topic_t(), [1, 3, 4]))])).is_empty());
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Rev, Ok_, Out]);
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
+    assert_eq!(snapshot(&state), before, "nothing else changes");
+
+    // The next view names the other topic only.
+    apply(&mut state, tip_view([(0, revoking(u.clone(), [1, 3]))]));
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Ok_, Ok_, Out]);
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Rev, Out]);
+
+    // An open state confirmed for the restricted topic narrows it to the
+    // node keys, which its list is part of.
+    let opened = Narrowings::from([(u.clone(), narrowed_by(&[PublicationPolicy::Open]))]);
+    apply(&mut state, tip_view([(0, opened)]));
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Ok_, Ok_, Out]);
+
+    // A view with no narrowing for the epoch: the snapshot alone.
+    apply(&mut state, tip_view([(0, Narrowings::new())]));
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Ok_, Ok_, Out]);
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
+
+    // Of two maps for one epoch in a view, the later is the one kept.
+    apply(
+        &mut state,
+        tip_view([(0, revoking(topic_t(), [1])), (0, revoking(topic_t(), [2]))]),
+    );
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Rev, Ok_, Rev]);
+}
+
+// A tip view's narrowings for an epoch that is neither the node's nor
+// prepared are ignored, and not kept for later: inputs of such an epoch
+// that arrive afterwards bring their own. The view's other epochs are
+// taken all the same.
+#[test]
+fn a_tip_view_is_ignored_for_unknown_epochs() {
+    let mut state = idle_and_quiet();
+    cip_install(&mut state, 1, topic_snapshot(3));
+    apply(&mut state, prepared(cip_inputs(3, topic_snapshot(3))));
+
+    let before = snapshot(&state);
+    let view = tip_view([0, 2, 4, 9].map(|epoch| (epoch, revoking(topic_t(), [1]))));
+    assert!(apply(&mut state, view).is_empty());
+    assert_eq!(snapshot(&state), before);
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Ok_, Ok_, Ok_]);
+    assert_eq!(narrowed_epochs(&state), [1, 3], "nothing kept for later");
+
+    // Epochs 2 and 4 are prepared afterwards, with no narrowing, and each
+    // epoch is installed in its turn: none of them takes what the view
+    // said of it.
+    apply(&mut state, prepared(cip_inputs(2, topic_snapshot(3))));
+    apply(&mut state, prepared(cip_inputs(4, topic_snapshot(3))));
+    for epoch in 2..=4 {
+        apply(&mut state, tick(cip_epoch_start(epoch).0));
+        assert_eq!(index_of(&state), Some(epoch));
+        assert_eq!(
+            standings(&state, &topic_t(), 1..=3),
+            [Ok_, Ok_, Ok_],
+            "epoch {epoch}"
+        );
+    }
+
+    // A view naming the node's epoch and an unknown one: the first is
+    // taken.
+    apply(
+        &mut state,
+        tip_view([
+            (4, revoking(topic_t(), [2, 3])),
+            (7, revoking(topic_t(), [1])),
+        ]),
+    );
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Rev, Ok_, Ok_]);
+
+    // A node in no epoch has none to narrow.
+    let mut state = idle_and_quiet();
+    let before = snapshot(&state);
+    assert!(apply(&mut state, tip_view([(0, revoking(topic_t(), [1]))])).is_empty());
+    assert_eq!(snapshot(&state), before);
+}
+
+// The message of a publisher the tip revoked is dropped with
+// `PublisherRevoked`, received on a link or published here, before its
+// signature is looked at: a copy with a bad signature is dropped for the
+// same cause and does not cost the link it came on.
+#[test]
+fn a_revoked_publishers_message_is_dropped_with_publisher_revoked() {
+    let mut state = linked_under(EpochConfig::default());
+    apply(&mut state, tip_view([(0, revoking(topic_t(), [0, 1, 3]))]));
+
+    let revoked = published(2, topic_t(), 0);
+    let (outcome, effects) = receive_message(&mut state, id(1), revoked.clone());
+    assert_eq!(outcome, Err(DropCause::PublisherRevoked));
+    assert!(effects.is_empty());
+    assert_eq!(
+        publish_message(&mut state, revoked.clone()).0,
+        Err(DropCause::PublisherRevoked)
+    );
+    let effects = apply(
+        &mut state,
+        Event::MessageReceived {
+            from: id(1),
+            message: Message::Dissemination(revoked.clone()),
+        },
+    );
+    assert!(effects.is_empty());
+    assert!(state.received.is_empty());
+
+    let mut forged = revoked;
+    forged.signature = published(3, topic_t(), 0).signature;
+    let (outcome, effects) = receive_message(&mut state, id(1), forged);
+    assert_eq!(outcome, Err(DropCause::PublisherRevoked));
+    assert!(effects.is_empty());
+    assert!(is_linked(&state, 1), "the link is kept");
+
+    // The control: a publisher the narrowing permits is taken, on the
+    // link and published here.
+    let (outcome, _) = receive_message(&mut state, id(1), published(3, topic_t(), 0));
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(
+        publish_message(&mut state, published(0, topic_t(), 0)).0,
+        Ok(())
+    );
+    assert_eq!(state.received.len(), 2);
+}
+
+// A publisher removed from the topic's list and listed again in the same
+// epoch stays revoked: the grant waits for the next snapshot. The next
+// install, whose snapshot authorises it and whose epoch has no
+// narrowing, restores it.
+#[test]
+fn removing_a_publisher_and_listing_it_again_leaves_it_revoked_until_the_next_install() {
+    let u = other_topic(0x78);
+    let mut state = idle_and_quiet();
+    cip_install(&mut state, 0, two_topic_snapshot());
+    let mut observed = Vec::new();
+    for (policy, expected) in [
+        (restricted([1, 2]), [Ok_, Ok_, Out]),
+        (restricted([1]), [Ok_, Rev, Out]),
+        (restricted([1, 2]), [Ok_, Rev, Out]),
+        (restricted([1, 2, 3]), [Ok_, Rev, Out]),
+    ] {
+        observed.push(policy);
+        let narrowings = Narrowings::from([(u.clone(), narrowed_by(&observed))]);
+        apply(&mut state, tip_view([(0, narrowings)]));
+        assert_eq!(standings(&state, &u, 1..=3), expected, "{observed:?}");
+    }
+
+    cip_install(&mut state, 1, two_topic_snapshot());
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
+}
+
+/// A confirmed policy state of a topic, over the nodes 0 to 4.
+fn policy_state() -> impl Strategy<Value = PublicationPolicy> {
+    prop_oneof![
+        1 => Just(PublicationPolicy::Open),
+        3 => proptest::collection::btree_set(0..=4u16, 0..=5).prop_map(restricted),
+    ]
+}
+
+proptest! {
+    // For any sequence of policy states the chain confirms for an open
+    // topic after the cutoff, each told to the node in a tip view as the
+    // reader accumulates it: a key may publish exactly while the snapshot
+    // authorises it and every state confirmed so far permits it. Once
+    // refused it stays refused for the rest of the epoch, whatever a later
+    // state lists, and the next install restores every key the snapshot
+    // authorises.
+    #[test]
+    fn a_publisher_revoked_at_the_tip_stays_revoked_until_the_next_install(
+        states in proptest::collection::vec(policy_state(), 1..10),
+    ) {
+        // The nodes 0 to 3 are registered; node 4 is not.
+        let mut state = idle_and_quiet();
+        cip_install(&mut state, 0, topic_snapshot(3));
+        let mut refused = BTreeSet::new();
+        for told in 1..=states.len() {
+            let narrowings = Narrowings::from([(topic_t(), narrowed_by(&states[..told]))]);
+            prop_assert!(apply(&mut state, tip_view([(0, narrowings)])).is_empty());
+            for n in 0..=4u16 {
+                let permitted = states[..told].iter().all(|policy| match policy {
+                    PublicationPolicy::Open => n <= 3,
+                    PublicationPolicy::Restricted(listed) => listed.contains(&key(n)),
+                });
+                let expected = match (n <= 3, permitted) {
+                    (false, _) => Out,
+                    (true, true) => Ok_,
+                    (true, false) => Rev,
+                };
+                let standing = state.publisher_standing(&topic_t(), &key(n));
+                prop_assert_eq!(standing, expected, "node {} after {:?}", n, &states[..told]);
+                if standing != Ok_ {
+                    refused.insert(n);
+                }
+                prop_assert!(
+                    standing != Ok_ || !refused.contains(&n),
+                    "node {} restored within the epoch", n
+                );
+            }
+        }
+        cip_install(&mut state, 1, topic_snapshot(3));
+        prop_assert_eq!(standings(&state, &topic_t(), 0..=4), [Ok_, Ok_, Ok_, Ok_, Out]);
+    }
+}
+
+// The narrowings a prepared epoch's inputs carry are in force from its
+// install and not before. A tip view for a prepared epoch takes the place
+// of what its inputs carried, and inputs sent again for the epoch take the
+// place of both. The narrowings of an epoch end with it.
+#[test]
+fn a_prepared_epochs_narrowing_is_in_force_from_its_install() {
+    let with_narrowings = |index: u64, narrowings: Narrowings| {
+        let mut inputs = cip_inputs(index, topic_snapshot(3));
+        inputs.narrowings = Arc::new(narrowings);
+        prepared(inputs)
+    };
+    let mut state = idle_and_quiet();
+    cip_install(&mut state, 0, topic_snapshot(3));
+    apply(&mut state, with_narrowings(1, revoking(topic_t(), [1, 3])));
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Ok_, Ok_, Ok_]);
+
+    apply(&mut state, tick(cip_epoch_start(1).0));
+    assert_eq!(index_of(&state), Some(1));
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Ok_, Rev, Ok_]);
+
+    // Epoch 2, prepared with no narrowing; a tip view narrows it before
+    // its install.
+    apply(&mut state, with_narrowings(2, Narrowings::new()));
+    apply(&mut state, tip_view([(2, revoking(topic_t(), [1, 2]))]));
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Ok_, Rev, Ok_]);
+    apply(&mut state, tick(cip_epoch_start(2).0));
+    assert_eq!(
+        standings(&state, &topic_t(), 1..=3),
+        [Ok_, Ok_, Rev],
+        "the view's, and not epoch 1's"
+    );
+
+    // Epoch 3: the view first, then inputs sent again.
+    apply(&mut state, with_narrowings(3, Narrowings::new()));
+    apply(&mut state, tip_view([(3, revoking(topic_t(), [1, 2]))]));
+    apply(&mut state, with_narrowings(3, revoking(topic_t(), [2, 3])));
+    apply(&mut state, tick(cip_epoch_start(3).0));
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Rev, Ok_, Ok_]);
+
+    // Epoch 4 has none, and none of epoch 3 is left.
+    apply(&mut state, with_narrowings(4, Narrowings::new()));
+    apply(&mut state, tick(cip_epoch_start(4).0));
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Ok_, Ok_, Ok_]);
+    assert_eq!(narrowed_epochs(&state), [4], "those of ended epochs end");
+
+    // Of more than four prepared epochs, the one let go takes its
+    // narrowings with it.
+    for index in 5..=9 {
+        apply(&mut state, with_narrowings(index, revoking(topic_t(), [1])));
+    }
+    assert_eq!(narrowed_epochs(&state), [4, 6, 7, 8, 9]);
 }

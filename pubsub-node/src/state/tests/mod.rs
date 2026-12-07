@@ -38,8 +38,8 @@ pub(crate) use crate::crypto::mock::{MockCryptoScheme, TestSigner, TestVerifier}
 pub(crate) use crate::crypto::PublicKey;
 pub(crate) use crate::crypto::{Signer, Timestamp};
 pub(crate) use crate::epoch::{
-    EpochIndex, EpochInputs, EpochRandomness, EpochSchedule, Narrowings, NodeRecord,
-    RegistrySnapshot, TopicRecord,
+    ChainStatus, EpochIndex, EpochInputs, EpochRandomness, EpochSchedule, Narrowings, NodeRecord,
+    RegistrySnapshot, TipNarrowing, TipView, TopicRecord,
 };
 pub(crate) use crate::message::HandshakeKind;
 pub(crate) use crate::message::{MessagePayload, PlainMessage, SignedMessage};
