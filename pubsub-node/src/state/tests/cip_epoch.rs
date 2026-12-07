@@ -637,15 +637,29 @@ fn the_acceptance_point_refuses_a_state_that_is_in_no_epoch() {
 
 // ---- prepared epochs that are not kept -------------------------------------
 
-/// Hand `inputs` to a state in epoch 3 at the first slot of epoch 6, which
-/// would install any epoch of the fixtures up to 6 it kept, and require
-/// that it is dropped: nothing changes, then or when the clock moves on.
-/// The state keeps the topology of an epoch that ended for ten epoch
-/// lengths, so that it is still in epoch 3 throughout.
-fn is_dropped(inputs: EpochInputs, what: &str) {
+/// A state that entered epoch 3 and whose clock is at the first slot of
+/// epoch 6, which would install any epoch of the fixtures up to 6 it is
+/// handed. It keeps the topology of an epoch that ended for ten epoch
+/// lengths, so it holds epoch 3 (`Overrun`) there and later.
+fn holding_epoch_3_at_the_start_of_epoch_6() -> NodeState {
     let mut state = state_under(holding(10), strategies(None, None, None));
     enters(&mut state, 3, 2);
     apply(&mut state, tick(cip_epoch_start(6).0));
+    assert_eq!(
+        phase_of(&state),
+        EpochPhase::Overrun {
+            since: cip_epoch_start(4)
+        },
+        "fixture"
+    );
+    state
+}
+
+/// Hand `inputs` to the state of [`holding_epoch_3_at_the_start_of_epoch_6`]
+/// and require that it is dropped: nothing changes, then or when the clock
+/// moves on.
+fn is_dropped(inputs: EpochInputs, what: &str) {
+    let mut state = holding_epoch_3_at_the_start_of_epoch_6();
     let before = snapshot(&state);
 
     assert!(apply(&mut state, prepared(inputs)).is_empty(), "{what}");
@@ -663,9 +677,7 @@ fn is_dropped(inputs: EpochInputs, what: &str) {
 // installed by the same state at the same slot.
 #[test]
 fn prepared_inputs_of_a_later_epoch_whose_slot_has_come_are_installed() {
-    let mut state = idle();
-    enters(&mut state, 3, 2);
-    apply(&mut state, tick(cip_epoch_start(6).0));
+    let mut state = holding_epoch_3_at_the_start_of_epoch_6();
 
     let effects = apply(&mut state, prepared(cip_inputs(5, topic_snapshot(2))));
     assert_eq!(index_of(&state), Some(5));
