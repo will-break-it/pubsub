@@ -28,11 +28,15 @@
 //! 4. **The allowance.** A message a peer brought finds its stream's
 //!    acceptance allowance too low: refused. It is a gap later, and comes
 //!    back by recovery at the rate the allowance permits. A message above
-//!    the head of its stream may use the whole allowance; one at or below
-//!    the head has to leave [`ACCEPT_HEAD_RESERVE`] of it, so that what a
-//!    peer brings of a stream's past cannot hold up what the stream
-//!    publishes now. A publication of the node's own is exempt and takes
-//!    nothing from the allowance.
+//!    the head of its stream, and one for a gap the node only suspects,
+//!    which may be the stream's messages out of order, may use the whole
+//!    allowance. One for a gap the application was told of, for a position
+//!    given up, or a second content has to leave [`ACCEPT_HEAD_RESERVE`]
+//!    of it, so that what a peer brings of a stream's past does not hold
+//!    up what the stream publishes now. The node knows a stream's past
+//!    only below the head it has: a message above it is taken for a new
+//!    one, whatever its age. A publication of the node's own is exempt
+//!    and takes nothing from the allowance.
 //! 5. **Room.** The message is the first of a stream and its topic tracks
 //!    as many streams as the node tracks, none of which may go: refused.
 //!    The stream of the node's own key is exempt: it is tracked beyond
@@ -344,9 +348,15 @@ fn decide(
 
     if source != DeliverySource::Publish {
         let size = accounted_size(message);
-        // What is above the head may use the whole allowance. What is at
-        // or below it leaves the reserve.
-        let needed = if matches!(class, SlotClass::New | SlotClass::Ahead) {
+        // What may be the stream's present uses the whole allowance: a
+        // message above the head, and one for a gap still in its grace
+        // period. What the node knows to be the stream's past leaves the
+        // reserve.
+        let live = matches!(
+            class,
+            SlotClass::New | SlotClass::Ahead | SlotClass::Missing { declared: false }
+        );
+        let needed = if live {
             size
         } else {
             size.saturating_add(ACCEPT_HEAD_RESERVE)

@@ -969,7 +969,7 @@ fn a_refused_message_takes_nothing_from_the_allowance() {
 }
 
 // What a peer brings of a stream's past cannot hold up what the stream
-// publishes now. A message at or below the head of its stream is accepted
+// publishes now. A message for a position the node gave up is accepted
 // only while half the allowance is left after it; a message above the
 // head may use all of it.
 //
@@ -1008,6 +1008,128 @@ fn old_messages_leave_half_the_allowance_to_the_head_of_the_stream() {
     // the old messages are taken again.
     apply(&mut state, tick(START + 40));
     assert_eq!(receive(&mut state, 1, &eighth).0, Ok(()));
+}
+
+// A burst that arrives out of order has the allowance a burst in order
+// has. Messages overtake one another in transit, so one that arrives after
+// its successor fills a gap the node only suspects, and such a fill may
+// use the whole allowance. Fifteen messages of the largest payload are
+// accepted in whatever order they come, the sixteenth is not, and nothing
+// is left missing.
+#[test]
+fn a_burst_that_arrives_out_of_order_has_the_whole_allowance() {
+    let swapped: Vec<u64> = (0..7)
+        .flat_map(|pair| [2 * pair + 1, 2 * pair])
+        .chain([14])
+        .collect();
+    let reversed: Vec<u64> = (0..15).rev().collect();
+    let scattered = vec![7, 0, 14, 3, 10, 1, 12, 5, 8, 2, 13, 6, 9, 4, 11];
+    for order in [swapped, reversed, scattered] {
+        let mut state = node(RecoveryConfig::default());
+        for sequence in &order {
+            assert_eq!(
+                receive(&mut state, 1, &largest(4, *sequence)).0,
+                Ok(()),
+                "{order:?}, sequence number {sequence}"
+            );
+        }
+        assert_eq!(gaps(&state, 4), vec![], "{order:?}");
+        assert_dropped_unchanged(&mut state, 1, &largest(4, 15), DropCause::RateLimited);
+    }
+}
+
+// A fill has the whole allowance only while its gap is suspected. The
+// node meets the stream at sequence number 2000, so the 1024 positions
+// below are missing, and for the grace period of two ticks they may be in
+// transit: node 1 brings fifteen of them at once, and one more a tick
+// later. With the second tick the gap is declared. From then on a message
+// for it has to leave half the allowance, so the stream's new messages
+// are accepted, one for every tick, and the old one waits until the
+// stream falls silent.
+#[test]
+fn a_fill_leaves_the_reserve_once_its_gap_is_declared() {
+    let mut state = node(RecoveryConfig::default());
+    take(&mut state, 2, &message(4, 2000, b"head"));
+    assert_eq!(gaps(&state, 4), vec![gap(976, 1999, false)]);
+
+    for sequence in 976..991 {
+        assert_eq!(
+            receive(&mut state, 1, &largest(4, sequence)).0,
+            Ok(()),
+            "sequence number {sequence}"
+        );
+    }
+    assert_dropped_unchanged(&mut state, 1, &largest(4, 991), DropCause::RateLimited);
+    assert_eq!(tick_to(&mut state, START + 1), vec![]);
+    let within = largest(4, 991);
+    let told_of = take(&mut state, 1, &within);
+    assert_eq!(told_of.first(), Some(&told(&within, 1, EPOCH, false)));
+
+    assert_eq!(tick_to(&mut state, START + 2), vec![detected(4, 992, 1999)]);
+    let old = largest(4, 992);
+    assert_dropped_unchanged(&mut state, 1, &old, DropCause::RateLimited);
+    assert_eq!(receive(&mut state, 2, &largest(4, 2001)).0, Ok(()));
+    for ticks in 3..=10 {
+        apply(&mut state, tick(START + ticks));
+        assert_dropped_unchanged(&mut state, 1, &old, DropCause::RateLimited);
+        let new = largest(4, 1999 + ticks);
+        assert_eq!(receive(&mut state, 2, &new).0, Ok(()), "tick {ticks}");
+    }
+
+    apply(&mut state, tick(START + 30));
+    let told_of = take(&mut state, 1, &old);
+    assert_eq!(told_of.first(), Some(&told(&old, 1, EPOCH, true)));
+}
+
+// The allowance is the stream's, whoever brings its messages, and the
+// reserve is for what lies above the head the node knows. A node that has
+// not met the stream's present cannot tell an old message from a new one:
+// node 1 brings the stream from its beginning, in order, sixteen messages
+// that take the whole allowance and then one of the largest payload for
+// every tick. Each is above the head and is accepted, and the messages
+// the publisher sends meanwhile, which node 2 brings, are refused.
+//
+// That lasts until one new message is accepted. With it the head is where
+// the stream is, what node 1 brings next was given up, and a message for
+// a position given up leaves the reserve: the new messages are accepted
+// from then on, whichever of the two comes first.
+#[test]
+fn a_stream_met_from_its_beginning_is_held_up_until_a_new_message_is_accepted() {
+    let mut state = node(RecoveryConfig::default());
+    for sequence in 0..15 {
+        assert_eq!(receive(&mut state, 1, &largest(4, sequence)).0, Ok(()));
+    }
+    // What fifteen leave of the allowance: 61,696 bytes.
+    assert_eq!(receive(&mut state, 1, &sized(4, 15, 61_440)).0, Ok(()));
+    assert_dropped_unchanged(&mut state, 2, &largest(4, 2000), DropCause::RateLimited);
+    assert_dropped_unchanged(
+        &mut state,
+        2,
+        &message(4, 2000, b"new"),
+        DropCause::RateLimited,
+    );
+
+    for ticks in 1..=20 {
+        apply(&mut state, tick(START + ticks));
+        let old = largest(4, 15 + ticks);
+        assert_eq!(receive(&mut state, 1, &old).0, Ok(()), "tick {ticks}");
+        let new = largest(4, 2000 + ticks);
+        assert_dropped_unchanged(&mut state, 2, &new, DropCause::RateLimited);
+        let small = message(4, 2000 + ticks, b"new");
+        assert_dropped_unchanged(&mut state, 2, &small, DropCause::RateLimited);
+    }
+
+    // A new message that arrives before the old one of its tick.
+    apply(&mut state, tick(START + 21));
+    assert_eq!(receive(&mut state, 2, &largest(4, 2021)).0, Ok(()));
+    let old = largest(4, 36);
+    assert_dropped_unchanged(&mut state, 1, &old, DropCause::RateLimited);
+    for ticks in 22..=30 {
+        apply(&mut state, tick(START + ticks));
+        assert_dropped_unchanged(&mut state, 1, &old, DropCause::RateLimited);
+        let new = largest(4, 2000 + ticks);
+        assert_eq!(receive(&mut state, 2, &new).0, Ok(()), "tick {ticks}");
+    }
 }
 
 // The node's own publications are exempt, and take nothing from the

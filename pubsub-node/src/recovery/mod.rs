@@ -91,11 +91,13 @@ pub const ACCEPT_BUCKET_CAPACITY: u64 = 1_048_576;
 /// of the largest payload.
 pub const ACCEPT_BUCKET_REFILL: u64 = 65_792;
 
-/// The part of a stream's acceptance allowance that only messages above
-/// the stream's head may use: half of it. A message at or below the head
-/// is accepted only if the allowance covers it and this much more, so the
-/// messages a stream publishes now are not held up by what a peer brings
-/// of its past. A constant of the implementation, not a setting.
+/// The part of a stream's acceptance allowance that is kept from what the
+/// node knows to be the stream's past: half of it. A message for a gap the
+/// application was told of, for a position the node gave up, or with a
+/// second content for an accepted position is accepted only if the
+/// allowance covers it and this much more. A message above the stream's
+/// head, and one for a gap still in its grace period, may use all of it.
+/// A constant of the implementation, not a setting.
 pub const ACCEPT_HEAD_RESERVE: u64 = ACCEPT_BUCKET_CAPACITY / 2;
 
 /// The recovery state of a node: its settings, the message store they
