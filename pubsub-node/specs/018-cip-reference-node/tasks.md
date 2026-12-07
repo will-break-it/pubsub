@@ -2450,6 +2450,8 @@ in the library.
       W32-9): all three pass at each of its commits; 1845 tests in the
       library (1831), 21 in the allocation test (20), and the six pin
       tests with their recorded digests.
+      After the check of the fixes (addendum 28): all three pass at each
+      of its commits; 1846 tests in the library (1845).
 
 ---
 
@@ -2472,6 +2474,9 @@ at one peer that the peer's allowance does not cover, one is answered
 every request pending at that peer what it says of its own. Checks C1
 and V1 (an empty or busy response carries no message) are the codec's
 now and cannot fail for a response that came over a session.
+What a partial page names may be the key of a publisher the responder
+does not serve; ADR 0059 has to record that serving discloses it
+(`deviations.md`, W32-6).
 
 - [ ] T117 [US7] Tests first (through `apply`, several states exchanging
       effects), failing for the right reason before T118: a round starts at

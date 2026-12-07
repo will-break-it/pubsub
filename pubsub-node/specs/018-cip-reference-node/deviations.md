@@ -3453,6 +3453,19 @@ Built as appendix D 2.9 states them, step for step, and:
   page. A round over a topic with many streams the peer does not serve
   takes a page for every 256 of them; `catchup_max_pages` (256) covers
   `max_streams_per_topic` at its default and no more.
+- **`next` may be the key of a publisher the node does not serve**
+  (from the check of the fixes). A page that ended at a stream it
+  passed over names that stream's publisher, so a linked peer learns
+  that the node holds a body of that key on the topic, where a range
+  request for the same stream is answered as if nothing were held
+  (DESIGN 14.8). What it learns is a public key and no body: a key that
+  stood as authorised on the topic when the node accepted the body, and
+  so one the chain had. Left as it is and recorded. The next page has
+  to begin behind what this one looked at, or a page without a head
+  would be asked for again, and the node knows no bound there but the
+  key it looked at last; how many pages come without a head says how
+  many such streams there are, whatever a page names. **For ADR
+  0059** to record.
 - **A full page is partial only if a publisher is left**, where that is
   found within the 256 streams. The appendix stops "after
   `MAX_HEAD_PUBLISHERS` publishers" and calls a page that stopped early
@@ -3577,6 +3590,22 @@ above have them where they belong.
   (20), 2 more in `src/wire/convert.rs`, 1 more in
   `tests/wire_allocation.rs` (21); 1845 in the library with all
   features (1831).
+- **The check of the fixes** (`analysis.md`, addendum 28, F165 to
+  F167) made three findings, all minor and all confirmed; it changed
+  nothing a node does. The documentation of `next` on the two types of
+  a catch-up response said "the last publisher of the page" and now
+  says what F163 made of it. That a page may name a publisher the node
+  does not serve is recorded in W32-6. The bound of 256 streams was
+  tested on `serve_heads` alone and now has a test through `apply`,
+  `a_catch_up_request_has_the_node_look_at_256_streams_whatever_it_holds`:
+  300 publishers whose messages the node accepted, of which the next
+  snapshot permits the one with the highest key; a partial page without
+  a message, charged as a request, then the one head. Six single
+  changes, each made in the checkout, run against the test and taken
+  back, each failing it: no bound; one stream more; one fewer; a
+  stream passed over not named; a page that looked far enough answered
+  `Empty`; every stream served. 24 tests in
+  `src/state/tests/cip_serving.rs` (23); 1846 in the library (1845).
 
 ## WP37 — Indexer-backed reader
 

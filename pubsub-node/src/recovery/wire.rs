@@ -78,7 +78,8 @@ pub enum ResponseStatus {
     /// Everything asked for is in the response.
     Complete,
     /// The response holds a part of what was asked for. A catch-up
-    /// response says where the next page begins.
+    /// response says where the next page begins, and may itself hold no
+    /// message.
     Partial,
     /// The responder holds nothing of what was asked for. That is not
     /// proof that the messages do not exist.
@@ -148,8 +149,14 @@ pub struct CatchUpResponse {
     /// message the responder holds at the publisher's highest sequence
     /// number, or the two it holds there.
     pub heads: Vec<SignedMessage>,
-    /// The last publisher of the page, from which the next page is asked,
-    /// when the status is [`ResponseStatus::Partial`]; `None` otherwise.
+    /// Where the next page begins, when the status is
+    /// [`ResponseStatus::Partial`]; `None` otherwise. It is the last
+    /// publisher the responder looked at for this page, whether the page
+    /// holds its head or the responder passed it over. So it is above the
+    /// request's `after` and at or above the publisher of the last head,
+    /// not always equal to it, and it may come with no head at all. A
+    /// bound like [`CatchUpRequest::after`]: it need not be the key of a
+    /// publisher the responder serves or the requester knows.
     pub next: Option<PublisherId>,
 }
 
@@ -325,7 +332,9 @@ pub struct CatchUpResponseBody {
     /// The newest messages of the page's publishers. Their signatures
     /// were not verified.
     pub heads: Vec<DecodedMessage>,
-    /// The last publisher of the page; present exactly when the status is
+    /// Where the next page begins: the last publisher the responder
+    /// looked at, which is at or above the publisher of the last head and
+    /// may come with no head at all. Present exactly when the status is
     /// [`ResponseStatus::Partial`].
     pub next: Option<[u8; 32]>,
 }

@@ -2804,3 +2804,63 @@ Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1845 tests pass in the library (1831 before), 21 in
 the allocation test (20), and the six of the pin with their recorded
 digests.
+
+## Addendum 28 — 2026-12-07 (the check of the WP32 fixes: F165–F167)
+
+Numbered in the lane that built WP32, like addendum 27.
+
+The check of the fixes for F157–F164 (`4a6362f` to `f9ef63b`) made
+three findings, all minor and all about F163, the 256 streams a
+catch-up request has the node look at. Each was checked against the
+code, DESIGN 14.8 and `deviations.md`, W32-6. All three are confirmed.
+Nothing a node does was changed.
+
+- **F165 (MINOR, documentation; `next` is described as it was)** — the
+  field documentation of `CatchUpResponse::next` and of
+  `CatchUpResponseBody::next` in `src/recovery/wire.rs` said "the last
+  publisher of the page". Since F163 the responder names the last
+  publisher it included or passed over, which may be above the last
+  head and may come with no head. Checked: confirmed; `serve.rs`,
+  W32-6 and the note at WP33 had the new meaning, and the two comments
+  a reader of the type meets did not. **Resolution**: both say what
+  the responder sends: the last publisher looked at, above the
+  request's `after` and at or above the publisher of the last head,
+  perhaps with no head, and a bound that need not be the key of a
+  publisher the responder serves. `ResponseStatus::Partial` says that
+  a partial catch-up response may hold no message.
+- **F166 (MINOR; a partial page may name a publisher the node does not
+  serve)** — the fix of F163 follows the review's proposal, and with it
+  `next` can be the key of a stream the node passed over. A linked
+  peer learns that the node holds a body of that key on the topic;
+  DESIGN 14.8 has a range request for such a stream answered as if
+  nothing were held. Checked: confirmed, and shown by the test of
+  F167, whose first page names such a key and whose range request for
+  it is answered `Empty`. It discloses a public key that stood as
+  authorised on the topic when the node accepted the body, and no
+  body. **Not changed, and recorded**: the next page has to begin
+  behind what the node looked at, and the count of pages without a
+  head says how many such streams there are whatever a page names.
+  W32-6 has it for ADR 0059, and the note at WP33 points there.
+- **F167 (MINOR, test coverage; the bound is tested on `serve_heads`
+  alone)** — no test drove the 256 streams through `apply`. Checked:
+  confirmed; the behaviour was right. **Resolution**: a test,
+  `a_catch_up_request_has_the_node_look_at_256_streams_whatever_it_holds`,
+  in `cip_serving`. The node accepts a message of each of 300
+  publishers, the snapshot of the next epoch permits the one with the
+  highest key, and a linked peer is sent a partial page without a
+  message that names the 256th publisher, charged as a request and
+  nothing else, and then the one head; both cross the codec. The check
+  had run 2,000 streams in a copy; the test has 300, because the node
+  verifies a signature for each message it accepts and the test takes
+  three seconds unoptimised as it is. A second page without a message
+  would run the same code from another `after`, which the tests of
+  `serve_heads` hold with a thousand streams.
+
+Six single changes were made in the checkout, the new test run against
+each, and the files put back; each fails it: no bound; one stream more;
+one fewer; a stream passed over not named; a page that looked far
+enough answered `Empty`; every stream served.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1846 tests pass in the library (1845 before), and the
+six of the pin with their recorded digests.
