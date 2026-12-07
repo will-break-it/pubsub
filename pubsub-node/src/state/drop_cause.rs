@@ -40,6 +40,10 @@ pub enum DropCause {
     /// there that it no longer knows by its hash, or gave the position up
     /// so long ago that it has forgotten it.
     Settled,
+    /// The message lies strictly inside a missing range of its stream,
+    /// which has as many missing ranges as the node tracks. The position
+    /// stays missing.
+    GapLimit,
     /// The message is the first of its stream, and its topic has as many
     /// streams as the node tracks, none of which may go.
     StreamLimit,
@@ -84,6 +88,7 @@ impl DropCause {
             Self::Duplicate => "duplicate",
             Self::SequenceConflict => "sequence_conflict",
             Self::Settled => "settled",
+            Self::GapLimit => "gap_limit",
             Self::StreamLimit => "stream_limit",
             Self::RateLimited => "rate_limited",
             Self::LinkVocabularyDisabled => "link_vocabulary_disabled",
@@ -123,7 +128,7 @@ mod tests {
 
     /// Every cause, written out: a cause added to the enum is added here by
     /// the `match` below, which does not compile without it.
-    const ALL: [DropCause; 19] = [
+    const ALL: [DropCause; 20] = [
         DropCause::NotLinked,
         DropCause::TopicNotSubscribed,
         DropCause::TopicNotRegistered,
@@ -134,6 +139,7 @@ mod tests {
         DropCause::Duplicate,
         DropCause::SequenceConflict,
         DropCause::Settled,
+        DropCause::GapLimit,
         DropCause::StreamLimit,
         DropCause::RateLimited,
         DropCause::LinkVocabularyDisabled,
@@ -159,15 +165,16 @@ mod tests {
             DropCause::Duplicate => 7,
             DropCause::SequenceConflict => 8,
             DropCause::Settled => 9,
-            DropCause::StreamLimit => 10,
-            DropCause::RateLimited => 11,
-            DropCause::LinkVocabularyDisabled => 12,
-            DropCause::PrototypeVocabularyDisabled => 13,
-            DropCause::EmitterNotSender => 14,
-            DropCause::SelfEmitter => 15,
-            DropCause::InvalidLinkSignature => 16,
-            DropCause::EpochMismatch => 17,
-            DropCause::NotParticipating => 18,
+            DropCause::GapLimit => 10,
+            DropCause::StreamLimit => 11,
+            DropCause::RateLimited => 12,
+            DropCause::LinkVocabularyDisabled => 13,
+            DropCause::PrototypeVocabularyDisabled => 14,
+            DropCause::EmitterNotSender => 15,
+            DropCause::SelfEmitter => 16,
+            DropCause::InvalidLinkSignature => 17,
+            DropCause::EpochMismatch => 18,
+            DropCause::NotParticipating => 19,
         }
     }
 

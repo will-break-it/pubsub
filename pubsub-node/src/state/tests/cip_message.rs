@@ -30,8 +30,7 @@ use super::*;
 use crate::crypto::{Signature, VerifyError};
 use crate::recovery::config::MIN_STREAM_MAX_BYTES;
 use crate::recovery::{
-    Delivery, DeliveryRecord, GapEntry, RecoveryConfigError, StreamKey, StreamTrack,
-    STORED_OVERHEAD_BYTES,
+    Delivery, DeliveryRecord, RecoveryConfigError, StreamKey, StreamTrack, STORED_OVERHEAD_BYTES,
 };
 
 /// The node under test is node 0; the others are peers and publishers.
@@ -502,7 +501,12 @@ struct Fingerprint {
     stored: Option<(usize, u64)>,
     held: Vec<Held>,
     tracked: Option<usize>,
-    gaps: Vec<Option<Vec<GapEntry>>>,
+    /// The whole track of each message's stream: its floor and head, what
+    /// is missing and given up, the contents it remembers and its
+    /// allowance.
+    tracks: Vec<Option<StreamTrack>>,
+    /// The latest tick the node was told.
+    now: Option<crate::recovery::Tick>,
 }
 
 fn fingerprint(state: &NodeState, messages: &[&SignedMessage]) -> Fingerprint {
@@ -545,19 +549,17 @@ fn fingerprint(state: &NodeState, messages: &[&SignedMessage]) -> Fingerprint {
             .recovery
             .as_ref()
             .map(|recovery| recovery.tracks.streams_of(&topic_t())),
-        gaps: state
+        tracks: state
             .recovery
             .as_ref()
             .into_iter()
             .flat_map(|recovery| {
-                messages.iter().map(|message| {
-                    recovery
-                        .tracks
-                        .get(&StreamKey::of(message))
-                        .map(StreamTrack::report)
-                })
+                messages
+                    .iter()
+                    .map(|message| recovery.tracks.get(&StreamKey::of(message)).cloned())
             })
             .collect(),
+        now: state.recovery.as_ref().map(|recovery| recovery.now),
     }
 }
 

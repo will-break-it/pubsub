@@ -34,7 +34,7 @@ pub mod config;
     not(test),
     expect(
         dead_code,
-        reason = "the acceptance point asks the store for a verdict and inserts; its other readers are serving, the tracker and the epoch install"
+        reason = "seven readers of the store have no caller yet: first_epoch, streams_of_topic, min_first_epoch, len, bytes, topic_bytes and stream_bytes are read by serving, the status report and persistence"
     )
 )]
 mod store;
@@ -90,6 +90,13 @@ pub const ACCEPT_BUCKET_CAPACITY: u64 = 1_048_576;
 /// The bytes a stream's acceptance allowance regains per tick: one message
 /// of the largest payload.
 pub const ACCEPT_BUCKET_REFILL: u64 = 65_792;
+
+/// The part of a stream's acceptance allowance that only messages above
+/// the stream's head may use: half of it. A message at or below the head
+/// is accepted only if the allowance covers it and this much more, so the
+/// messages a stream publishes now are not held up by what a peer brings
+/// of its past. A constant of the implementation, not a setting.
+pub const ACCEPT_HEAD_RESERVE: u64 = ACCEPT_BUCKET_CAPACITY / 2;
 
 /// The recovery state of a node: its settings, the message store they
 /// bound, and what it tracks of each stream. A node in the CIP profile has

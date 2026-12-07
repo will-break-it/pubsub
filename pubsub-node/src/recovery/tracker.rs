@@ -42,8 +42,18 @@
 //! - **Horizon.** At the install of an epoch the floor passes the head the
 //!   stream had when the epoch `H` installs earlier began: a position that
 //!   has been missing for `H` complete epochs is given up.
-//! - **Count.** A stream has at most `max_gaps` missing ranges; the lowest
-//!   are given up first.
+//! - **Count.** A stream has at most `max_gaps` missing ranges. Where a
+//!   message above the head reveals one more, the lowest is given up.
+//!
+//! A message for a missing position gives nothing up. One that lies
+//! strictly inside a range makes two ranges of one, and where that would
+//! be one more than the stream tracks the message does not fit
+//! ([`StreamTrack::fill_fits`]): the position stays missing. A peer can
+//! therefore not make a node give positions up by bringing every other
+//! message of a range.
+//!
+//! A topic that ended for the node ends its streams ([`StreamTrack::end`]):
+//! the floor passes the head and every missing position is given up.
 //!
 //! # Bounds
 //!
@@ -241,6 +251,9 @@ pub(crate) struct StreamTrack {
     /// By sequence number, at or above the floor.
     contents: BTreeMap<u64, Contents>,
     bucket: RateBucket,
+    /// The epoch at whose install the last of the messages accepted on
+    /// the stream expires, or would have, had the store kept it.
+    held_until: EpochIndex,
 }
 
 impl StreamTrack {
@@ -290,6 +303,7 @@ impl StreamTrack {
             epoch_heads: VecDeque::new(),
             contents: BTreeMap::new(),
             bucket: RateBucket::full(now),
+            held_until: EpochIndex::ZERO,
         };
         let revealed = sequence.checked_sub(1).map(|last| (0, last));
         let events = track.reveal(revealed, now, immediate, limits);
@@ -429,9 +443,23 @@ impl StreamTrack {
         }
     }
 
+    /// Whether a message at `sequence` can be taken without leaving the
+    /// stream more missing ranges than it tracks. A message strictly
+    /// inside a missing range makes two ranges of one; one at an end of a
+    /// range, or anywhere else, adds none.
+    pub(crate) fn fill_fits(&self, sequence: u64, limits: &TrackLimits) -> bool {
+        containing(&self.missing, sequence, |range| range.last).is_none_or(|(first, range)| {
+            first == sequence || range.last == sequence || self.missing.len() < limits.max_gaps
+        })
+    }
+
     /// Take a message at a missing position. Nothing changes, and nothing
-    /// is returned, for a sequence number that is not missing.
+    /// is returned, for a sequence number that is not missing and for one
+    /// that does not fit ([`StreamTrack::fill_fits`]).
     pub(crate) fn fill(&mut self, sequence: u64, limits: &TrackLimits) -> Vec<TrackEvent> {
+        if !self.fill_fits(sequence, limits) {
+            return Vec::new();
+        }
         let Some((first, range)) = containing(&self.missing, sequence, |range| range.last)
             .map(|(first, range)| (first, *range))
         else {
@@ -466,8 +494,25 @@ impl StreamTrack {
                     .map(|before| TrackEvent::Updated { before, after }),
             );
         }
-        self.hold_gap_count(limits, &mut events);
         events
+    }
+
+    /// The stream's topic ended for the node: every missing position is
+    /// given up and the floor passes the head, so that nothing is asked
+    /// for, a position accepted stays accepted, and a message for a
+    /// position given up is still taken should the topic come back.
+    /// Returns the ranges the application was told are missing.
+    pub(crate) fn end(&mut self, limits: &TrackLimits) -> Vec<SeqRange> {
+        let declared = self.declared();
+        // The ranges that were not declared are given up without a report.
+        let mut unreported = Vec::new();
+        self.raise_floor(
+            self.head.saturating_add(1),
+            UnrecoverableReason::TopicEnded,
+            limits,
+            &mut unreported,
+        );
+        declared
     }
 
     /// Take a message at a given-up position: the position is no longer
@@ -639,8 +684,9 @@ impl StreamTrack {
 
     /// Remember the contents accepted at `sequence`: `first` and, if there
     /// is one, `second`, until the install of `expires_at`. Takes the
-    /// place of what was remembered there. A position below the floor is
-    /// not remembered, and of more positions than the track remembers the
+    /// place of what was remembered there, and is kept as long as the
+    /// later of the two says. A position below the floor is not
+    /// remembered, and of more positions than the track remembers the
     /// lowest is forgotten.
     pub(crate) fn remember(
         &mut self,
@@ -652,6 +698,10 @@ impl StreamTrack {
         if sequence < self.floor {
             return;
         }
+        let expires_at = self
+            .contents
+            .get(&sequence)
+            .map_or(expires_at, |known| known.expires_at.max(expires_at));
         self.contents.insert(
             sequence,
             Contents {
@@ -663,6 +713,18 @@ impl StreamTrack {
         while self.contents.len() > MAX_CONTENTS_PER_STREAM {
             self.contents.pop_first();
         }
+    }
+
+    /// A message was accepted on the stream whose body expires, or would
+    /// have, at the install of `expires_at`.
+    pub(crate) fn accepted_until(&mut self, expires_at: EpochIndex) {
+        self.held_until = self.held_until.max(expires_at);
+    }
+
+    /// Whether a message accepted on the stream would still be held in
+    /// the epoch `current`, whatever the store kept of it.
+    fn within_retention(&self, current: EpochIndex) -> bool {
+        self.held_until > current
     }
 
     /// Whether the stream's allowance at `now` covers a message accounted
@@ -705,6 +767,17 @@ struct TopicTracks {
     suspected: BTreeSet<PublisherId>,
 }
 
+/// What became of one stream of a topic that ended for the node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct EndedStream {
+    /// The stream's publisher.
+    pub(crate) publisher: PublisherId,
+    /// The ranges the application was told are missing, now given up.
+    pub(crate) declared: Vec<SeqRange>,
+    /// The head of the stream, if the node stopped tracking it.
+    pub(crate) untracked_at: Option<u64>,
+}
+
 /// The tracks of every stream the node knows, by topic.
 #[derive(Default)]
 pub(crate) struct Tracks {
@@ -729,26 +802,39 @@ impl Tracks {
     }
 
     /// Make sure `topic` can take one more stream within `max_streams`.
-    /// Where it is at the limit, the track with the lowest head among
-    /// those that may be removed is removed. Returns whether there is
-    /// room.
+    /// Where it is at the limit, or above, the tracks with the lowest
+    /// heads among those that may be removed are removed, as many as it
+    /// takes. Returns the streams that went, each with its head, or `None`
+    /// if there is no room: nothing is removed then.
     ///
     /// A track may be removed only if nothing was accepted on its stream
     /// since the last epoch install ([`Tracks::mark_displaceable`]). A
     /// message the node accepted and sent on in this epoch is therefore
     /// still known when a copy of it comes back.
-    pub(crate) fn make_room(&mut self, topic: &TopicId, max_streams: usize) -> bool {
+    pub(crate) fn make_room(
+        &mut self,
+        topic: &TopicId,
+        max_streams: usize,
+    ) -> Option<Vec<(PublisherId, u64)>> {
         let Some(tracks) = self.topics.get_mut(topic) else {
-            return max_streams > 0;
+            return (max_streams > 0).then(Vec::new);
         };
-        while tracks.streams.len() >= max_streams {
-            let Some((_, publisher)) = tracks.displaceable.pop_first() else {
-                return false;
-            };
+        let excess = tracks
+            .streams
+            .len()
+            .saturating_add(1)
+            .saturating_sub(max_streams);
+        if tracks.displaceable.len() < excess {
+            return None;
+        }
+        let mut removed = Vec::new();
+        while removed.len() < excess {
+            let (head, publisher) = tracks.displaceable.pop_first()?;
             tracks.streams.remove(&publisher);
             tracks.suspected.remove(&publisher);
+            removed.push((publisher, head));
         }
-        true
+        Some(removed)
     }
 
     /// Track a stream that was not tracked. The caller made room for it.
@@ -816,13 +902,51 @@ impl Tracks {
         self.topics.keys()
     }
 
-    /// Stop tracking the streams of `topic`. Returns them, in the order of
-    /// their publishers.
-    pub(crate) fn remove_topic(&mut self, topic: &TopicId) -> Vec<(PublisherId, StreamTrack)> {
-        self.topics
-            .remove(topic)
-            .map(|tracks| tracks.streams.into_iter().collect())
-            .unwrap_or_default()
+    /// At the install of `current`: `topic` is not among the node's
+    /// subscriptions, so it has ended for the node. Each of its streams
+    /// ends ([`StreamTrack::end`]). The node goes on tracking a stream
+    /// while a message accepted on it would still be held: until the last
+    /// of them expires, whatever the store kept, and while the store, as
+    /// `holds_body` says, holds a body of it. Returns, in the order of
+    /// their publishers, the streams that had a declared range or went.
+    ///
+    /// A track that stays knows what the node accepted on its stream, so
+    /// that a topic that comes back within its retention is not met anew.
+    /// No track of the topic may make room until
+    /// [`Tracks::mark_displaceable`] says so again.
+    pub(crate) fn end_topic(
+        &mut self,
+        topic: &TopicId,
+        current: EpochIndex,
+        limits: &TrackLimits,
+        holds_body: impl Fn(&StreamKey) -> bool,
+    ) -> Vec<EndedStream> {
+        let Some(tracks) = self.topics.get_mut(topic) else {
+            return Vec::new();
+        };
+        let mut ended = Vec::new();
+        tracks.streams.retain(|publisher, track| {
+            let declared = track.end(limits);
+            let stream = StreamKey {
+                topic: topic.clone(),
+                publisher: publisher.clone(),
+            };
+            let kept = track.within_retention(current) || holds_body(&stream);
+            if !kept || !declared.is_empty() {
+                ended.push(EndedStream {
+                    publisher: publisher.clone(),
+                    declared,
+                    untracked_at: (!kept).then_some(track.head),
+                });
+            }
+            kept
+        });
+        tracks.suspected.clear();
+        tracks.displaceable.clear();
+        if tracks.streams.is_empty() {
+            self.topics.remove(topic);
+        }
+        ended
     }
 
     /// Visit every track, in the order of the streams, for a change that
@@ -843,16 +967,17 @@ impl Tracks {
     }
 
     /// At an epoch install: from here on the tracks that may be removed to
-    /// make room are those of the streams that have no missing range and,
-    /// as `holds_body` says, no body in the store.
-    pub(crate) fn mark_displaceable(&mut self, holds_body: impl Fn(&StreamKey) -> bool) {
+    /// make room are those of the streams that have no missing range and
+    /// that `stays` does not keep: it says which streams have a body in
+    /// the store, or are the node's own.
+    pub(crate) fn mark_displaceable(&mut self, stays: impl Fn(&StreamKey) -> bool) {
         for (topic, tracks) in &mut self.topics {
             tracks.displaceable = tracks
                 .streams
                 .iter()
                 .filter(|(_, track)| track.is_complete())
                 .filter(|(publisher, _)| {
-                    !holds_body(&StreamKey {
+                    !stays(&StreamKey {
                         topic: topic.clone(),
                         publisher: (*publisher).clone(),
                     })
@@ -870,8 +995,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        Declared, SlotClass, StreamTrack, TrackEvent, TrackLimits, Tracks, MAX_CONTENTS_PER_STREAM,
-        MAX_EPOCH_HEADS,
+        Declared, EndedStream, SlotClass, StreamTrack, TrackEvent, TrackLimits, Tracks,
+        MAX_CONTENTS_PER_STREAM, MAX_EPOCH_HEADS,
     };
     use crate::crypto::{MessageHash, PublicKey};
     use crate::epoch::EpochIndex;
@@ -1245,9 +1370,12 @@ mod tests {
         assert!(!track.take_abandoned(1, &limits));
     }
 
-    // A fill in the middle of a range makes two of one.
+    // A fill in the middle of a range makes two of one. Where the stream
+    // has as many ranges as it tracks, such a fill does not fit: nothing
+    // changes, and nothing is given up for it. A fill at either end of a
+    // range fits always.
     #[test]
-    fn a_fill_that_splits_a_range_holds_the_count_too() {
+    fn a_fill_that_would_split_a_range_beyond_the_count_does_not_fit() {
         let limits = TrackLimits {
             max_gaps: 2,
             ..limits()
@@ -1255,14 +1383,74 @@ mod tests {
         let (mut track, _) = StreamTrack::begin(3, NOW, true, &limits);
         track.advance(8, NOW, true, &limits);
         assert_eq!(gaps(&track), [(0, 2, true), (4, 7, true)]);
-        assert_eq!(
-            track.fill(5, &limits),
-            [
-                updated((4, 7), &[(4, 4), (6, 7)]),
-                finalised(0, 2, TooManyGaps)
-            ]
-        );
-        assert_eq!(gaps(&track), [(4, 4, true), (6, 7, true)]);
+        let before = track.clone();
+
+        for inside in [1, 5, 6] {
+            assert!(!track.fill_fits(inside, &limits));
+            assert!(track.fill(inside, &limits).is_empty());
+            assert_eq!(track, before);
+        }
+        for fits in [0, 2, 4, 7, 3, 8, 9] {
+            assert!(track.fill_fits(fits, &limits), "{fits}");
+        }
+
+        // An end of a range: the range shrinks.
+        assert_eq!(track.fill(4, &limits), [updated((4, 7), &[(5, 7)])]);
+        assert_eq!(track.fill(2, &limits), [updated((0, 2), &[(0, 1)])]);
+        // The lower range closes, and there is room to split the other.
+        assert_eq!(track.fill(0, &limits), [updated((0, 1), &[(1, 1)])]);
+        assert_eq!(track.fill(1, &limits), [updated((1, 1), &[])]);
+        assert_eq!(track.fill(6, &limits), [updated((5, 7), &[(5, 5), (7, 7)])]);
+        assert_eq!(gaps(&track), [(5, 5, true), (7, 7, true)]);
+    }
+
+    // Every other message of a long missing range, under the default
+    // limits: the stream comes to its 64 ranges and stays there. Nothing
+    // is given up, the floor does not move, and every position that was
+    // not taken is still missing.
+    #[test]
+    fn every_other_message_of_a_range_gives_nothing_up() {
+        let limits = limits();
+        let (mut track, _) = StreamTrack::begin(2000, NOW, true, &limits);
+        assert_eq!(gaps(&track), [(976, 1999, true)]);
+        let floor = track.floor;
+        let given_up = track.abandoned.clone();
+
+        let mut taken = Vec::new();
+        for sequence in (977..2000).step_by(2) {
+            if !track.fill_fits(sequence, &limits) {
+                continue;
+            }
+            let events = track.fill(sequence, &limits);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| matches!(event, TrackEvent::Updated { .. })),
+                "{events:?}"
+            );
+            taken.push(sequence);
+        }
+
+        // Sixty-three of them split a range. The last of all is the end
+        // of one.
+        let expected: Vec<u64> = (977..1103).step_by(2).chain([1999]).collect();
+        assert_eq!(taken, expected);
+        assert_eq!(track.missing.len(), 64);
+        assert_eq!((track.floor, &track.abandoned), (floor, &given_up));
+        for sequence in 976..2000 {
+            let missing = matches!(class(&track, sequence), SlotClass::Missing { .. });
+            assert_eq!(missing, !taken.contains(&sequence), "{sequence}");
+        }
+        // The other half arrives in order: each is at the lower end of a
+        // range, so each fits, and the stream ends complete.
+        for sequence in 976..2000 {
+            if taken.contains(&sequence) {
+                continue;
+            }
+            assert!(track.fill_fits(sequence, &limits), "{sequence}");
+            track.fill(sequence, &limits);
+        }
+        assert_eq!(gaps(&track), []);
     }
 
     // ---- the horizon -------------------------------------------------------
@@ -1566,6 +1754,30 @@ mod tests {
         assert!(track.contents(5).is_none());
     }
 
+    // What is remembered of a position is kept as long as the later of
+    // what was remembered there before and what takes its place.
+    #[test]
+    fn the_contents_of_a_position_are_kept_as_long_as_the_later_of_two_expiries() {
+        let limits = limits();
+        let (mut track, _) = live(9, &limits);
+        track.remember(4, hash(1), None, epoch(12));
+        track.remember(4, hash(1), Some(hash(2)), epoch(9));
+        track.remember(5, hash(1), None, epoch(9));
+        track.remember(5, hash(1), Some(hash(2)), epoch(12));
+
+        track.on_epoch(epoch(9), u64::MAX, &limits);
+        track.on_epoch(epoch(11), u64::MAX, &limits);
+        for sequence in [4, 5] {
+            assert_eq!(
+                track.contents(sequence).map(super::Contents::hashes),
+                Some(vec![hash(1), hash(2)]),
+                "{sequence}"
+            );
+        }
+        track.on_epoch(epoch(12), u64::MAX, &limits);
+        assert!(track.contents(4).is_none() && track.contents(5).is_none());
+    }
+
     #[test]
     fn of_more_positions_than_a_track_remembers_the_lowest_is_forgotten() {
         let (mut track, _) = live(100, &limits());
@@ -1741,6 +1953,11 @@ mod tests {
 
     /// Track `stream` from a first message at `sequence`, declared at
     /// once.
+    /// Whether `topic` has, or makes, room for one more stream.
+    fn room(tracks: &mut Tracks, topic: &TopicId, max_streams: usize) -> bool {
+        tracks.make_room(topic, max_streams).is_some()
+    }
+
     fn track_from(tracks: &mut Tracks, stream: &StreamKey, sequence: u64) {
         let (track, _) = StreamTrack::begin(sequence, NOW, true, &limits());
         tracks.insert(stream, track);
@@ -1791,11 +2008,11 @@ mod tests {
     #[test]
     fn a_topic_below_its_limit_has_room() {
         let mut tracks = Tracks::default();
-        assert!(tracks.make_room(&topic(1), 1), "a topic with no stream");
-        assert!(!tracks.make_room(&topic(1), 0));
+        assert!(room(&mut tracks, &topic(1), 1), "a topic with no stream");
+        assert!(!room(&mut tracks, &topic(1), 0));
         track_from(&mut tracks, &stream(1, 1), 0);
-        assert!(tracks.make_room(&topic(1), 2));
-        assert!(tracks.make_room(&topic(2), 1), "another topic");
+        assert!(room(&mut tracks, &topic(1), 2));
+        assert!(room(&mut tracks, &topic(2), 1), "another topic");
         assert_eq!(tracks.streams_of(&topic(1)), 1);
     }
 
@@ -1806,11 +2023,11 @@ mod tests {
         let mut tracks = Tracks::default();
         track_from(&mut tracks, &stream(1, 1), 0);
         track_from(&mut tracks, &stream(1, 2), 0);
-        assert!(!tracks.make_room(&topic(1), 2));
+        assert!(!room(&mut tracks, &topic(1), 2));
         assert_eq!(tracks.streams_of(&topic(1)), 2);
 
         tracks.mark_displaceable(|_| false);
-        assert!(tracks.make_room(&topic(1), 2));
+        assert!(room(&mut tracks, &topic(1), 2));
         assert_eq!(tracks.streams_of(&topic(1)), 1);
     }
 
@@ -1826,15 +2043,15 @@ mod tests {
         }
         tracks.mark_displaceable(|_| false);
 
-        assert!(tracks.make_room(&topic(1), 4));
+        assert!(room(&mut tracks, &topic(1), 4));
         assert!(tracks.get(&stream(1, 2)).is_none());
         assert_eq!(tracks.streams_of(&topic(1)), 3);
         // Room for one is room: nothing more goes.
-        assert!(tracks.make_room(&topic(1), 4));
+        assert!(room(&mut tracks, &topic(1), 4));
         assert_eq!(tracks.streams_of(&topic(1)), 3);
 
         track_from(&mut tracks, &stream(1, 5), 0);
-        assert!(tracks.make_room(&topic(1), 4));
+        assert!(room(&mut tracks, &topic(1), 4));
         assert!(tracks.get(&stream(1, 3)).is_none());
         assert!(tracks.get(&stream(1, 1)).is_some());
     }
@@ -1847,13 +2064,13 @@ mod tests {
         track_from(&mut tracks, &stream(1, 3), 0);
         tracks.mark_displaceable(|held| *held == stream(1, 2));
 
-        assert!(tracks.make_room(&topic(1), 3));
+        assert!(room(&mut tracks, &topic(1), 3));
         assert!(
             tracks.get(&stream(1, 3)).is_none(),
             "nothing missing, no body"
         );
         track_from(&mut tracks, &stream(1, 4), 0);
-        assert!(!tracks.make_room(&topic(1), 3));
+        assert!(!room(&mut tracks, &topic(1), 3));
         assert!(tracks.get(&stream(1, 1)).is_some(), "a missing range");
         assert!(tracks.get(&stream(1, 2)).is_some(), "a held body");
     }
@@ -1870,12 +2087,12 @@ mod tests {
         tracks.accept_on(&stream(1, 2), |track| {
             track.advance(1, NOW, true, &limits())
         });
-        assert!(!tracks.make_room(&topic(1), 2));
+        assert!(!room(&mut tracks, &topic(1), 2));
         assert_eq!(tracks.streams_of(&topic(1)), 2);
 
         // The next install frees them again.
         tracks.mark_displaceable(|_| false);
-        assert!(tracks.make_room(&topic(1), 2));
+        assert!(room(&mut tracks, &topic(1), 2));
         assert!(tracks.get(&stream(1, 1)).is_none());
     }
 
@@ -1886,8 +2103,57 @@ mod tests {
             track_from(&mut tracks, &stream(1, publisher), 0);
         }
         tracks.mark_displaceable(|_| false);
-        assert!(tracks.make_room(&topic(1), 2));
+        assert!(room(&mut tracks, &topic(1), 2));
         assert_eq!(tracks.streams_of(&topic(1)), 1);
+    }
+
+    // The streams that went are named, each with its head: the lowest
+    // head first.
+    #[test]
+    fn making_room_names_the_streams_that_went() {
+        let mut tracks = Tracks::default();
+        track_from(&mut tracks, &stream(1, 1), 0);
+        tracks.mark_displaceable(|_| false);
+        assert_eq!(
+            tracks.make_room(&topic(1), 2),
+            Some(vec![]),
+            "room as it is"
+        );
+        track_from(&mut tracks, &stream(1, 2), 0);
+        tracks.accept_on(&stream(1, 2), |track| {
+            track.advance(1, NOW, true, &limits())
+        });
+        tracks.mark_displaceable(|_| false);
+
+        assert_eq!(
+            tracks.make_room(&topic(1), 1),
+            Some(vec![
+                (stream(1, 1).publisher, 0),
+                (stream(1, 2).publisher, 1)
+            ])
+        );
+        assert_eq!(tracks.streams_of(&topic(1)), 0);
+    }
+
+    // Where fewer tracks may go than it takes, none goes: a refusal
+    // changes nothing.
+    #[test]
+    fn a_topic_that_cannot_make_room_keeps_every_track() {
+        let mut tracks = Tracks::default();
+        for publisher in 1..=3 {
+            track_from(&mut tracks, &stream(1, publisher), 0);
+        }
+        tracks.mark_displaceable(|kept| *kept != stream(1, 2));
+
+        assert_eq!(tracks.make_room(&topic(1), 2), None, "two would have to go");
+        assert_eq!(tracks.streams_of(&topic(1)), 3);
+        assert_eq!(tracks.make_room(&topic(1), 0), None);
+        assert_eq!(tracks.streams_of(&topic(1)), 3);
+        // The one that may go still may.
+        assert_eq!(
+            tracks.make_room(&topic(1), 3),
+            Some(vec![(stream(1, 2).publisher, 0)])
+        );
     }
 
     #[test]
@@ -1896,8 +2162,8 @@ mod tests {
         track_from(&mut tracks, &stream(1, 1), 0);
         track_from(&mut tracks, &stream(2, 1), 0);
         tracks.mark_displaceable(|held| held.topic == topic(1));
-        assert!(!tracks.make_room(&topic(1), 1));
-        assert!(tracks.make_room(&topic(2), 1));
+        assert!(!room(&mut tracks, &topic(1), 1));
+        assert!(room(&mut tracks, &topic(2), 1));
         assert!(tracks.get(&stream(1, 1)).is_some());
         assert!(tracks.get(&stream(2, 1)).is_none());
     }
@@ -1971,30 +2237,127 @@ mod tests {
         }
     }
 
+    // ---- a topic that ended ------------------------------------------------
+
+    // A stream that ends gives up every missing position, declared or
+    // not, and names the declared ranges. What was accepted stays
+    // accepted, and a message for a position given up is still taken.
     #[test]
-    fn a_topic_that_is_removed_gives_its_tracks_back_and_keeps_none() {
+    fn a_stream_that_ends_gives_up_what_is_missing_and_keeps_what_it_accepted() {
+        let limits = limits();
+        let (mut track, _) = StreamTrack::begin(3, NOW, true, &limits);
+        track.advance(6, NOW, false, &limits);
+        track.remember(6, hash(1), None, epoch(9));
+        assert_eq!(gaps(&track), [(0, 2, true), (4, 5, false)]);
+
+        assert_eq!(track.end(&limits), [range(0, 2)]);
+
+        assert_eq!(gaps(&track), []);
+        for sequence in [0, 1, 2, 4, 5] {
+            assert_eq!(class(&track, sequence), SlotClass::Abandoned);
+        }
+        for sequence in [3, 6] {
+            assert_eq!(class(&track, sequence), SlotClass::Settled);
+        }
+        assert_eq!(class(&track, 7), SlotClass::Ahead);
+        assert!(track.contents(6).is_none(), "the floor passed it");
+        // A second time there is nothing to give up.
+        let ended = track.clone();
+        assert!(track.end(&limits).is_empty());
+        assert_eq!(track, ended);
+
+        // The topic is back: the stream goes on above its head.
+        assert_eq!(track.advance(9, NOW, true, &limits), [detected(7, 8)]);
+        assert!(track.take_abandoned(1, &limits));
+        assert_eq!(class(&track, 1), SlotClass::Settled);
+    }
+
+    // The streams of a topic that ended: each ends, and those that are
+    // not kept go. The ones named had a declared range or went.
+    #[test]
+    fn a_topic_that_ended_ends_its_streams_and_keeps_the_tracks_it_is_told_to() {
         let mut tracks = Tracks::default();
+        track_from(&mut tracks, &stream(1, 3), 0);
         track_from(&mut tracks, &stream(1, 2), 3);
         track_from(&mut tracks, &stream(1, 1), 0);
-        track_from(&mut tracks, &stream(2, 1), 0);
+        track_from(&mut tracks, &stream(2, 1), 2);
+        tracks.accept_on(&stream(1, 3), |track| {
+            track.advance(2, NOW, false, &limits())
+        });
+        tracks.mark_displaceable(|_| false);
 
-        let removed = tracks.remove_topic(&topic(1));
+        let ended = tracks.end_topic(&topic(1), epoch(8), &limits(), |held| *held != stream(1, 1));
+
         assert_eq!(
-            removed
-                .iter()
-                .map(|(publisher, track)| (publisher.clone(), track.declared()))
-                .collect::<Vec<_>>(),
+            ended,
             [
-                (stream(1, 1).publisher, vec![]),
-                (stream(1, 2).publisher, vec![range(0, 2)]),
+                EndedStream {
+                    publisher: stream(1, 1).publisher,
+                    declared: vec![],
+                    untracked_at: Some(0),
+                },
+                EndedStream {
+                    publisher: stream(1, 2).publisher,
+                    declared: vec![range(0, 2)],
+                    untracked_at: None,
+                },
             ]
         );
         assert!(tracks.get(&stream(1, 1)).is_none());
-        assert!(tracks.get(&stream(2, 1)).is_some());
-        assert!(tracks.remove_topic(&topic(1)).is_empty());
-        assert!(tracks.declare_due(u64::MAX).is_empty());
+        for kept in [stream(1, 2), stream(1, 3)] {
+            let track = tracks.get(&kept).expect("kept");
+            assert!(track.report().is_empty());
+            assert_eq!(class(track, 1), SlotClass::Abandoned);
+        }
+        assert_eq!(
+            tracks
+                .get(&stream(2, 1))
+                .expect("another topic")
+                .report()
+                .len(),
+            1
+        );
+        // Nothing of the topic is declared later, and none of its tracks
+        // makes room until an install says so.
+        assert!(tracks
+            .declare_due(u64::MAX)
+            .iter()
+            .all(|(key, _)| key.topic == topic(2)));
+        assert!(!room(&mut tracks, &topic(1), 2));
+    }
+
+    // A stream the store holds nothing of stays tracked until the last
+    // message accepted on it would have expired. A topic whose last track
+    // went is not known any more.
+    #[test]
+    fn a_stream_of_an_ended_topic_stays_while_what_it_accepted_would_be_held() {
+        let mut tracks = Tracks::default();
+        track_from(&mut tracks, &stream(1, 1), 0);
+        tracks.accept_on(&stream(1, 1), |track| {
+            track.accepted_until(epoch(11));
+            // An earlier expiry does not shorten it.
+            track.accepted_until(epoch(9));
+        });
+        let end = |tracks: &mut Tracks, current: u64| {
+            tracks.end_topic(&topic(1), epoch(current), &limits(), |_| false)
+        };
+
+        assert!(end(&mut tracks, 8).is_empty());
+        assert!(end(&mut tracks, 10).is_empty());
+        assert!(tracks.get(&stream(1, 1)).is_some());
+
+        assert_eq!(
+            end(&mut tracks, 11),
+            [EndedStream {
+                publisher: stream(1, 1).publisher,
+                declared: vec![],
+                untracked_at: Some(0),
+            }]
+        );
+        assert_eq!(tracks.topics().count(), 0);
+        assert!(end(&mut tracks, 12).is_empty());
         // The topic starts anew.
-        assert!(tracks.make_room(&topic(1), 1));
+        assert!(room(&mut tracks, &topic(1), 1));
     }
 
     // ---- the invariants, under any sequence of operations --------------------
@@ -2003,8 +2366,17 @@ mod tests {
     #[derive(Clone, Debug)]
     enum Op {
         /// A message arrives at this sequence number; `immediate` as a
-        /// recovery answer would bring it.
-        Message { sequence: u64, immediate: bool },
+        /// recovery answer would bring it. If it is taken, the track is
+        /// told to remember its content, as the acceptance point does for
+        /// a body the store does not keep, until the install of the epoch
+        /// `keep` after the current one, and with a second content if
+        /// `pair` says so.
+        Message {
+            sequence: u64,
+            immediate: bool,
+            keep: u64,
+            pair: bool,
+        },
         /// The clock moves on by this many ticks.
         Tick(u64),
         /// The epoch after the current one by this many is installed.
@@ -2014,11 +2386,20 @@ mod tests {
     }
 
     /// Sequence numbers within a small space, so that a script fills
-    /// gaps, jumps past the window and comes back below the floor.
+    /// gaps, jumps past the window and comes back below the floor. A
+    /// script takes them modulo its span: a narrow span keeps them
+    /// within the window, where the positions a track remembers the
+    /// contents of come to more than it holds.
     fn op() -> impl Strategy<Value = Op> {
         prop_oneof![
-            8 => (0_u64..160, any::<bool>())
-                .prop_map(|(sequence, immediate)| Op::Message { sequence, immediate }),
+            8 => (0_u64..160, any::<bool>(), 0_u64..12, any::<bool>()).prop_map(
+                |(sequence, immediate, keep, pair)| Op::Message {
+                    sequence,
+                    immediate,
+                    keep,
+                    pair,
+                }
+            ),
             2 => (0_u64..4).prop_map(Op::Tick),
             1 => (1_u64..3).prop_map(Op::Install),
             1 => any::<bool>().prop_map(Op::Park),
@@ -2124,13 +2505,18 @@ mod tests {
         //   and which it is agrees with the set;
         // - a given-up position was never accepted;
         // - the missing ranges the application was told of, folded from
-        //   the events alone, are the declared ranges of the track.
+        //   the events alone, are the declared ranges of the track;
+        // - a fill gives no position up, and one that does not fit
+        //   changes nothing;
+        // - what the track remembers of the contents of a position is of
+        //   a position at or above the floor, not yet expired.
         #[test]
         fn a_track_holds_its_invariants_and_takes_no_position_twice(
-            window in 1_u64..40,
-            max_gaps in 1_usize..5,
+            window in prop_oneof![3 => 1_u64..40, 1 => Just(64_u64)],
+            max_gaps in prop_oneof![3 => 1_usize..5, 1 => Just(64_usize)],
             grace in 0_u64..3,
-            horizon in 0_u64..4,
+            horizon in prop_oneof![3 => 0_u64..4, 1 => Just(64_u64)],
+            span in prop_oneof![Just(160_u64), Just(32_u64)],
             ops in proptest::collection::vec(op(), 1..120),
         ) {
             let limits = TrackLimits { backfill_window: window, max_gaps, gap_grace_ticks: grace };
@@ -2142,7 +2528,8 @@ mod tests {
 
             for op in ops {
                 match op {
-                    Op::Message { sequence, immediate } => {
+                    Op::Message { sequence, immediate, keep, pair } => {
+                        let sequence = sequence % span;
                         let class = StreamTrack::classify(track.as_ref(), sequence);
                         let taken = match (class, track.as_mut()) {
                             (SlotClass::New, None) => {
@@ -2158,8 +2545,25 @@ mod tests {
                             }
                             (SlotClass::Missing { declared }, Some(track)) => {
                                 prop_assert_eq!(declared, told.missing.contains(&sequence));
-                                told.fold(&track.fill(sequence, &limits));
-                                true
+                                let before = track.clone();
+                                let fits = track.fill_fits(sequence, &limits);
+                                let events = track.fill(sequence, &limits);
+                                prop_assert!(
+                                    events
+                                        .iter()
+                                        .all(|event| matches!(event, TrackEvent::Updated { .. })),
+                                    "a fill gave {:?}", events
+                                );
+                                prop_assert_eq!(
+                                    (track.floor, &track.abandoned),
+                                    (before.floor, &before.abandoned)
+                                );
+                                if !fits {
+                                    prop_assert_eq!(&*track, &before);
+                                    prop_assert_eq!(before.missing.len(), limits.max_gaps);
+                                }
+                                told.fold(&events);
+                                fits
                             }
                             (SlotClass::Abandoned, Some(track)) => {
                                 prop_assert!(track.take_abandoned(sequence, &limits));
@@ -2173,6 +2577,10 @@ mod tests {
                         if taken {
                             prop_assert!(accepted.insert(sequence), "{} taken twice", sequence);
                             prop_assert!(!told.missing.contains(&sequence));
+                            if let Some(track) = track.as_mut() {
+                                let expires_at = epoch(installed + keep);
+                                track.remember(sequence, hash(1), pair.then(|| hash(2)), expires_at);
+                            }
                         }
                     }
                     Op::Tick(ticks) => {
@@ -2200,6 +2608,12 @@ mod tests {
 
                 let Some(track) = track.as_ref() else { continue };
                 assert_invariants(track, &limits);
+                for (sequence, contents) in &track.contents {
+                    prop_assert!(accepted.contains(sequence));
+                    // An install lets go of what expires at it; between
+                    // installs an entry may be made that the next lets go.
+                    prop_assert!(contents.expires_at.get() >= installed);
+                }
                 for sequence in &accepted {
                     let class = StreamTrack::classify(Some(track), *sequence);
                     prop_assert!(
@@ -2265,14 +2679,18 @@ mod tests {
                         true
                     }
                     (SlotClass::Missing { .. }, Some(track)) => {
+                        let fits = track.fill_fits(sequence, &limits);
                         track.fill(sequence, &limits);
-                        true
+                        fits
                     }
                     (SlotClass::Abandoned, Some(track)) => track.take_abandoned(sequence, &limits),
                     _ => false,
                 };
                 if taken {
                     prop_assert!(accepted.insert(sequence));
+                    if let Some(track) = track.as_mut() {
+                        track.remember(sequence, hash(1), Some(hash(2)), epoch(step as u64 + 2));
+                    }
                 }
                 let Some(track) = track.as_mut() else { continue };
                 if step % 5 == 4 {

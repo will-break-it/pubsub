@@ -2,9 +2,11 @@
 //! and a change of a publisher's standing do to the streams a node tracks.
 //!
 //! The states here enter their epochs as a node does: each installs an
-//! epoch from a snapshot that registers the nodes 0 to 5, all active on
+//! epoch from a snapshot that registers the nodes 0 to 7, all active on
 //! the topic, which is open with a retention of [`RETENTION`] epochs
-//! ([`node`], [`install`]). An install clears the links, as it does in a
+//! ([`node`], [`install`]). The retention a node gives a topic that states
+//! none is another, [`UNSTATED_RETENTION`], so that a test that passes read
+//! the topic's. An install clears the links, as it does in a
 //! node; the fixture then writes active links back into the state, the
 //! handshake having its own tests. Time passes as the slot clock's tick,
 //! through `apply`.
@@ -22,7 +24,7 @@ use super::super::*;
 use super::cip_message::{
     assert_dropped_unchanged, bulk, clique_under, flood, forwarded, forwards, hash_of, id, key,
     link, member, message, narrow_streams, notifications, plain, profile, publish, receive, sign,
-    sized, smallest_store, spread, store, strategies_of, topic_t, Entry, BULK, EPOCH, NODE,
+    sized, smallest_store, spread, store, strategies_of, topic_t, Entry, BULK, CAST, EPOCH, NODE,
 };
 use super::*;
 use crate::chain::BlockRef;
@@ -36,24 +38,43 @@ use crate::recovery::{
 /// The retention the fixtures' topics state, in epochs.
 const RETENTION: u64 = 2;
 
+/// The retention the fixtures' nodes give a topic that states none, in
+/// epochs. Not the one the topics state.
+const UNSTATED_RETENTION: u64 = 5;
+
 /// The first slot of the epoch the states begin in.
 const START: u64 = EPOCH * CIP_EPOCH_SLOTS;
 
-/// A snapshot that registers the nodes 0 to 5, each active on `topics`,
+/// A snapshot that registers the nodes 0 to 7, each active on `topics`,
 /// which are open with a retention of [`RETENTION`] epochs.
 fn snapshot_of(topics: &[TopicId]) -> RegistrySnapshot {
+    snapshot_retaining(topics, RETENTION)
+}
+
+/// [`snapshot_of`] with topics that state a retention of `retention`
+/// epochs.
+fn snapshot_retaining(topics: &[TopicId], retention: u64) -> RegistrySnapshot {
     cip_snapshot(
-        (0..6).map(|n| (id(n), cip_active(topics.iter().cloned()))),
+        (0..CAST).map(|n| (id(n), cip_active(topics.iter().cloned()))),
         topics.iter().map(|topic| {
             (
                 topic.clone(),
                 TopicRecord {
                     policy: PublicationPolicy::Open,
-                    retention: RETENTION,
+                    retention,
                     ends_at: None,
                 },
             )
         }),
+    )
+}
+
+/// A snapshot in which the topic is registered and no node lists it: the
+/// topic has ended for every node that installs it.
+fn snapshot_without_the_topic() -> RegistrySnapshot {
+    cip_snapshot(
+        (0..CAST).map(|n| (id(n), cip_active([]))),
+        [(topic_t(), cip_open_topic())],
     )
 }
 
@@ -82,8 +103,14 @@ fn install(state: &mut NodeState, index: u64) -> Vec<AppNotification> {
 }
 
 /// Node `n` in the CIP profile under the recovery settings given, in the
-/// epoch `index`, with links with the nodes numbered `linked`.
-fn node_as(n: u16, index: u64, settings: RecoveryConfig, linked: &[u16]) -> NodeState {
+/// epoch `index`, with links with the nodes numbered `linked`. Settings
+/// that leave the retention of a topic that states none at its default
+/// have it at [`UNSTATED_RETENTION`].
+fn node_as(n: u16, index: u64, mut settings: RecoveryConfig, linked: &[u16]) -> NodeState {
+    assert_ne!(RETENTION, UNSTATED_RETENTION);
+    if settings.default_retention_epochs == RecoveryConfig::default().default_retention_epochs {
+        settings.default_retention_epochs = UNSTATED_RETENTION;
+    }
     let mut state = cip_state_recovering(
         Arc::new(Ed25519Verifier),
         Arc::new(cip_signer(n)),
@@ -470,6 +497,33 @@ fn positions_beyond_the_backfill_window_are_given_up_and_delivered_late_once() {
     assert_eq!(tick_to(&mut state, START + 2), vec![detected(4, 6, 9)]);
 }
 
+// The same where the store does not keep the body of the late message:
+// that it was taken is the track's to know. Two bodies fill the stream of
+// `narrow_streams`, and what lies more than four positions below them was
+// given up. A message for such a position is delivered late and its body
+// leaves at once; its copy finds the position settled.
+#[test]
+fn a_late_message_whose_body_is_not_kept_is_delivered_once() {
+    let mut state = node(RecoveryConfig {
+        backfill_window: 4,
+        ..narrow_streams()
+    });
+    assert_eq!(
+        not_recovered(&take(&mut state, 1, &bulk(4, 100, 0x61))),
+        [(0, 95, UnrecoverableReason::BeyondBackfillWindow, true)]
+    );
+    take(&mut state, 1, &bulk(4, 101, 0x61));
+
+    let late = bulk(4, 7, 0x62);
+    assert_eq!(
+        take(&mut state, 2, &late),
+        vec![told(&late, 2, EPOCH, true)]
+    );
+    assert!(!store(&state).contains(&hash_of(&late)));
+    assert_dropped_unchanged(&mut state, 3, &late, DropCause::Settled);
+    assert_dropped_unchanged(&mut state, 1, &late, DropCause::Settled);
+}
+
 // A stream has at most as many missing ranges as the settings say. One
 // more, and the lowest is given up.
 #[test]
@@ -511,6 +565,64 @@ fn of_more_gaps_than_a_stream_may_have_the_lowest_is_given_up() {
         ]
     );
     assert_eq!(gaps(&state, 4), vec![gap(2, 2, false), gap(4, 4, false)]);
+}
+
+// A message for a missing position gives nothing up, whoever brings it
+// and in whatever order. One that lies strictly inside a missing range
+// makes two ranges of one; where the stream has as many ranges as it
+// tracks, such a message is refused and its position stays missing. A
+// peer that brings every other message of a range can therefore not make
+// the node give up, and later refuse, the messages in between.
+//
+// The stream tracks four ranges and is met at sequence number 20. Node 1
+// brings the odd positions: three are taken and make four ranges, the
+// others are refused. Node 2 then brings every message in order: each is
+// at the lower end of a range, and all twenty are delivered.
+#[test]
+fn a_message_inside_a_missing_range_is_refused_where_it_would_make_one_range_too_many() {
+    let mut state = node(RecoveryConfig {
+        max_gaps_per_stream: 4,
+        ..RecoveryConfig::default()
+    });
+    let chain = chained(4, 21);
+    let at = |sequence: usize| chain[sequence].clone();
+    take(&mut state, 3, &at(20));
+    assert_eq!(gaps(&state, 4), vec![gap(0, 19, false)]);
+
+    for sequence in [1, 3, 5] {
+        assert_eq!(
+            take(&mut state, 1, &at(sequence)),
+            vec![told(&at(sequence), 1, EPOCH, false)]
+        );
+    }
+    let four = vec![
+        gap(0, 0, false),
+        gap(2, 2, false),
+        gap(4, 4, false),
+        gap(6, 19, false),
+    ];
+    assert_eq!(gaps(&state, 4), four);
+    for sequence in [7, 9, 11, 13, 15, 17] {
+        assert_dropped_unchanged(&mut state, 1, &at(sequence), DropCause::GapLimit);
+    }
+    assert_eq!(gaps(&state, 4), four);
+    // The upper end of the range fits.
+    assert_eq!(
+        take(&mut state, 1, &at(19)),
+        vec![told(&at(19), 1, EPOCH, false)]
+    );
+
+    let mut delivered = 0;
+    for sequence in (0..19).filter(|sequence| ![1, 3, 5].contains(sequence)) {
+        let told_of = take(&mut state, 2, &at(sequence));
+        assert_eq!(not_recovered(&told_of), [], "sequence number {sequence}");
+        delivered += 1;
+    }
+    assert_eq!(delivered, 16);
+    assert_eq!(gaps(&state, 4), vec![]);
+    for slot in 1..4 {
+        assert_eq!(tick_to(&mut state, START + slot), vec![]);
+    }
 }
 
 // The record of the positions a node gave up is bounded: of more ranges
@@ -807,8 +919,6 @@ fn a_message_the_allowance_does_not_cover_is_dropped_and_accepted_later() {
     let sixteenth = largest(4, 15);
     assert_dropped_unchanged(&mut state, 1, &sixteenth, DropCause::RateLimited);
     assert_dropped_unchanged(&mut state, 2, &sixteenth, DropCause::RateLimited);
-    // A small message is covered by what is left.
-    assert_eq!(receive(&mut state, 1, &message(4, 40, b"small")).0, Ok(()));
 
     assert_eq!(receive(&mut state, 1, &largest(5, 0)).0, Ok(()));
 
@@ -818,14 +928,86 @@ fn a_message_the_allowance_does_not_cover_is_dropped_and_accepted_later() {
     assert_eq!(forwards(&effects), forwarded(&sixteenth, &[1, 3]));
     assert!(store(&state).contains(&hash_of(&sixteenth)));
     assert_dropped_unchanged(&mut state, 1, &largest(4, 16), DropCause::RateLimited);
+    // A small message is covered by what is left.
+    assert_eq!(receive(&mut state, 1, &message(4, 16, b"small")).0, Ok(()));
 
     // The allowance never holds more than its capacity, however long the
     // stream was quiet.
     apply(&mut state, tick(START + 90));
-    for sequence in 16..31 {
+    for sequence in 17..32 {
         assert_eq!(receive(&mut state, 1, &largest(4, sequence)).0, Ok(()));
     }
-    assert_dropped_unchanged(&mut state, 1, &largest(4, 31), DropCause::RateLimited);
+    assert_dropped_unchanged(&mut state, 1, &largest(4, 32), DropCause::RateLimited);
+}
+
+// A message the node refuses takes nothing from its stream's allowance,
+// whatever the refusal: a copy of one the node holds, and a message for a
+// position that is settled. Fifteen messages of the largest payload leave
+// the stream 61,696 bytes; the copies change nothing of that, so a small
+// message is still covered and one of the largest still is not.
+#[test]
+fn a_refused_message_takes_nothing_from_the_allowance() {
+    let mut state = node(RecoveryConfig::default());
+    let settled = largest(4, 0);
+    assert_eq!(receive(&mut state, 1, &settled).0, Ok(()));
+    // Its body expires, and the stream regains its whole allowance.
+    for later in 1..=RETENTION + 1 {
+        install(&mut state, EPOCH + later);
+    }
+    assert!(!store(&state).contains(&hash_of(&settled)));
+    for sequence in 1..16 {
+        assert_eq!(receive(&mut state, 1, &largest(4, sequence)).0, Ok(()));
+    }
+
+    for _ in 0..4 {
+        assert_dropped_unchanged(&mut state, 2, &settled, DropCause::Settled);
+        assert_dropped_unchanged(&mut state, 2, &largest(4, 15), DropCause::Duplicate);
+    }
+
+    assert_dropped_unchanged(&mut state, 1, &largest(4, 16), DropCause::RateLimited);
+    assert_eq!(receive(&mut state, 1, &message(4, 16, b"small")).0, Ok(()));
+}
+
+// What a peer brings of a stream's past cannot hold up what the stream
+// publishes now. A message at or below the head of its stream is accepted
+// only while half the allowance is left after it; a message above the
+// head may use all of it.
+//
+// The node meets the stream at sequence number 2000, so everything below
+// 976 was given up and is taken, late, when it arrives. Node 1 brings old
+// messages of the largest payload: seven are covered and the eighth is
+// not. The stream's new messages are still accepted, eight of them at
+// once, and then one for every tick, while the old one waits.
+#[test]
+fn old_messages_leave_half_the_allowance_to_the_head_of_the_stream() {
+    let mut state = node(RecoveryConfig::default());
+    take(&mut state, 2, &message(4, 2000, b"head"));
+
+    for sequence in 0..7 {
+        let old = largest(4, sequence);
+        let (outcome, effects) = receive(&mut state, 1, &old);
+        assert_eq!(outcome, Ok(()), "sequence number {sequence}");
+        assert_eq!(forwards(&effects), forwarded(&old, &[2, 3]));
+    }
+    let eighth = largest(4, 7);
+    assert_dropped_unchanged(&mut state, 1, &eighth, DropCause::RateLimited);
+
+    for sequence in 2001..2009 {
+        assert_eq!(receive(&mut state, 2, &largest(4, sequence)).0, Ok(()));
+    }
+    assert_dropped_unchanged(&mut state, 2, &largest(4, 2009), DropCause::RateLimited);
+
+    for ticks in 1..=20 {
+        apply(&mut state, tick(START + ticks));
+        assert_dropped_unchanged(&mut state, 1, &eighth, DropCause::RateLimited);
+        let new = largest(4, 2008 + ticks);
+        assert_eq!(receive(&mut state, 2, &new).0, Ok(()), "tick {ticks}");
+    }
+
+    // The stream falls silent: the allowance fills, and above its half
+    // the old messages are taken again.
+    apply(&mut state, tick(START + 40));
+    assert_eq!(receive(&mut state, 1, &eighth).0, Ok(()));
 }
 
 // The node's own publications are exempt, and take nothing from the
@@ -991,6 +1173,50 @@ fn a_pair_is_remembered_as_long_as_the_later_of_the_two() {
 
     // The head recorded at the install of e + 1 is R + 1 epochs back.
     install(&mut state, EPOCH + RETENTION + 2);
+    for settled in [&first, &second, &third] {
+        assert_dropped_unchanged(&mut state, 1, settled, DropCause::Settled);
+    }
+}
+
+// The same where the topic's retention changes between the two contents.
+// The first is accepted, and not kept, under a retention of five epochs;
+// the second an epoch later under a retention of one. The pair is
+// remembered as long as the first would have been held, through epoch
+// e + 5, though the second alone would have gone at the install of e + 3.
+// The node waits long for a missing position here, so the horizon rule
+// does not settle the position before.
+#[test]
+fn a_pair_outlives_a_second_content_accepted_under_a_shorter_retention() {
+    let mut state = node(RecoveryConfig {
+        gap_horizon_extra_epochs: 20,
+        ..narrow_streams()
+    });
+    let retaining = |state: &mut NodeState, index: u64, retention: u64| {
+        install_as(
+            state,
+            index,
+            snapshot_retaining(&[topic_t()], retention),
+            &[1, 2, 3],
+        );
+    };
+    retaining(&mut state, EPOCH + 1, 5);
+    for sequence in [100, 101] {
+        assert_eq!(receive(&mut state, 1, &bulk(4, sequence, 0x61)).0, Ok(()));
+    }
+    let [first, second, third] = [0x62, 0x63, 0x64].map(|fill| bulk(4, 7, fill));
+    assert_eq!(receive(&mut state, 1, &first).0, Ok(()));
+    assert!(!store(&state).contains(&hash_of(&first)));
+
+    retaining(&mut state, EPOCH + 2, 1);
+    assert_eq!(receive(&mut state, 1, &second).0, Ok(()));
+
+    for index in EPOCH + 3..=EPOCH + 6 {
+        retaining(&mut state, index, 1);
+        assert_dropped_unchanged(&mut state, 1, &third, DropCause::SequenceConflict);
+        assert_dropped_unchanged(&mut state, 1, &first, DropCause::Duplicate);
+        assert_dropped_unchanged(&mut state, 1, &second, DropCause::Duplicate);
+    }
+    retaining(&mut state, EPOCH + 7, 1);
     for settled in [&first, &second, &third] {
         assert_dropped_unchanged(&mut state, 1, settled, DropCause::Settled);
     }
@@ -1174,12 +1400,7 @@ fn the_bodies_of_an_ended_topic_stay_until_they_expire() {
     assert_eq!(tick_to(&mut state, START + 2), vec![detected(4, 1, 2)]);
     // A gap the application was not told of.
     take(&mut state, 1, &message(5, 1, b"other"));
-    let without_the_topic = || {
-        cip_snapshot(
-            (0..6).map(|n| (id(n), cip_active([]))),
-            [(topic_t(), cip_open_topic())],
-        )
-    };
+    let without_the_topic = snapshot_without_the_topic;
     let held = |state: &NodeState| {
         [&chain[0], &chain[3]].map(|message| store(state).contains(&hash_of(message)))
     };
@@ -1205,13 +1426,16 @@ fn the_bodies_of_an_ended_topic_stay_until_they_expire() {
         )],
         "the gap the application knew of, and not the one it did not"
     );
-    assert!(!tracked(&state, 4) && !tracked(&state, 5));
+    // The tracks stay with the bodies, and miss nothing any more.
+    assert!(tracked(&state, 4) && tracked(&state, 5));
+    assert_eq!((gaps(&state, 4), gaps(&state, 5)), (vec![], vec![]));
     assert_eq!(held(&state), [true, true]);
 
     assert_eq!(
         install_as(&mut state, EPOCH + 2, without_the_topic(), &[]),
         vec![]
     );
+    assert!(tracked(&state, 4) && tracked(&state, 5));
     assert_eq!(held(&state), [true, true]);
     assert_eq!(
         install_as(&mut state, EPOCH + RETENTION + 1, without_the_topic(), &[]),
@@ -1219,6 +1443,7 @@ fn the_bodies_of_an_ended_topic_stay_until_they_expire() {
     );
     assert_eq!(held(&state), [false, false]);
     assert_eq!(store(&state).len(), 0);
+    assert!(!tracked(&state, 4) && !tracked(&state, 5));
 }
 
 // An epoch installed after its own end stops the node at once, and a
@@ -1236,13 +1461,7 @@ fn an_install_that_stops_the_node_still_tells_what_became_of_its_gaps() {
 
     let effects = apply(
         &mut state,
-        prepared(cip_inputs(
-            EPOCH + 1,
-            cip_snapshot(
-                (0..6).map(|n| (id(n), cip_active([]))),
-                [(topic_t(), cip_open_topic())],
-            ),
-        )),
+        prepared(cip_inputs(EPOCH + 1, snapshot_without_the_topic())),
     );
 
     let status = state.epoch_status();
@@ -1261,37 +1480,237 @@ fn an_install_that_stops_the_node_still_tells_what_became_of_its_gaps() {
     assert_eq!(effects.len(), 1, "and nothing else");
 }
 
-// A topic the node subscribes to again while it still holds bodies of it:
-// what it holds is known, and is not delivered a second time.
+// A topic the node subscribes to again while it still holds bodies of it
+// is not met anew. The node kept the tracks of its streams: what it
+// accepted is known, by its hash while the body is held and by its
+// position after, and is not delivered a second time. The next message of
+// a stream shows nothing below it to be missing that was accepted before.
 #[test]
-fn a_topic_subscribed_again_knows_the_bodies_it_still_holds() {
+fn a_topic_subscribed_again_knows_what_it_accepted() {
     let mut state = node(RecoveryConfig::default());
-    let chain = chained(4, 2);
+    let chain = chained(4, 4);
+    for known in &chain[..3] {
+        take(&mut state, 1, known);
+    }
+    install_as(&mut state, EPOCH + 1, snapshot_without_the_topic(), &[]);
+    assert!(tracked(&state, 4));
+
+    assert_eq!(install(&mut state, EPOCH + 2), vec![]);
+    for known in &chain[..3] {
+        assert_dropped_unchanged(&mut state, 1, known, DropCause::Duplicate);
+    }
+    assert_eq!(
+        take(&mut state, 1, &chain[3]),
+        vec![told(&chain[3], 1, EPOCH + 2, false)]
+    );
+    for slot in 1..5 {
+        let told_of = tick_to(&mut state, (EPOCH + 2) * CIP_EPOCH_SLOTS + slot);
+        assert_eq!(told_of, vec![], "nothing is missing");
+    }
+    assert_eq!(gaps(&state, 4), vec![]);
+
+    // The bodies of epoch e leave at the install of e + R + 1. The
+    // positions stay accepted.
+    assert_eq!(install(&mut state, EPOCH + RETENTION + 1), vec![]);
+    for known in &chain[..3] {
+        assert!(!store(&state).contains(&hash_of(known)));
+        assert_dropped_unchanged(&mut state, 1, known, DropCause::Settled);
+    }
+    assert_eq!(gaps(&state, 4), vec![]);
+}
+
+// A position that was missing when its topic ended was given up, not
+// accepted. When the topic is back a message for it is taken, late, once.
+#[test]
+fn a_position_missing_when_its_topic_ended_is_taken_late_when_the_topic_is_back() {
+    let mut state = node(RecoveryConfig::default());
+    let chain = chained(4, 5);
+    let other = chained(5, 2);
     take(&mut state, 1, &chain[0]);
-    take(&mut state, 1, &chain[1]);
+    take(&mut state, 1, &chain[3]);
+    tick_to(&mut state, START + 2);
+    take(&mut state, 1, &chain[4]);
+    // A range the application is not told of is given up as well: the
+    // epoch is prepared before its first slot, and the tick of that slot
+    // installs it, so nothing is declared in between.
+    take(&mut state, 1, &other[1]);
+    assert!(apply(
+        &mut state,
+        prepared(cip_inputs(EPOCH + 1, snapshot_without_the_topic()))
+    )
+    .is_empty());
+
+    assert_eq!(
+        tick_to(&mut state, (EPOCH + 1) * CIP_EPOCH_SLOTS),
+        vec![unrecoverable(
+            4,
+            1,
+            2,
+            UnrecoverableReason::TopicEnded,
+            true
+        )]
+    );
+    assert_eq!(gaps(&state, 4), vec![]);
+    assert_eq!(gaps(&state, 5), vec![]);
+    assert_eq!(install(&mut state, EPOCH + 2), vec![]);
+
+    for (publisher, late) in [(4, &chain[1]), (5, &other[0])] {
+        assert_eq!(
+            take(&mut state, 2, late),
+            vec![told(late, 2, EPOCH + 2, true)]
+        );
+        assert_dropped_unchanged(&mut state, 3, late, DropCause::Duplicate);
+        assert_eq!(gaps(&state, publisher), vec![]);
+    }
+}
+
+// The track of an ended topic's stream stays until every message accepted
+// before the end would have expired, whatever the store kept. A message
+// whose body the store did not keep is therefore not accepted a second
+// time when the topic comes back within the retention. Its position is
+// settled: the node no longer knows the content by its hash.
+//
+// A topic that stays ended beyond that is met anew when it comes back,
+// and the same message is then the first of a new stream.
+#[test]
+fn a_message_the_store_did_not_keep_is_not_accepted_again_when_its_topic_is_back() {
+    let mut state = node(narrow_streams());
+    for sequence in [100, 101] {
+        assert_eq!(receive(&mut state, 1, &bulk(4, sequence, 0x61)).0, Ok(()));
+    }
+    let unkept = bulk(4, 7, 0x62);
+    assert_eq!(receive(&mut state, 1, &unkept).0, Ok(()));
+    assert!(!store(&state).contains(&hash_of(&unkept)));
+
+    install_as(&mut state, EPOCH + 1, snapshot_without_the_topic(), &[]);
+    install(&mut state, EPOCH + 2);
+    assert_dropped_unchanged(&mut state, 1, &unkept, DropCause::Settled);
+
+    // The topic ends again and is still ended when the messages of epoch
+    // e would have expired, at the install of e + R + 1: the track goes.
     install_as(
         &mut state,
-        EPOCH + 1,
-        cip_snapshot(
-            (0..6).map(|n| (id(n), cip_active([]))),
-            [(topic_t(), cip_open_topic())],
-        ),
+        EPOCH + RETENTION + 1,
+        snapshot_without_the_topic(),
         &[],
     );
     assert!(!tracked(&state, 4));
+    assert_eq!(store(&state).len(), 0);
 
-    install(&mut state, EPOCH + 2);
-    for known in &chain {
-        assert_dropped_unchanged(&mut state, 1, known, DropCause::Duplicate);
+    install(&mut state, EPOCH + RETENTION + 2);
+    assert_eq!(
+        take(&mut state, 1, &unkept),
+        vec![told(&unkept, 1, EPOCH + RETENTION + 2, false)]
+    );
+}
+
+// The same for a stream the store holds nothing of when its topic ends:
+// its track stays until the message would have expired.
+#[test]
+fn a_stream_with_no_body_is_tracked_through_its_retention_after_its_topic_ended() {
+    let three = [topic_t(), cip_topic(0x78), cip_topic(0x79)];
+    let mut state = cip_state_recovering(
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(NODE)),
+        strategies_of(NODE),
+        smallest_store(),
+    );
+    install_as(&mut state, EPOCH, snapshot_of(&three), &[1, 2, 3]);
+    // Above a third of the store: its topic's share does not keep it.
+    let unkept = sized(4, 0, 50_000);
+    assert_eq!(receive(&mut state, 1, &unkept).0, Ok(()));
+    assert_eq!(store(&state).len(), 0);
+
+    for later in 1..=RETENTION {
+        install_as(&mut state, EPOCH + later, snapshot_without_the_topic(), &[]);
+        assert!(tracked(&state, 4), "epoch e + {later}");
+    }
+    install_as(
+        &mut state,
+        EPOCH + RETENTION + 1,
+        snapshot_without_the_topic(),
+        &[],
+    );
+    assert!(!tracked(&state, 4));
+}
+
+// ---- the store at an install -----------------------------------------------
+
+// The store is divided among the topics the node subscribes to in the
+// epoch, from the install on and before any of them holds a body. The
+// smallest store holds 131,584 bytes. Subscribed to three topics, a body
+// of 50,256 bytes is above a topic's share and is not kept; subscribed to
+// one, the next is kept; and subscribed to three again, that body is
+// above the share and leaves at the install.
+#[test]
+fn a_topics_share_of_the_store_follows_the_subscriptions_of_the_epoch() {
+    let three = [topic_t(), cip_topic(0x78), cip_topic(0x79)];
+    let mut state = cip_state_recovering(
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(NODE)),
+        strategies_of(NODE),
+        smallest_store(),
+    );
+    install_as(&mut state, EPOCH, snapshot_of(&three), &[1, 2, 3]);
+    let [first, second, third] = [0, 1, 2].map(|sequence| sized(4, sequence, 50_000));
+    assert_eq!(take(&mut state, 1, &first).len(), 1);
+    assert!(!store(&state).contains(&hash_of(&first)));
+    // A body within the share is kept.
+    let small = sized(5, 0, 40_000);
+    take(&mut state, 1, &small);
+    assert!(store(&state).contains(&hash_of(&small)));
+
+    install(&mut state, EPOCH + 1);
+    take(&mut state, 1, &second);
+    assert!(store(&state).contains(&hash_of(&second)));
+    assert!(store(&state).contains(&hash_of(&small)));
+
+    install_as(&mut state, EPOCH + 2, snapshot_of(&three), &[1, 2, 3]);
+    assert!(!store(&state).contains(&hash_of(&second)));
+    assert!(store(&state).contains(&hash_of(&small)));
+    take(&mut state, 1, &third);
+    assert!(!store(&state).contains(&hash_of(&third)));
+}
+
+// At an install the bodies that expire leave before the store is divided
+// anew, so what expires makes room and no body that stays is evicted for
+// it. Publisher 4's body of 30,256 bytes expires at the install of
+// e + R + 1. Publisher 5's two bodies, 50,512 bytes together, are of the
+// epoch before. The install leaves the node two topics, a share of 65,792
+// bytes each: the two bodies fit once the third is gone, and would not
+// beside it.
+#[test]
+fn an_install_evicts_what_expired_before_it_divides_the_store() {
+    let mut state = node(smallest_store());
+    let expiring = sized(4, 0, 30_000);
+    take(&mut state, 1, &expiring);
+    install(&mut state, EPOCH + 1);
+    install(&mut state, EPOCH + RETENTION);
+    let staying = [0, 1].map(|sequence| sized(5, sequence, 25_000));
+    for body in &staying {
+        take(&mut state, 1, body);
+    }
+    assert_eq!(store(&state).len(), 3);
+
+    install_as(
+        &mut state,
+        EPOCH + RETENTION + 1,
+        snapshot_of(&[topic_t(), cip_topic(0x78)]),
+        &[1, 2, 3],
+    );
+
+    assert!(!store(&state).contains(&hash_of(&expiring)));
+    for body in &staying {
+        assert!(store(&state).contains(&hash_of(body)));
     }
 }
 
 // ---- the streams a topic may have ------------------------------------------
 
 // A topic has at most as many tracked streams as the settings say. The
-// first message of one more is refused, a publication of the node's own
-// among them, while every tracked stream holds a body, misses a range or
-// has had a message accepted since the last install.
+// first message of one more is refused while every tracked stream holds a
+// body, misses a range or has had a message accepted since the last
+// install.
 #[test]
 fn the_first_message_of_a_stream_beyond_the_limit_is_refused() {
     let mut state = node(RecoveryConfig {
@@ -1307,9 +1726,6 @@ fn the_first_message_of_a_stream_beyond_the_limit_is_refused() {
         &message(3, 0, b"three"),
         DropCause::StreamLimit,
     );
-    let (outcome, effects) = publish(&mut state, &message(NODE, 0, b"own"));
-    assert_eq!(outcome, Err(DropCause::StreamLimit));
-    assert!(effects.is_empty());
     // The streams it tracks go on.
     take(&mut state, 2, &message(4, 1, b"four"));
 
@@ -1323,6 +1739,82 @@ fn the_first_message_of_a_stream_beyond_the_limit_is_refused() {
             DropCause::StreamLimit,
         );
     }
+}
+
+// The stream of the node's own key is not held to the limit: no number of
+// other publishers keeps the node from publishing, or from learning its
+// own earlier messages from a peer. It is tracked beside the streams the
+// limit allows, and it never makes room for another, however idle.
+#[test]
+fn the_nodes_own_stream_is_tracked_beyond_the_limit_and_makes_no_room() {
+    let mut state = node(RecoveryConfig {
+        max_streams_per_topic: 2,
+        ..RecoveryConfig::default()
+    });
+    take(&mut state, 1, &message(4, 0, b"four"));
+    take(&mut state, 1, &message(5, 0, b"five"));
+
+    // A peer brings a message of the node's own.
+    let earlier = message(NODE, 0, b"own");
+    assert_eq!(
+        take(&mut state, 1, &earlier),
+        vec![told(&earlier, 1, EPOCH, false)]
+    );
+    let own = message(NODE, 1, b"own");
+    let (outcome, effects) = publish(&mut state, &own);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(forwards(&effects), forwarded(&own, &[1, 2, 3]));
+    assert!(tracked(&state, NODE) && tracked(&state, 4) && tracked(&state, 5));
+    // Another publisher's stream is refused as before.
+    assert_dropped_unchanged(
+        &mut state,
+        1,
+        &message(3, 0, b"three"),
+        DropCause::StreamLimit,
+    );
+
+    // Every body expires: the three streams are idle. Two have to go for
+    // one that is new, and the node's own is not one of them.
+    for later in 1..=RETENTION + 1 {
+        install(&mut state, EPOCH + later);
+    }
+    assert_eq!(store(&state).len(), 0);
+    take(&mut state, 1, &message(3, 0, b"three"));
+    assert!(tracked(&state, NODE) && tracked(&state, 3));
+    assert!(!tracked(&state, 4) && !tracked(&state, 5));
+
+    // The node's stream goes on where it was: nothing below is missing.
+    assert_eq!(publish(&mut state, &message(NODE, 2, b"own")).0, Ok(()));
+    assert_eq!(gaps(&state, NODE), vec![]);
+    assert_dropped_unchanged(&mut state, 1, &earlier, DropCause::Settled);
+}
+
+// A topic above its limit by the node's own stream takes a new stream
+// only if enough streams may go. Where they may not, none goes: a refusal
+// changes nothing.
+#[test]
+fn a_topic_that_cannot_make_room_for_a_new_stream_keeps_every_stream() {
+    let mut state = node(RecoveryConfig {
+        max_streams_per_topic: 2,
+        ..RecoveryConfig::default()
+    });
+    take(&mut state, 1, &message(4, 0, b"four"));
+    // A stream that misses a range does not go.
+    take(&mut state, 1, &message(5, 1, b"five"));
+    assert_eq!(publish(&mut state, &message(NODE, 0, b"own")).0, Ok(()));
+    for later in 1..=RETENTION + 1 {
+        install(&mut state, EPOCH + later);
+    }
+    assert_eq!(store(&state).len(), 0);
+
+    // Publisher 4's stream may go, and one is not enough.
+    assert_dropped_unchanged(
+        &mut state,
+        1,
+        &message(3, 0, b"three"),
+        DropCause::StreamLimit,
+    );
+    assert!(tracked(&state, 4) && tracked(&state, 5) && tracked(&state, NODE));
 }
 
 // Room is made at an install: a stream that then holds no body and misses
@@ -1463,13 +1955,14 @@ fn mesh_install(nodes: &mut [NodeState], index: u64) {
 
 // The same mesh after the nodes stopped tracking the stream of such a
 // message, to make room for another: the message does not circulate. The
-// topic tracks three streams. Publishers 1 and 2 hold the share; publisher
-// 5's message is kept by no store. After an install publisher 5's stream is
-// the one that may go, and it goes for publisher 3's. Replayed then, the
-// message is the first of a stream there is no room for, and is dropped
-// where it arrives. Once the other streams' bodies have expired and there
-// is room, it is a new message, accepted once more: it crosses the mesh
-// once and stops, as any message does.
+// topic tracks three streams. The publishers are none of the four nodes:
+// a node's own stream is not held to the limit. Publishers 6 and 7 hold
+// the share; publisher 5's message is kept by no store. After an install
+// publisher 5's stream is the one that may go, and it goes for publisher
+// 4's. Replayed then, the message is the first of a stream there is no
+// room for, and is dropped where it arrives. Once the other streams'
+// bodies have expired and there is room, it is a new message, accepted
+// once more: it crosses the mesh once and stops, as any message does.
 #[test]
 fn a_message_of_a_stream_that_made_room_does_not_circulate() {
     let settings = RecoveryConfig {
@@ -1477,7 +1970,7 @@ fn a_message_of_a_stream_that_made_room_does_not_circulate() {
         ..smallest_store()
     };
     let mut nodes = mesh(&settings);
-    for publisher in [1, 2] {
+    for publisher in [6, 7] {
         let (per_round, told) = flood(&mut nodes, 4, 0, &sized(publisher, 0, BULK), 6);
         assert_eq!((per_round, told), (vec![1, 3, 6], 4));
     }
@@ -1492,7 +1985,7 @@ fn a_message_of_a_stream_that_made_room_does_not_circulate() {
     let (per_round, told) = flood(&mut nodes, 4, 0, &unkept, 6);
     assert_eq!((per_round, told), (vec![1], 0), "its stream is tracked");
 
-    let (per_round, told) = flood(&mut nodes, 4, 0, &sized(3, 0, 8), 6);
+    let (per_round, told) = flood(&mut nodes, 4, 0, &sized(4, 0, 8), 6);
     assert_eq!((per_round, told), (vec![1, 3, 6], 4));
     for node in &nodes {
         assert!(!tracked(node, 5), "publisher 5's stream made room");
@@ -1507,7 +2000,7 @@ fn a_message_of_a_stream_that_made_room_does_not_circulate() {
     let (per_round, told) = flood(&mut nodes, 4, 0, &unkept, 6);
     assert_eq!((per_round, told), (vec![1], 0), "every stream holds a body");
 
-    // The bodies of publishers 1 and 2 expire: their streams may go.
+    // The bodies of publishers 6 and 7 expire: their streams may go.
     mesh_install(&mut nodes, EPOCH + RETENTION + 1);
     let (per_round, told) = flood(&mut nodes, 4, 0, &unkept, 6);
     assert_eq!(per_round, [1, 3, 6], "a new message, and it stops");
