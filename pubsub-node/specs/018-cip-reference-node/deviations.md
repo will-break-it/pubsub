@@ -3333,7 +3333,7 @@ their recorded digests. No dependency changed.
   added by WP19). The in-memory network is in `network/in_memory.rs` with
   its send body unchanged (`analysis.md`, I3).
 
-### W21-2 — the window: what a release is, and what the loop cannot tell
+### W21-2 — the window: what a release is, and how the loop knows a frame
 
 - **Design** (13.5): "the event loop calls `release_one` exactly once after
   applying each `Event::MessageReceived` that came from an
@@ -3341,27 +3341,39 @@ their recorded digests. No dependency changed.
   `Event::MessageReceived`, call `InboundWindow::release_one` if a window
   exists", and 2.2: `release_one` is a "no-op if nothing is outstanding (an
   injected `Event::MessageReceived` did not pass through `admit`)".
-- **Built**: App C's mechanism. The loop looks at the kind of the event,
-  as it does for `Shutdown`, and releases once after `apply` returns for
-  every message event, before it executes the event's effects.
-- **What that leaves**: the queue carries no mark of where an event came
-  from, so the loop cannot tell a frame from a message event that was put
-  on the queue directly (`Node::events`). Such an event, applied while
-  frames hold places, gives one of those places back early; the release
-  for that frame then finds nothing taken. The places taken and the places
-  free always add up to the window's size, so the readers are never given
-  more than the window at once. What the queue can hold of frames beyond
-  the window is one for each event put on it directly. Only the node's
-  own application can do that; a peer's messages all come through a
-  reader. A test pins it
-  (`a_message_event_put_on_the_queue_directly_can_free_a_frame_s_place_early`).
-- **Not built**: a mark on the queued event. It would make the release
-  exact and would change the item of `EventQueue`'s channel, which the
-  tests of the slot ticker and of the follower loop read. The bound it
-  would tighten is one no peer can loosen.
+- **Built**: DESIGN's rule, which is the one that holds where the two
+  differ. The node's event queue carries with each event a mark of its
+  own that says whether a frame the network delivered is behind it. One
+  push sets the mark, `EventQueue::push_delivered_frame`, which is private
+  to the crate, builds the message event itself and is called by the
+  network's mailbox producer for an `Inbound::Frame` and by nothing else.
+  `EventQueue::push`, which is all an application has, never sets it. The
+  loop releases once after `apply` returns for a marked event, before it
+  executes the event's effects, and looks at the kind of an event for
+  nothing but `Shutdown`.
+- **What that gives**: a message event that was put on the queue directly
+  (`Node::events`) takes no place and gives none back, while frames hold
+  places or not. The queue never holds more frames than the window has
+  places.
+- **As first built**, and until the review of the package (W21-10): App
+  C's mechanism, a release for every message event. A message event put
+  on the queue directly, applied while frames held places, gave one of
+  those places back early, so the queue could hold one frame beyond the
+  window for each such event. Only the node's own application could do
+  that; DESIGN 2.5 lists the exact release among the corrections it
+  adopted all the same.
+- **The channel's item** is the event with its mark (`event::Queued`),
+  and the consumer's end is `event::EventReceiver`. A queue is made with
+  `EventQueue::channel`, which the tests of the slot ticker and of the
+  follower loop now call where they built the channel themselves; what
+  they read off it is the events, as before.
+- **A release with no place taken** still does nothing: a network that
+  delivered a frame without taking a place for it gets none back, and the
+  window cannot grow.
 - **A window of no place** would admit nothing, ever; `InboundWindow::new`
   reads zero as one, and a size above what the semaphore counts as that
-  maximum. The design is silent on both.
+  maximum, where tokio's semaphore would panic. The design is silent on
+  both, and each has a test.
 - **Waiting readers** are given their places in the order they asked
   (tokio's semaphore), which is the "FIFO-fair across sessions" of App C
   2.7.4. A reader that stops waiting has taken nothing.
@@ -3421,28 +3433,85 @@ their recorded digests. No dependency changed.
 
 ### W21-4 — what the core needs of the network that says a session ended
 
-For WP23, which builds the emission. The handler makes the event safe to
-say more often than needed, since everything it drops comes back free,
-and costly to leave out.
+For WP23, which builds the emission. The handler makes the event cheap:
+everything it drops comes back by the handshake and costs no admission.
+It is costly to leave out, and it has to be said at both ends of a
+session or at neither. A node that drops a link which its peer selected,
+while the peer keeps it, is not asked again, because the peer's dial pass
+skips a link it holds, and has no reason to ask itself.
 
 - **Order**: after every frame of the session that ended and before any
   frame of a later session with the same peer. Said late, it drops the
   links the new session's handshake just formed.
+- **A frame that waits for a place** is one way to break that order. A
+  reader takes its place in the window before it puts a frame in the
+  mailbox, and the end of a session takes no place. A reader that is
+  waiting in `admit` when its session ends, and delivers afterwards, puts
+  a frame of the ended session behind the word that it ended; peers that
+  keep the window full can hold a reader there for as long as they like.
+  Applied in that order, a `Request` forms a link, and spends an
+  admission if the peer is new, with a peer that has restarted and knows
+  nothing of it; if the node selected that peer, its dial pass skips the
+  link it holds. So a reader whose session has ended delivers nothing
+  more: it gives up a frame it is waiting to deliver (`admit` takes
+  nothing from a caller that stops waiting), and the network says that
+  the session ended only once that reader has ended. Reasoned from the
+  code; no network that reads sockets exists yet to run it.
 - **The peer named** is the one whose session the network held, never one
   a frame names. The mailbox producer passes it on as given.
-- **A session replaced in the same direction.** The plan's test for WP23
-  has the event "delivered once when the last session ends and not on
-  replacement". If the peer had already seen the replaced session end,
-  because it lost the connection or restarted and dialled again before
-  this node noticed, the peer's core was told and dropped its links and
-  this node's is not told and keeps them. For the links this node
-  selected, it then holds `Active` entries the peer no longer has: the
-  dial pass does not ask again for a link it holds, the peer has no
-  reason to ask for a link it did not select, and until the epoch ends
-  the peer drops what this node forwards and forwards nothing back.
-  Nothing in the core repairs that. A collision is another matter: both
-  sessions are alive and neither core lost anything. This package does
-  not decide the rule; the note at WP23 states the case.
+- **A session that is closed while another with the same peer goes on.**
+  DESIGN 6.2 has the event for a session that "ended and was not
+  replaced", and the plan's test for WP23 has it "delivered once when the
+  last session ends and not on replacement". Two cases leave links that
+  only one end holds, and nothing in the core repairs either before the
+  epoch ends.
+  - *Replaced in the same direction.* The peer had already seen the
+    replaced session end, because it lost the connection or restarted,
+    and dialled again before this node noticed. The peer's core was told
+    and dropped its links; this node's is not told and keeps them. For
+    the links this node selected it holds `Active` entries the peer no
+    longer has: the dial pass does not ask again for a link it holds, the
+    peer has no reason to ask for a link it did not select, and the peer
+    drops what this node forwards and forwards nothing back.
+  - *Closed as the duplicate of a collision.* P and H are honest, P's key
+    is the greater, and P selected H on a topic over a session P opened.
+    That session dies on H's side only (no frame arrives for
+    `dead_after`, say). H's core is told and drops both halves of the
+    link. H's next send to P opens a session of its own. P has not
+    noticed that its session is dead and now holds two authenticated
+    sessions, one opened by each side; `resolve_collision` keeps the one
+    the smaller key opened, H's, and P closes its own as a duplicate.
+    P's core is told nothing and is where the first case left this node:
+    it holds a link H dropped, and H did not select P. Saying the event
+    on a replacement in the same direction does not reach this case,
+    since the two sessions run in opposite directions. (An earlier text
+    of this entry said a collision is another matter, both sessions
+    being alive and neither core having lost anything. That holds for
+    two sessions opened at the same moment, and not for one the other
+    end has already seen die.)
+- **What the core needs**, then: to be told of the end of every
+  established session its network closes or sees closed, a replaced one
+  and the duplicate of a collision among them, before the next frame of
+  the session that goes on. The other end sees the same session end and
+  is told as well; both drop what they hold with each other, and the
+  links form again at the next dial pass of whichever end selected them,
+  free. In a collision the two ends say it at different moments, each
+  with frames of the surviving session before and after; that they come
+  to hold the same links in every such order is for WP23 to show by
+  test. This is not the rule of DESIGN 6.2 and of the plan's test as
+  they are worded.
+- **Another way**, which leaves that rule as it is: the dial pass asks
+  again, every so many passes, for the links it holds and selected. A
+  peer that holds the link answers `Accepted` for free and a peer that
+  dropped it forms it again. It repairs a link held at one end whatever
+  made it so, and it changes the core's dial pass (DESIGN 7.1), so it is
+  the owner's to choose.
+- **Not decided here.** This package builds no emission. The note at
+  WP23 states the cases; the decision and its record (ADR 0056) are that
+  package's. The texts of `Inbound::PeerDisconnected`,
+  `Event::PeerDisconnected` and `handle_peer_disconnected` say "and no
+  other session with the peer took its place", after the design, and
+  follow what is decided.
 
 ### W21-5 — which reports reach the network, and whom they name
 
@@ -3477,7 +3546,8 @@ and costly to leave out.
   links, "if B takes it"; DESIGN 6.2 and 7.4 take it. Built.
 - App C 2.2 comments `PeerDisconnected` as "TCP only"; the `Inbound`
   variant and the event say "a network that holds sessions".
-- DESIGN 13.5 and App C 2.9 on the release: W21-2.
+- DESIGN 13.5 and App C 2.9 on the release: DESIGN's, since the review
+  (W21-2).
 
 ### W21-7 — files changed beyond the plan's list
 
@@ -3504,6 +3574,13 @@ The plan lists `src/network/mod.rs`, `src/network/in_memory.rs`,
   `a_node_without_a_listener_discards_a_notification_and_goes_on` reads
   the frame out of the `Inbound` its mailbox now holds. Nothing else of an
   existing test changed.
+- `src/epoch/clock.rs` and `src/chain/follower/tests/driven.rs`, tests
+  only, after the review: the tests of the slot ticker and of the
+  follower loop make their queue with `EventQueue::channel` (W21-2).
+- `src/subscription_registry/mod.rs`, after the review: an allowance for
+  `async fn` in a trait that has none is removed (W21-10).
+- `specs/event-loop-and-registry-contract.md`, after the review: two
+  notes of what is built now.
 - `specs/018-cip-reference-node/tasks.md` and this file.
 
 ### W21-8 — tests first, tests beyond the plan's list, and what was shown to fail
@@ -3555,7 +3632,10 @@ The plan lists `src/network/mod.rs`, `src/network/in_memory.rs`,
   network that is not named, are `Send`. The shell (`src/node.rs`):
   `the_mailbox_producer_turns_frames_and_session_ends_into_events_in_order`;
   `the_loop_gives_no_place_back_for_an_event_that_is_no_message`,
-  `a_message_event_put_on_the_queue_directly_can_free_a_frame_s_place_early`,
+  `a_message_event_put_on_the_queue_directly_can_free_a_frame_s_place_early`
+  (since the review
+  `a_message_event_put_on_the_queue_directly_leaves_a_frame_its_place`,
+  W21-10),
   `a_network_without_a_window_is_served_as_before`;
   `a_session_that_ends_takes_the_links_with_its_peer_until_the_next_dial_pass`,
   `a_peer_whose_session_ended_is_accepted_again_when_it_asks`;
@@ -3594,3 +3674,61 @@ experiments do share with this package is `apply` and `Event`: the new
 event is one the driver never makes, a prototype state ignores it, and no
 `Effect` was added. The pin passes with its recorded digests, and nothing
 under `tests/` changed.
+
+### W21-10 — what the review of the package changed
+
+- **The release is exact** (W21-2). The loop released for every message
+  event; DESIGN 13.5 has it release for the frames the network delivered
+  and DESIGN 2.5 lists that among the corrections it adopted. The queue
+  now marks those frames and the loop releases for them alone. Test
+  first:
+  `a_message_event_put_on_the_queue_directly_leaves_a_frame_its_place`
+  (one frame holds a place; three message events put on the queue
+  directly leave it taken; the frame frees it when it is applied) failed
+  against the loop as it was, with the place given back early. It takes
+  the place of the test that pinned the early release. The producer's
+  test also reads the mark: set for a frame, not set for the end of a
+  session.
+- **The release comes after the transition.** No test held the order: a
+  loop that released before `apply` passed them all, and its window
+  would bound one frame fewer than it says. Test:
+  `a_frame_holds_its_place_while_it_is_applied`, with a window of one and
+  a verifier that reads the window when the state asks it about a link
+  message's signature.
+- **No event that is no frame frees a place.** The test of it applied
+  four of the kinds an event can be. It now applies one of every kind
+  that is no received message, the end of a session both as the network
+  says it and put on the queue directly, and the shutdown last.
+- **The upper bound of the window's size has a test**
+  (`a_window_of_more_places_than_can_be_counted_is_one_of_as_many_as_can`).
+  The size will come from an operator's configuration, and tokio's
+  semaphore panics above its maximum.
+- **Two tests of the window waited on the wall clock** for their limit
+  (`admit_waits_when_every_place_is_taken`,
+  `places_are_given_in_the_order_they_were_asked_for`). They run on a
+  paused clock now, as the shell's tests do, where the limit is reached
+  only when every task is idle.
+- **Shown to fail**, each a single change made, run and undone (17): the
+  upper bound of the size dropped; the release moved before `apply`; a
+  release for every message event; a release also for an event of each
+  of the twelve kinds that are no received message, one at a time; the
+  public push setting the mark; the producer's push not setting it.
+  Each fails a test.
+- **An allowance that silenced nothing.** `SubscriptionRegistry` carried
+  `#[allow(async_fn_in_trait)]` with the reason that it mirrors the
+  allowance on `Network`, which this package removed. The trait has no
+  `async fn` (its one method returns a `Send` future), so the allowance
+  is removed and not reworded. The two control traits, which have
+  `async fn` and are not the node's, keep theirs. The sketch in
+  `specs/event-loop-and-registry-contract.md` that repeats the reason
+  says what `Network` does now.
+- **What the notes hand on** (W21-4, and `tasks.md` at WP22, WP23, WP24
+  and WP34). A collision is not safe as the note for WP23 said; the case
+  is stated beside the replacement in the same direction, with what the
+  core needs and the other way to repair it. A frame that waits for a
+  place can come after the word that its session ended; the notes for
+  WP22 and WP23 name the path and ask for a test. The note that the
+  session-loss handler does not tell recovery yet is now also at WP34,
+  the package that adds the call, with the file it is added in.
+- **Counts.** 36 tests of the package where there were 34: two added,
+  one replaced, one extended. 1,862 pass where 1,860 did.

@@ -1896,13 +1896,15 @@ is `tests/common/cip.rs` (`World`): it builds its nodes over
 `InMemoryNetwork` and is where a second network kind would be chosen.
 
 **Note (as built)**: the package has no decision record; what it decides
-is in `deviations.md` (W21-1 to W21-9). In short: the seam is as DESIGN 13.5
-has it, with the parts that need a type of a later package left to that
-package (the `Tcp` sender to WP22, `flush_and_close` to WP23,
+is in `deviations.md` (W21-1 to W21-10). In short: the seam is as DESIGN
+13.5 has it, with the parts that need a type of a later package left to
+that package (the `Tcp` sender to WP22, `flush_and_close` to WP23,
 `attach_session_policy` to WP24); a lost session takes the links with its
 peer and nothing the epoch fixed, the node's own selections included;
-recovery is not told yet; and the event loop releases a place of the
-window for every message event it applies.
+recovery is not told yet (the note at WP34); and the event loop releases
+a place of the window once for every frame the network delivered, after
+it has applied it, and for no other event (the queue marks those frames;
+W21-2, since the review of the package, W21-10).
 
 - [x] T078 [US5] Tests first, failing for the right reason before T079: the
       in-memory network's existing tests pass unchanged; `InboundWindow`:
@@ -1997,9 +1999,20 @@ exists and have to go when it does: on `mod tcp`, on
 `NetworkError::Closed` and `IdentityMismatch` exist and nothing returns
 them. A reader takes its place in the window before it puts a frame in the
 mailbox, one `admit` for one `Inbound::Frame`; the event loop gives one
-place back for each message event it applies. `Inbound::PeerDisconnected`
-takes no place, so the network has to bound how often it says it by other
-means (a session costs a handshake). `report_violation(peer)` is called by
+place back for each such frame once it has applied it, and for nothing
+else (the mailbox producer's push marks the frame on the queue).
+`Inbound::PeerDisconnected` takes no place, so the network has to bound
+how often it says it by other means (a session costs a handshake). And so
+the end of a session can overtake that session's last frame: a reader
+that is waiting in `admit` when its session ends, and delivers afterwards,
+puts a frame of the ended session in the mailbox behind the word that it
+ended, and peers that keep the window full can hold a reader there for as
+long as they like. A reader whose session has ended therefore delivers
+nothing more: it gives up the frame it is waiting to deliver (`admit`
+takes nothing from a caller that stops waiting), and
+`Inbound::PeerDisconnected` goes in the mailbox only once that session's
+reader has ended (`deviations.md`, W21-4; the test is asked of WP23).
+`report_violation(peer)` is called by
 the executor with the identity the network delivered the offending message
 under; what the TCP sender does with it is this package's and WP24's (the
 cool-off). The test network `network::probe` gives a test the other end of
@@ -2040,27 +2053,69 @@ W21-4). The core drops every link with the peer, a pending dial among
 them, keeps the admission, the refusal and its own selection, and emits
 nothing; the links come back by the handshake, at the node's next dial
 pass (30 slots apart at most by default) and at the peer's own request,
-both free. So the event is safe to say more often than needed and costly
-to leave out. Three things follow for this package.
+both free. So the event is cheap to say and costly to leave out, and it
+has to be said at both ends of a session or at neither: a node that
+drops a link its peer selected, while the peer keeps it, is not asked
+again (the peer's dial pass skips a link it holds) and has no reason to
+ask itself. Three things follow for this package.
 
 1. **Order.** `Inbound::PeerDisconnected(P)` has to reach the mailbox after
    every frame of the session that ended and before any frame of a later
    session with `P`: said late, it drops the links the new session's
-   handshake just formed.
-2. **A session replaced in the same direction.** The plan's test says the
-   event is "delivered once when the last session ends and not on
-   replacement". When the session that is replaced is one the peer had
-   already seen end (it lost the connection, or restarted, and dialled
-   again before this node noticed), the peer's core was told and dropped
-   its links, and this node's core, not told, keeps them: for the links
-   this node selected it holds `Active` entries the peer no longer has,
-   the dial pass does not ask again for a link it holds, and the peer
-   drops what this node forwards to it until the epoch ends. The
-   plan's rule is right for a collision, where both sessions are alive and
-   neither side lost anything, and leaves this case open. Saying the event
-   on such a replacement heals it within one dial pass and costs a
-   handshake of messages; whether to is this package's decision, and the
-   record of it belongs in ADR 0056.
+   handshake just formed. One path breaks it as the seam is built: a
+   reader waits in `InboundWindow::admit` for a place, the end of a
+   session takes none, and peers that keep the window full can hold the
+   reader there. If the session ends meanwhile and the reader delivers
+   afterwards, a `Request` of the ended session is applied after the
+   word that it ended: it forms a link, and spends an admission for a new
+   peer, with a peer that has restarted and knows nothing of it. So a
+   reader whose session has ended gives up the frame it is waiting to
+   deliver, and the event goes in the mailbox only once that reader has
+   ended. A test is asked for: a window of one that is full, a reader
+   waiting with a `Request`, the session's end; the mailbox then holds the
+   session's end and no frame of that session after it.
+2. **A session that is closed while another with the peer goes on.** The
+   design has the event for a session that "ended and was not replaced"
+   (DESIGN 6.2), and the plan's test says it is "delivered once when the
+   last session ends and not on replacement". Two cases leave links only
+   one end holds, and nothing in the core repairs either before the epoch
+   ends.
+   - *A session replaced in the same direction.* When the session that
+     is replaced is one the peer had already seen end (it lost the
+     connection, or restarted, and dialled again before this node
+     noticed), the peer's core was told and dropped its links, and this
+     node's core, not told, keeps them: for the links this node selected
+     it holds `Active` entries the peer no longer has, the dial pass does
+     not ask again for a link it holds, and the peer drops what this node
+     forwards to it.
+   - *A session closed as the duplicate of a collision.* P and H are
+     honest, P's key is the greater, and P selected H on a topic over a
+     session P opened. That session dies on H's side only (`dead_after`,
+     say): H's core is told and drops both halves of the link. H's next
+     send to P opens a session of its own. P has not noticed and now
+     holds two authenticated sessions, one opened by each side;
+     `resolve_collision` keeps the one the smaller key opened, and P
+     closes its own as a duplicate. Told nothing, P's core keeps a link
+     that H dropped and did not select. Saying the event on a replacement
+     in the same direction does not reach this case. (This note first
+     said the plan's rule is right for a collision, both sessions being
+     alive; that holds for two sessions opened at the same moment only.)
+
+   What the core needs is to be told of the end of every established
+   session the network closes or sees closed, a replaced one and the
+   duplicate of a collision among them, before the next frame of the
+   session that goes on. The other end sees the same session end and is
+   told too; both drop, and the links form again at the next dial pass of
+   whichever end selected them, at the cost of a handshake of messages.
+   In a collision the two ends say it at different moments relative to
+   the frames of the surviving session: that they come to hold the same
+   links in every such order wants a test here. The other way, which
+   leaves the design's rule as it is, is in the core: a dial pass that
+   asks again, every so many passes, for the links it holds and selected,
+   which a peer that holds them answers for free. Which of the two is
+   this package's decision with the owner, and the record of it belongs
+   in ADR 0056; the texts of `Inbound::PeerDisconnected`,
+   `Event::PeerDisconnected` and `handle_peer_disconnected` follow it.
 3. **`flush_and_close`.** `NetworkSender` has no such method yet and
    `Node::shutdown` awaits nothing after its loop: the deadline is a limit
    of the transport (`shutdown_flush`), which this package brings.
@@ -2096,11 +2151,13 @@ to leave out. Three things follow for this package.
 **Note (from WP21)**: `NetworkSender::attach_session_policy` is not built:
 it takes a `SessionPolicy`, which is this package's (`deviations.md`,
 W21-1). The window's size is a limit of the transport (`inbound_window`,
-1,024 by default); `InboundWindow::new` takes any size, reads zero as one,
-and its places add up to the size whatever the loop releases. A message
-event that the node's application puts on the queue directly frees a place
-a frame holds, one for each such event, so what the queue holds of frames
-is the window and those (W21-2). After a session loss the core holds no
+1,024 by default); `InboundWindow::new` takes any size, reads zero as one
+and a size above what its semaphore counts as that maximum, and its places
+add up to the size whatever the loop releases. A message event that the
+node's application puts on the queue directly takes no place and frees
+none: the queue marks the frames the network delivered and the loop
+releases for those alone, so what the queue holds of frames is at most
+the window (W21-2). After a session loss the core holds no
 pending dial with the peer until its next dial pass, so the first clause
 of `session_admissible` ("a pending or active dial to the peer") does not
 hold for a peer that reconnects in between; the second clause (a candidate
@@ -2678,6 +2735,16 @@ time (W09-7).
 ## WP34 — Range recovery
 
 **Story**: US7 · **Depends on**: WP33 · **Size**: M · **ADR**: none (0059)
+
+**Note (from WP21)**: DESIGN 7.4 has the session-loss handler tell recovery
+(`on_peer_disconnected`, 14.7). It does not yet (`deviations.md`, W21-3):
+`handle_peer_disconnected` in `src/state/link.rs` drops the links with the
+peer and returns no effects, and nothing named `on_peer_disconnected`
+exists. This package adds that function and the call to it from the
+handler, so `src/state/link.rs` joins the files of T122, which the plan's
+list for the package does not have. The test "a disconnect fails pending
+requests without exclusion" is the one to drive through `apply` with
+`Event::PeerDisconnected`.
 
 - [ ] T121 [US7] Tests first, failing for the right reason before T122: a gap
       filled from one peer; chunks of 64; at most eight requests in flight and

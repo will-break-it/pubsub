@@ -145,6 +145,11 @@ while let Some(event) = event_rx.recv().await {
 }
 ```
 
+As built since feature 018 (WP21): the channel's item is the event together with a
+crate-private mark, set only by the network producer's push for a frame the network
+delivered. The loop reads the mark to give one place of the network's inbound window back
+after `apply`. `EventQueue::push`, and everything else a producer sees, is as above.
+
 The network mailbox becomes the **first producer**, spawned through the same `spawn_producer`
 path the registry reader will use — network and registry are symmetric, both node-owned, both
 aborted on drop:
@@ -233,7 +238,7 @@ pub enum RegistryEvent {
     Left          { node: PeerId },
 }
 
-#[allow(async_fn_in_trait)] // mirrors the Network trait's v1 allowance
+#[allow(async_fn_in_trait)] // as the Network trait had at v1; it now returns a Send future instead
 pub trait Registry: Send + Sync + 'static {
     async fn set_interest(&self, node: PeerId, topics: BTreeSet<TopicId>) -> Result<(), RegistryError>;
     async fn unregister(&self, node: PeerId) -> Result<(), RegistryError>;
