@@ -53,8 +53,11 @@
 //! states; its JSON is read into types with the fields above and nothing
 //! else is kept; every hash is of its length, every number fits its type.
 //! A transaction's CBOR is at most [`MAX_TX_CBOR_LEN`] bytes, and so are
-//! the datums and token names kept of one transaction, which are in its
-//! own bytes. An inline datum longer than [`MAX_DATUM_LEN`] is given as no
+//! the fewest bytes of it that the outputs kept of one transaction take:
+//! the address and value of each, its datum, and each token's name, the
+//! name's length and the quantity. So what one transaction makes the
+//! reader hold is bounded with its length, its outputs and tokens
+//! included. An inline datum longer than [`MAX_DATUM_LEN`] is given as no
 //! datum, so that the output is read as nothing by every node alike: the
 //! registry reader decodes a datum into up to about 128 bytes for each of
 //! its bytes. Of a transaction's bytes every encoding the ledger reads is
@@ -65,9 +68,12 @@
 //! A range is answered with at most [`KoiosConfig::max_range_txs`]
 //! transactions, which hold at most [`KoiosConfig::max_range_bytes`] in
 //! memory; over either it is [`ChainError::RangeTooLarge`], and the caller
-//! asks for it in narrower parts. Anything else that is not as the table
-//! says is [`ChainError::Malformed`]; no answer, or an answer with an error
-//! status, is [`ChainError::Unavailable`].
+//! asks for it in narrower parts. The bytes are counted as each batch, or
+//! each half of one, is read, and nothing more is asked for once they are
+//! over: beyond the bound the reader holds only the answers for the one
+//! batch being read and what is read from them. Anything else that is
+//! not as the table says is [`ChainError::Malformed`]; no answer, or an
+//! answer with an error status, is [`ChainError::Unavailable`].
 //!
 //! # One instance
 //!
@@ -136,6 +142,14 @@ const MAX_WAIT: Duration = Duration::from_secs(30);
 /// well, and those above its last height, which an instance that does not
 /// apply the filter lists. One block holds far fewer transactions.
 const MAX_ROWS_BESIDE_RANGE: usize = 10_000;
+
+/// The fewest bytes an output kept takes in its transaction: the 29 bytes
+/// of an address with a payment credential and one byte of its value.
+const MIN_OUTPUT_LEN: usize = 30;
+
+/// The fewest bytes a token takes in its transaction beside its name: one
+/// for the name's length and one for its quantity.
+const MIN_TOKEN_LEN: usize = 2;
 
 type Blake2b256 = Blake2b<U32>;
 
@@ -665,25 +679,27 @@ impl KoiosClient {
     }
 
     /// The transactions of `batch` that were applied in full, each reduced
-    /// to what the reader needs.
+    /// to what the reader needs, kept in `held`.
     ///
     /// How long the answer for a batch is is not the reader's to bound: a
     /// row describes its transaction at a length the instance chooses. A
     /// batch whose answer is over the limit is therefore asked for again
     /// in two halves, down to one transaction, and only an answer for one
-    /// transaction that is over the limit is malformed.
+    /// transaction that is over the limit is malformed. What each smaller
+    /// batch read holds is counted against the range's bound before the
+    /// next is asked for.
     fn content(
         &self,
         batch: &[Hash32],
         listed: &BTreeMap<Hash32, u64>,
         watched: &BTreeSet<Hash28>,
-    ) -> Result<Vec<ChainTx>, ChainError> {
-        let mut found = Vec::new();
+        held: &mut Held,
+    ) -> Result<(), ChainError> {
         // The batches still to ask for, the next one last.
         let mut waiting = vec![batch];
         while let Some(batch) = waiting.pop() {
             match self.content_of(batch, listed, watched)? {
-                Content::Read(txs) => found.extend(txs),
+                Content::Read(txs) => held.keep(txs)?,
                 Content::TooLong(endpoint) => {
                     if batch.len() < 2 {
                         return Err(self.too_long(endpoint));
@@ -694,7 +710,7 @@ impl KoiosClient {
                 }
             }
         }
-        Ok(found)
+        Ok(())
     }
 
     /// The transactions of `batch`, unless one of the two answers that
@@ -867,6 +883,35 @@ enum Failed {
     TooLong,
 }
 
+/// The transactions of one range read so far, and what they make the
+/// reader hold against the range's bound.
+struct Held {
+    after: u64,
+    upto: u64,
+    txs: Vec<ChainTx>,
+    /// What `txs` holds, counted by [`held_bytes`].
+    bytes: usize,
+    limit: usize,
+}
+
+impl Held {
+    /// Keeps `txs`, unless the range then holds more than its bound.
+    fn keep(&mut self, txs: Vec<ChainTx>) -> Result<(), ChainError> {
+        self.bytes = txs
+            .iter()
+            .map(held_bytes)
+            .fold(self.bytes, usize::saturating_add);
+        if self.bytes > self.limit {
+            return Err(ChainError::RangeTooLarge {
+                after: self.after,
+                upto: self.upto,
+            });
+        }
+        self.txs.extend(txs);
+        Ok(())
+    }
+}
+
 /// The answers for a batch of transactions.
 enum Content {
     Read(Vec<ChainTx>),
@@ -936,8 +981,8 @@ impl ChainSource for KoiosClient {
     /// A range with more than [`KoiosConfig::max_range_txs`] transactions,
     /// or whose transactions would make the reader hold more than
     /// [`KoiosConfig::max_range_bytes`], is [`ChainError::RangeTooLarge`],
-    /// and no further batch is asked for once it is over. With the default
-    /// limits a range of one block never is.
+    /// and no further batch, nor half of one, is asked for once it is
+    /// over. With the default limits a range of one block never is.
     fn transactions(
         &mut self,
         watched: &[Hash28],
@@ -954,16 +999,17 @@ impl ChainSource for KoiosClient {
         let watched: BTreeSet<Hash28> = watched.iter().copied().collect();
         let listed = self.touching(&watched, after, upto)?;
         let hashes: Vec<Hash32> = listed.keys().copied().collect();
-        let mut found = Vec::new();
-        let mut held = 0_usize;
+        let mut held = Held {
+            after,
+            upto,
+            txs: Vec::new(),
+            bytes: 0,
+            limit: self.limits.max_range_bytes,
+        };
         for batch in hashes.chunks(self.limits.tx_batch) {
-            let txs = self.content(batch, &listed, &watched)?;
-            held = txs.iter().map(held_bytes).fold(held, usize::saturating_add);
-            if held > self.limits.max_range_bytes {
-                return Err(ChainError::RangeTooLarge { after, upto });
-            }
-            found.extend(txs);
+            self.content(batch, &listed, &watched, &mut held)?;
         }
+        let mut found = held.txs;
         found.sort_by_key(|tx| tx.position);
         let ordered = found
             .windows(2)
@@ -1410,8 +1456,11 @@ fn watched_outputs(
     const ENDPOINT: &str = "/tx_info";
     let bad = |what| malformed(ENDPOINT, what);
     let mut outputs = Vec::new();
-    // The datums and token names kept, which are in the transaction's own
-    // bytes and so are at most as long as a transaction can be.
+    // The fewest bytes of the transaction that the outputs kept take: each
+    // output's address and value, its datum, and each token's name with
+    // its length and quantity. They are in the transaction's own bytes,
+    // so they are at most as long as a transaction can be, and what is
+    // held of one transaction is bounded with them.
     let mut kept = 0_usize;
     for row in rows {
         let Some(payment) = row.payment_addr.cred.map(|cred| cred.0) else {
@@ -1443,9 +1492,9 @@ fn watched_outputs(
         };
         kept = tokens
             .iter()
-            .map(|token| token.name.len())
+            .map(|token| token.name.len().saturating_add(MIN_TOKEN_LEN))
             .chain(inline_datum.as_ref().map(Vec::len))
-            .fold(kept, usize::saturating_add);
+            .fold(kept.saturating_add(MIN_OUTPUT_LEN), usize::saturating_add);
         if kept > MAX_TX_CBOR_LEN {
             return Err(bad("outputs longer than a transaction can be"));
         }

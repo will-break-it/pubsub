@@ -872,6 +872,59 @@ fn what_is_kept_of_one_transaction_is_bounded_by_its_greatest_length() {
     assert!(matches!(error, ChainError::Malformed(_)), "{error}");
 }
 
+/// The outputs and tokens kept of one transaction are bounded by its
+/// greatest length as well, and not only their datums and names: an
+/// output takes at least the 29 bytes of its address and one of its value
+/// in the transaction, a token at least its name and two bytes more.
+#[test]
+fn the_outputs_and_tokens_kept_of_one_transaction_are_bounded_by_its_greatest_length() {
+    let with = |outputs: usize, tokens: usize| {
+        edited("tx_info.json", 0, move |row| {
+            let mut first = row["outputs"][0].clone();
+            first["inline_datum"] = Value::Null;
+            let asset = first["asset_list"][0].clone();
+            first["asset_list"] = Value::Array(
+                (0..tokens)
+                    .map(|index| {
+                        let mut asset = asset.clone();
+                        asset["asset_name"] = json!(format!("{index:064x}"));
+                        asset
+                    })
+                    .collect(),
+            );
+            row["outputs"] = Value::Array(
+                (0..outputs)
+                    .map(|index| {
+                        let mut output = first.clone();
+                        output["tx_index"] = json!(index);
+                        output
+                    })
+                    .collect(),
+            );
+        })
+    };
+
+    // Outputs with neither a datum nor a token.
+    let within = MAX_TX_CBOR_LEN / 64;
+    let stub = Stub::serve(fixtures_but("/tx_info", with(within, 0)));
+    let read = read_recorded(&stub).expect("the transactions");
+    assert_eq!(read[0].outputs.len(), within);
+    let over = MAX_TX_CBOR_LEN / 30 + 1;
+    let stub = Stub::serve(fixtures_but("/tx_info", with(over, 0)));
+    let error = read_recorded(&stub).expect_err("more outputs than a transaction holds");
+    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
+
+    // Tokens of 32-byte names in one output.
+    let within = MAX_TX_CBOR_LEN / 64;
+    let stub = Stub::serve(fixtures_but("/tx_info", with(1, within)));
+    let read = read_recorded(&stub).expect("the transactions");
+    assert_eq!(read[0].outputs[0].tokens.len(), within);
+    let over = MAX_TX_CBOR_LEN / 34 + 1;
+    let stub = Stub::serve(fixtures_but("/tx_info", with(1, over)));
+    let error = read_recorded(&stub).expect_err("more tokens than a transaction holds");
+    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
+}
+
 /// A token's name is at most 32 bytes, the ledger's limit, or no name.
 #[test]
 fn a_token_name_is_read_up_to_its_length_on_the_ledger() {
@@ -2325,6 +2378,52 @@ fn a_range_over_its_bytes_is_too_large() {
             .expect("seven")
             .len(),
         7
+    );
+}
+
+/// The bytes of a range are counted as each smaller batch is read, when a
+/// batch is asked for in halves: no further half is asked for once they
+/// are over.
+#[test]
+fn a_batch_asked_for_in_halves_stops_at_the_bytes_of_the_range() {
+    let history = seven_transactions();
+    // The longest answer the stub gives for one of the seven.
+    let longest = {
+        let ledger = history.ledger.lock().expect("the ledger");
+        let length = |rows: Vec<Value>| serde_json::to_vec(&rows).expect("JSON").len();
+        ledger
+            .placed()
+            .map(|(_, _, _, tx)| {
+                let one = BTreeSet::from([tx.hash]);
+                length(ledger.tx_info(&one)).max(length(ledger.tx_cbor(&one)))
+            })
+            .max()
+            .expect("transactions")
+    };
+    let mut config = history.stub.config();
+    config.page_size = 1;
+    config.tx_batch = 7;
+    // Only an answer for one transaction is within the limit.
+    config.max_body_bytes = longest as u64;
+    config.max_range_bytes = 1000;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let error = client
+        .transactions(&[WATCHED_A], 0, 5)
+        .expect_err("seven transactions");
+    assert!(
+        matches!(error, ChainError::RangeTooLarge { after: 0, upto: 5 }),
+        "{error}"
+    );
+    let read: BTreeSet<Hash32> = history
+        .stub
+        .asked_for("/tx_cbor")
+        .iter()
+        .flat_map(asked_hashes)
+        .collect();
+    assert!(
+        read.len() < 7,
+        "{} of the seven transactions fetched",
+        read.len()
     );
 }
 
