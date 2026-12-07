@@ -240,6 +240,27 @@ W31-9), with three differences from the bullets above:
   of a stream, the node knows only that the position is accepted and
   refuses every further content for it.
 
+After the review of WP31 (`analysis.md`, addendum 25; `deviations.md`,
+W31-2, W31-5, W31-6 and W31-9), with four more:
+
+- The count of missing ranges gives a position up only where a message
+  above the head reveals one range too many. A message for a missing
+  position gives nothing up: one that would split a range of a stream at
+  its limit is refused (`DropCause::GapLimit`) and the position stays
+  missing. Otherwise a peer that brings every other message of a range
+  makes the node give up, and then refuse, the messages in between.
+- A message at or below the head of its stream is accepted only while
+  half the stream's allowance is left after it; a message above the head
+  may use all of it. Otherwise a peer that replays a stream's old
+  messages has its new ones refused.
+- A topic that ends for the node ends its streams: their missing
+  positions are given up and reported. The tracks stay while the store
+  holds a body of the stream and until the last message accepted on it
+  would have expired, so a topic that comes back within its retention is
+  not met anew.
+- The stream of the node's own key is not held to
+  `max_streams_per_topic` and never makes room for another.
+
 ### What the application is told
 
 `AppNotification` (`#[non_exhaustive]`): `Delivered`, `GapDetected`,

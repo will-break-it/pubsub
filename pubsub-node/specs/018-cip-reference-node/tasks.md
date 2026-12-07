@@ -2317,8 +2317,22 @@ sixteen positions of a stream; beyond that, and for a position whose body
 a byte bound took after the store had recorded it, the node knows that
 the position is accepted and refuses every further content for it, the
 second of a pair among them. A stream is no longer tracked once it made
-room for another or its topic ended for the node, and a message of it
-that arrives later is the first of a new stream.
+room for another, or once its topic has stayed ended for the node beyond
+the retention of what was accepted on it, and a message of it that
+arrives later is the first of a new stream.
+
+**After the review** (`analysis.md`, addendum 25, F141 to F154;
+`deviations.md`, W31-2, W31-3, W31-5, W31-6, W31-9, W31-12, W31-13):
+a topic that ends for the node keeps the tracks of its streams through
+their retention, so a topic that comes back is not met anew; a fill
+gives no position up, and one that would split a range of a stream at
+its limit is refused (`DropCause::GapLimit`); a message at or below the
+head of its stream leaves half the allowance to what is above it; the
+stream of the node's own key is not held to the limit on streams; a
+track that goes is logged. Deferred: a copy of a message whose body is
+not held costs a signature verification (F153, W31-13). 66 tests in
+`src/recovery/tracker.rs`, 43 in `src/state/tests/cip_recovery.rs`; 1713
+in the library.
 
 - [x] T111 [US7] Tests first, failing for the right reason before T112:
       property: tracker invariants under random sequences; the grace period;
@@ -2450,6 +2464,18 @@ that arrives later is the first of a new stream.
 ## WP34 — Range recovery
 
 **Story**: US7 · **Depends on**: WP33 · **Size**: M · **ADR**: none (0059)
+
+**Note (from the review of WP31)**: two rules of the acceptance point
+bear on a recovered run (`deviations.md`, W31-5 and W31-9). A message
+strictly inside a missing range of a stream that has
+`max_gaps_per_stream` ranges is refused (`GapLimit`), so a run for such
+a stream is applied from an end of the range it lies in, the last
+message first for the highest chunk, or its first message is refused
+and the rest with it. And a recovered message is at or below the head
+of its stream, so it is accepted only while half the stream's allowance
+is left after it: a refusal as `RateLimited` is a reason to ask again
+later, not a strike. The property of T121 holds for a stream that is not
+publishing at the full rate of its allowance meanwhile.
 
 - [ ] T121 [US7] Tests first, failing for the right reason before T122: a gap
       filled from one peer; chunks of 64; at most eight requests in flight and
@@ -2784,6 +2810,25 @@ Consequences): the earliest registration of a key is the entry, so a
 registration by such an operator cannot be displaced by the key's holder
 while its output stands. The feedback names both remedies: the deployment
 in the proof, or a way for a key to revoke an operator.
+
+**Note**: two more, from the review of WP31 (`analysis.md`, F142 and
+F152; `deviations.md`, W31-5 and W31-9), each beside an item of DESIGN
+20. *Beside item 15* (a late message for a position the node no longer
+remembers is dropped): the bounded record can be driven by a peer that
+is not the publisher. Messages brought in ascending order with one
+position skipped each time reveal one missing range each; beyond the
+bound the lowest is given up, and beyond the bound of the given-up
+record it is forgotten, so the genuine message for it is refused when it
+arrives. The CIP's "a missing message that arrives later MUST be
+delivered" and any bound on what a node tracks per stream meet here; the
+feedback is that the CIP say which gives way, or give the bound.
+*Beside item 25* (the acceptance rate is this implementation's): one
+byte rate per publisher is not enough. Old messages of a publisher,
+genuine and replayed by any peer to a node that met the stream late,
+are accepted late and draw on the same rate as its new ones. This
+implementation reserves half the allowance for messages above the head
+of the stream; the feedback is that a rate limit in the CIP, if it
+names one, distinguish the two.
 
 - [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
       behaviour. Doc tests pass; every test named in `correspondence.md`

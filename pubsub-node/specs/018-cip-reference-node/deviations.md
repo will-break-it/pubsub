@@ -2747,10 +2747,11 @@ another, are silent, or could not be built as written.
 - **Why it ends**: a node accepts a message once. While it holds the body
   the store knows the hash; whatever the store kept, the stream's track
   knows the position, and where the node needs it the hash (W31-3). A
-  track is removed only at an epoch install, or under W31-2, and links are
-  cleared at an install, so no copy sent in one epoch arrives in the next.
-  Within an epoch a node therefore accepts, and sends on, a message at
-  most once.
+  track is removed only at an epoch install, when its topic has ended for
+  the node and nothing accepted on it would still be held (W31-6), or
+  under W31-2, and links are cleared at an install, so no copy sent in one
+  epoch arrives in the next. Within an epoch a node therefore accepts, and
+  sends on, a message at most once.
 
 ### W31-2 — which stream makes room for a new one
 
@@ -2761,8 +2762,22 @@ another, are silent, or could not be built as written.
 - **Built**: a track may go only if, at the last epoch install, it had no
   missing range and the store held no body of its stream, and nothing has
   been accepted on it since. Among those the lowest head goes first, then
-  the lowest publisher key. If there is none the message is refused
-  (`StreamLimit`), a publication of the node's own included.
+  the lowest publisher key. If fewer may go than it takes, none goes and
+  the message is refused (`StreamLimit`): a refusal changes nothing.
+- **The node's own stream** (review of WP31, `analysis.md`, F154): the
+  stream of the node's own key is not held to the limit and never makes
+  room. It is tracked beside the streams the limit allows, one more track
+  per topic, whether a publication or a peer brought its first message.
+  As first built, a publication of the node's own was refused like any
+  first message, so as many other publishers as the limit, each with a
+  body or a gap, kept the node from publishing, and from learning its own
+  head through catch-up, which the publication gate of DESIGN 14.6 waits
+  for. A topic above its limit by that one track takes a new stream only
+  if two tracks may go.
+  `the_nodes_own_stream_is_tracked_beyond_the_limit_and_makes_no_room`,
+  `a_topic_that_cannot_make_room_for_a_new_stream_keeps_every_stream`.
+  The keys of `local_signers` (DESIGN 8.4) are a later package's; whether
+  their streams are exempt as well is for that package to say.
 - **Reason**: the design's rule removes a track at any moment, and with it
   the node's only knowledge of the messages of that stream whose bodies
   the store did not keep. A copy of such a message still in flight is then
@@ -2796,7 +2811,16 @@ another, are silent, or could not be built as written.
     in the store. It lives in the entry only.
   - An entry is let go when the floor passes its position, at the install
     of the epoch in which the later of its bodies would have expired, or
-    as the lowest of more than sixteen.
+    as the lowest of more than sixteen. The later of the two is the later
+    of the expiry the entry had and the one of the content that joins it
+    (review of WP31, `analysis.md`, F147): as first built, a first content
+    that lived in the entry only lost its expiry to the second's, which
+    is the earlier where the topic's retention was lowered in between.
+    `a_pair_outlives_a_second_content_accepted_under_a_shorter_retention`.
+  - The floor passes every position of a stream whose topic ended for the
+    node (W31-6), so the entries of such a stream go with the end. What
+    was accepted there stays accepted; a second content for it is refused
+    as settled.
 - **Reason**: limits 1, 2 and 5 of W09-9 are about messages the store
   never records. With no hash kept for them, a returning copy and a
   different content for the same position look the same to the node. It
@@ -2830,13 +2854,17 @@ delivered twice within the life of a track.
 2. **Beyond sixteen positions of a stream.** The same, for the lowest
    positions of a stream of which more than sixteen have an entry.
    `the_contents_of_at_most_sixteen_positions_are_remembered_without_a_body`.
-3. **A stream that made room, or whose topic ended for the node.** Its
-   track is gone. A message of it that arrives later is the first of a
-   new stream: refused while there is no room, accepted once when there
-   is, though the node had accepted it before. Where the store still
-   holds the body it is a duplicate as ever.
-   `a_message_of_a_stream_that_made_room_does_not_circulate`,
-   `a_topic_subscribed_again_knows_the_bodies_it_still_holds`.
+3. **A stream that made room, or whose topic stayed ended for the node
+   beyond its retention.** Its track is gone. A message of it that
+   arrives later is the first of a new stream: refused while there is no
+   room, accepted once when there is, though the node had accepted it
+   before. Where the store still holds the body it is a duplicate as
+   ever. `a_message_of_a_stream_that_made_room_does_not_circulate`,
+   `a_message_the_store_did_not_keep_is_not_accepted_again_when_its_topic_is_back`
+   (its last lines).
+   As first built this case held for every topic that ended, from the
+   install that ended it, and did more than the paragraph said: see
+   W31-6.
 
 ### W31-5 — the tracker's types
 
@@ -2855,9 +2883,52 @@ delivered twice within the life of a track.
   (`MAX_EPOCH_HEADS`), the oldest let go first. The settings bound
   neither the longest retention nor the extra epochs of the horizon from
   above: a horizon of more than 256 epochs is never reached, and the
-  window and the count bound the track all the same. The count rule is
-  applied after a fill as well as after an advance: a fill inside a range
-  makes two of it.
+  window and the count bound the track all the same.
+- **The count after a fill** (review of WP31, `analysis.md`, F152). A
+  fill strictly inside a range makes two of it, which the appendix does
+  not count: its count rule runs in `advance` only, and a window of 1024
+  can then hold 512 ranges of a stream. As first built the count rule ran
+  after a fill too and gave up the lowest range. That let any linked
+  peer make a node give positions up. In the review's run a stream was
+  met at sequence number 2000 and the peer brought every other message
+  of the window: 448 ranges were given up, the record of given-up ranges
+  forgot all but 64, and 384 genuine messages were refused as settled
+  from then on. **Built now**:
+  a fill gives nothing up. A message strictly inside a missing range of
+  a stream that has `max_gaps_per_stream` ranges does not fit
+  (`StreamTrack::fill_fits`) and is refused with `DropCause::GapLimit`,
+  a cause DESIGN 8.3 does not list; its position stays missing. A
+  message at either end of a range fits always, so a range is still
+  filled from its ends, and a stream at its limit is filled completely
+  by messages that arrive in order.
+  `a_message_inside_a_missing_range_is_refused_where_it_would_make_one_range_too_many`,
+  `every_other_message_of_a_range_gives_nothing_up`.
+  **For WP34**: a run recovered into a stream at its limit has to be
+  applied from an end of the range it lies in (the last message first
+  for the highest chunk of a range), or its first message is refused and
+  the rest with it.
+- **What is left of that exposure, by the design's own rule.** Messages
+  that arrive above the head in ascending order with one position
+  skipped each time reveal one range each, and `advance` gives up the
+  lowest of more than `max_gaps_per_stream` (appendix D 2.5); the record
+  of given-up ranges forgets the lowest of more than as many (DESIGN
+  14.2), and a forgotten position is settled. A peer that brings 1, 3,
+  5 and so on of a stream the node has not seen, ahead of the peers that
+  bring the rest, therefore still makes the node refuse the earliest of
+  the others. Refusing the message that reveals one range too many would
+  stop the stream's head instead, against the CIP's "continue delivering
+  newer messages"; not forgetting is the unbounded record the design
+  rules out. Not changed. It is the departure DESIGN 14.2 states
+  (feedback item 15), with one thing the design does not say: a peer
+  that is not the publisher can bring it about. Carried to the note on
+  WP39.
+- **A stream that ends** (`StreamTrack::end`, W31-6): the floor is raised
+  past the head for `TopicEnded`, and the declared ranges are returned in
+  place of events, since a range the application was not told of is
+  given up without a report there.
+- **`held_until`**: the epoch at whose install the last message accepted
+  on the stream expires, or would have. It is what keeps the track of an
+  ended topic (W31-6).
 - **The horizon** may raise the floor to one above the head. Every
   position is then settled or given up, and the next message of the
   stream advances the head as before.
@@ -2878,13 +2949,39 @@ delivered twice within the life of a track.
   reads it.
 - **Steps of 3.8 built**: evict what expired; name the subscribed topics
   to the store; end the topics no longer subscribed (a final report for
-  each declared range, the tracks dropped, the bodies kept: DESIGN 14.1,
-  "No purge on revocation or topic end", over the appendix's
-  `purge_topic`); review the standings; the horizon rule; and one step
-  the appendix does not have, marking the tracks that may make room
-  (W31-2). **Not built, being later packages'**: clearing requests and
-  serving budgets and starting catch-up rounds (WP32 to WP34), restore
-  and persistence (WP35).
+  each declared range, the bodies kept: DESIGN 14.1, "No purge on
+  revocation or topic end", over the appendix's `purge_topic`); review
+  the standings; the horizon rule; and one step the appendix does not
+  have, marking the tracks that may make room (W31-2). **Not built, being
+  later packages'**: clearing requests and serving budgets and starting
+  catch-up rounds (WP32 to WP34), restore and persistence (WP35).
+- **The tracks of an ended topic** (review of WP31, `analysis.md`, F141).
+  DESIGN 14.4 says to finalise the gaps and keep the bodies; it does not
+  say what becomes of the tracks. As first built they were dropped at
+  the install that ended the topic. A topic subscribed again within its
+  retention was then met anew while the store still held its bodies: the
+  next message of a stream began a track that took every earlier
+  position for missing, the application was told of a gap for messages
+  it had received, the gap could never close because a copy of a held
+  body is a duplicate before the track is asked, and once the bodies had
+  expired the same messages were accepted and delivered a second time.
+  **Built now**: each stream of an ended topic ends. Its declared ranges
+  are reported with `TopicEnded`, every missing position is given up, and
+  the floor passes the head. The track stays while the store holds a body
+  of the stream and until the last message accepted on it would have
+  expired, whatever the store kept; at the first install after that with
+  the topic still ended it goes. A topic that comes back before finds
+  what was accepted accepted, and takes a message for a position that
+  was given up, late. `a_topic_subscribed_again_knows_what_it_accepted`,
+  `a_position_missing_when_its_topic_ended_is_taken_late_when_the_topic_is_back`,
+  `a_stream_with_no_body_is_tracked_through_its_retention_after_its_topic_ended`.
+  A track of an ended topic counts among the streams of its topic and
+  may make room like any idle one once the topic is back.
+- **A track that goes is logged** (review of WP31, F151): one
+  `stream_untracked` event for each, with the topic, the publisher, the
+  head and the cause, `made_room` or `topic_ended`, from the state
+  transition. A later second acceptance of a message of that stream can
+  be traced to it.
 - **`on_tick`** declares the gaps whose grace period has ended and keeps
   the tick. Scheduling requests is WP34's.
 - **`on_authorisation_changed`** parks and unparks. It purges nothing
@@ -2938,6 +3035,30 @@ delivered twice within the life of a track.
   permitted rate"). The tick is the last one the slot clock told; a state
   that was never told one is at tick 0, where every stream has its
   capacity and regains nothing.
+- **The reserve for the head** (review of WP31, `analysis.md`, F142; not
+  in the design). The design has one allowance per stream, and every
+  message a peer brings draws on it, also one for a given-up position
+  below the floor. A node that met a stream late has the whole of its
+  history as given-up positions, so a linked peer that replayed fifteen
+  old messages of the largest payload, each genuine and each accepted
+  late and sent on, had the stream's new messages refused as
+  `RateLimited`, and one more per tick kept it so; the replay being
+  forwarded, at every node downstream that met the stream late as well.
+  **Built now**: a message above the head of its stream, or the first of
+  a stream, may use the whole allowance. One at or below the head is
+  accepted only if the allowance covers it and `ACCEPT_HEAD_RESERVE`
+  more, half the capacity, a constant of the implementation like the
+  two of DESIGN 14.1. What a stream publishes now, at up to the rate the
+  allowance regains, is therefore never held up by its past; the burst a
+  replay can take from it is half the capacity.
+  `old_messages_leave_half_the_allowance_to_the_head_of_the_stream`.
+  **Consequence for recovery**: a recovered message is at or below the
+  head, so recovery proceeds while the allowance is above its half, and
+  waits while a stream publishes at the full rate from an allowance
+  below it. Carried to the note on WP39 beside feedback item 25.
+- **A refusal takes nothing from the allowance**, whatever the refusal:
+  `a_refused_message_takes_nothing_from_the_allowance`, and the
+  fingerprint of `assert_dropped_unchanged`, which holds the whole track.
 
 ### W31-10 — files changed beyond the plan's list
 
@@ -2949,6 +3070,9 @@ delivered twice within the life of a track.
 - `src/state/tests/cip_message.rs`: the tests of W09-9 turned round; its
   fixtures are visible to `cip_recovery.rs`; its fingerprint of a state
   has the tracks.
+- `src/state/drop_cause.rs` (review of WP31): `DropCause::GapLimit`, tag
+  `gap_limit`, the twentieth cause and one DESIGN 8.3 does not list
+  (W31-5).
 - `src/state/tests/mod.rs`: the new module.
 - `src/recovery/types.rs`, which the plan lists, needed no change.
 - `docs/decisions/0058-…`, `tasks.md` and this file.
@@ -3000,6 +3124,73 @@ delivered twice within the life of a track.
 - **A fixture writes the tick** into the state (`pass_ticks`) where a test
   of `cip_message` needs 255 ticks: told through the slot clock, they
   would carry the state past the end of its epoch.
+
+### W31-12 — after the review: the tests that could not fail, and what was shown to fail
+
+The review of WP31 (`analysis.md`, addendum 25) found tests of this
+package that pass with the rule they are about removed. What was done:
+
+- **"A refusal changes nothing"** was checked on the number of tracked
+  streams and a track's gap report. The fingerprint now holds the whole
+  track of the message's stream (floor, head, missing and given-up
+  ranges, remembered contents, allowance, last expiry) and the tick.
+- **The topic's retention** was 2 in the fixtures and so was the default
+  of a topic that states none. The fixtures' nodes now give such a topic
+  5 epochs (`UNSTATED_RETENTION`), and one test changes a topic's
+  retention between two installs.
+- **The store at an install** had a test for the eviction only. Two
+  more: a topic's share follows the subscriptions of the epoch, and what
+  expired leaves before the store is divided.
+- **A late message delivered once** was asserted where the store held
+  the late body, so the store refused its copy. One more example where
+  it does not.
+- **The tracker's properties** asserted the bounds of the remembered
+  contents on a record that was always empty. Every position a script
+  takes is now remembered, with an expiry and at random a second
+  content; the first property also runs under a wide window, a high
+  count and a long horizon, where more than sixteen positions come
+  together.
+- **Single changes**, twenty-one, each made in the checkout, run against
+  `recovery::`, `cip_recovery`, `cip_message` and `cip_epoch` (305
+  tests) and taken back: an ended track kept only with a body (2 tests
+  fail); never kept (7); a stream that ends gives nothing up (5); a fill
+  fits always (5); no reserve (1); `remember` replaces the expiry (2);
+  the node's own stream held to the limit (2); the node's own stream may
+  make room (1); a duplicate the store holds charges the allowance (1);
+  a settled message charges it (11); the horizon from the default
+  retention (2); the expiry from the default retention (14); the expiry
+  of what is remembered from a constant (1); the store not told the
+  subscriptions (2); the store divided before what expired leaves (1); a
+  late message left in the given-up record (2); `make_room` removing
+  before it knows there is room (2); the last expiry of a stream not
+  recorded (1); and against the two properties of the tracker alone: the
+  remembered contents not capped (fails, five runs of five), not let go
+  at their expiry (1), not let go at the floor (2).
+- **Counts**: 66 tests in `src/recovery/tracker.rs` (60), 43 in
+  `src/state/tests/cip_recovery.rs` (31), 53 in `cip_message.rs` as
+  before; 1713 in the library with all features (1695).
+
+### W31-13 — a copy of a message whose body is not held is verified again
+
+- **Design** (8.2): the fast path before the verifier is for a copy
+  "whose hash is held and whose signature bytes equal the stored
+  copy's".
+- **Built**: that. Since W31-1 a message is forwarded whatever the store
+  kept of it, so the copies of a message whose body no store keeps come
+  back from the neighbours, and each costs a signature verification
+  before the acceptance point refuses it as a duplicate or as settled.
+  A linked peer can send such copies at will, as it can send any genuine
+  message again once its body has expired.
+- **Not changed** (review of WP31, `analysis.md`, F153, deferred). Two
+  remedies were looked at. Keeping the verified signature beside the
+  hashes a track remembers extends the fast path to sixteen positions of
+  a stream, which covers the neighbours' copies and not a replay of
+  anything older. Asking the track before the verifier, and refusing
+  what is settled unverified, covers both, and lets a forged copy for a
+  settled position go without the report that DESIGN 8.2 keeps the
+  verification for. Which of the two, or a charge per refused copy on
+  the peer that sent it, is a decision for the owner; nothing unverified
+  is recorded either way.
 
 ## WP37 — Indexer-backed reader
 
