@@ -278,14 +278,13 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use proptest::prelude::*;
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
     use super::{
         next_tick, slot_ticker, unix_ms_of, whole_ms, ClockError, ClockNote, ManualClock,
         SlotClock, Told, WallClock, DEFAULT_TICK_PERIOD, SHORTEST_TICK_PERIOD,
     };
     use crate::chain::{ClockAnchor, Slot};
-    use crate::event::{Event, EventQueue};
+    use crate::event::{Event, EventQueue, EventReceiver};
 
     fn slot_clock(slot: u64, unix_ms: u64, slot_length_ms: u64) -> SlotClock {
         SlotClock::new(ClockAnchor {
@@ -634,13 +633,8 @@ mod tests {
     /// A ticker over `wall` with this period, and the end of its queue a
     /// node would read.
     fn ticking(wall: Arc<dyn WallClock>, period: Duration) -> Ticking {
-        let (tx, rx) = unbounded_channel();
-        let task = tokio::spawn(slot_ticker(
-            EventQueue::new(tx),
-            ticker_clock(),
-            wall,
-            period,
-        ));
+        let (queue, rx) = EventQueue::channel();
+        let task = tokio::spawn(slot_ticker(queue, ticker_clock(), wall, period));
         Ticking { rx, task }
     }
 
@@ -653,7 +647,7 @@ mod tests {
     }
 
     struct Ticking {
-        rx: UnboundedReceiver<Event>,
+        rx: EventReceiver,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -760,9 +754,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slots_shorter_than_the_period_are_told_as_the_one_the_clock_is_in() {
         let wall = Arc::new(ManualClock::new(0));
-        let (tx, mut rx) = unbounded_channel();
+        let (queue, mut rx) = EventQueue::channel();
         let task = tokio::spawn(slot_ticker(
-            EventQueue::new(tx),
+            queue,
             slot_clock(0, 0, 10),
             wall.clone(),
             Duration::from_millis(100),

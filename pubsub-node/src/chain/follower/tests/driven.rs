@@ -9,14 +9,13 @@
 //! chain, polled by hand at the same wall clock: the reference.
 
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinHandle;
 
 use super::super::{follower_loop, hand_over, READER_STOPPED, SHORTEST_POLL_INTERVAL};
 use super::*;
 use crate::chain::AddressBook;
 use crate::epoch::TipView;
-use crate::event::{Event, EventQueue};
+use crate::event::{Event, EventQueue, EventReceiver};
 use crate::network::PeerDirectory;
 use crate::peer::PeerId;
 
@@ -35,7 +34,7 @@ struct Driven {
     /// wall clock the one the loop is told the slot by.
     reference: World,
     book: AddressBook,
-    rx: UnboundedReceiver<Event>,
+    rx: EventReceiver,
     task: JoinHandle<()>,
 }
 
@@ -44,10 +43,10 @@ struct Driven {
 fn drive(reference: World, config: FollowerConfig) -> Driven {
     let nonces: Box<dyn LedgerNonceSource> = Box::new(reference.source.clone());
     let core = FollowerCore::new(config, Arc::new(CipRules), Some(nonces));
-    let (tx, rx) = unbounded_channel();
+    let (queue, rx) = EventQueue::channel();
     let book = AddressBook::default();
     let task = tokio::spawn(follower_loop(
-        EventQueue::new(tx),
+        queue,
         core,
         Box::new(reference.source.clone()),
         reference.clock,
@@ -401,9 +400,9 @@ impl ChainSource for Panics {
 #[tokio::test(start_paused = true)]
 async fn a_poll_that_panics_is_said_once_and_ends_the_loop() {
     let world = World::deployed();
-    let (tx, mut rx) = unbounded_channel();
+    let (queue, mut rx) = EventQueue::channel();
     let task = tokio::spawn(follower_loop(
-        EventQueue::new(tx),
+        queue,
         FollowerCore::new(config(0, 1), Arc::new(CipRules), None),
         Box::new(Panics),
         world.clock,

@@ -325,8 +325,7 @@ impl Node {
         let state: Arc<Mutex<NodeState>> = Arc::new(Mutex::new(state));
         let state_for_task = Arc::clone(&state);
 
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-        let events = EventQueue::new(event_tx);
+        let (events, mut event_rx) = EventQueue::channel();
 
         // The single consumer: drain the event queue and run each event in
         // arrival order through the pure transition, then execute whatever
@@ -335,7 +334,14 @@ impl Node {
         // and released before effects execute — effects do I/O (`await`) and
         // must not run under the lock.
         let event_loop = tokio::spawn(async move {
-            while let Some(event) = event_rx.recv().await {
+            while let Some(queued) = event_rx.recv().await {
+                // A resource of the shell, read off the queue's own mark
+                // and not off the event: a frame the network delivered
+                // holds a place in the network's window until it has been
+                // applied. A message event that anything else put on the
+                // queue took no place and gives none back.
+                let holds_a_place = queued.is_delivered_frame();
+                let event = queued.into_event();
                 // ADR 0019 carve-out: the loop inspects the event kind only to
                 // know when to stop — the event's *handling* (clear + notices)
                 // still lives in `state::apply`. After executing a Shutdown
@@ -343,21 +349,16 @@ impl Node {
                 // that termination is the signal `shutdown` awaits, guaranteeing
                 // the notices were handed to the network first.
                 let is_shutdown = matches!(event, Event::Shutdown);
-                // The same kind of carve-out, for a resource of the shell:
-                // a frame the network delivered holds a place in the
-                // network's window until it is applied.
-                let is_message = matches!(event, Event::MessageReceived { .. });
                 let effects = {
                     let mut guard = state_for_task
                         .lock()
                         .expect("event loop: state mutex poisoned");
                     apply(&mut guard, event)
                 };
-                // Once for each message event applied. The loop cannot tell
-                // a frame from a message event that was put on the queue
-                // directly; the window does nothing for a release that
-                // finds no place taken.
-                if is_message {
+                // Once for each delivered frame, after the transition and
+                // before its effects: the frame held its place while it
+                // was applied.
+                if holds_a_place {
                     if let Some(window) = &inbound_window {
                         window.release_one();
                     }
@@ -851,7 +852,9 @@ impl NotificationSink for DiscardNotifications {
 /// order the network delivered it, each thing the network delivers.
 ///
 /// A frame becomes [`Event::MessageReceived`] with the identity the
-/// network vouches for. The end of a peer's session becomes
+/// network vouches for, marked on the queue as a delivered frame: the
+/// only events so marked, and the only ones the loop gives a place of the
+/// network's window back for. The end of a peer's session becomes
 /// [`Event::PeerDisconnected`]; it is the network's own word, and the
 /// peer it names is the one whose session the network held.
 ///
@@ -862,10 +865,7 @@ impl NotificationSink for DiscardNotifications {
 async fn network_mailbox_loop(queue: EventQueue, mut rx: UnboundedReceiver<Inbound>) {
     while let Some(inbound) = rx.recv().await {
         match inbound {
-            Inbound::Frame(frame) => queue.push(Event::MessageReceived {
-                from: frame.from,
-                message: frame.message,
-            }),
+            Inbound::Frame(frame) => queue.push_delivered_frame(frame.from, frame.message),
             Inbound::PeerDisconnected(peer) => queue.push(Event::PeerDisconnected { peer }),
         }
     }
@@ -1204,7 +1204,7 @@ mod tests {
     #[tokio::test]
     async fn the_mailbox_producer_turns_frames_and_session_ends_into_events_in_order() {
         let (network, mailbox) = unbounded_channel::<Inbound>();
-        let (queue, mut events) = unbounded_channel::<Event>();
+        let (queue, mut events) = EventQueue::channel();
         let frame = |from: u8, sequence: u64| {
             Inbound::Frame(RoutingFrame {
                 from: peer(from),
@@ -1223,18 +1223,25 @@ mod tests {
             network.send(inbound).expect("the mailbox is open");
         }
         drop(network);
-        network_mailbox_loop(EventQueue::new(queue), mailbox).await;
+        network_mailbox_loop(queue, mailbox).await;
 
+        // The producer has let go of the queue, so the queue ends after
+        // what it pushed.
         let mut told = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            told.push(match event {
+        while let Some(queued) = events.recv().await {
+            let frame = queued.is_delivered_frame();
+            told.push(match queued.into_event() {
                 Event::MessageReceived { from, message } => {
                     let Message::Dissemination(signed) = message else {
                         panic!("another message than the one delivered");
                     };
+                    assert!(frame, "a frame is marked as one");
                     format!("message {} from {from}", signed.plain.sequence)
                 }
-                Event::PeerDisconnected { peer } => format!("session of {peer} ended"),
+                Event::PeerDisconnected { peer } => {
+                    assert!(!frame, "the end of a session is no frame");
+                    format!("session of {peer} ended")
+                }
                 other => panic!("an event the network gave no cause for: {other:?}"),
             });
         }
@@ -1258,20 +1265,20 @@ mod tests {
         use std::collections::BTreeSet;
         use std::str::FromStr;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
         use super::super::{signs_ed25519, verifies_ed25519, Node, NodeParts};
         use super::Collected;
         use crate::chain::follower::EPOCHS_KEPT_BEHIND;
-        use crate::chain::Slot;
+        use crate::chain::{BlockRef, Slot};
         use crate::connection_state::LinkState;
         use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
         use crate::crypto::mock::{MockCryptoScheme, TestVerifier};
         use crate::crypto::{PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError};
         use crate::epoch::{
-            DegradedPolicy, EpochIndex, EpochInputs, EpochRandomness, EpochSchedule, Narrowings,
-            NodeRecord, RegistrySnapshot, TopicRecord,
+            ChainStatus, DegradedPolicy, EpochIndex, EpochInputs, EpochRandomness, EpochSchedule,
+            Narrowings, NodeRecord, RegistrySnapshot, TipView, TopicRecord,
         };
         use crate::error::{NetworkError, NodeError};
         use crate::event::Event;
@@ -1280,7 +1287,7 @@ mod tests {
             PublisherId, SignedMessage,
         };
         use crate::network::probe::{Probe, ProbeNetwork};
-        use crate::network::{InMemoryNetwork, Inbound, Network, RoutingFrame};
+        use crate::network::{InMemoryNetwork, Inbound, InboundWindow, Network, RoutingFrame};
         use crate::peer::PeerId;
         use crate::profile::{CipProfile, DeploymentId, Profile, ProfileError};
         use crate::received::Origin;
@@ -2064,30 +2071,58 @@ mod tests {
             }
         }
 
-        // The places are given back for message events only. While two
-        // frames hold the window's places, having been read and not
-        // delivered yet, every other event the node applies leaves them
-        // taken: a dial tick, a slot, the end of a session.
+        // The places are given back for frames only. While two frames hold
+        // the window's places, having been read and not delivered yet,
+        // every other event the node applies leaves them taken: one of
+        // each kind an event can be that is no message, the end of a
+        // session as the network says it among them, and the shutdown
+        // last, which ends the loop.
         #[tokio::test(start_paused = true)]
         async fn the_loop_gives_no_place_back_for_an_event_that_is_no_message() {
             let (node, probe) = probed(Some(2)).await;
             probe.window().admit().await;
             probe.window().admit().await;
 
+            let horizon = BlockRef {
+                height: 1,
+                slot: Slot(1),
+                hash: [0xb1; 32],
+            };
             let queue = node.events();
+            queue.push(Event::Publish(super::message(1)));
+            queue.push(Event::MembershipUpdate(MembershipEvent::Joined {
+                node: identity(2),
+                topics: BTreeSet::from([topic()]),
+            }));
+            queue.push(Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
+                topic: topic(),
+                publishers: BTreeSet::new(),
+            }));
+            queue.push(Event::Synced);
             queue.push(Event::Heartbeat);
-            queue.push(Event::SlotTick { slot: Slot(3) });
             queue.push(Event::Epoch { nonce: 9 });
+            queue.push(Event::EpochInputs(Box::new(inputs(0, &[1, 2]))));
+            queue.push(Event::TipView(Box::new(TipView {
+                horizon,
+                narrowings: Vec::new(),
+            })));
+            queue.push(Event::ChainStatus(ChainStatus::Healthy { horizon }));
+            queue.push(Event::PeerDisconnected { peer: identity(3) });
             probe.disconnect(identity(2));
+            queue.push(Event::SlotTick { slot: Slot(3) });
             settle().await;
             assert_eq!(node.epoch_status().now, Slot(3), "the events were applied");
+            assert_eq!(places(&probe), (2, 0));
+
+            queue.push(Event::Shutdown);
+            settle().await;
+            assert!(node.event_loop.is_finished(), "the shutdown was applied");
             assert_eq!(places(&probe), (2, 0));
         }
 
         // A message event that was put on the node's queue directly took
-        // no place in the window. The loop's release for it finds nothing
-        // taken and does nothing: the count does not go below zero and the
-        // window does not grow.
+        // no place in the window, and the loop gives none back for it: the
+        // count does not go below zero and the window does not grow.
         #[tokio::test(start_paused = true)]
         async fn a_message_event_put_on_the_queue_directly_frees_no_place() {
             let (node, probe) = probed(Some(2)).await;
@@ -2104,36 +2139,97 @@ mod tests {
             assert_eq!(places(&probe), (0, 2));
         }
 
-        // What the loop cannot tell: such an event from a frame. While a
-        // frame holds a place, a message event put on the queue directly
-        // gives that place back early, and the frame's own release then
-        // finds nothing taken. The places taken and free still add up to
-        // the window, so the readers are never given more than the window
-        // at once; what the queue may hold beyond it is one message for
-        // each event put there directly, which only the node's own
-        // application can do.
+        // The loop tells such an event from a frame: the queue marks what
+        // the network's producer put on it. While a frame holds a place,
+        // message events put on the queue directly leave it taken, however
+        // many are applied, and the frame gives its place back when it is
+        // applied itself. So the queue never holds more frames than the
+        // window has places.
         #[tokio::test(start_paused = true)]
-        async fn a_message_event_put_on_the_queue_directly_can_free_a_frame_s_place_early() {
+        async fn a_message_event_put_on_the_queue_directly_leaves_a_frame_its_place() {
             let (node, probe) = probed(Some(2)).await;
             // A frame that was read and is not delivered yet.
             probe.window().admit().await;
             assert_eq!(places(&probe), (1, 1));
 
-            node.events().push(Event::MessageReceived {
-                from: identity(2),
-                message: some_message(0),
-            });
+            let queue = node.events();
+            for sequence in 0..3 {
+                queue.push(Event::MessageReceived {
+                    from: identity(2),
+                    message: some_message(sequence),
+                });
+            }
+            queue.push(Event::SlotTick { slot: Slot(3) });
             settle().await;
-            assert_eq!(places(&probe), (0, 2));
+            assert_eq!(node.epoch_status().now, Slot(3), "the events were applied");
+            assert_eq!(places(&probe), (1, 1));
 
-            // The frame arrives and is applied: nothing more is freed.
+            // The frame arrives and is applied: its place is free.
             let frame = Inbound::Frame(RoutingFrame {
                 from: identity(2),
-                message: some_message(1),
+                message: some_message(3),
             });
             probe.hand_over(frame);
             settle().await;
             assert_eq!(places(&probe), (0, 2));
+        }
+
+        /// A verifier that asks the crate's Ed25519 verifier, and keeps
+        /// how many places of a window were taken each time it was asked.
+        struct Watching {
+            window: Arc<InboundWindow>,
+            taken: Mutex<Vec<usize>>,
+        }
+
+        impl Watching {
+            fn taken(&self) -> Vec<usize> {
+                self.taken.lock().expect("not poisoned").clone()
+            }
+        }
+
+        impl Verifier for Watching {
+            fn verify(
+                &self,
+                key: &PublicKey,
+                msg: &[u8],
+                sig: &Signature,
+            ) -> Result<(), VerifyError> {
+                let taken = self.window.outstanding();
+                self.taken.lock().expect("not poisoned").push(taken);
+                Ed25519Verifier.verify(key, msg, sig)
+            }
+        }
+
+        // A frame holds its place until it has been applied: the place is
+        // given back after the transition, not before it. The state asks
+        // the verifier while it applies a link message, and the verifier
+        // of this node reads the window then. With a window of one, the
+        // one place is taken at that moment and free afterwards.
+        #[tokio::test(start_paused = true)]
+        async fn a_frame_holds_its_place_while_it_is_applied() {
+            let (network, probe) = ProbeNetwork::new(Some(1));
+            let watching = Arc::new(Watching {
+                window: probe.shared_window(),
+                taken: Mutex::default(),
+            });
+            let mut parts = parts(1, &Arc::new(network));
+            parts.verifier = watching.clone();
+            let node = Node::from_parts(parts).await.expect("a node");
+            let queue = node.events();
+            queue.push(Event::SlotTick { slot: Slot(0) });
+            queue.push(Event::EpochInputs(Box::new(inputs(0, &[1, 2]))));
+            settle().await;
+            // What the verifier was asked so far no frame was behind.
+            let before = watching.taken();
+            assert!(before.iter().all(|taken| *taken == 0), "{before:?}");
+
+            probe.deliver(identity(2), link(2, request)).await;
+            settle().await;
+            let during = watching.taken().split_off(before.len());
+            assert!(!during.is_empty(), "the request's signature was checked");
+            assert!(during.iter().all(|taken| *taken == 1), "{during:?}");
+            assert_eq!(linked(&node), BTreeSet::from([identity(2)]));
+            assert_eq!(places(&probe), (0, 1));
         }
 
         // A node over a network that has no window gives nothing back and

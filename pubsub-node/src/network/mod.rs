@@ -236,8 +236,8 @@ impl NetworkHandle {
 ///
 /// A reader calls [`admit`](Self::admit) before it delivers a frame; the
 /// event loop calls [`release_one`](Self::release_one) after it has applied
-/// a message event. The places taken and the places free always add up to
-/// the window's size.
+/// that frame, once for each frame and for nothing else. The places taken
+/// and the places free always add up to the window's size.
 pub(crate) struct InboundWindow {
     /// The places free.
     permits: Semaphore,
@@ -286,20 +286,16 @@ impl InboundWindow {
         }
     }
 
-    /// The event loop's side: one message event has been applied; give
-    /// back the place of one frame.
+    /// The event loop's side: one frame the network delivered has been
+    /// applied; give back its place.
     ///
-    /// With no place taken it does nothing. An event that was put on the
-    /// node's queue directly, and not delivered by the network, took no
-    /// place, and the window must not grow by it.
+    /// The loop calls this once for each such frame, which the node's
+    /// event queue marks, and not for a message event that was put on the
+    /// queue directly: that one took no place.
     ///
-    /// The loop calls this for every message event it applies and cannot
-    /// tell the two apart. So an event put on the queue directly, applied
-    /// while frames hold places, gives one of those places back early, and
-    /// the release for that frame then finds nothing taken. The places
-    /// taken and free still add up to the window. What the queue can hold
-    /// beyond the window is one message for each event put on it
-    /// directly, which the node's own application can do and no peer can.
+    /// With no place taken it does nothing, so the window cannot grow: a
+    /// network that delivered a frame without taking a place for it gets
+    /// none back.
     pub(crate) fn release_one(&self) {
         let released = self
             .outstanding
@@ -430,8 +426,8 @@ mod tests {
 
     // A release with no place taken does nothing: the count of places
     // taken does not go below zero and the window does not grow. This is
-    // the release the event loop makes for a message event that was put on
-    // its queue directly.
+    // the release the event loop would make for a frame that a network
+    // delivered without taking a place for it.
     #[test]
     fn release_one_with_no_place_taken_does_nothing() {
         let window = InboundWindow::new(2);

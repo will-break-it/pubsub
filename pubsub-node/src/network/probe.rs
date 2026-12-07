@@ -120,6 +120,16 @@ impl Probe {
         self.window.as_deref().expect("a network with a window")
     }
 
+    /// The network's window, to be held by something that outlives the
+    /// borrow of the probe.
+    ///
+    /// # Panics
+    ///
+    /// If the network was made without one.
+    pub(crate) fn shared_window(&self) -> Arc<InboundWindow> {
+        Arc::clone(self.window.as_ref().expect("a network with a window"))
+    }
+
     /// A sender of this network, as the node's handle holds one.
     pub(crate) fn sender(&self) -> NetworkSender {
         NetworkSender::Probe(self.sender.clone())

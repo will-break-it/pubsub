@@ -8,7 +8,7 @@
 //! See `specs/event-loop-and-registry-contract.md` for the cross-feature
 //! contract this enables.
 
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::chain::Slot;
 use crate::epoch::{ChainStatus, EpochInputs, TipView};
@@ -133,17 +133,46 @@ pub enum Event {
     Shutdown,
 }
 
+/// What the queue carries: an event, and whether a frame the network
+/// delivered is behind it.
+///
+/// The mark is the queue's own. It is set by the one push the node's
+/// network producer makes for a frame and by nothing else, so an event
+/// that anything else puts on the queue is never taken for a frame, a
+/// received message among them.
+pub(crate) struct Queued {
+    event: Event,
+    delivered_frame: bool,
+}
+
+impl Queued {
+    /// Whether the event is a frame the network delivered to the node's
+    /// mailbox, which holds a place in the network's window until it has
+    /// been applied.
+    pub(crate) fn is_delivered_frame(&self) -> bool {
+        self.delivered_frame
+    }
+
+    /// The event.
+    pub(crate) fn into_event(self) -> Event {
+        self.event
+    }
+}
+
 /// A cloneable handle for pushing [`Event`]s onto a node's event queue.
 ///
 /// Obtain one from [`Node::events`](crate::Node::events), or receive one inside
 /// a producer registered via [`Node::spawn_producer`](crate::Node::spawn_producer).
 /// The node owns the single consumer; producers only push.
 #[derive(Clone)]
-pub struct EventQueue(UnboundedSender<Event>);
+pub struct EventQueue(UnboundedSender<Queued>);
 
 impl EventQueue {
-    pub(crate) fn new(tx: UnboundedSender<Event>) -> Self {
-        Self(tx)
+    /// A queue: the handle that pushes onto it, and the end its one
+    /// consumer reads.
+    pub(crate) fn channel() -> (Self, EventReceiver) {
+        let (tx, rx) = unbounded_channel();
+        (Self(tx), EventReceiver(rx))
     }
 
     /// Push an event onto the queue.
@@ -152,6 +181,39 @@ impl EventQueue {
     /// (e.g. the node is being torn down); producers are not expected to treat
     /// that as an error.
     pub fn push(&self, event: Event) {
-        let _ = self.0.send(event);
+        let _ = self.0.send(Queued {
+            event,
+            delivered_frame: false,
+        });
+    }
+
+    /// Push a frame the network delivered, as the received message it is:
+    /// `message`, from the peer the network names.
+    ///
+    /// For the node's network producer alone. The event is marked as a
+    /// delivered frame, and the event loop gives the network's window one
+    /// place back when it has applied it.
+    pub(crate) fn push_delivered_frame(&self, from: PeerId, message: Message) {
+        let _ = self.0.send(Queued {
+            event: Event::MessageReceived { from, message },
+            delivered_frame: true,
+        });
+    }
+}
+
+/// The consumer's end of an event queue.
+pub(crate) struct EventReceiver(UnboundedReceiver<Queued>);
+
+impl EventReceiver {
+    /// The next thing on the queue, in the order pushed; `None` once every
+    /// handle is gone and the queue is empty.
+    pub(crate) async fn recv(&mut self) -> Option<Queued> {
+        self.0.recv().await
+    }
+
+    /// The next event on the queue if one is there, without its mark.
+    #[cfg(test)]
+    pub(crate) fn try_recv(&mut self) -> Result<Event, tokio::sync::mpsc::error::TryRecvError> {
+        self.0.try_recv().map(Queued::into_event)
     }
 }
