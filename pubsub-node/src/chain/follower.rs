@@ -105,11 +105,15 @@
 //! is to be prepared for it, and the epochs after it are read as by a
 //! follower that never gave it.
 //!
-//! The parameters at the horizon may no longer place an epoch the wall
-//! clock has left: a schedule is anchored at a later epoch once an
-//! announced change is in force, and says nothing of the epochs before.
-//! Such an epoch is looked at again at the cutoff its snapshot was read
-//! at, where the parameters have to place it as they did.
+//! The parameters at the horizon may say nothing of an epoch given
+//! before: a schedule is anchored at a later epoch once an announced
+//! change is in force, and has no start for the epochs before its anchor.
+//! That is no change to what such an epoch was derived from. It is looked
+//! at again at the cutoff its snapshot was read at, where the parameters
+//! have to place it as they did. A schedule that has a start for the
+//! epoch and no cutoff is another matter: it does not place the epoch
+//! where it was given, and the epoch is `ScheduleInconsistent` and has
+//! diverged.
 //!
 //! While the parameters cannot be read at the horizon, no epoch is looked
 //! at again: there is no schedule to find its cutoff by.
@@ -152,7 +156,7 @@ use crate::crypto::PublicKey;
 use crate::epoch::{
     beacon_for, cutoff_slot, Beacon, BeaconError, BeaconValue, ChainStatus, EpochIndex,
     EpochInputs, EpochRandomness, EpochSchedule, LedgerNonceSource, Narrowings, RegistrySnapshot,
-    TipView,
+    ScheduleError, TipView,
 };
 use crate::profile::DeploymentId;
 use crate::topic::TopicId;
@@ -690,7 +694,7 @@ impl FollowerCore {
         let mut let_go = false;
         let mut ended = Ok(());
         for (epoch, left) in epochs {
-            let status = match self.look_at(source, &pass, epoch, left, out) {
+            let status = match self.look_at(source, &pass, epoch, out) {
                 Ok(Looked::Done) => continue,
                 Ok(Looked::Waiting) => break,
                 Ok(Looked::Refused(status)) => status,
@@ -729,13 +733,12 @@ impl FollowerCore {
 
     /// Looks at one epoch: gives its inputs if they can be derived now and
     /// were not given, or not since the chain was last read from its
-    /// start. `left` says that the wall clock has left the epoch.
+    /// start.
     fn look_at(
         &mut self,
         source: &mut dyn ChainSource,
         pass: &Pass,
         epoch: EpochIndex,
-        left: bool,
         out: &mut Vec<FollowerOutput>,
     ) -> Result<Looked, Interrupted> {
         let mut read_at = None;
@@ -765,12 +768,15 @@ impl FollowerCore {
         );
         let cutoff = match (placed, read_at) {
             (Ok(cutoff), _) => cutoff,
-            // The schedule at the horizon says nothing of an epoch that is
-            // over: it is anchored at a later one since. That is no
-            // change to what the epoch was derived from. The registries
-            // are read where its snapshot was read, and have to place the
-            // epoch there as they did.
-            (Err(_), Some(read_at)) if left => read_at,
+            // The schedule at the horizon is anchored at a later epoch
+            // and says nothing of this one, which was given before. That
+            // is no change to what the epoch was derived from. The
+            // registries are read where its snapshot was read, and have
+            // to place the epoch there as they did.
+            (Err(ScheduleError::BeforeAnchor(_)), Some(read_at)) => read_at,
+            // A schedule that has a start for the epoch and no cutoff does
+            // not place it: not at all, and so not where it was read if it
+            // was given before.
             (Err(_), _) => {
                 return Ok(Looked::Refused(ChainStatus::ScheduleInconsistent { epoch }));
             }

@@ -3033,6 +3033,44 @@ fn an_epoch_the_schedule_no_longer_places_has_diverged_if_its_cutoff_reads_other
     assert!(!world.poll().contains(&diverged(3)));
 }
 
+#[test]
+fn an_epoch_given_before_that_the_schedule_knows_and_gives_no_cutoff_has_diverged() {
+    let (mut world, _) = given_epoch_three();
+
+    // In the block that takes the place of the second, after the cutoff of
+    // epoch 3, the schedule is changed: epoch 3 starts at slot 10 and
+    // lasts 2000 slots, and its cutoff would lie before slot 0. The
+    // registries at slot 985 are what they were. The schedule at the
+    // horizon is not silent on the epoch, though: it places it elsewhere
+    // than the inputs given did, and no follower that reads this chain
+    // gives the epoch.
+    let stretched = ParametersDatum {
+        anchor_slot: Slot(10),
+        t_epoch: 2000,
+        ..parameters()
+    };
+    world.source.chain().rollback_to(1);
+    let b2 = world.block(987, vec![tx(0xd5).spends(0xd0, 0).parameters(&stretched)]);
+    assert_eq!(
+        world.poll(),
+        vec![rolled_back(2), healthy(b2), inconsistent(3), diverged(3)],
+    );
+    assert_eq!(
+        world.poll(),
+        vec![healthy(b2), inconsistent(3), diverged(3)]
+    );
+
+    let mut fresh = world.second(0, 1);
+    assert_eq!(
+        fresh.poll_told(1050),
+        vec![
+            Seen::Addresses(genesis_addresses()),
+            healthy(b2),
+            inconsistent(3)
+        ],
+    );
+}
+
 /// The narrowing of topic one after these policy states, as the map of an
 /// epoch.
 fn topic_one_narrowed(policies: &[PublicationPolicy]) -> Narrowings {
