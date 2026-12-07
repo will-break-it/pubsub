@@ -20,24 +20,28 @@
 //!   the stream's acceptance allowance.
 //! - `chain`: the parent-hash checks between a message and its
 //!   neighbours in the store.
+//! - `serve`: what a node answers a request with from its store, and the
+//!   allowance a peer draws on when it asks.
 //! - [`wire`]: the recovery exchange, the two requests a node sends a
 //!   linked peer for messages it missed and the answer to each
 //!   ([`RecoveryMessage`]), and their bodies as a session carries them.
 //! - `Recovery`: what a node in the CIP profile holds of all this, its
-//!   settings, its store, its tracks and the last tick it was told. The
-//!   acceptance point that reads and writes it is part of the node's
-//!   state transitions.
+//!   settings, its store, its tracks, what it may still serve and the
+//!   last tick it was told. The acceptance point that reads and writes
+//!   it, and the handler that answers a peer's request, are part of the
+//!   node's state transitions.
 //!
 //! The constants below are part of the recovery exchange: both ends respect
 //! them, so they are not configuration.
 
 mod chain;
 pub mod config;
+mod serve;
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "seven readers of the store have no caller yet: first_epoch, streams_of_topic, min_first_epoch, len, bytes, topic_bytes and stream_bytes are read by serving, the status report and persistence"
+        reason = "six readers of the store have no caller yet: first_epoch, min_first_epoch, len, bytes, topic_bytes and stream_bytes are read by the status report and persistence"
     )
 )]
 mod store;
@@ -49,6 +53,10 @@ use crate::cip::message::MAX_ENCODED_LEN;
 
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
+pub(crate) use serve::{
+    catch_up_response_bytes, range_response_bytes, serve_heads, serve_range, Charge, PeerClass,
+    ServeBudget, ServeLimits,
+};
 pub(crate) use store::{accounted_size, MessageStore};
 pub(crate) use tracker::{Contents, SlotClass, StreamTrack, TrackEvent, TrackLimits, Tracks};
 pub use types::{
@@ -122,6 +130,8 @@ pub(crate) struct Recovery {
     pub(crate) store: MessageStore,
     /// The streams the node tracks, by topic and publisher.
     pub(crate) tracks: Tracks,
+    /// What the node may still serve its peers in this epoch.
+    pub(crate) serve: ServeBudget,
     /// The latest tick the slot clock told the node. It never goes back.
     pub(crate) now: Tick,
 }
@@ -131,10 +141,12 @@ impl Recovery {
     /// bounded as `config` says.
     pub(crate) fn new(config: RecoveryConfig) -> Self {
         let store = MessageStore::new(config.store_max_bytes, config.stream_max_bytes);
+        let serve = ServeBudget::new(ServeLimits::of(&config));
         Self {
             config,
             store,
             tracks: Tracks::default(),
+            serve,
             now: 0,
         }
     }

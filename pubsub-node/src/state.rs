@@ -1273,7 +1273,8 @@ fn handle_membership_update(state: &mut NodeState, event: MembershipEvent) -> Ve
 /// A node speaks the handshake vocabulary of its profile and drops the
 /// other: a CIP-profile node drops the three prototype connection variants
 /// here, before their handlers, and a prototype-profile node drops
-/// [`Message::Link`] in the link handler.
+/// [`Message::Link`] in the link handler and [`Message::Recovery`] in the
+/// handler of the recovery exchange.
 fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message) -> Vec<Effect> {
     tracing::debug!(
         target: "pubsub_node::node",
@@ -1284,16 +1285,7 @@ fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message
     match message {
         Message::Dissemination(signed) => handle_dissemination(state, from, signed),
         Message::Link(message) => link::handle(state, &from, message),
-        Message::Recovery(_) => {
-            tracing::info!(
-                target: "pubsub_node::node",
-                event = "message_dropped",
-                cause = DropCause::RecoveryDisabled.log_tag(),
-                self_id = %state.self_id,
-                from = %from,
-            );
-            Vec::new()
-        }
+        Message::Recovery(message) => recovery::handle_message(state, &from, message),
         Message::RelayConnection(_)
         | Message::PublisherConnection(_)
         | Message::SymmetricConnection(_)

@@ -76,15 +76,50 @@
 //! not record is itself kept in the track's record only, and its body is
 //! not stored: a slot that recorded the second without the first would
 //! take a third for the second.
+//!
+//! # Serving
+//!
+//! A peer asks for what the node holds with a request of the recovery
+//! exchange, and [`handle_message`] answers it from the store. A request
+//! is answered only if, in this order:
+//!
+//! 1. the node keeps a store, which a node in the prototype profile does
+//!    not, and is in a dissemination epoch;
+//! 2. the request names that epoch;
+//! 3. the node subscribes to the request's topic;
+//! 4. the peer holds an active link with the node on that topic, in
+//!    either direction and of either kind;
+//! 5. a range request names a range a request may name;
+//! 6. the peer's allowance and the node's cover a request.
+//!
+//! A request that fails one of the first five is dropped: nothing is
+//! sent, nothing is charged, and the state is as it was. One that fails
+//! the last is answered `Busy`, once per peer and tick, and dropped
+//! after that. A peer that holds a link through the node's own selection
+//! draws on the half of the node's allowance kept for such peers, any
+//! other on the half of the peers the node admitted.
+//!
+//! A request that passed is charged and answered, whatever the answer. A
+//! stream whose publisher does not stand as authorised on the topic is
+//! not served: a range request for it is answered `Empty`, and a
+//! catch-up response leaves its head out. The node would not accept the
+//! stream's messages itself, and does not hand them on.
+//!
+//! The node sends no request yet, so a response a peer sends answers
+//! nothing and is dropped; the messages it carries do not reach the
+//! acceptance point.
 
-use super::{Effect, NodeState, Standing};
+use super::{Effect, LinkKey, LinkKind, LinkState, MessageOutcome, NodeState, Standing};
 use crate::crypto::MessageHash;
 use crate::epoch::EpochIndex;
 use crate::message::{Message, PublisherId, SignedMessage};
+use crate::peer::PeerId;
 use crate::received::{Origin, ReceivedDelivery};
 use crate::recovery::{
-    accounted_size, check_edges, AppNotification, ChainCheck, Contents, Delivery, DeliveryRecord,
-    DeliverySource, Recovery, SeqRange, SlotClass, StreamKey, StreamTrack, Tick, TrackEvent,
+    accounted_size, catch_up_response_bytes, check_edges, range_response_bytes, serve_heads,
+    serve_range, AppNotification, CatchUpRequest, CatchUpResponse, ChainCheck, Charge, Contents,
+    Delivery, DeliveryRecord, DeliverySource, PeerClass, RangeRequest, RangeResponse, Recovery,
+    RecoveryMessage, ResponseStatus, SeqRange, SlotClass, StreamKey, StreamTrack, Tick, TrackEvent,
     TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY, ACCEPT_HEAD_RESERVE,
 };
 use crate::state::DropCause;
@@ -588,6 +623,9 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
 
     recovery.store.evict_expired(current);
     recovery.store.set_subscribed_topics(&state.subscriptions);
+    // The links of the epoch before are gone, and with them whoever drew
+    // on an allowance.
+    recovery.serve.clear(recovery.now);
 
     let Recovery {
         config,
@@ -653,4 +691,192 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
 
     state.recovery = Some(recovery);
     effects
+}
+
+/// Take a message of the recovery exchange that `from` delivered: answer a
+/// request as the module states, and drop a response.
+pub(super) fn handle_message(
+    state: &mut NodeState,
+    from: &PeerId,
+    message: RecoveryMessage,
+) -> Vec<Effect> {
+    let (outcome, effects) = receive_recovery(state, from, message);
+    if let Err(cause) = outcome {
+        tracing::info!(
+            target: "pubsub_node::node",
+            event = "message_dropped",
+            cause = cause.log_tag(),
+            self_id = %state.self_id,
+            from = %from,
+        );
+    }
+    effects
+}
+
+/// [`handle_message`], with what became of the message beside the
+/// effects.
+pub(crate) fn receive_recovery(
+    state: &mut NodeState,
+    from: &PeerId,
+    message: RecoveryMessage,
+) -> (MessageOutcome, Vec<Effect>) {
+    // A node that keeps no store takes no part in the exchange, whatever
+    // the message.
+    if state.recovery.is_none() {
+        return (Err(DropCause::RecoveryDisabled), Vec::new());
+    }
+    let answer = match message {
+        RecoveryMessage::CatchUpRequest(request) => {
+            admit_request(state, from, request.epoch, &request.topic, true)
+                .map(|admission| answer_catch_up(state, from, &request, admission))
+                .map(RecoveryMessage::CatchUpResponse)
+        }
+        RecoveryMessage::RangeRequest(request) => admit_request(
+            state,
+            from,
+            request.epoch,
+            &request.topic,
+            request.is_well_formed(),
+        )
+        .map(|admission| answer_range(state, from, &request, admission))
+        .map(RecoveryMessage::RangeResponse),
+        RecoveryMessage::CatchUpResponse(_) | RecoveryMessage::RangeResponse(_) => {
+            Err(DropCause::UnsolicitedResponse)
+        }
+    };
+    match answer {
+        Ok(response) => (
+            Ok(()),
+            vec![Effect::Send {
+                to: from.clone(),
+                message: Message::Recovery(response),
+            }],
+        ),
+        Err(cause) => (Err(cause), Vec::new()),
+    }
+}
+
+/// What a request that passed every check is answered with.
+#[derive(Clone, Copy)]
+enum Admission {
+    /// From the store, with up to `allowance` bytes of messages, charged
+    /// to the peer and to the half of the node's allowance `class` names.
+    Serve { class: PeerClass, allowance: u64 },
+    /// `Busy`: an allowance does not cover a request now.
+    Busy,
+}
+
+/// Run the checks of a request of `from` for `topic` in `epoch`, the
+/// charge last. `well_formed` is whether the request names what a request
+/// may name.
+fn admit_request(
+    state: &mut NodeState,
+    from: &PeerId,
+    epoch: EpochIndex,
+    topic: &TopicId,
+    well_formed: bool,
+) -> Result<Admission, DropCause> {
+    let current = state
+        .epoch_context()
+        .map(|context| context.index)
+        .ok_or(DropCause::NotParticipating)?;
+    if current != epoch {
+        return Err(DropCause::EpochMismatch);
+    }
+    if !state.subscriptions.contains(topic) {
+        return Err(DropCause::TopicNotSubscribed);
+    }
+    if !is_linked(state, topic, from) {
+        return Err(DropCause::NotLinked);
+    }
+    if !well_formed {
+        return Err(DropCause::MalformedRequest);
+    }
+    let class = if state.selected.contains(&(topic.clone(), from.clone())) {
+        PeerClass::Selected
+    } else {
+        PeerClass::Admitted
+    };
+    let recovery = state.recovery.as_mut().ok_or(DropCause::RecoveryDisabled)?;
+    match recovery.serve.admit(from, class, recovery.now) {
+        Charge::Allowance(allowance) => Ok(Admission::Serve { class, allowance }),
+        Charge::Busy => Ok(Admission::Busy),
+        Charge::Silent => Err(DropCause::ServeBudgetExhausted),
+    }
+}
+
+/// Whether the node holds an active link with `peer` on `topic`, in
+/// either direction and of either kind.
+fn is_linked(state: &NodeState, topic: &TopicId, peer: &PeerId) -> bool {
+    [LinkKind::Relay, LinkKind::Publisher]
+        .into_iter()
+        .map(|kind| LinkKey::new(topic.clone(), peer.clone(), kind))
+        .any(|key| {
+            [&state.upstream, &state.downstream]
+                .into_iter()
+                .any(|links| matches!(links.get(&key), Some(LinkState::Active)))
+        })
+}
+
+/// Whether the node serves a stream: its publisher stands as authorised
+/// on its topic.
+fn is_served(state: &NodeState, stream: &StreamKey) -> bool {
+    state.publisher_standing(&stream.topic, stream.publisher.as_public_key())
+        == Standing::Authorised
+}
+
+/// The answer to a range request that passed the checks, charged for the
+/// messages it carries.
+fn answer_range(
+    state: &mut NodeState,
+    from: &PeerId,
+    request: &RangeRequest,
+    admission: Admission,
+) -> RangeResponse {
+    let without = |status| RangeResponse::without_messages(request.request_id, status);
+    let Admission::Serve { class, allowance } = admission else {
+        return without(ResponseStatus::Busy);
+    };
+    let stream = StreamKey {
+        topic: request.topic.clone(),
+        publisher: request.publisher.clone(),
+    };
+    let response = match state.recovery.as_ref() {
+        Some(recovery) if is_served(state, &stream) => {
+            serve_range(&recovery.store, request, allowance)
+        }
+        _ => without(ResponseStatus::Empty),
+    };
+    if let Some(recovery) = state.recovery.as_mut() {
+        recovery
+            .serve
+            .spend(from, class, range_response_bytes(&response));
+    }
+    response
+}
+
+/// The answer to a catch-up request that passed the checks, charged for
+/// the messages it carries.
+fn answer_catch_up(
+    state: &mut NodeState,
+    from: &PeerId,
+    request: &CatchUpRequest,
+    admission: Admission,
+) -> CatchUpResponse {
+    let without = |status| CatchUpResponse::without_messages(request.request_id, status);
+    let Admission::Serve { class, allowance } = admission else {
+        return without(ResponseStatus::Busy);
+    };
+    let response = match state.recovery.as_ref() {
+        Some(recovery) => serve_heads(&recovery.store, request, allowance, &|stream| {
+            is_served(state, stream)
+        }),
+        None => without(ResponseStatus::Empty),
+    };
+    if let Some(recovery) = state.recovery.as_mut() {
+        recovery
+            .serve
+            .spend(from, class, catch_up_response_bytes(&response));
+    }
+    response
 }

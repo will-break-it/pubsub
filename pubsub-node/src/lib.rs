@@ -97,7 +97,9 @@
 //!   [`NotificationSink`]), the settings ([`RecoveryConfig`]), and the
 //!   exchange by which a node asks a linked peer for messages it missed
 //!   ([`RecoveryMessage`]: a [`CatchUpRequest`] or a [`RangeRequest`], and
-//!   the [`CatchUpResponse`] or [`RangeResponse`] that answers it).
+//!   the [`CatchUpResponse`] or [`RangeResponse`] that answers it). A node
+//!   in the CIP profile answers the requests of its linked peers from its
+//!   store, within an allowance for each peer and one for itself.
 //! - [`wire`] — the bytes of one protocol message as a session between two
 //!   nodes carries it: a deterministic CBOR array of a kind and a body, with
 //!   a strict decoder for bytes that come from a peer. A published message

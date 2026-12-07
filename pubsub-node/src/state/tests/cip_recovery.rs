@@ -43,7 +43,7 @@ const RETENTION: u64 = 2;
 const UNSTATED_RETENTION: u64 = 5;
 
 /// The first slot of the epoch the states begin in.
-const START: u64 = EPOCH * CIP_EPOCH_SLOTS;
+pub(super) const START: u64 = EPOCH * CIP_EPOCH_SLOTS;
 
 /// A snapshot that registers the nodes 0 to 7, each active on `topics`,
 /// which are open with a retention of [`RETENTION`] epochs.
@@ -98,7 +98,7 @@ fn install_as(
 
 /// [`install_as`] for the one topic of these tests and links with the
 /// nodes 1, 2 and 3.
-fn install(state: &mut NodeState, index: u64) -> Vec<AppNotification> {
+pub(super) fn install(state: &mut NodeState, index: u64) -> Vec<AppNotification> {
     install_as(state, index, snapshot_of(&[topic_t()]), &[1, 2, 3])
 }
 
@@ -123,18 +123,18 @@ fn node_as(n: u16, index: u64, mut settings: RecoveryConfig, linked: &[u16]) -> 
 
 /// The node under test in epoch [`EPOCH`], with links with the nodes 1, 2
 /// and 3.
-fn node(settings: RecoveryConfig) -> NodeState {
+pub(super) fn node(settings: RecoveryConfig) -> NodeState {
     node_as(NODE, EPOCH, settings, &[1, 2, 3])
 }
 
 /// What the slot clock's tick for `slot` tells the application.
-fn tick_to(state: &mut NodeState, slot: u64) -> Vec<AppNotification> {
+pub(super) fn tick_to(state: &mut NodeState, slot: u64) -> Vec<AppNotification> {
     notifications(&apply(state, tick(slot)))
 }
 
 /// `count` messages of node `publisher` from sequence number 0, each
 /// naming the one before as its parent.
-fn chained(publisher: u16, count: u64) -> Vec<SignedMessage> {
+pub(super) fn chained(publisher: u16, count: u64) -> Vec<SignedMessage> {
     let mut chain: Vec<SignedMessage> = Vec::new();
     for sequence in 0..count {
         let payload = format!("link {sequence}");
@@ -897,7 +897,7 @@ fn a_correct_chain_brings_no_conflict_in_whatever_order_it_arrives() {
 
 /// A message of node `publisher` with the largest payload, accounted at
 /// 65,792 bytes: what a stream's allowance regains in a tick.
-fn largest(publisher: u16, sequence: u64) -> SignedMessage {
+pub(super) fn largest(publisher: u16, sequence: u64) -> SignedMessage {
     message(
         publisher,
         sequence,
@@ -1348,7 +1348,7 @@ fn a_pair_outlives_a_second_content_accepted_under_a_shorter_retention() {
 
 /// The chain reader's view in which the topic was confirmed as restricted
 /// to the nodes numbered `listed` since the cutoff of the epoch `epoch`.
-fn restricting(epoch: u64, listed: &[u16]) -> Event {
+pub(super) fn restricting(epoch: u64, listed: &[u16]) -> Event {
     let mut narrowing = TipNarrowing::default();
     narrowing.observe(&PublicationPolicy::Restricted(
         listed.iter().map(|n| key(*n)).collect(),

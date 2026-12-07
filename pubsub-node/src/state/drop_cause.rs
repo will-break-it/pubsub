@@ -63,13 +63,21 @@ pub enum DropCause {
     SelfEmitter,
     /// The signature of a link message does not verify for this node.
     InvalidLinkSignature,
-    /// A link message is of another dissemination epoch than the node's.
+    /// A link message, or a request of the recovery exchange, is of another
+    /// dissemination epoch than the node's.
     EpochMismatch,
     /// The node is in no dissemination epoch.
     NotParticipating,
     /// A message of the recovery exchange reached a node that takes no
     /// part in it: a node in the prototype profile.
     RecoveryDisabled,
+    /// A request of the recovery exchange names what no request may name.
+    MalformedRequest,
+    /// A request of the recovery exchange found the peer's allowance or
+    /// the node's used up, and the peer was told so in this tick already.
+    ServeBudgetExhausted,
+    /// A response of the recovery exchange answers no request of the node.
+    UnsolicitedResponse,
 }
 
 impl DropCause {
@@ -102,6 +110,9 @@ impl DropCause {
             Self::EpochMismatch => "epoch_mismatch",
             Self::NotParticipating => "not_participating",
             Self::RecoveryDisabled => "recovery_disabled",
+            Self::MalformedRequest => "malformed_request",
+            Self::ServeBudgetExhausted => "serve_budget_exhausted",
+            Self::UnsolicitedResponse => "unsolicited_response",
         }
     }
 
@@ -132,7 +143,7 @@ mod tests {
 
     /// Every cause, written out: a cause added to the enum is added here by
     /// the `match` below, which does not compile without it.
-    const ALL: [DropCause; 21] = [
+    const ALL: [DropCause; 24] = [
         DropCause::NotLinked,
         DropCause::TopicNotSubscribed,
         DropCause::TopicNotRegistered,
@@ -154,6 +165,9 @@ mod tests {
         DropCause::EpochMismatch,
         DropCause::NotParticipating,
         DropCause::RecoveryDisabled,
+        DropCause::MalformedRequest,
+        DropCause::ServeBudgetExhausted,
+        DropCause::UnsolicitedResponse,
     ];
 
     /// The position of a cause in [`ALL`]. Exhaustive, so that a new cause
@@ -181,6 +195,9 @@ mod tests {
             DropCause::EpochMismatch => 18,
             DropCause::NotParticipating => 19,
             DropCause::RecoveryDisabled => 20,
+            DropCause::MalformedRequest => 21,
+            DropCause::ServeBudgetExhausted => 22,
+            DropCause::UnsolicitedResponse => 23,
         }
     }
 

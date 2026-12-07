@@ -80,7 +80,8 @@ pub enum ResponseStatus {
     /// proof that the messages do not exist.
     Empty,
     /// The requester's serving allowance does not cover an answer now.
-    /// Nothing was looked up; the same request may be sent again later.
+    /// The response carries nothing; the same request may be sent again
+    /// later.
     Busy,
 }
 
@@ -261,13 +262,6 @@ fn encoded_len(sequence: u64, timestamp_ms: u64, payload_len: usize) -> usize {
 
 /// What a message counts for in a response: the length of its encoding,
 /// which is the length of the byte string that embeds it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the node that serves a request, which counts what it sends"
-    )
-)]
 pub(crate) fn embedded_size(message: &SignedMessage) -> u64 {
     let plain = &message.plain;
     let len = encoded_len(
