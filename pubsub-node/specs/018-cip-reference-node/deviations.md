@@ -3270,6 +3270,199 @@ another.
 - **Counts**: 46 tests in `src/state/tests/cip_recovery.rs` (43); 1716
   in the library with all features (1713).
 
+## WP32 — Recovery wire bodies and serving
+
+The package has no ADR of its own. The four bodies are recorded under
+ADR 0055, section "The four bodies of the recovery exchange (WP32)", as
+that record asked. This section has the rest: what was built where the
+design documents differ from one another, are silent, or could not be
+built as written. Serving budgets are the subject of ADR 0059, which a
+later package writes; W32-3 to W32-6 are what it has to take up.
+
+### W32-1 — the bodies under the one codec
+
+- **Design** (appendix D 2.7): `encode_body(&RecoveryMessage)`, four
+  `decode_*` functions and a `RecoveryDecodeError`. DESIGN 12 lists the
+  four kinds under the wire codec.
+- **Built**: DESIGN 12. Four types in `src/recovery/wire.rs` implement
+  `WireBody`; `WireMessage` has four variants; errors are `WireError`.
+  There is no `RecoveryDecodeError`.
+- **Changed in `src/wire/mod.rs`** for it: the reader and the writers
+  are visible in the crate; the reader has an array of bounded length, a
+  byte string of bounded length, which is refused for its length before
+  it is found truncated, and a field that is `null` or 32 bytes;
+  `WireError::TooLarge` also counts messages, and its text says "is …,
+  limit …" where it said bytes.
+- **The decoder enforces what the CDDL states in comments**: `next` is
+  present exactly in a partial response, and a range is not reversed and
+  at most 64 long. Appendix D's decode rules list neither. A body that
+  breaks one is refused at the session, so the core is not handed it by
+  a peer; the core checks the range all the same (W32-5).
+- **`after` and `next` are bounds, not keys.** They cross the codec as
+  32 bytes and become a `PublisherId` without `parse_public_key`: a page
+  may begin below any key, and WP33 begins one just below the node's
+  own, which need not be a key. The publisher of a range request and of
+  every embedded message is parsed.
+- **Room for a list**: the lesser of the count it announces and the
+  bytes behind its head divided by 174. A list holds 200 bytes for a
+  message, so one request can be the input and a sixth of it. The plan's
+  "limits enforced before allocation" holds; the allocation test's bound
+  for the two response kinds is that, and not "the input and 18 bytes".
+- **`MAX_HEAD_MESSAGES`** (128) is a constant; the appendix writes
+  `2 * MAX_HEAD_PUBLISHERS`. A message's size in a response is computed
+  from its fields and not by encoding it; a property holds the two
+  equal.
+
+### W32-2 — one commit dropped the exchange everywhere
+
+The commit of the bodies (`45c19a6`) has `Message::Recovery` and no
+handler: every node dropped the variant as `recovery_disabled`. The
+serving commit replaces that arm. Between the two the crate builds and
+passes its gates, and a node in the CIP profile answers no request.
+
+### W32-3 — the node's allowance is two halves that are kept apart
+
+- **Design** (14.8): "half of the global bucket's capacity and refill is
+  reserved for peers this node selected itself (links it dialled). Peers
+  the node merely admitted share the other half."
+- **Open in that**: whether a selected peer may also draw on the other
+  half once its own is used up.
+- **Built**: no. `ServeBudget` has two buckets for the node, each with
+  half the capacity and half the refill, an odd byte going to the
+  selected half. A request draws on the peer's own bucket and on the
+  bucket of its class and on nothing else. So admitted peers cannot
+  starve selected ones, which is the design's stated purpose, and
+  selected peers cannot starve admitted ones either; what a node serves
+  in total is bounded as before.
+- **Not built**: appendix D 2.9's `refill(now)` over every bucket and
+  its `last_refill`. Each bucket remembers the tick it was last brought
+  up to and regains what it is owed when it is next drawn on. The
+  levels are the same at every draw; no tick walks the map of peers.
+- **A peer's bucket** is created full at the peer's first request that
+  passed the checks, as the appendix has it, and is kept when the link
+  goes: a peer that closes a link and asks for it again finds its
+  allowance as it left it. The map holds peers that held a link in the
+  epoch, which the node's selections and its admission budget bound, and
+  is emptied at an install.
+
+### W32-4 — which peers the node selected itself
+
+- **Design** (appendix D 2.8, 4): a `LinkOrigin { Dialled, Admitted }`
+  handed to `on_link_active` by the link handlers.
+- **Built**: `on_link_active` is WP33's. Serving reads the set the link
+  handshake already keeps, `NodeState::selected`: the `(topic, peer)`
+  pairs a dial pass of the epoch picked. A peer in it for the request's
+  topic draws on the selected half, any other on the admitted half. A
+  peer that asked first and that a later dial pass also picks is a
+  selection from then on, as the handshake has it.
+- **Per topic**: a peer the node selected on one topic and admitted on
+  another draws on the half of the topic it asks about. Its own bucket
+  is one.
+
+### W32-5 — the checks of a request
+
+Appendix D 3.7, with these differences:
+
+- **A node that keeps no store** drops all four messages as
+  `recovery_disabled`: a node in the prototype profile. **A node in no
+  epoch** drops a request as `not_participating`, the cause the message
+  path has for it, and not as `epoch_mismatch`.
+- **The subscription is checked**, before the link, and fails as
+  `topic_not_subscribed`. The appendix says such a request "fails step 2
+  (it holds no link there)", which rests on an invariant of the link
+  handlers. Serving the bodies of a topic that ended for the node would
+  be a fault of this module, so it checks.
+- **A malformed range is dropped and nothing else** (`malformed_request`).
+  The appendix strikes the peer. DESIGN 2.4 and 14.7 keep strikes for
+  structurally invalid responses, the struck set is the requester's
+  (WP33, WP34), and over a session the decoder refuses such a request
+  before the core sees it.
+- **A peer told `Busy` once in a tick** is not answered again in it; the
+  request is dropped as `serve_budget_exhausted`.
+- **A response** is dropped as `unsolicited_response`: the node sends no
+  request before WP33, so none can answer one. The messages inside are
+  not looked at.
+- **Linked** means an `Active` entry for the topic and the peer in the
+  upstream or the downstream map, of either kind.
+
+Three causes are new in `DropCause`: `malformed_request`,
+`serve_budget_exhausted`, `unsolicited_response`. `recovery_disabled`
+came with the bodies.
+
+### W32-6 — `serve_range` and `serve_heads`
+
+Built as appendix D 2.9 states them, step for step, and:
+
+- **No `size` parameter.** The exchange is the CIP profile's; a
+  message's size is the length of its encoding there
+  (`recovery::wire::embedded_size`).
+- **The allowance is capped inside** at `MAX_RESPONSE_BYTES`, so that
+  the functions hold to the limit whatever they are handed.
+- **A full page is partial only if a publisher is left.** The appendix
+  stops "after `MAX_HEAD_PUBLISHERS` publishers" and calls a page that
+  stopped early partial. A page of 64 publishers after which no
+  acceptable publisher remains is `Complete`: the requester is not sent
+  for an empty page.
+- **`Busy` from the store is charged.** A request whose first message
+  the allowance does not cover was looked up and costs
+  `REQUEST_COST_BYTES`; the next one finds less, and soon the budget
+  answers. `ResponseStatus::Busy` said "nothing was looked up"; it now
+  says the response carries nothing.
+- **A reversed range is `Empty`** and a range longer than 64 is answered
+  with at most 64 messages: the functions do not rely on the caller's
+  check.
+
+### W32-7 — files changed beyond the plan's list
+
+`src/lib.rs` (re-exports and the crate's description of the module);
+`src/state/drop_cause.rs` (four causes); `tests/wire_allocation.rs`
+(the recovery kinds); `src/state/tests/cip_serving.rs` (new) and
+`src/state/tests/{mod,cip_recovery}.rs` (the module's line; seven
+fixtures made visible to the new file); `docs/decisions/0055-…md`; this
+file; `tasks.md`. No dependency, `Cargo.lock` unchanged.
+
+### W32-8 — tests first, and what was shown to fail
+
+- **The bodies**: tests first. Against bodies that write and read
+  nothing, 31 of the 35 tests then written failed (ADR 0055 has which
+  four did not, and the two single changes tried on the reader).
+- **Serving: the code was written before its tests**, against the rule
+  of the plan. The tests were written from appendix D 2.9 and 3.7 and
+  DESIGN 14.8 after it, and found one fault: a node in the prototype
+  profile dropped a response as `unsolicited_response`, not as
+  `recovery_disabled`. What shows that the tests can fail is the list
+  below and not a run against stubs.
+- **Single changes**, thirty-five, each made in the checkout, run
+  against `recovery::serve` and `cip_serving` (70 tests) and taken back,
+  the two files compared with their checksums after. Every one fails at
+  least one test; twelve fail exactly one. Twenty to
+  `src/recovery/serve.rs`: the top of a run never busy (4 tests fail);
+  the top the body accepted last (3); a member's conflict not counted
+  (2); no limit on a run (1); complete whatever the top (3); the
+  conflicts not put in order (2); a range's allowance not capped (1);
+  the heads not ordered by hash (2); no limit on the publishers of a
+  page (2); a publisher that is not acceptable not passed over (4); the
+  node's half not charged the cost of a request (14); one bucket for
+  both classes (9); `Busy` every time (6); `clear` keeping the peers
+  (2); a refill not capped (2); a page's allowance not capped (1); a
+  full page partial with nobody left (1); `Busy` not remembered for the
+  tick (6); an answer not charged to the peer (7); a run that takes the
+  first body below and not the one named (4). Fifteen to
+  `src/state/recovery.rs`: no check of the epoch (2); of the
+  subscription (1); of the link (2); of the range (1); every peer of
+  the admitted class (3); a range served whatever the standing (1); the
+  heads likewise (1); a range answer not charged (3); a page of heads
+  not charged (2); an install that keeps the allowances (1); only an
+  upstream link (1); only a relay link (1); a pending link (2); a
+  response dropped under another cause (1); the answer sent to another
+  peer than the one that asked (13). A list of changes is a sample and
+  not a proof.
+- **Counts**: 36 tests in `src/recovery/wire.rs`, 50 in
+  `src/recovery/serve.rs`, 20 in `src/state/tests/cip_serving.rs`
+  through `apply`, 9 more in `src/wire/convert.rs`, 8 more in
+  `tests/wire_allocation.rs` (20); 1831 in the library with all
+  features (1713 before the package).
+
 ## WP37 — Indexer-backed reader
 
 Starting commit `289288d`. New code only, behind the `indexer` feature,

@@ -2405,7 +2405,7 @@ in the library.
 **Story**: US7 · **Depends on**: WP19, WP31 · **Size**: M · **ADR**: none
 (0055, 0059)
 
-- [ ] T114 [US7] Tests first, failing for the right reason before T115: the
+- [x] T114 [US7] Tests first, failing for the right reason before T115: the
       body vectors of App D 2.7, with the two response vectors re-pinned using
       real signatures; limits enforced before allocation; property round
       trips; `serve_range` exactly (consecutive, parent-linked run; conflicts;
@@ -2414,16 +2414,38 @@ in the library.
       topic; budgets per peer and global; admitted peers that exhaust their
       half leave a self-selected peer's allowance intact; a revoked
       publisher's stream is answered `Empty`.
-- [ ] T115 [US7] Implement. Scope: DESIGN 12 (kinds 2 to 5), 14.5, 14.8, 6.1
+      Done: 36 tests in `src/recovery/wire.rs` (the vectors, the limits,
+      three properties), 9 more in `src/wire/convert.rs`, 8 more in
+      `tests/wire_allocation.rs`, 50 in `src/recovery/serve.rs` (four
+      properties) and 20 in `src/state/tests/cip_serving.rs` through
+      `apply`. The tests of the bodies came first: 31 of 35 failed against
+      bodies that do nothing. The tests of serving were written after its
+      code, against this task's rule; what shows that they can fail is the
+      list of single changes in `deviations.md`, W32-8.
+- [x] T115 [US7] Implement. Scope: DESIGN 12 (kinds 2 to 5), 14.5, 14.8, 6.1
       (`Message::Recovery`); App D 2.7, 2.9. Files:
       `src/recovery/{wire,serve,mod}.rs`, `src/wire/{mod,convert}.rs`,
       `src/message.rs`, `src/state/recovery.rs`, `src/state.rs`.
+      Done. The bodies are recorded under ADR 0055. Found, each with its
+      reason in `deviations.md`, WP32: the bodies under the one codec and
+      what its decoder enforces (W32-1); the node's allowance as two halves
+      that are kept apart, refilled when drawn on (W32-3); the class of a
+      peer read from the handshake's selections (W32-4); the checks of a
+      request, with the subscription checked and no strike for a malformed
+      range (W32-5); a full page of heads is partial only if a publisher is
+      left (W32-6). Files beyond the plan's list: W32-7. No dependency,
+      `Cargo.lock` unchanged.
 - [ ] T116 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: one `Message` variant, dropped
       by a prototype state. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: all three pass at each of the package's commits; 1831 tests in
+      the library with all features (1713 before), 20 in the allocation
+      test (12), and the six pin tests with their recorded digests. A
+      prototype state drops the variant as `recovery_disabled` and sends
+      nothing (`a_node_in_the_prototype_profile_drops_the_exchange`).
 
 ---
 
