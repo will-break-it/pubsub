@@ -2357,7 +2357,7 @@ difference 18).
       0054 with the outcome.
 
 **Note**: as built (ADR 0054, "The indexer reader, as built", differences
-23 to 43; `deviations.md`, WP37). **The first step could not be done**: the
+23 to 45; `deviations.md`, WP37). **The first step could not be done**: the
 Koios documentation is served by the Koios instances, which this machine
 cannot reach. The reader is built against the design's table as corrected
 from three second-hand sources, and every endpoint and field is marked
@@ -2451,7 +2451,12 @@ at least `stabilisation_window + cutoff_margin` (ADR 0053, "Vectors";
       next epoch. Added to the plan's list after the review of WP11
       (`analysis.md`, F71): the runtime refuses a deployment whose
       `min_notice` is below `max_cutoff_lead(beacon, cutoff_margin)`, under
-      either beacon source, and runs one where the two are equal.
+      either beacon source, and runs one where the two are equal. Added
+      after the review of WP37 (ADR 0054, difference 39): a follower over a
+      source that answers `RangeTooLarge` for a range with more than a few
+      transactions reads the whole history, from height 0 and after a
+      deep rollback, in windows it halves on that answer, and does not ask
+      for the same range again on the next poll.
 - [ ] T135 [US8] Implement. Scope: DESIGN 10.3 (rules), 11.7 (deep rollback),
       11.9, 15.3 (steps 5 and 10). Files:
       `src/chain/{cross_check,follower,mod}.rs`, `src/runtime/mod.rs`,
@@ -2460,7 +2465,9 @@ at least `stabilisation_window + cutoff_margin` (ADR 0053, "Vectors";
       to the plan's scope after the review of WP11 (`analysis.md`, F71):
       the start-up check `min_notice ≥ max_cutoff_lead(beacon,
       cutoff_margin)` of appendix B, requirement R-B3, made with the margin
-      floor.
+      floor. Added after the review of WP37: the follower asks for its
+      ranges in windows of heights and halves a window on
+      `ChainError::RangeTooLarge` (the note from the review of WP37, above).
 - [ ] T136 [US8] Write ADR 0063 (Indexer trust, cross-checking and rollback
       handling) in
       `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`, in the

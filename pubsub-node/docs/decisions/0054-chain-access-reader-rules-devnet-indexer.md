@@ -289,19 +289,34 @@ longer than 16 KiB (`MAX_DATUM_LEN`, the devnet chain's limit, sized in
 `deviations.md` W16-4 from what a decoded datum holds) is given as no
 datum: the output is then read as nothing by every node alike, where
 refusing the answer would let one transaction stop every reader if a
-network ever carried such a datum. The datums and token names kept of
-one transaction are at most 256 KiB together, since they are in its own
-bytes; more is malformed. The reader holds raw datums only; the index
-decodes one at a time. A range is answered with at most `max_range_txs`
-(100,000) transactions, and with transactions that make the reader hold
-at most `max_range_bytes` (256 MiB, counted at their size in memory);
-over either it is `ChainError::RangeTooLarge` (difference 39), and no
-further batch is fetched once the bytes are over. Only the transactions
-of the range count: the rows at its first height, which the instance
-lists as well, and any above its last, which an instance that does not
-apply the filter lists, are discarded here and bounded on their own
-(10,000, far more than a block holds), and so is the number of rows
-read, so that an instance giving the same page for ever is malformed.
+network ever carried such a datum. What the outputs kept of one
+transaction take of its bytes is at most 256 KiB, counted at the fewest
+bytes they can take: 30 for each output (an address with a payment
+credential is 29 bytes, its value at least one), its datum, and for each
+token its name and two bytes more (the name's length and the quantity);
+more is malformed. The count of outputs and tokens is bounded with their
+datums and names, so what one transaction makes the reader hold is
+bounded by its greatest length: at most about 8 MiB, where a token of no
+name, two bytes of a transaction, is held in 64 bytes (difference 44).
+The reader holds raw datums only; the index decodes one at a time. A
+range is answered with at most `max_range_txs` (100,000) transactions,
+and with transactions that make the reader hold at most
+`max_range_bytes` (256 MiB, counted at their size in memory); over either
+it is `ChainError::RangeTooLarge` (difference 39). The bytes are counted
+as each batch is read, and each half of a batch that is asked for in
+halves, and nothing further is fetched once they are over: beyond the
+bound the reader holds only the answers for the one batch being read and
+what is read from them. Only the transactions of the range count. The
+rows are asked for in ascending order of height, and the first row above
+the range's last height, which an instance that does not apply the filter
+lists, ends the reading: such an instance is not read to its tip, and its
+rows above the range are not malformed however many there are. Rows out
+of that order within one answer are malformed; a lower height at the
+start of the next page is a chain that changed between the two requests,
+and is unavailable (difference 45). The rows at the range's first height,
+which the instance lists as well, are discarded and bounded on their own
+(10,000, far more than a block holds), and so is the number of rows read,
+so that an instance giving the same page for ever is malformed.
 Of `tx_info` only the fields that are read are selected, and inputs are
 not asked for: an instance describes each input, reference input and
 collateral input with the output it spends, datum included, so a row
@@ -621,9 +636,10 @@ The next sixteen are WP37's, of the indexer reader against DESIGN 11.8,
     can be asked before anyone checked could read another network's
     chain.
 33. **The bounds**: 16 KiB for an inline datum, given as none beyond it;
-    256 KiB for a transaction's bytes, and for the datums and token names
-    kept of one transaction; `max_range_txs` and `max_range_bytes` for a
-    range; 10,000 rows beside a range; five minutes for `timeout` and 30
+    256 KiB for a transaction's bytes, and for the fewest bytes the
+    outputs kept of one transaction take in it (difference 44);
+    `max_range_txs` and `max_range_bytes` for a range; 10,000 rows at a
+    range's first height; five minutes for `timeout` and 30
     seconds for `backoff` and for any one wait. The design has the body's
     limit only.
 34. **Which error.** DESIGN 11.8 has "anything unexpected is
@@ -648,7 +664,7 @@ The next sixteen are WP37's, of the indexer reader against DESIGN 11.8,
     (ADR 0037 still holds), and the reader reads JSON. `ureq` has the
     features DESIGN 18 lists.
 
-The next five are from the review of WP37.
+The next seven are from the review of WP37.
 
 39. **`ChainError::RangeTooLarge { after, upto }`**, a fifth variant
     beside the four of DESIGN 11.1. A range over the reader's bounds was
@@ -682,6 +698,29 @@ The next five are from the review of WP37.
     either way is from its record decoder as published; it was not run
     here, and the first run against an instance confirms it with the
     other lines of the table.
+44. **What one transaction makes the reader hold is bounded with its
+    length, outputs and tokens included.** At first only its datums and
+    token names were counted against 256 KiB, and a range's bytes were
+    counted once a whole batch had been read, after every half of it that
+    had been asked for: an instance that answered each batch of two or
+    more over the limit and each single transaction with as many outputs
+    and tokens as an answer holds made the reader hold every transaction
+    of the batch, over a gigabyte at the default batch of 50, before the
+    bound was looked at. The bound counted is the transaction's greatest
+    length, `MAX_TX_CBOR_LEN`, and not the length of the bytes read: the
+    stub and the fixtures write transactions whose bytes do not hold the
+    outputs `tx_info` gives for them, so that bound would first need them
+    written again, and it is not taken.
+45. **Rows are read up to the first above the range, and have to be in
+    the order asked for.** Rows above the range's last height were first
+    counted against the 10,000 rows beside a range, a figure that is one
+    block's at its first height: every range with more than 10,000
+    watched transactions above it, on an instance that does not apply the
+    filter, was malformed, which is not asked again, and a narrow window
+    leaves more rows above it. Since the rows are asked for in ascending
+    order of height, the first above the range ends the reading. The
+    order is checked, so that no row of the range is passed over on an
+    instance that does not keep it.
 
 ### How the tests were shown to be able to fail
 
@@ -859,6 +898,18 @@ bound, the bound on what one transaction keeps dropped, the bound on the
 rows read dropped, the greatest `timeout` and `backoff` dropped, the wait
 doubled without its ceiling, and a byte budget of zero taken. Each fails
 a test; the one on the rows read does so by never ending.
+
+The check of those fixes found two more (differences 44 and 45). Their
+tests failed against the code before them: the halves of a batch fetched
+all seven transactions of a range over its bytes, outputs without a
+datum and tokens of 32-byte names past what a transaction holds were
+read, an instance that does not apply the filter was read to its tip,
+20,000 rows above a range were malformed, and rows out of order were
+read. The same single changes then each fail a test: the count of an
+output or of a token's two bytes dropped, the range's bytes counted only
+after a whole batch, the reading not ended at the first row above the
+range, and either check of the order dropped or answered with the
+other's error.
 
 No test reaches an instance, so none of this says that the reader reads
 a Cardano network: it says the reader does what the table above says an

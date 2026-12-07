@@ -2205,7 +2205,7 @@ unedited. One dependency was added, `ureq`, optional and enabled by the
 feature alone. The package amends ADR 0054, and what was built against the
 design is recorded there: the section "The indexer reader, as built" and
 differences 23 to 38, and from the review of the package differences 39
-to 43. What follows is what belongs to the package and not
+to 45. What follows is what belongs to the package and not
 to the reader.
 
 ### W37-1 — the endpoints and fields were not verified
