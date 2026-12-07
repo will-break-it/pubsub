@@ -1423,7 +1423,7 @@ mod tests {
         assemble, check_base_url, decode_tx, digits_u64, parse_genesis, parse_rows, parse_tip,
         slot_length_ms, Blake2b256, BlockRow, EpochParamsRow, Fraction, Hex, KoiosClient,
         KoiosConfig, KoiosConfigError, Num, TipRow, TxCborRow, TxInfoRow, TxParts, TxRefRow,
-        MAX_DATUM_LEN, MAX_TX_CBOR_LEN,
+        MAX_ATTEMPTS, MAX_DATUM_LEN, MAX_PAGE_SIZE, MAX_TX_BATCH, MAX_TX_CBOR_LEN,
     };
     use crate::chain::{devnet, ChainError, Hash28, Hash32, OutputRef};
     use blake2::Digest;
@@ -1591,6 +1591,108 @@ mod tests {
                 }
             }
         }
+
+        /// An address put together from parts the policy allows is
+        /// accepted exactly when it is `https://` or its host is a
+        /// loopback address, and is kept as it was written, without its
+        /// trailing slashes.
+        #[test]
+        fn an_address_of_allowed_parts_is_kept_as_written(parts in any_address()) {
+            let written = parts.written();
+            let expected = if parts.https || parts.host.1 {
+                Ok(parts.kept())
+            } else {
+                Err(KoiosConfigError::NotLoopback)
+            };
+            prop_assert_eq!(check_base_url(&written), expected, "{}", written);
+        }
+
+        /// The same address with one character put in at any place: the
+        /// check answers, and what it accepts it accepts again unchanged.
+        #[test]
+        fn an_address_with_a_character_put_in_is_answered(
+            parts in any_address(),
+            at in any::<prop::sample::Index>(),
+            noise in prop_oneof![
+                any::<char>(),
+                prop::sample::select("/:@?#[]. \\%-_~a7\t\n".chars().collect::<Vec<_>>()),
+            ],
+        ) {
+            let mut written = parts.written();
+            written.insert(at.index(written.len() + 1), noise);
+            if let Ok(kept) = check_base_url(&written) {
+                prop_assert_eq!(check_base_url(&kept), Ok(kept.clone()), "{}", written);
+                prop_assert!(kept.is_ascii());
+                prop_assert!(!kept.contains(['@', '?', '#', '\\', ' ']));
+                prop_assert!(!kept.ends_with('/'));
+            }
+        }
+    }
+
+    /// An address in its parts, each of which the policy allows.
+    #[derive(Clone, Debug)]
+    struct Address {
+        https: bool,
+        /// The host as it is written, and whether it is a loopback
+        /// address.
+        host: (String, bool),
+        port: Option<u16>,
+        segments: Vec<String>,
+        trailing_slashes: usize,
+    }
+
+    impl Address {
+        fn kept(&self) -> String {
+            let scheme = if self.https { "https" } else { "http" };
+            let port = self.port.map(|port| format!(":{port}")).unwrap_or_default();
+            let mut kept = format!("{scheme}://{}{port}", self.host.0);
+            for segment in &self.segments {
+                kept.push('/');
+                kept.push_str(segment);
+            }
+            kept
+        }
+
+        fn written(&self) -> String {
+            format!("{}{}", self.kept(), "/".repeat(self.trailing_slashes))
+        }
+    }
+
+    fn any_address() -> impl Strategy<Value = Address> {
+        // A name begins with a letter here, so that it is never read as
+        // an IPv4 address.
+        let name = prop::collection::vec("[a-zA-Z][a-zA-Z0-9-]{0,8}", 1..4)
+            .prop_map(|labels| (labels.join("."), false));
+        let v4 = prop_oneof![
+            any::<[u8; 4]>(),
+            any::<[u8; 3]>().prop_map(|[b, c, d]| [127, b, c, d])
+        ]
+        .prop_map(|octets| {
+            let address = std::net::Ipv4Addr::from(octets);
+            (address.to_string(), address.is_loopback())
+        });
+        let v6 =
+            prop_oneof![any::<[u16; 8]>(), Just([0, 0, 0, 0, 0, 0, 0, 1])].prop_map(|groups| {
+                let address = std::net::Ipv6Addr::from(groups);
+                (format!("[{address}]"), address.is_loopback())
+            });
+        let segment = "[A-Za-z0-9._~-]{1,6}".prop_filter("a relative segment", |segment| {
+            segment != "." && segment != ".."
+        });
+        (
+            any::<bool>(),
+            prop_oneof![name, v4, v6],
+            prop::option::of(1_u16..),
+            prop::collection::vec(segment, 0..4),
+            0_usize..3,
+        )
+            .prop_map(|(https, host, port, segments, trailing_slashes)| Address {
+                https,
+                host,
+                port,
+                segments,
+                trailing_slashes,
+            })
     }
 
     #[test]
@@ -1616,6 +1718,35 @@ mod tests {
         // A batch of transactions of the greatest length fits an answer.
         let batch = config.tx_batch * MAX_TX_CBOR_LEN * 2;
         assert!((batch as u64) < config.max_body_bytes);
+    }
+
+    /// Each setting with a greatest value is taken at it and refused one
+    /// above it.
+    #[test]
+    fn a_limit_is_held_to_its_maximum() {
+        type Set = fn(&mut KoiosConfig, bool);
+        let cases: [(&str, Set); 3] = [
+            ("page_size", |config, over| {
+                config.page_size = MAX_PAGE_SIZE + usize::from(over);
+            }),
+            ("tx_batch", |config, over| {
+                config.tx_batch = MAX_TX_BATCH + usize::from(over);
+            }),
+            ("attempts", |config, over| {
+                config.attempts = MAX_ATTEMPTS + u32::from(over);
+            }),
+        ];
+        for (name, set) in cases {
+            let mut config = KoiosConfig::new("https://indexer.example", 2);
+            set(&mut config, false);
+            assert_eq!(KoiosClient::new(config).err(), None, "{name}");
+            let mut config = KoiosConfig::new("https://indexer.example", 2);
+            set(&mut config, true);
+            assert_eq!(
+                KoiosClient::new(config).err(),
+                Some(KoiosConfigError::Limit(name))
+            );
+        }
     }
 
     #[test]

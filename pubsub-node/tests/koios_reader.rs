@@ -73,6 +73,8 @@ struct Reply {
     /// The length the answer states, if it is not the body's.
     stated_length: Option<usize>,
     location: Option<String>,
+    /// The connection is closed with nothing written.
+    silent: bool,
 }
 
 impl Reply {
@@ -82,6 +84,7 @@ impl Reply {
             body: body.into(),
             stated_length: None,
             location: None,
+            silent: false,
         }
     }
 
@@ -93,6 +96,14 @@ impl Reply {
         Self {
             status,
             ..Self::ok(*b"{\"message\":\"no\"}")
+        }
+    }
+
+    /// No answer: the request is read and the connection closed.
+    fn none() -> Self {
+        Self {
+            silent: true,
+            ..Self::ok(Vec::new())
         }
     }
 }
@@ -271,6 +282,10 @@ fn percent_decoded(text: &str) -> String {
 }
 
 fn write_reply(stream: &mut TcpStream, reply: &Reply) {
+    if reply.silent {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
     let location = reply
         .location
         .as_ref()
@@ -508,6 +523,26 @@ fn the_clock_is_anchored_at_the_tip_with_the_genesis_slot_length() {
             slot_length_ms: 1000,
         }
     );
+}
+
+/// The slot length is the genesis's: a network with slots of a fifth of a
+/// second, and one with slots of twenty seconds.
+#[test]
+fn the_clock_takes_its_slot_length_from_the_genesis() {
+    for (stated, ms) in [("0.2", 200), ("20", 20_000)] {
+        let genesis = edited("genesis.json", 0, |row| row["slotlength"] = json!(stated));
+        let stub = Stub::serve(fixtures_but("/genesis", genesis));
+        let anchor = stub.client().clock_anchor().expect("an anchor");
+        assert_eq!(
+            anchor,
+            ClockAnchor {
+                slot: Slot(70_070_599),
+                unix_ms: 1_736_726_599_000,
+                slot_length_ms: ms,
+            },
+            "a slot of {stated} s"
+        );
+    }
 }
 
 #[test]
@@ -777,7 +812,7 @@ fn a_token_name_is_read_up_to_its_length_on_the_ledger() {
 #[test]
 fn content_that_is_not_as_the_interface_states_it_is_malformed() {
     type Edit = fn(&mut Value);
-    let cases: [(&str, &str, usize, Edit); 14] = [
+    let cases: [(&str, &str, usize, Edit); 16] = [
         ("/tx_info", "tx_info.json", 0, |row| {
             row["outputs"][0]["payment_addr"]["cred"] = json!("99fb");
         }),
@@ -819,6 +854,18 @@ fn content_that_is_not_as_the_interface_states_it_is_malformed() {
         }),
         ("/tx_info", "tx_info.json", 0, |row| {
             row["outputs"][0]["asset_list"][0]["asset_name"] = json!("zz");
+        }),
+        ("/tx_info", "tx_info.json", 0, |row| {
+            row["outputs"][0]["payment_addr"]
+                .as_object_mut()
+                .expect("an address")
+                .remove("cred");
+        }),
+        ("/tx_info", "tx_info.json", 0, |row| {
+            row["outputs"][0]["asset_list"][0]
+                .as_object_mut()
+                .expect("an asset")
+                .remove("asset_name");
         }),
         ("/tx_cbor", "tx_cbor.json", 1, |row| {
             row["cbor"] = json!("84a0a0f5f6");
@@ -1007,6 +1054,38 @@ fn a_transaction_that_was_not_asked_for_or_is_given_twice_is_malformed() {
     }
 }
 
+/// Two transactions cannot stand at one place of a block. The second
+/// recorded transaction is here listed and described at the first's
+/// height and index.
+#[test]
+fn two_transactions_at_one_place_of_the_chain_are_malformed() {
+    let listed = edited("credential_txs.json", 1, |row| {
+        row["block_height"] = json!(3_000_004);
+    });
+    let at_one_place = |index: u64| {
+        let info = edited("tx_info.json", 1, |row| {
+            row["block_height"] = json!(3_000_004);
+            row["tx_block_index"] = json!(index);
+        });
+        let listed = listed.clone();
+        Stub::serve(move |request: &Request| match request.path.as_str() {
+            "/credential_txs" if request.param("offset") == Some("0") => listed.clone(),
+            "/tx_info" => info.clone(),
+            _ => from_fixtures(request),
+        })
+    };
+    // The control: in the same block at another index, both are read.
+    let read = read_recorded(&at_one_place(3)).expect("two places in one block");
+    let places: Vec<(u64, u32)> = read
+        .iter()
+        .map(|tx| (tx.position.height, tx.position.tx_index))
+        .collect();
+    assert_eq!(places, vec![(3_000_004, 2), (3_000_004, 3)]);
+
+    let error = read_recorded(&at_one_place(2)).expect_err("one place twice");
+    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
+}
+
 // ---- the ledger nonce ------------------------------------------------------------
 
 #[test]
@@ -1055,6 +1134,23 @@ fn the_nonce_of_another_ledger_epoch_is_not_an_answer() {
         .client()
         .ledger_epoch_nonce(811)
         .expect_err("four digits");
+    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
+}
+
+/// A row without the field is not a ledger epoch that has not begun: that
+/// is a row whose nonce is `null`. Read as one, an interface that names
+/// the field otherwise would hold the beacon back for good and say
+/// nothing.
+#[test]
+fn a_row_without_the_nonce_field_is_malformed() {
+    let without = edited("epoch_params.json", 0, |row| {
+        row.as_object_mut().expect("a row").remove("nonce");
+    });
+    let stub = Stub::serve(fixtures_but("/epoch_params", without));
+    let error = stub
+        .client()
+        .ledger_epoch_nonce(811)
+        .expect_err("no nonce field");
     assert!(matches!(error, ChainError::Malformed(_)), "{error}");
 }
 
@@ -1132,14 +1228,87 @@ fn an_answer_over_the_limit_is_not_read_to_its_end() {
     assert_eq!(stub.asked_for("/tip").len(), 1, "not asked again");
 }
 
-/// An answer that states a length it does not have is cut short.
+/// An answer that states a length it does not have is cut short, and is
+/// asked for again as often as the configuration says.
 #[test]
-fn an_answer_cut_short_is_unavailable() {
+fn an_answer_cut_short_is_asked_for_again_and_then_unavailable() {
     let mut reply = Reply::ok(recorded("tip.json"));
     reply.stated_length = Some(reply.body.len() + 100);
     let stub = Stub::serve(fixtures_but("/tip", reply));
-    let error = stub.client().tip().expect_err("a short answer");
+    let mut config = stub.config();
+    config.attempts = 3;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let error = client.tip().expect_err("a short answer");
     assert!(matches!(error, ChainError::Unavailable(_)), "{error}");
+    assert_eq!(stub.asked_for("/tip").len(), 3);
+}
+
+/// An answer cut short once is read at the next attempt.
+#[test]
+fn an_answer_cut_short_once_is_read_when_asked_for_again() {
+    let mut short = Reply::ok(recorded("tip.json"));
+    short.stated_length = Some(short.body.len() + 100);
+    let mut first = true;
+    let stub = Stub::serve(move |request: &Request| {
+        if request.path == "/tip" && std::mem::take(&mut first) {
+            short.clone()
+        } else {
+            from_fixtures(request)
+        }
+    });
+    assert_eq!(stub.client().tip().expect("a tip"), recorded_tip());
+    assert_eq!(stub.asked_for("/tip").len(), 2);
+}
+
+/// A request that gets no answer at all, the connection closed, is made
+/// again as often as the configuration says.
+#[test]
+fn a_request_without_an_answer_is_made_again_and_then_unavailable() {
+    let stub = Stub::serve(fixtures_but("/tip", Reply::none()));
+    let mut config = stub.config();
+    config.attempts = 3;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let error = client.tip().expect_err("no answer");
+    assert!(matches!(error, ChainError::Unavailable(_)), "{error}");
+    assert_eq!(stub.asked_for("/tip").len(), 3);
+
+    let mut silent = 2;
+    let stub = Stub::serve(move |request: &Request| {
+        if request.path == "/tip" && silent > 0 {
+            silent -= 1;
+            Reply::none()
+        } else {
+            from_fixtures(request)
+        }
+    });
+    assert_eq!(stub.client().tip().expect("a tip"), recorded_tip());
+    assert_eq!(stub.asked_for("/tip").len(), 3);
+}
+
+/// An instance that takes a connection and never answers does not hold
+/// the reader: the request ends when its time is up.
+#[test]
+fn a_request_ends_when_its_time_is_up() {
+    // The system takes the connection for a listener that never accepts
+    // it, so the request is sent and nothing ever comes back.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let address = listener.local_addr().expect("the port");
+    let mut config = KoiosConfig::new(format!("http://{address}"), MAGIC);
+    config.timeout = Duration::from_millis(300);
+    config.attempts = 1;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let (answered, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = answered.send(client.tip());
+    });
+    // The wait is no measure of the request's time: it only ends the
+    // test if the request never does.
+    let error = answer
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the request ended")
+        .expect_err("no answer");
+    assert!(matches!(error, ChainError::Unavailable(_)), "{error}");
+    drop(listener);
 }
 
 #[test]
@@ -1441,6 +1610,9 @@ struct Ledger {
     nonces: BTreeMap<u64, Hash32>,
     /// The most rows the stub gives in one answer, whatever is asked for.
     row_cap: Option<usize>,
+    /// The stub lists every row from the height asked for on, whatever
+    /// last height the request filters by.
+    unfiltered: bool,
 }
 
 impl Ledger {
@@ -1540,7 +1712,8 @@ impl Ledger {
         let upto = request
             .param("block_height")
             .and_then(|filter| filter.strip_prefix("lte."))
-            .map(|height| height.parse::<u64>().expect("a height"));
+            .map(|height| height.parse::<u64>().expect("a height"))
+            .filter(|_| !self.unfiltered);
         let created = self.created();
         let mut found: Vec<(u64, Hash32)> = self
             .placed()
@@ -1850,28 +2023,37 @@ fn a_transaction_written_without_lengths_is_read_like_any_other() {
     assert_eq!(read, expected);
 }
 
+/// The range is held to here, whatever the instance does with the filter
+/// it is asked to apply: an instance that lists the rows above the last
+/// height as well gives the same range.
 #[test]
 fn a_range_is_above_its_first_height_and_up_to_its_last() {
     let mut history = seven_transactions();
-    for (after, upto) in [
-        (0, 1),
-        (1, 2),
-        (1, 4),
-        (2, 4),
-        (3, 4),
-        (4, 5),
-        (0, 0),
-        (5, 5),
-    ] {
-        let expected = history
-            .memory
-            .transactions(&[WATCHED_A], after, upto)
-            .expect("the chain in memory");
-        let read = history
-            .client()
-            .transactions(&[WATCHED_A], after, upto)
-            .expect("the range");
-        assert_eq!(read, expected, "above {after} up to {upto}");
+    for unfiltered in [false, true] {
+        history.ledger.lock().expect("the ledger").unfiltered = unfiltered;
+        for (after, upto) in [
+            (0, 1),
+            (1, 2),
+            (1, 4),
+            (2, 4),
+            (3, 4),
+            (4, 5),
+            (0, 0),
+            (5, 5),
+        ] {
+            let expected = history
+                .memory
+                .transactions(&[WATCHED_A], after, upto)
+                .expect("the chain in memory");
+            let read = history
+                .client()
+                .transactions(&[WATCHED_A], after, upto)
+                .expect("the range");
+            assert_eq!(
+                read, expected,
+                "above {after} up to {upto}, unfiltered: {unfiltered}"
+            );
+        }
     }
 }
 
@@ -2307,9 +2489,10 @@ fn written(blocks: &[Vec<TxSpec>]) -> History {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
-    /// Whatever the history, the range, the credentials watched and the
-    /// sizes of the pages and batches: the reader gives over HTTP exactly
-    /// the transactions the chain in memory gives.
+    /// Whatever the history, the range, the credentials watched, the
+    /// sizes of the pages and batches, and whether the instance applies
+    /// the filter by height: the reader gives over HTTP exactly the
+    /// transactions the chain in memory gives.
     #[test]
     fn the_reader_gives_what_the_chain_in_memory_gives(
         blocks in prop::collection::vec(prop::collection::vec(any_tx(), 0..4), 1..7),
@@ -2318,9 +2501,14 @@ proptest! {
         page_size in 1_usize..5,
         tx_batch in 1_usize..4,
         row_cap in prop::option::of(1_usize..4),
+        unfiltered in any::<bool>(),
     ) {
         let mut history = written(&blocks);
-        history.ledger.lock().expect("the ledger").row_cap = row_cap;
+        {
+            let mut ledger = history.ledger.lock().expect("the ledger");
+            ledger.row_cap = row_cap;
+            ledger.unfiltered = unfiltered;
+        }
         let tip = blocks.len();
         let upto = range.1.index(tip + 1);
         let after = range.0.index(upto + 1);
