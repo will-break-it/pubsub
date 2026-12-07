@@ -343,7 +343,10 @@ byte of the design was changed. The differences from what the two list:
 - **`slot_ticker` is not built.** The plan gives it to WP18, with the
   shell. It was built there, beside the clocks: it reads the wall clock
   once in each period and tells the slot the clock is in when that is
-  later than the last one told (`deviations.md`, W18-1).
+  later than the last one told (`deviations.md`, W18-1). It is the one
+  function of the module that names `Event` and `EventQueue`, where
+  DESIGN 11.6 places it and against the "no cycles" of DESIGN 3.1
+  (`deviations.md`, W18-3).
 
 For later packages:
 

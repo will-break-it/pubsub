@@ -2850,6 +2850,16 @@ node has two getters the design does not list for it (W18-5).
   it needs no tick for a slot that was passed over; the note from WP14
   ("a `SlotTick` for each slot") holds in that sense. A clock that is set
   back tells nothing until it is past the last slot told.
+- **A clock that read ahead**: the engine never goes back, so one reading
+  of a slot far ahead, once told, is the node's slot until the clock is
+  past it or the node is started again. Meanwhile the node installs each
+  epoch it is handed, since its start is before that slot, and stops it
+  at once, since its end is too; its chain reader reports `Healthy`. The
+  ticker cannot undo a slot it told. It logs `wall_clock_behind` (warn)
+  when the clock first reads a slot before the last one told and
+  `wall_clock_caught_up` when it no longer does, once each. A wrong
+  clock is not in the threat model of DESIGN 17; what the runtime does
+  about one is WP28's (W18-10).
 - **The period**: a period below one millisecond, zero included, is read
   as one millisecond (`epoch::SHORTEST_TICK_PERIOD`); a ticker with no
   wait would never yield. The default is a constant,
@@ -2884,13 +2894,14 @@ node has two getters the design does not list for it (W18-5).
   that is cancelled is the runtime going, and nothing is pushed.
 - **The log**: the follower logs nothing (W17-12), so the loop tells the
   operator: a trouble when it begins and not at each poll, the end of all
-  trouble, and each epoch whose inputs were read. The texts name no
-  requirement. A source's own text for `Unavailable` may change from poll
+  trouble, and each epoch whose inputs were read (`epoch_read`; the
+  engine's `epoch_prepared` is for the inputs it keeps, and it may drop
+  what the loop read). The texts name no requirement. A source's own text for `Unavailable` may change from poll
   to poll for the same trouble and is not compared.
 - **`ChainError::RangeTooLarge`** still reaches the node as `Unavailable`
   through the follower; WP38 changes that, and this package leaves it.
 
-### W18-3 — the chain module names the node's events in one function
+### W18-3 — the chain module and the epoch module each name the node's events in one function
 
 DESIGN 3.1 and 11.7 say "the chain module does not depend on `Event`", and
 DESIGN 11.7, the file list of 3.1 and the plan put
@@ -2900,6 +2911,15 @@ and the private `hand_over` it calls are the only code under `src/chain/`
 that names `Event` or `EventQueue`; `FollowerCore`, its outputs and
 everything else of the module do not, which is what the sentence protects
 (the follower is tested without a node or a runtime).
+
+The same holds for `epoch`. DESIGN 3.1 heads its list "Dependency
+direction (no cycles)", `event` names `epoch` (`ChainStatus`,
+`EpochInputs`, `TipView`), and DESIGN 11.6 and the file list of 3.1 put
+`slot_ticker(queue: EventQueue, ..)` in `src/epoch/clock.rs`. The place
+was followed, so `epoch` and `event` name each other: `slot_ticker` is
+the one function under `src/epoch/` that names `Event` or `EventQueue`,
+and the clocks, the schedule and the beacons do not. Before this package
+`src/epoch/clock.rs` named only `chain::{ClockAnchor, Slot}`.
 
 ### W18-4 — what `Node::from_parts` refuses beyond what the design asks
 
@@ -3015,6 +3035,10 @@ the in-process tests want and the runtime must not keep (WP28).
   From the next slots the revoked key's message is accepted by no node,
   its own among them, while the other key's goes through; the same holds
   in epoch 1, whose snapshot has the changed policy.
+- **A message a test expects to be refused** is put in both ways: with
+  `Node::publish` at every node, and with `Node::send` from a member to
+  every other, which is how a peer with a link would hand it over
+  (W18-10).
 
 ### W18-8 — files changed beyond the plan's list
 
@@ -3128,6 +3152,60 @@ The plan lists `src/node.rs`, `src/epoch/clock.rs`,
   nothing showed. Test:
   `strategies_built_for_another_identity_are_refused` (the whole set,
   the selection alone, the acceptance alone).
+- **The ticker says when the clock is behind the slot it told** (W18-1).
+  A node whose clock read ten epochs ahead for a moment stayed stopped
+  through the epochs that followed, with a reader that reported
+  `Healthy` and no word from the ticker. The ticker now logs when the
+  clock goes behind the last slot told and when it has caught up. What
+  it decides is a pure step (`Told::read`), tested by example and by
+  property. Not done: telling a slot far ahead only once a second
+  reading confirms it. That would filter a wrong reading shorter than
+  one period and nothing longer, the case the review ran among them
+  (150 ms at a period of 100 ms or less), and it would delay every
+  honest jump by a period; the remedy is the runtime's (WP28 note).
+- **The property of the ticker draws repeated readings.**
+  `the_slots_told_are_the_new_greatest_readings` drew its readings from
+  all of `u64`, where two seldom coincide, and caught `>` slipped to
+  `>=` in 8 of 20 runs. Three readings in four are now below 8; it
+  catches the slip in 20 of 20.
+- **The loop's record of inputs read is `epoch_read`** (W18-2), no longer
+  the engine's `epoch_prepared` under another target and with other
+  fields.
+- **The end-to-end tests hand hostile messages over a link.** Every
+  message the tests expected to be refused was put in with
+  `Node::publish` at each node, so only the path of a local publication
+  was run. `Node::send` from a member now puts a message on the receive
+  path of every other node (`tests/cip_in_process.rs`,
+  `send_to_the_others`): a message with another message's signature and
+  one signed by its publisher's key over the prototype's bytes, each
+  handed over by a node that holds a link with every other (none takes
+  it, and each gives up its link with the node that handed it over,
+  which is the receive path's rule for a signature that does not verify
+  over a link); a message of a publisher the tip revoked, handed over by
+  that publisher (refused, and no link is given up); a message signed as
+  the CIP says, handed over by a node that is registered and holds no
+  link (refused, and taken when its publisher publishes it); and a
+  message of epoch 0 handed over again in epoch 1 (not taken twice). The
+  test that publishes a forged message everywhere also publishes one
+  signed over the prototype's bytes, which its comment named and its
+  body did not have. Shown to fail, each a single change to the receive
+  path alone, under which the tests as they were all passed: without the
+  topic and publisher checks the revocation test fails, without the
+  signature check the new test fails, and with a message taken from a
+  peer that holds no link the late-registration test fails.
+- **Tests first** (W18-9). The review could not run the stub of
+  `from_parts` again, and found by changes of its own that the listed
+  tests fail when the behaviour is broken. The order of the two commits
+  stands as declared: the constructor with its unit tests, then the
+  end-to-end tests the plan lists. Of what the review added, the
+  refusals and the long hold were run against the code before the
+  change and failed; the ticker's notes were written with their tests
+  and then shown to fail under two single changes.
+- **The module `epoch` names the node's events in `slot_ticker`**, which
+  W18-3 recorded for `chain` and `follower_loop` only. Recorded there
+  now, and in ADR 0053.
+- **A link in the documentation of `NodeParts::verifier`** had a target
+  that repeated its label, which `cargo doc` warns of; it has none now.
 - **The verifier and the epoch settings of the parts reach the state.**
   No test showed it: with the crate's verifier or the default settings in
   their place every test passed. Tests:

@@ -2218,9 +2218,18 @@ until both run. The follower loop logs what an operator is told of the
 reading, under the target `pubsub_node::chain`: a trouble when it begins
 (`chain_source_unavailable`, `chain_history_changed`, `epoch_unreadable`,
 `epoch_schedule_inconsistent`, `epoch_snapshot_diverged`), the end of all
-trouble (`chain_reader_well`), each epoch read (`epoch_prepared`) and a
-reader that ended (`chain_reader_stopped`); the runtime adds no log of its
-own for a status. `NodeParts.recovery` defaults
+trouble (`chain_reader_well`), each epoch read (`epoch_read`: the node's
+own `epoch_prepared`, under `pubsub_node::node`, says which of them it
+kept) and a reader that ended (`chain_reader_stopped`); the runtime adds
+no log of its own for a status. The node keeps the greatest slot it was
+told, so a wall clock that read too far ahead, even once, leaves the node
+at that slot: it installs each epoch it is handed and stops it at once,
+with a reader that reports `Healthy`, until the clock is past that slot or
+the node is started again. The ticker logs `wall_clock_behind` (warn) when
+the clock first reads a slot before the last one told and
+`wall_clock_caught_up` when it no longer does; whether the runtime does
+more (restarts the node, refuses a jump) is this package's to decide
+(`deviations.md`, W18-1, W18-10). `NodeParts.recovery` defaults
 to `DeliveryRecord::Both`, under which a node keeps every accepted message
 for as long as it runs; the runtime sets `NotificationsOnly`.
 
