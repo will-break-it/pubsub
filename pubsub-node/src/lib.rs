@@ -30,7 +30,8 @@
 //!   into the preimage). Those three are the prototype profile's handshakes.
 //!   The CIP profile has one, [`Message::Link`], carrying a [`LinkMessage`]
 //!   (a signed [`PlainLink`]: the emitter, a [`ConnectionAction`] and the
-//!   epoch index, signed for one recipient in one deployment).
+//!   epoch index, signed for one recipient in one deployment), and one
+//!   more variant, [`Message::Recovery`], for the recovery exchange.
 //! - [`LinkKind`], [`LinkKey`], [`LinkState`],
 //!   [`ConnectionStrategy`], [`Selection`],
 //!   [`ConnectionAcceptanceStrategy`], [`UnifiedAcceptance`] —
@@ -100,12 +101,18 @@
 //! - [`recovery`] — the values of message recovery: a stream
 //!   ([`StreamKey`]), a range of sequence numbers ([`SeqRange`]), what the
 //!   application is told ([`AppNotification`], through a
-//!   [`NotificationSink`]) and the settings ([`RecoveryConfig`]).
+//!   [`NotificationSink`]), the settings ([`RecoveryConfig`]), and the
+//!   exchange by which a node asks a linked peer for messages it missed
+//!   ([`RecoveryMessage`]: a [`CatchUpRequest`] or a [`RangeRequest`], and
+//!   the [`CatchUpResponse`] or [`RangeResponse`] that answers it). A node
+//!   in the CIP profile answers the requests of its linked peers from its
+//!   store, within an allowance for each peer and one for itself.
 //! - [`wire`] — the bytes of one protocol message as a session between two
 //!   nodes carries it: a deterministic CBOR array of a kind and a body, with
 //!   a strict decoder for bytes that come from a peer. A published message
-//!   is the CIP's message array; a link handshake message has a body of its
-//!   own; a kind the code does not know is skipped.
+//!   is the CIP's message array; a link handshake message and the four
+//!   messages of the recovery exchange have bodies of their own; a kind
+//!   the code does not know is skipped.
 //! - [`Event`], [`EventQueue`] — the node's single event queue. Producers push
 //!   [`Event`]s via a cloned [`EventQueue`]; the node drains them in one loop.
 //! - [`ReceivedDelivery`] — one observed delivery returned by
@@ -163,9 +170,10 @@ pub use peer::{PeerId, PeerIdError};
 pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};
 pub use received::{Origin, ReceivedDelivery};
 pub use recovery::{
-    AppNotification, ChainCheck, Delivery, DeliveryRecord, DeliverySource, EquivocationEvidence,
-    GapEntry, NotificationSink, PersistenceMode, RecoveryConfig, RecoveryConfigError,
-    RecoveryStatus, SeqRange, StreamKey, UnrecoverableReason,
+    AppNotification, CatchUpRequest, CatchUpResponse, ChainCheck, Delivery, DeliveryRecord,
+    DeliverySource, EquivocationEvidence, GapEntry, NotificationSink, PersistenceMode,
+    RangeRequest, RangeResponse, RecoveryConfig, RecoveryConfigError, RecoveryMessage,
+    RecoveryStatus, ResponseStatus, SeqRange, StreamKey, UnrecoverableReason,
 };
 pub use state::{DropCause, EpochConfig, EpochPhase, EpochStatus};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};

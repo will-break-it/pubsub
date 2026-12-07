@@ -149,8 +149,9 @@ The header must be in its shortest form even for an unknown kind. A node
 that skipped `[24-in-two-bytes, …]` while a node that knows kind 24 refuses
 it would make "skipped" depend on the version of the reader.
 
-Until WP32 adds the four recovery bodies, kinds 2 to 5 are unknown to the
-code and are skipped like kind 6.
+Kinds 2 to 5 are the four bodies of the recovery exchange (below). Until
+WP32 added them they were unknown to the code and skipped like kind 6,
+which is what a node built before them does with them now.
 
 ### The link handshake message
 
@@ -486,6 +487,177 @@ all minor and all confirmed; none is in the code.
   the three cases: the link message, the published message, and a header
   in another form, which costs nothing.
 
+### The four bodies of the recovery exchange (WP32)
+
+Kinds 2 to 5, each an array of fixed length in the order of the design's
+CDDL (DESIGN 14.5). An embedded message is a byte string that holds the
+message's own encoding, the CIP's array of seven, and nothing else.
+
+```text
+82 02  84                 catch-up request
+  <uint>                  request id
+  <uint>                  epoch
+  58 20 <32 bytes>        topic
+  f6 | 58 20 <32 bytes>   after: no bound, or the bound
+
+82 03  84                 catch-up response
+  <uint>                  request id
+  00..03                  status
+  <array of at most 128>  heads, each 58/59/5a <len> <message>
+  f6 | 58 20 <32 bytes>   next: present exactly when the status is 1
+
+82 04  86                 range request
+  <uint>                  request id
+  <uint>                  epoch
+  58 20 <32 bytes>        topic
+  58 20 <32 bytes>        publisher
+  <uint>                  first
+  <uint>                  last: first <= last, last - first < 64
+
+82 05  84                 range response
+  <uint>                  request id
+  00..03                  status
+  <array of at most 64>   run
+  <array of at most 64>   conflicts
+```
+
+The status is 0 complete, 1 partial, 2 empty, 3 busy. A response whose
+status is empty or busy carries no message: its lists are empty. None of
+the four is signed: a request is attributed to the authenticated session it arrives
+on, and what a response carries is authenticated by the publishers'
+signatures on the messages inside it. Requests and responses each have a
+class of frames of their own (`FrameClass::RecoveryRequest`,
+`FrameClass::RecoveryResponse`).
+
+**Limits**, which are part of the exchange and the same at both ends
+(`recovery`): `MAX_RANGE_LEN` 64 sequence numbers in a range request;
+`MAX_RUN_MESSAGES` 64 messages in `run` and in `conflicts`;
+`MAX_HEAD_MESSAGES` 128 in `heads`, two for each of `MAX_HEAD_PUBLISHERS`
+64; `cip::message::MAX_ENCODED_LEN` 65,728 bytes for an embedded message;
+`MAX_RESPONSE_BYTES` 262,144 for the embedded messages of one response
+together, counted as the lengths of their encodings. A response at every
+limit is below `wire::MAX_MESSAGE_LEN`.
+
+**The decoder holds a body to all of it**, the rules the CDDL states in
+comments among them: a status above 3, a `next` beside another status than
+partial or none beside a partial one, a range that is reversed or longer
+than 64, a list beyond its limit, a message behind a status that is empty
+or busy, an embedded message longer than the longest and messages beyond
+262,144 bytes together are refused, each with the name of its field. A
+body that was built and not read is held to the same rules by its
+`validate`, which `to_wire` and `from_wire` call. So a body that no honest
+node writes does not reach the core from a session.
+
+The rules of a list are stated once (`MessageList` in
+`src/recovery/wire.rs`) and applied in one order by the reader and by
+`validate`: the number of messages against the list's limit; no message
+behind a status that carries none; then for each message the length of
+its encoding against the longest, the bytes of the response so far
+against 262,144, and what the CIP's decoder requires of the message, of
+which a message that was built can break one rule, the length of its
+payload. A body that breaks more than one rule is refused for the same
+one by both, and two properties hold that: one over bodies of any
+content, one over responses around their limits.
+
+The review of WP32 changed two things here (`deviations.md`, W32-1 and
+W32-9). A status that is empty or busy was held against `next` only, so
+a peer could put as many messages behind "ask again" as a response may
+hold, to be read at every retry; the design has the rule as the
+requester's first structural check (appendix D 3.5 and 3.6, C1 and V1),
+and it is now
+the reader's, at the head of the list and before a message is looked
+for. And `validate` looked at a payload before the length of the
+message and the bytes of the response, so the two named different
+limits for a response that broke two; a property that drew four short
+messages at most could not see it.
+
+**What a peer's bytes can make the decoder do.** A request has no list
+and costs what a link message costs: one request of its body's length
+when it is accepted, for the comparison, and nothing when it cannot be
+read. For a response:
+
+- A list is counted against its limit at its head, before anything else
+  is looked at. One that announces more costs nothing, and neither does
+  one that announces a message behind a status that is empty or busy,
+  whether or not the messages follow.
+- A list within its limit is given room for the messages the bytes behind
+  its head can hold and not for the number it announces: the lesser of the
+  announced count and the remaining bytes divided by 174, the shortest
+  embedded message. The list holds 200 bytes for each message, so the room
+  is at most the input and a sixth of it. That is the one request of the
+  codec that can exceed the input by more than the 18 bytes of the
+  envelope's reserve, and a test holds the ratio at compile time.
+- The length an embedded message announces is checked against the longest
+  message and then against the bytes that are there, and is added to the
+  response's count, before the message is read. A message that takes a
+  response over its limit is not read.
+- Each message read costs what a published message costs the CIP decoder:
+  its widest buffer and the payload.
+- A response that is accepted costs, exactly: for each list that is not
+  empty its room, for each message the two requests above (one if its
+  payload is empty), the body once for the comparison, and each message
+  once more through the CIP's encoder. The test computes this from the
+  lengths and compares.
+
+The property of `tests/wire_allocation.rs` asserts, for any bytes under
+the kinds 3 and 5: no request larger than the input and a sixth of it (or
+the input and 18 bytes, or the 32 bytes of an error's text, where that is
+more); at most three requests for each message the bytes could hold and
+three beside; all of them together at most six times the input and 32
+bytes. The arm for "a message that is not a published one", which expected
+one request, now covers link messages and recovery requests; responses
+have the arm described here.
+
+**Core values.** `Message::Recovery(RecoveryMessage)` is the one variant
+the core gains. `to_wire` and `from_wire` convert it. The publisher of a
+range request and the publisher of every embedded message become values
+of the core only through `parse_public_key`, like the publisher of a
+published message. `after` and `next` do not: they are bounds in the order
+of the keys' bytes, a page may begin below any key, and a bound that is
+not a valid key is as good a bound as one that is. They cross as 32 bytes.
+Signatures are not verified in the conversion.
+
+**Vectors**, pinned in `src/recovery/wire.rs`:
+
+- the four request vectors of appendix D 2.7, byte for byte;
+- the two responses without a message, `82 05 84 09 02 80 80` and
+  `82 03 84 07 03 80 f6`;
+- the two response vectors with messages, `{9, complete, run [m1, m2],
+  conflicts [m1x]}` (558 bytes of body) and `{7, partial, heads [m2], next
+  = the publisher}` (222 bytes). The appendix gives the SHA-256 of each
+  body computed with 64 bytes `aa` in the place of every signature, and
+  asks for the final fixture to carry signatures. Both are pinned: the
+  appendix's digests are reproduced with the filler, which shows the
+  layout is the design's, and the digests with the signatures of the
+  first test key of RFC 8032 are
+  `2a1273936d35f379bbbc07f562ad153cdf9a12bfa600e2967290142807daa577` and
+  `b39d1a77a26bf9b6d1bb5924d475784f7c39f36e90f93b4e3dacb6bd2b396f11`.
+  The test verifies each signature against the message's signature input
+  and pins the hashes of the three messages and the signature of `m1`.
+
+**Where the design documents differ, and what was built.** Appendix D 2.7
+has decode functions of its own with a `RecoveryDecodeError`, and an
+`encode_body(&RecoveryMessage)`. DESIGN 12 puts the bodies under the one
+codec, and that was built: four types that implement `WireBody`, the
+codec's reader and `WireError`. The reader and the writers of `wire` are
+visible in the crate for it, and the reader gained three calls: an array
+whose length is bounded and not fixed, a byte string of bounded length,
+which checks the limit before it looks for the bytes, and a field that is
+`null` or 32 bytes. `WireError::TooLarge` now also counts messages, and its
+text says "is … , limit …" where it said bytes. Appendix D's decode rules
+do not list `next` and the length of a range; the CDDL does, and the
+decoder follows the CDDL. `MAX_HEAD_MESSAGES` is a constant the appendix
+writes as `2 * MAX_HEAD_PUBLISHERS`.
+
+**Tests first.** The tests of the bodies were written first and run
+against bodies that write nothing and read nothing: 31 of the 35 then
+written failed. The four that passed compare the tests' own encoder with
+the vectors, read constants, or hold vacuously when nothing decodes. Two
+single changes were tried on the reader afterwards: room for as many
+messages as a list announces fails two tests of the allocation test, and
+counting a message after reading it fails one there and one in the
+module.
+
 ## Consequences
 
 - The experiments' output is unaffected: the module is new and nothing in
@@ -509,6 +681,7 @@ all minor and all confirmed; none is in the code.
   items before allocating; the reader of this module is there for them to
   use. The last arm of the allocation property, which expects one request
   for a message that is not a published one, is to be revisited then.
+  WP32 did all of it; see "The four bodies of the recovery exchange".
 - `tests/wire_allocation.rs` is a test binary with an allocator of its
   own, and the one file of the crate's tests that contains `unsafe`: an
   allocator cannot be written without it. The library keeps

@@ -58,7 +58,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{handle_heartbeat, Effect, NodeState};
+use super::{handle_heartbeat, recovery, Effect, NodeState};
 use crate::chain::Slot;
 use crate::epoch::{
     ChainStatus, DegradedPolicy, EpochContext, EpochIndex, EpochInputs, Narrowings,
@@ -339,7 +339,10 @@ impl EpochState {
 pub(super) fn handle_slot_tick(state: &mut NodeState, slot: Slot) -> Vec<Effect> {
     let engine = &mut state.epoch_state;
     engine.now = engine.now.max(slot);
-    advance(state)
+    let now = engine.now;
+    let mut effects = advance(state);
+    effects.extend(recovery::on_tick(state, now.0));
+    effects
 }
 
 /// Transition for a prepared epoch.
@@ -457,13 +460,16 @@ fn advance(state: &mut NodeState) -> Vec<Effect> {
                     installed = %index,
                 );
             }
-            let effects = install_epoch(state, *inputs);
+            let mut effects = install_epoch(state, *inputs);
             // An epoch installed after its end is under rule 2 at once:
             // stopped, it asks nobody for a link.
             overrun_or_stop(state);
             if matches!(state.epoch_state.phase, EpochPhase::Stopped { .. }) {
-                return Vec::new();
+                effects.clear();
             }
+            // What the install does to the node's streams the application
+            // is told in either case.
+            effects.extend(recovery::on_epoch_installed(state, index));
             return effects;
         }
     }
@@ -692,16 +698,17 @@ pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effe
     let engine = &mut state.epoch_state;
     let current = engine.current.as_ref().map(|current| current.index);
     let mut taken = 0_usize;
+    let mut narrowed = false;
     for (index, narrowings) in &view.narrowings {
         if current == Some(*index) {
-            let mut held = engine
-                .narrowings
-                .get(index)
+            let before = engine.narrowings.get(index);
+            let mut held = before
                 .map(|held| Narrowings::clone(held))
                 .unwrap_or_default();
             for (topic, narrowing) in narrowings.iter() {
                 held.entry(topic.clone()).or_default().absorb(narrowing);
             }
+            narrowed |= before.is_none_or(|before| **before != held);
             engine.narrowings.insert(*index, Arc::new(held));
         } else if engine.prepared.contains_key(index) {
             engine.narrowings.insert(*index, Arc::clone(narrowings));
@@ -718,7 +725,13 @@ pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effe
         epochs = taken,
         ignored = view.narrowings.len().saturating_sub(taken),
     );
-    Vec::new()
+    // A publisher the current epoch's narrowings no longer permit has
+    // lost its standing: the node stops asking for what its streams miss.
+    if narrowed {
+        recovery::on_authorisation_changed(state)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Transition for the chain reader's status. It is kept for what the node

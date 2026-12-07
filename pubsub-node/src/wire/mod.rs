@@ -9,7 +9,10 @@
 //! protocol_message =
 //!     [ 0, message ]          ; dissemination: the CIP's `message` array, unchanged
 //!   / [ 1, link_control ]     ; the link handshake
-//!   ; kinds 2 to 5 are assigned to message recovery
+//!   / [ 2, catch_up_request ]   ; kinds 2 to 5: message recovery,
+//!   / [ 3, catch_up_response ]  ; laid out in `recovery::wire`
+//!   / [ 4, range_request ]
+//!   / [ 5, range_response ]
 //!   ; any uint is a syntactically valid kind
 //!
 //! link_control =
@@ -23,7 +26,8 @@
 //!
 //! The encoding is deterministic CBOR: arrays and byte strings of definite
 //! length, every integer and every length in its shortest form, no tags, no
-//! floats, no maps, no text, and exactly one item with nothing after it.
+//! floats, no maps, no text, `null` where a body says a field may be
+//! absent, and exactly one item with nothing after it.
 //! [`encode`] writes that form and no other. [`decode`] accepts that form
 //! and no other: it reads an item whatever the width of its integers, and
 //! then requires the bytes it read to be the bytes [`encode`] gives for what
@@ -38,12 +42,17 @@
 //!
 //! The bytes come from a peer. Every length is compared with the bytes
 //! that are present before anything is copied; nothing is allocated whose
-//! size the input states; and no input makes [`decode`] panic.
+//! size the input states without the bytes to back it: a list of messages
+//! is given room for as many as the bytes behind its head can hold, and
+//! for no more than its limit; and no input makes [`decode`] panic.
 //!
 //! The values of the core and the values of this module meet in one place,
 //! the crate's own module `wire::convert`.
 
 use crate::cip::message::{self, DecodedMessage, MessageDecodeError};
+use crate::recovery::wire::{
+    CatchUpRequestBody, CatchUpResponseBody, RangeRequestBody, RangeResponseBody,
+};
 
 #[cfg_attr(
     not(test),
@@ -131,14 +140,15 @@ pub enum WireError {
         /// The part of the message.
         field: &'static str,
     },
-    /// Longer than a limit of this implementation.
-    #[error("{field} is {got} bytes, limit {limit}")]
+    /// Larger than a limit: a length in bytes, or, for a list of
+    /// messages, their number.
+    #[error("{field} is {got}, limit {limit}")]
     TooLarge {
         /// The part of the message.
         field: &'static str,
         /// The limit.
         limit: usize,
-        /// The length found.
+        /// The length or the number found.
         got: usize,
     },
     /// A value of the core that has no encoding: a value of the prototype
@@ -223,6 +233,14 @@ pub enum WireMessage {
     Dissemination(DecodedMessage),
     /// A link handshake message.
     Link(LinkControl),
+    /// A request for the newest messages of a topic's publishers.
+    CatchUpRequest(CatchUpRequestBody),
+    /// The answer to one.
+    CatchUpResponse(CatchUpResponseBody),
+    /// A request for a range of one publisher's messages.
+    RangeRequest(RangeRequestBody),
+    /// The answer to one.
+    RangeResponse(RangeResponseBody),
 }
 
 impl WireMessage {
@@ -232,6 +250,10 @@ impl WireMessage {
         match self {
             Self::Dissemination(_) => DecodedMessage::KIND,
             Self::Link(_) => LinkControl::KIND,
+            Self::CatchUpRequest(_) => CatchUpRequestBody::KIND,
+            Self::CatchUpResponse(_) => CatchUpResponseBody::KIND,
+            Self::RangeRequest(_) => RangeRequestBody::KIND,
+            Self::RangeResponse(_) => RangeResponseBody::KIND,
         }
     }
 
@@ -241,6 +263,10 @@ impl WireMessage {
         match self {
             Self::Dissemination(_) => DecodedMessage::CLASS,
             Self::Link(_) => LinkControl::CLASS,
+            Self::CatchUpRequest(_) => CatchUpRequestBody::CLASS,
+            Self::CatchUpResponse(_) => CatchUpResponseBody::CLASS,
+            Self::RangeRequest(_) => RangeRequestBody::CLASS,
+            Self::RangeResponse(_) => RangeResponseBody::CLASS,
         }
     }
 }
@@ -259,13 +285,17 @@ pub enum Decoded {
 ///
 /// Every value has an encoding. Whether [`decode`] accepts it back is
 /// another matter: a payload above [`MAX_MESSAGE_PAYLOAD`] is written and
-/// would be refused. The conversion from a value of the core does not
-/// build such a value.
+/// would be refused, and so is a recovery body beyond one of its limits.
+/// The conversion from a value of the core does not build such a value.
 #[must_use]
 pub fn encode(message: &WireMessage) -> Vec<u8> {
     match message {
         WireMessage::Dissemination(body) => enveloped(body),
         WireMessage::Link(body) => enveloped(body),
+        WireMessage::CatchUpRequest(body) => enveloped(body),
+        WireMessage::CatchUpResponse(body) => enveloped(body),
+        WireMessage::RangeRequest(body) => enveloped(body),
+        WireMessage::RangeResponse(body) => enveloped(body),
     }
 }
 
@@ -281,7 +311,8 @@ fn enveloped<B: WireBody>(body: &B) -> Vec<u8> {
 /// Reads one protocol message from untrusted bytes.
 ///
 /// Accepted are exactly the outputs of [`encode`] for a payload of at most
-/// [`MAX_MESSAGE_PAYLOAD`] bytes, and, as [`Decoded::UnknownKind`], any
+/// [`MAX_MESSAGE_PAYLOAD`] bytes and a recovery body within its limits
+/// (`recovery::wire`), and, as [`Decoded::UnknownKind`], any
 /// bytes that begin with the two-item array head and a kind other than
 /// those of [`WireMessage`], both in their shortest form.
 ///
@@ -315,6 +346,10 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, WireError> {
     let message = match kind {
         DecodedMessage::KIND => WireMessage::Dissemination(canonical_body(body)?),
         LinkControl::KIND => WireMessage::Link(canonical_body(body)?),
+        CatchUpRequestBody::KIND => WireMessage::CatchUpRequest(canonical_body(body)?),
+        CatchUpResponseBody::KIND => WireMessage::CatchUpResponse(canonical_body(body)?),
+        RangeRequestBody::KIND => WireMessage::RangeRequest(canonical_body(body)?),
+        RangeResponseBody::KIND => WireMessage::RangeResponse(canonical_body(body)?),
         _ => return Ok(Decoded::UnknownKind(kind)),
     };
     Ok(Decoded::Message(message))
@@ -344,6 +379,10 @@ const ENVELOPE_LEN: usize = 2;
 const UNSIGNED: u8 = 0;
 const BYTES: u8 = 2;
 const ARRAY: u8 = 4;
+
+/// The one simple value in use: `null`, for a field that is absent. It is
+/// one byte and has no other form.
+const NULL: u8 = 0xf6;
 
 /// The head of an item in its shortest form: at most nine bytes, held
 /// inline so that writing one allocates nothing.
@@ -381,33 +420,49 @@ fn shortest_head(major: u8, argument: u64) -> Head {
     }
 }
 
+/// How many bytes the head of an item with the argument `argument` takes
+/// in its shortest form.
+pub(crate) fn head_len(argument: u64) -> usize {
+    shortest_head(UNSIGNED, argument).len
+}
+
 /// Appends an unsigned integer.
-fn write_uint(out: &mut Vec<u8>, value: u64) {
+pub(crate) fn write_uint(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(shortest_head(UNSIGNED, value).as_slice());
 }
 
 /// Appends the head of an array of `len` items. The items follow.
-fn write_array(out: &mut Vec<u8>, len: usize) {
+pub(crate) fn write_array(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(shortest_head(ARRAY, len as u64).as_slice());
 }
 
 /// Appends a byte string.
-fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(shortest_head(BYTES, bytes.len() as u64).as_slice());
     out.extend_from_slice(bytes);
+}
+
+/// Appends `null`.
+pub(crate) fn write_null(out: &mut Vec<u8>) {
+    out.push(NULL);
 }
 
 /// Reads items from untrusted bytes, in whatever width their heads are
 /// written. Nothing is allocated, and no length the bytes state is used
 /// before it was compared with the bytes that are there.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     /// What has not been read yet.
     rest: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { rest: bytes }
+    }
+
+    /// How many bytes have not been read yet.
+    pub(crate) fn remaining(&self) -> usize {
+        self.rest.len()
     }
 
     /// The next `N` bytes.
@@ -446,12 +501,12 @@ impl<'a> Reader<'a> {
     }
 
     /// An unsigned integer.
-    fn uint(&mut self, field: &'static str) -> Result<u64, WireError> {
+    pub(crate) fn uint(&mut self, field: &'static str) -> Result<u64, WireError> {
         self.argument_of(UNSIGNED, field)
     }
 
     /// The head of an array of exactly `expected` items. The items follow.
-    fn array(&mut self, field: &'static str, expected: usize) -> Result<(), WireError> {
+    pub(crate) fn array(&mut self, field: &'static str, expected: usize) -> Result<(), WireError> {
         let got = length(self.argument_of(ARRAY, field)?);
         if got != expected {
             return Err(WireError::BadLength {
@@ -463,9 +518,60 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// The head of an array of at most `limit` items: how many it
+    /// announces. The items follow. More is [`WireError::TooLarge`],
+    /// whatever follows the head.
+    pub(crate) fn array_up_to(
+        &mut self,
+        field: &'static str,
+        limit: usize,
+    ) -> Result<usize, WireError> {
+        let got = length(self.argument_of(ARRAY, field)?);
+        if got > limit {
+            return Err(WireError::TooLarge { field, limit, got });
+        }
+        Ok(got)
+    }
+
+    /// A byte string of at most `limit` bytes, borrowed from the input.
+    /// One that announces more is [`WireError::TooLarge`], whether or not
+    /// the bytes follow; one within the limit that announces more bytes
+    /// than follow is [`WireError::Truncated`].
+    pub(crate) fn bytes_up_to(
+        &mut self,
+        field: &'static str,
+        limit: usize,
+    ) -> Result<&'a [u8], WireError> {
+        let got = length(self.argument_of(BYTES, field)?);
+        if got > limit {
+            return Err(WireError::TooLarge { field, limit, got });
+        }
+        let (taken, rest) = self
+            .rest
+            .split_at_checked(got)
+            .ok_or(WireError::Truncated)?;
+        self.rest = rest;
+        Ok(taken)
+    }
+
+    /// `null`, which is `None`, or a byte string of exactly `N` bytes.
+    pub(crate) fn null_or_bytes<const N: usize>(
+        &mut self,
+        field: &'static str,
+    ) -> Result<Option<[u8; N]>, WireError> {
+        if let Some((&NULL, rest)) = self.rest.split_first() {
+            self.rest = rest;
+            return Ok(None);
+        }
+        self.bytes(field).map(Some)
+    }
+
     /// A byte string of exactly `N` bytes. A string that announces more
     /// bytes than follow is [`WireError::Truncated`], whatever `N` is.
-    fn bytes<const N: usize>(&mut self, field: &'static str) -> Result<[u8; N], WireError> {
+    pub(crate) fn bytes<const N: usize>(
+        &mut self,
+        field: &'static str,
+    ) -> Result<[u8; N], WireError> {
         let got = length(self.argument_of(BYTES, field)?);
         if got > self.rest.len() {
             return Err(WireError::Truncated);
@@ -481,7 +587,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Nothing may be left.
-    fn end(self) -> Result<(), WireError> {
+    pub(crate) fn end(self) -> Result<(), WireError> {
         if self.rest.is_empty() {
             Ok(())
         } else {
@@ -511,6 +617,7 @@ pub(crate) mod tests {
     use crate::cip::message::{DecodedMessage, MessageDecodeError};
     use crate::crypto::ed25519::Ed25519Signer;
     use crate::crypto::Signer;
+    use crate::recovery::wire::tests::{any_recovery_message, recovery_items};
 
     pub(crate) fn unhex(text: &str) -> Vec<u8> {
         hex::decode(text).expect("test vector is hex")
@@ -616,6 +723,15 @@ pub(crate) mod tests {
             }
         }
 
+        /// `null`: the simple value 22.
+        pub(crate) fn null() -> Self {
+            Self {
+                major: SIMPLE,
+                argument: 22,
+                content: vec![],
+            }
+        }
+
         /// The item with its head in `width` bytes.
         pub(crate) fn at_width(&self, width: usize) -> Vec<u8> {
             let mut out = head_of_width(self.major, self.argument, width);
@@ -629,8 +745,13 @@ pub(crate) mod tests {
         }
 
         /// The widths above the shortest: each gives a well-formed head
-        /// that is not the deterministic one.
+        /// that is not the deterministic one. A simple value has none: it
+        /// is one byte, and the wider heads of its major type are floats
+        /// and a form that is not well-formed for a value below 32.
         pub(crate) fn wider_widths(&self) -> Vec<usize> {
+            if self.major == SIMPLE {
+                return Vec::new();
+            }
             let shortest = shortest_width(self.argument);
             WIDTHS.into_iter().filter(|w| *w > shortest).collect()
         }
@@ -704,6 +825,10 @@ pub(crate) mod tests {
         match message {
             WireMessage::Dissemination(message) => dissemination_items(message),
             WireMessage::Link(link) => link_items(link),
+            WireMessage::CatchUpRequest(body) => recovery_items::catch_up_request(body),
+            WireMessage::CatchUpResponse(body) => recovery_items::catch_up_response(body),
+            WireMessage::RangeRequest(body) => recovery_items::range_request(body),
+            WireMessage::RangeResponse(body) => recovery_items::range_response(body),
         }
     }
 
@@ -926,15 +1051,11 @@ pub(crate) mod tests {
     #[test]
     fn a_kind_this_code_does_not_know_is_an_unknown_kind() {
         let link_body = &unhex(LINK_VECTOR)[2..];
-        // 6 is the first unassigned kind; 2 to 5 are assigned to bodies
-        // this code does not have.
+        // 6 is the first unassigned kind.
         for kind in [
             6,
             1 << 40,
-            2,
-            3,
-            4,
-            5,
+            7,
             23,
             24,
             255,
@@ -1490,6 +1611,7 @@ pub(crate) mod tests {
         prop_oneof![
             any_link().prop_map(WireMessage::Link),
             any_dissemination().prop_map(WireMessage::Dissemination),
+            any_recovery_message(),
         ]
     }
 
@@ -1504,7 +1626,7 @@ pub(crate) mod tests {
             anything(),
             // A header, and anything behind it.
             (any_integer(), anything()).prop_map(|(kind, rest)| [header(kind), rest].concat()),
-            (0_u64..2, anything()).prop_map(|(kind, rest)| [header(kind), rest].concat()),
+            (0_u64..6, anything()).prop_map(|(kind, rest)| [header(kind), rest].concat()),
             // A message with one byte changed.
             (valid(), any::<Index>(), 1_u8..=255).prop_map(|(mut bytes, at, change)| {
                 let at = at.index(bytes.len());
@@ -1521,7 +1643,11 @@ pub(crate) mod tests {
             (any_wire_message(), any::<Index>(), 0_usize..5).prop_map(|(message, at, width)| {
                 let items = items_of(&message);
                 let place = at.index(items.len());
-                let width = WIDTHS[width].max(shortest_width(items[place].argument));
+                let width = if items[place].wider_widths().is_empty() {
+                    shortest_width(items[place].argument)
+                } else {
+                    WIDTHS[width].max(shortest_width(items[place].argument))
+                };
                 bytes_with(&items, place, &items[place].at_width(width))
             }),
             valid(),
@@ -1547,7 +1673,7 @@ pub(crate) mod tests {
             match decode(&bytes) {
                 Ok(Decoded::Message(message)) => prop_assert_eq!(encode(&message), bytes),
                 Ok(Decoded::UnknownKind(kind)) => {
-                    prop_assert!(kind > 1);
+                    prop_assert!(kind > 5);
                     prop_assert!(bytes.starts_with(&header(kind)));
                 }
                 Err(_) => {}
@@ -1564,7 +1690,7 @@ pub(crate) mod tests {
 
         #[test]
         fn an_unknown_kind_is_skipped_whatever_follows_it(
-            kind in any_integer().prop_filter("a kind with a body here", |kind| *kind > 1),
+            kind in any_integer().prop_filter("a kind with a body here", |kind| *kind > 5),
             rest in proptest::collection::vec(any::<u8>(), 0..300),
         ) {
             let bytes = [header(kind), rest].concat();
@@ -1580,7 +1706,7 @@ pub(crate) mod tests {
             let items = items_of(&message);
             let place = at.index(items.len());
             let width = WIDTHS[width];
-            prop_assume!(width > shortest_width(items[place].argument));
+            prop_assume!(items[place].wider_widths().contains(&width));
             let bytes = bytes_with(&items, place, &items[place].at_width(width));
             prop_assert_eq!(decode(&bytes), Err(WireError::NonCanonical));
         }
@@ -1603,7 +1729,7 @@ pub(crate) mod tests {
         ) {
             let expected = match message {
                 WireMessage::Dissemination(_) => BAD_MESSAGE,
-                WireMessage::Link(_) => WireError::TrailingBytes,
+                _ => WireError::TrailingBytes,
             };
             let bytes = [bytes_of(&items_of(&message)), rest].concat();
             prop_assert_eq!(decode(&bytes), Err(expected));

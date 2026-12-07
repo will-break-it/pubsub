@@ -1618,9 +1618,9 @@ node built by `Node::from_parts` with `Both` keeps every accepted message
 for as long as it runs. That is what the in-process tests of this package
 want (`Node::received_messages`) and what no node on a network may do: the
 documentation of `NodeParts` says so where it takes the recovery settings,
-and the runtime sets `NotificationsOnly` (WP28). Until WP31 a linked peer
-can also have one message delivered any number of times (W09-9, limit 1),
-each an entry in that list.
+and the runtime sets `NotificationsOnly` (WP28). A message is an entry in
+that list once: WP31 closed the limit by which a linked peer could have
+one message delivered any number of times (W09-9, limit 1).
 
 **Note (from WP17)**: `FollowerCore::step(source, wall_slot)` returns the
 outputs of one poll in the order in which they are to be acted on, and
@@ -2290,23 +2290,18 @@ reader that is well for an instant. The loop ends when a poll panics, and
 says so once with `ChainStatus::Unavailable` whose reason is
 `chain::follower::READER_STOPPED` (W18-2).
 
-**Note (from WP09)**: a publication the store does not record is delivered
-to the node's application and sent on no link (`deviations.md`, W09-9).
-Step 10 of DESIGN 8.4 then answers `Accepted` with `forwarded_to: 0`, the
-batch holding `Notify(Delivered)` for the hash and no `Send`. Until WP31
-this is reached with sequence numbers taken from the cursor and a body
-below both byte bounds: a publication that is alone in its stream, on a
-topic at its share where no other stream is larger, is the body the share
-evicts, and so is every publication after it while that lasts (W09-9,
-limit 5; corrected after the check of the WP09 fixes, `analysis.md`, F83:
-this note said it needed a body larger than a bound). A body larger than
-the stream bound or the topic's share reaches it too, and `publish_signed`
-reaches it with any sequence number below a stream at its bound.
-`forwarded_to: 0` with links up is therefore an answer a publisher can get
-for an ordinary publication, and the only thing that tells the caller the
-message went nowhere: the documentation of `PublishOutcome` has to say
-what it means, and T095 has a test of it as an addition. The operator's
-log has `publication_not_sent` for it today.
+**Note (from WP09, rewritten by WP31)**: a publication the store does not
+record is delivered to the node's application and sent on every link of
+the topic, as any publication is (`deviations.md`, W31-1): forwarding
+follows the acceptance, not the store's record. Step 10 of DESIGN 8.4
+answers `Accepted` with `forwarded_to` the number of links, whatever the
+store kept. `forwarded_to: 0` then means that the node has no link on the
+topic and nothing else. The events `publication_not_sent` and
+`message_not_forwarded` are gone. A publication can be refused by the
+acceptance point for a cause the earlier form did not have: `StreamLimit`,
+when the node's own stream would be one more than the topic tracks and no
+tracked stream may go (`deviations.md`, W31-2). The stream's acceptance
+allowance does not apply to a publication.
 
 - [ ] T095 [US6] Tests first (through `apply`), failing for the right reason
       before T096: each rejection in its order, with no state change;
@@ -2318,11 +2313,10 @@ log has `publication_not_sent` for it today.
       status of a known state (links, members, bucket count, admissions,
       revoked keys capped at 16, `population_in_range`); `watch_status`
       changes only when the status does.
-      Added after the check of the WP09 fixes (`analysis.md`, F83): a
-      local publication at the cursor's sequence number that the store
-      does not record answers `Accepted` with `forwarded_to: 0` while the
-      node has links on the topic, or, once WP31 forwards what the tracker
-      has accepted, with the number of links.
+      Added after the check of the WP09 fixes (`analysis.md`, F83), and
+      restated after WP31: a local publication at the cursor's sequence
+      number that the store does not record answers `Accepted` with
+      `forwarded_to` the number of links the node has on the topic.
 - [ ] T096 [US6] Implement. Scope: DESIGN 6.2 (`PublishLocal`,
       `PublishSigned`), 6.3 (`PublishOutcome`), 8.4, 15.5 (`CoreStatus`,
       `watch_status`), `CipParts.local_signers`; App E 2.4, 2.7.
@@ -2550,82 +2544,52 @@ shorter copy made earlier.
 
 **Story**: US7 · **Depends on**: WP15 · **Size**: M · **ADR**: none (0058)
 
-**Note (from WP14)**: the engine does not call `recovery::on_tick` (DESIGN
-9.3) or `recovery::on_epoch_installed` (DESIGN 9.4, step 9), which do not
-exist. The first goes after `advance` in `handle_slot_tick`
-(`src/state/epoch.rs`), the second at the end of `install_epoch`, which
-knows the index installed and, from `EpochState.current` before it is
-replaced, the one before (ADR 0052).
+**What the earlier packages left for this one, and where it went**:
 
-**Note (from WP15)**: nor does it call `recovery::on_authorisation_changed`
-(DESIGN 9.6). Its place is `handle_tip_view` (`src/state/epoch.rs`), when
-the map stored for the current epoch is replaced by a different one; the
-narrowing in force is read through `EpochState::narrowing` and
-`NodeState::publisher_standing`, which answers `RevokedAtTip`.
+- *From WP14.* `recovery::on_tick` is called after `advance` in
+  `handle_slot_tick`, with the slot the engine holds. `on_epoch_installed`
+  is called from `advance`, after the install and after the check that
+  stops a node whose epoch has already ended: `advance` discards the
+  install's dial pass in that case, and what the install did to the
+  node's streams the application is told all the same. It takes the index
+  installed; the one before has no reader yet (`deviations.md`, W31-6).
+- *From WP15.* `recovery::on_authorisation_changed` is called from
+  `handle_tip_view` when the narrowings held for the current epoch differ
+  from those held before the view, and from `on_epoch_installed`.
+- *From WP09.* The five limits of the earlier acceptance point are closed
+  (`deviations.md`, W09-9 and W31-1 to W31-4). The tests named
+  `until_positions_are_tracked_` are turned round and renamed; the tests
+  of `state::tests::cip_message` that asserted "delivered and not
+  forwarded" assert "delivered and forwarded once, then dropped".
+  Forwarding follows every acceptance, and the events
+  `publication_not_sent` and `message_not_forwarded` went with the
+  condition. `a_message_no_node_records_does_not_circulate` passes with
+  the message crossing the mesh once.
 
-**Note (from WP09)**: the acceptance point (`src/state/recovery.rs`) decides
-from the store's slot alone, and the store forgets a slot with its last
-body. A message is forwarded only if the store records it once accepted
-(`Accepted::Delivered.recorded`), so no message circulates without end.
-What the store forgot can still cross the mesh again, and what it cannot
-record is not forwarded at all (limits 4 and 5 below; this note said
-"nothing the store forgets circulates" before the check of the WP09
-fixes). Five limits remain for this package to close, each asserted by
-tests of `state::tests::cip_message` that are to be turned round
-(`deviations.md`, W09-9; `analysis.md`, F74, F75 and F81 to F85):
+**What remains bounded, stated once** (`deviations.md`, W31-3 and W31-4):
+the hashes accepted at a position are remembered without a body for
+sixteen positions of a stream; beyond that, and for a position whose body
+a byte bound took after the store had recorded it, the node knows that
+the position is accepted and refuses every further content for it, the
+second of a pair among them. A stream is no longer tracked once it made
+room for another, or once its topic has stayed ended for the node beyond
+the retention of what was accepted on it, and a message of it that
+arrives later is the first of a new stream.
 
-1. a message the store does not record (below a stream at its bound, which
-   255 messages of the largest payload reach under the default settings; or
-   larger than a bound) is delivered again every time it arrives:
-   `a_first_content_the_store_cannot_hold_is_delivered_and_never_forwarded`,
-   `a_message_below_a_full_stream_is_delivered_and_never_forwarded`;
-2. contents for one sequence number that the store does not record are each
-   a first content, with no `conflicts_with` and no `Equivocation`:
-   `until_positions_are_tracked_contents_below_a_full_stream_are_each_the_first`;
-3. after a byte bound has evicted both bodies of a slot, a third and a
-   fourth content for it are accepted and forwarded as a new pair, against
-   the ceiling of two (CIP, "Duplicate suppression"). By the stream bound:
-   `until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot`;
-   by the topic's share, with other publishers' bytes:
-   `until_positions_are_tracked_the_ceiling_ends_when_other_publishers_fill_the_topic`;
-4. a message the store recorded and let go of is delivered and forwarded
-   again by every node whose store can record it again, so one replayed
-   copy from any linked peer crosses the mesh once more: after a change
-   of epoch,
-   `until_positions_are_tracked_a_forgotten_message_crosses_the_mesh_again_in_a_later_epoch`;
-   within an epoch,
-   `until_positions_are_tracked_a_forgotten_message_is_forwarded_again_once_another_stream_is_larger`;
-5. a new message at the head of its stream, below both byte bounds, is
-   delivered and not forwarded when it is the body its topic's share
-   evicts (alone in its stream, no other stream of the topic larger, the
-   lowest publisher key among equals), a node's own publications
-   included:
-   `until_positions_are_tracked_a_new_message_the_topics_share_evicts_is_not_forwarded`,
-   `until_positions_are_tracked_among_equal_streams_the_lowest_key_is_not_forwarded`,
-   `until_positions_are_tracked_a_new_message_can_stop_at_the_first_node`.
+**After the review** (`analysis.md`, addendum 25, F141 to F154;
+`deviations.md`, W31-2, W31-3, W31-5, W31-6, W31-9, W31-12, W31-13):
+a topic that ends for the node keeps the tracks of its streams through
+their retention, so a topic that comes back is not met anew; a fill
+gives no position up, and one that would split a range of a stream at
+its limit is refused (`DropCause::GapLimit`); a message at or below the
+head of its stream leaves half the allowance to what is above it; the
+stream of the node's own key is not held to the limit on streams; a
+track that goes is logged. Deferred: a copy of a message whose body is
+not held costs a signature verification (F153, W31-13). 66 tests in
+`src/recovery/tracker.rs`, 43 in `src/state/tests/cip_recovery.rs`; 1713
+in the library.
 
-T111 carries the tests that close them as an addition to the plan's text.
-The condition on forwarding cannot stay as it is: limit 5 closes only if a
-message the tracker has accepted is forwarded whether or not the store
-records it, as step 8 of appendix D 3.2 does, the returning copy being
-refused by the tracker (`Settled`, appendix D 3.2 step B). The tracker's
-own memory is bounded (a track is removed for the limit on streams per
-topic, the record of given-up ranges forgets its lowest), so what a node
-forwards without a record in the store must still be refused when it
-returns after the tracker forgot it, or not be forwarded then:
-`a_message_no_node_records_does_not_circulate` (four nodes, every pair
-linked) must keep passing whatever is decided, and T111 has the same mesh
-with a track removed. The events `publication_not_sent` and
-`message_not_forwarded` of `record_and_fanout` go with the condition if
-nothing is left that reaches them. `AcceptRefusal` has
-`Duplicate`, `Excess` and `NotParticipating`; `Settled`, `StreamLimit` and
-`RateLimited` are added here with what refuses for them, and their drop
-causes and tags exist (`deviations.md`, W09-6). `Accepted::Delivered.late`
-is always `false` until a position can have been reported missing.
-Forwarding after `accept` does not ask the publisher's standing a second
-time (W09-7).
-
-- [ ] T111 [US7] Tests first, failing for the right reason before T112:
+- [x] T111 [US7] Tests first, failing for the right reason before T112:
       property: tracker invariants under random sequences; the grace period;
       `Detected`, `Updated`, `Finalised`; the horizon example of App D 2.5; a
       message for a given-up position is delivered once with `late: true`, a
@@ -2636,7 +2600,7 @@ time (W09-7).
       of an ended topic stay until expiry; property: every accepted message is
       notified exactly once.
       Added after the review of WP09 (`analysis.md`, F74 to F76), by turning
-      round the tests the note above names: a message replayed below the
+      round the tests of W09-9: a message replayed below the
       lowest held sequence number of a stream at its bound is dropped and
       not delivered a second time; a third content for a slot whose two
       bodies a byte bound evicted is refused, and a second one there is
@@ -2645,7 +2609,7 @@ time (W09-7).
       bound and bodies larger than a share); between four nodes that are
       all linked, a message none of them records stops.
       Added after the check of the WP09 fixes (`analysis.md`, F81 to F85),
-      by turning round the tests of limits 3 to 5 in the note above: a
+      by turning round the tests of limits 3 to 5 of W09-9: a
       message every node accepted and whose body the topic's share took
       is dropped at the node it is replayed to, in the epoch it left in
       and in a later one, and crosses no link; a third content for a slot
@@ -2656,18 +2620,38 @@ time (W09-7).
       publication of the node's own, whichever publisher key is the
       lowest; the same mesh after the track of that stream was removed
       for the limit on streams per topic: the message does not circulate.
-- [ ] T112 [US7] Implement. Scope: DESIGN 14.1 (rate bucket, evidence
+      Done: 60 tests in `src/recovery/tracker.rs` (the invariants under
+      random sequences among them), 16 in `src/recovery/chain.rs`, 31 in
+      `src/state/tests/cip_recovery.rs` through `apply`, and the tests of
+      W09-9 turned round in `src/state/tests/cip_message.rs` (53 as
+      before). What failed before the implementation, the ten single
+      changes that each fail a test, and the tests beyond this list are in
+      `deviations.md`, W31-11.
+- [x] T112 [US7] Implement. Scope: DESIGN 14.1 (rate bucket, evidence
       pruning), 14.2, 14.3 (acceptance in full, `ChainCheck`, `on_tick`),
       14.4; App D 2.5, 2.6 and the `accept`, `on_tick`, `on_epoch_installed`
       and `on_authorisation_changed` algorithms of its section 3. Files:
       `src/recovery/{tracker,chain,mod,types}.rs`, `src/state/recovery.rs`,
       `src/state/epoch.rs`, `src/state/tests/cip_recovery.rs`.
-- [ ] T113 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Found, each with its reason in `deviations.md`, WP31: which stream
+      makes room for a new one is narrower than appendix D 3.2 has it
+      (W31-2); the record of conflicting pairs also holds a first content
+      the store did not record, and a second content there stays out of
+      the store (W31-3); three cases in which a node no longer knows what
+      it accepted (W31-4); the tracker's types without the fields of the
+      requests (W31-5); `on_epoch_installed` takes the index installed and
+      is called from `advance` (W31-6); the order of the notifications
+      follows DESIGN 14.3 (W31-8). Files beyond the plan's list: W31-10.
+      No dependency, `Cargo.lock` unchanged.
+- [x] T113 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: the record path, behind
       `state.recovery.is_some()`. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: all three pass at each of the package's commits; 1695 tests in
+      the library with all features (1588 before), and the six pin tests
+      with their recorded digests.
 
 ---
 
@@ -2676,7 +2660,7 @@ time (W09-7).
 **Story**: US7 · **Depends on**: WP19, WP31 · **Size**: M · **ADR**: none
 (0055, 0059)
 
-- [ ] T114 [US7] Tests first, failing for the right reason before T115: the
+- [x] T114 [US7] Tests first, failing for the right reason before T115: the
       body vectors of App D 2.7, with the two response vectors re-pinned using
       real signatures; limits enforced before allocation; property round
       trips; `serve_range` exactly (consecutive, parent-linked run; conflicts;
@@ -2685,22 +2669,69 @@ time (W09-7).
       topic; budgets per peer and global; admitted peers that exhaust their
       half leave a self-selected peer's allowance intact; a revoked
       publisher's stream is answered `Empty`.
-- [ ] T115 [US7] Implement. Scope: DESIGN 12 (kinds 2 to 5), 14.5, 14.8, 6.1
+      Done: 36 tests in `src/recovery/wire.rs` (the vectors, the limits,
+      three properties), 9 more in `src/wire/convert.rs`, 8 more in
+      `tests/wire_allocation.rs`, 50 in `src/recovery/serve.rs` (four
+      properties) and 20 in `src/state/tests/cip_serving.rs` through
+      `apply`. The tests of the bodies came first: 31 of 35 failed against
+      bodies that do nothing. The tests of serving were written after its
+      code, against this task's rule; what shows that they can fail is the
+      list of single changes in `deviations.md`, W32-8.
+- [x] T115 [US7] Implement. Scope: DESIGN 12 (kinds 2 to 5), 14.5, 14.8, 6.1
       (`Message::Recovery`); App D 2.7, 2.9. Files:
       `src/recovery/{wire,serve,mod}.rs`, `src/wire/{mod,convert}.rs`,
       `src/message.rs`, `src/state/recovery.rs`, `src/state.rs`.
-- [ ] T116 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Done. The bodies are recorded under ADR 0055. Found, each with its
+      reason in `deviations.md`, WP32: the bodies under the one codec and
+      what its decoder enforces (W32-1); the node's allowance as two halves
+      that are kept apart, refilled when drawn on (W32-3); the class of a
+      peer read from the handshake's selections (W32-4); the checks of a
+      request, with the subscription checked and no strike for a malformed
+      range (W32-5); a full page of heads is partial only if a publisher is
+      left (W32-6). Files beyond the plan's list: W32-7. No dependency,
+      `Cargo.lock` unchanged.
+- [x] T116 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: one `Message` variant, dropped
       by a prototype state. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: all three pass at each of the package's commits; 1831 tests in
+      the library with all features (1713 before), 20 in the allocation
+      test (12), and the six pin tests with their recorded digests. A
+      prototype state drops the variant as `recovery_disabled` and sends
+      nothing (`a_node_in_the_prototype_profile_drops_the_exchange`).
+      After the review (`analysis.md`, addendum 27; `deviations.md`,
+      W32-9): all three pass at each of its commits; 1845 tests in the
+      library (1831), 21 in the allocation test (20), and the six pin
+      tests with their recorded digests.
+      After the check of the fixes (addendum 28): all three pass at each
+      of its commits; 1846 tests in the library (1845).
 
 ---
 
 ## WP33 — Catch-up and the publisher cursor
 
 **Story**: US7 · **Depends on**: WP26, WP32 · **Size**: M · **ADR**: 0059
+
+**Note (from the review of WP32)**: what a responder sends differs from
+appendix D 2.9 and 3.5 in three places the requester has to follow
+(`deviations.md`, W32-1, W32-5, W32-6). A partial page of heads names
+the last publisher the responder looked at, which is at or above the
+last publisher of the page and not always equal to it, and the page may
+hold no head at all: check C6 is "`next` is at or above the last
+group's publisher and above the request's `after`". A responder looks at
+256 streams for one request, so a topic of which it holds many streams
+it does not serve takes a page for every 256; `catchup_max_pages` has
+to allow for that. A peer is told `Busy` once in a tick: of two requests
+at one peer that the peer's allowance does not cover, one is answered
+`Busy` and the other is not answered, so a `Busy` from a peer says of
+every request pending at that peer what it says of its own. Checks C1
+and V1 (an empty or busy response carries no message) are the codec's
+now and cannot fail for a response that came over a session.
+What a partial page names may be the key of a publisher the responder
+does not serve; ADR 0059 has to record that serving discloses it
+(`deviations.md`, W32-6).
 
 - [ ] T117 [US7] Tests first (through `apply`, several states exchanging
       effects), failing for the right reason before T118: a round starts at
@@ -2745,6 +2776,19 @@ handler, so `src/state/link.rs` joins the files of T122, which the plan's
 list for the package does not have. The test "a disconnect fails pending
 requests without exclusion" is the one to drive through `apply` with
 `Event::PeerDisconnected`.
+
+**Note (from the review of WP31)**: two rules of the acceptance point
+bear on a recovered run (`deviations.md`, W31-5 and W31-9). A message
+strictly inside a missing range of a stream that has
+`max_gaps_per_stream` ranges is refused (`GapLimit`), so a run for such
+a stream is applied from an end of the range it lies in, the last
+message first for the highest chunk, or its first message is refused
+and the rest with it. And a recovered message is for a gap the
+application was told of or for a position given up, so it is accepted
+only while half the stream's allowance is left after it: a refusal as
+`RateLimited` is a reason to ask again later, not a strike. The property
+of T121 holds for a stream that is not publishing at the full rate of
+its allowance meanwhile.
 
 - [ ] T121 [US7] Tests first, failing for the right reason before T122: a gap
       filled from one peer; chunks of 64; at most eight requests in flight and
@@ -3079,6 +3123,38 @@ Consequences): the earliest registration of a key is the entry, so a
 registration by such an operator cannot be displaced by the key's holder
 while its output stands. The feedback names both remedies: the deployment
 in the proof, or a way for a key to revoke an operator.
+
+**Note**: two more, from the review of WP31 (`analysis.md`, F142 and
+F152; `deviations.md`, W31-5 and W31-9), each beside an item of DESIGN
+20. *Beside item 15* (a late message for a position the node no longer
+remembers is dropped): the bounded record can be driven by a peer that
+is not the publisher. Messages brought in ascending order with one
+position skipped each time reveal one missing range each; beyond the
+bound the lowest is given up, and beyond the bound of the given-up
+record it is forgotten, so the genuine message for it is refused when it
+arrives. The CIP's "a missing message that arrives later MUST be
+delivered" and any bound on what a node tracks per stream meet here; the
+feedback is that the CIP say which gives way, or give the bound.
+*Beside item 25* (the acceptance rate is this implementation's): one
+byte rate per publisher is not enough. Old messages of a publisher,
+genuine and replayed by any peer to a node that met the stream late,
+are accepted late and draw on the same rate as its new ones. This
+implementation keeps half the allowance from the messages it knows to
+be old, those for positions it gave up or declared missing; the
+feedback is that a rate limit in the CIP, if it names one, distinguish
+the two. From the check of that fix (`analysis.md`, F155 and F156;
+`deviations.md`, W31-9), what the feedback also has to say: a node can
+make the distinction only below the head it has. Old messages brought
+in ascending order to a node that has not yet accepted a new message of
+the stream are above its head, are taken for the stream, and hold its
+new messages up until one of them is accepted; and a message that
+arrives after its successor cannot be held to the smaller share without
+refusing honest bursts out of order, so for the grace period of a gap
+its old messages are taken as new. Nothing in a message says when it
+was published except a timestamp to which the CIP gives no consensus
+meaning. The feedback is that the CIP say whether a rate limit is per
+publisher or also per link, or give a node a way to tell a message's
+age.
 
 - [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
       behaviour. Doc tests pass; every test named in `correspondence.md`

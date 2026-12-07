@@ -16,8 +16,8 @@
 //! [`publish_message`]), which returns the cause beside the effects.
 //!
 //! "Nothing changed" is asserted on a [`Fingerprint`]: every field of the
-//! state a message could touch, and what the store says of the messages
-//! the test handles.
+//! state a message could touch, what the store says of the messages the
+//! test handles, and what the node tracks of their streams.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -30,18 +30,18 @@ use super::*;
 use crate::crypto::{Signature, VerifyError};
 use crate::recovery::config::MIN_STREAM_MAX_BYTES;
 use crate::recovery::{
-    Delivery, DeliveryRecord, RecoveryConfigError, StreamKey, STORED_OVERHEAD_BYTES,
+    Delivery, DeliveryRecord, RecoveryConfigError, StreamKey, StreamTrack, STORED_OVERHEAD_BYTES,
 };
 
 /// The node under test is node 0; the others are peers and publishers.
-const NODE: u16 = 0;
+pub(super) const NODE: u16 = 0;
 
 /// How many numbered nodes the tests draw on.
-const CAST: u16 = 8;
+pub(super) const CAST: u16 = 8;
 
 /// One numbered node: its signer and its identity.
-struct Member {
-    signer: Ed25519Signer,
+pub(super) struct Member {
+    pub(super) signer: Ed25519Signer,
     id: PeerId,
 }
 
@@ -59,22 +59,22 @@ fn cast() -> &'static [Member] {
     })
 }
 
-fn member(n: u16) -> &'static Member {
+pub(super) fn member(n: u16) -> &'static Member {
     &cast()[usize::from(n)]
 }
 
 /// The identity of node `n`.
-fn id(n: u16) -> PeerId {
+pub(super) fn id(n: u16) -> PeerId {
     member(n).id.clone()
 }
 
 /// The key of node `n`, as a publisher's.
-fn key(n: u16) -> PublicKey {
+pub(super) fn key(n: u16) -> PublicKey {
     id(n).as_public_key().clone()
 }
 
 /// The topic the tests are on.
-fn topic_t() -> TopicId {
+pub(super) fn topic_t() -> TopicId {
     cip_topic(0x77)
 }
 
@@ -86,7 +86,7 @@ fn strategies() -> NodeStrategies {
 }
 
 /// [`strategies`] for node `n`.
-fn strategies_of(n: u16) -> NodeStrategies {
+pub(super) fn strategies_of(n: u16) -> NodeStrategies {
     let dial = Selection::new(id(n), [0x33; 32]).with_symmetric(true);
     let accept = UnifiedAcceptance::new(id(n)).with_symmetric(true);
     NodeStrategies::relay_only(Arc::new(dial), Arc::new(accept)).with_symmetric_edges(true)
@@ -135,7 +135,7 @@ fn restricted(nodes: &[u16]) -> PublicationPolicy {
 }
 
 /// An unsigned message of node `publisher` on `topic`.
-fn plain(publisher: u16, topic: TopicId, sequence: u64, payload: &[u8]) -> PlainMessage {
+pub(super) fn plain(publisher: u16, topic: TopicId, sequence: u64, payload: &[u8]) -> PlainMessage {
     PlainMessage {
         topic,
         publisher_id: key(publisher).into(),
@@ -323,12 +323,12 @@ fn the_checks_before_the_signature_ask_the_standing() {
 // ---- the message path: fixtures --------------------------------------------
 
 /// The index of the epoch the states of these tests are in.
-const EPOCH: u64 = 7;
+pub(super) const EPOCH: u64 = 7;
 
 /// The Ed25519 verifier, counting how often it is asked. Beside what
 /// Ed25519 takes it takes the signatures a test names, so that a test can
 /// hold two signatures that both verify for one message.
-struct CountingVerifier {
+pub(super) struct CountingVerifier {
     asked: AtomicUsize,
     also_valid: Mutex<Vec<Signature>>,
 }
@@ -357,26 +357,26 @@ impl Verifier for CountingVerifier {
 }
 
 /// The CIP profile of the test states.
-fn profile() -> Profile {
+pub(super) fn profile() -> Profile {
     Profile::Cip(CipProfile {
         deployment: cip_deployment(),
     })
 }
 
 /// `plain` signed by node `publisher` under the CIP profile.
-fn sign(publisher: u16, plain: PlainMessage) -> SignedMessage {
+pub(super) fn sign(publisher: u16, plain: PlainMessage) -> SignedMessage {
     profile()
         .sign_message(&member(publisher).signer, plain)
         .expect("the publisher holds the key and the message has a CIP form")
 }
 
 /// A signed message of node `publisher` on the topic, at `sequence`.
-fn message(publisher: u16, sequence: u64, payload: &[u8]) -> SignedMessage {
+pub(super) fn message(publisher: u16, sequence: u64, payload: &[u8]) -> SignedMessage {
     sign(publisher, plain(publisher, topic_t(), sequence, payload))
 }
 
 /// The hash of a message under the CIP profile.
-fn hash_of(message: &SignedMessage) -> MessageHash {
+pub(super) fn hash_of(message: &SignedMessage) -> MessageHash {
     profile()
         .message_hash(&message.plain)
         .expect("the message has a CIP form")
@@ -388,7 +388,7 @@ fn link_key(topic: &TopicId, n: u16) -> LinkKey {
 
 /// Give the state an active link with node `n` on `topic`: both halves, as
 /// the handshake of the CIP profile leaves them.
-fn link(state: &mut NodeState, topic: &TopicId, n: u16) {
+pub(super) fn link(state: &mut NodeState, topic: &TopicId, n: u16) {
     state.upstream.insert(link_key(topic, n), LinkState::Active);
     state
         .downstream
@@ -399,13 +399,13 @@ fn link(state: &mut NodeState, topic: &TopicId, n: u16) {
 /// with a counting verifier: in epoch [`EPOCH`], subscribed to the topic,
 /// which is open, with the nodes 0 to 5 registered and active links with
 /// the nodes 1, 2 and 3.
-fn ready_with(recovery: RecoveryConfig) -> (NodeState, Arc<CountingVerifier>) {
+pub(super) fn ready_with(recovery: RecoveryConfig) -> (NodeState, Arc<CountingVerifier>) {
     ready_node(NODE, &[1, 2, 3], recovery)
 }
 
 /// [`ready_with`] for node `n`, with active links with the nodes numbered
 /// `linked`.
-fn ready_node(
+pub(super) fn ready_node(
     n: u16,
     linked: &[u16],
     recovery: RecoveryConfig,
@@ -433,12 +433,12 @@ fn ready_node(
 }
 
 /// [`ready_with`] under the default settings.
-fn ready() -> (NodeState, Arc<CountingVerifier>) {
+pub(super) fn ready() -> (NodeState, Arc<CountingVerifier>) {
     ready_with(RecoveryConfig::default())
 }
 
 /// `message` as node `from` delivers it.
-fn delivery(from: u16, message: &SignedMessage) -> Event {
+pub(super) fn delivery(from: u16, message: &SignedMessage) -> Event {
     Event::MessageReceived {
         from: id(from),
         message: Message::Dissemination(message.clone()),
@@ -446,7 +446,7 @@ fn delivery(from: u16, message: &SignedMessage) -> Event {
 }
 
 /// What `apply` runs for [`delivery`], with the outcome.
-fn receive(
+pub(super) fn receive(
     state: &mut NodeState,
     from: u16,
     message: &SignedMessage,
@@ -455,12 +455,15 @@ fn receive(
 }
 
 /// What `apply` runs for `Event::Publish`, with the outcome.
-fn publish(state: &mut NodeState, message: &SignedMessage) -> (MessageOutcome, Vec<Effect>) {
+pub(super) fn publish(
+    state: &mut NodeState,
+    message: &SignedMessage,
+) -> (MessageOutcome, Vec<Effect>) {
     publish_message(state, message.clone())
 }
 
 /// The store of a CIP-profile state.
-fn store(state: &NodeState) -> &crate::recovery::MessageStore {
+pub(super) fn store(state: &NodeState) -> &crate::recovery::MessageStore {
     &state
         .recovery
         .as_ref()
@@ -497,6 +500,13 @@ struct Fingerprint {
     selected: BTreeSet<(TopicId, PeerId)>,
     stored: Option<(usize, u64)>,
     held: Vec<Held>,
+    tracked: Option<usize>,
+    /// The whole track of each message's stream: its floor and head, what
+    /// is missing and given up, the contents it remembers and its
+    /// allowance.
+    tracks: Vec<Option<StreamTrack>>,
+    /// The latest tick the node was told.
+    now: Option<crate::recovery::Tick>,
 }
 
 fn fingerprint(state: &NodeState, messages: &[&SignedMessage]) -> Fingerprint {
@@ -535,11 +545,26 @@ fn fingerprint(state: &NodeState, messages: &[&SignedMessage]) -> Fingerprint {
                 })
             })
             .collect(),
+        tracked: state
+            .recovery
+            .as_ref()
+            .map(|recovery| recovery.tracks.streams_of(&topic_t())),
+        tracks: state
+            .recovery
+            .as_ref()
+            .into_iter()
+            .flat_map(|recovery| {
+                messages
+                    .iter()
+                    .map(|message| recovery.tracks.get(&StreamKey::of(message)).cloned())
+            })
+            .collect(),
+        now: state.recovery.as_ref().map(|recovery| recovery.now),
     }
 }
 
 /// The notifications among `effects`, in order.
-fn notifications(effects: &[Effect]) -> Vec<AppNotification> {
+pub(super) fn notifications(effects: &[Effect]) -> Vec<AppNotification> {
     effects
         .iter()
         .filter_map(|effect| match effect {
@@ -562,14 +587,14 @@ fn kinds(effects: &[Effect]) -> Vec<&'static str> {
 }
 
 /// The forwards among `effects`, by recipient.
-fn forwards(effects: &[Effect]) -> Vec<(PeerId, SignedMessage)> {
+pub(super) fn forwards(effects: &[Effect]) -> Vec<(PeerId, SignedMessage)> {
     let mut sends = signed_sends(effects);
     sends.sort_by(|a, b| a.0.cmp(&b.0));
     sends
 }
 
 /// `message` as forwarded to each of the nodes numbered `to`, by recipient.
-fn forwarded(message: &SignedMessage, to: &[u16]) -> Vec<(PeerId, SignedMessage)> {
+pub(super) fn forwarded(message: &SignedMessage, to: &[u16]) -> Vec<(PeerId, SignedMessage)> {
     let mut sends: Vec<_> = to.iter().map(|n| (id(*n), message.clone())).collect();
     sends.sort_by(|a, b| a.0.cmp(&b.0));
     sends
@@ -577,7 +602,7 @@ fn forwarded(message: &SignedMessage, to: &[u16]) -> Vec<(PeerId, SignedMessage)
 
 /// The delivery of `message` the application is told of: accepted in
 /// [`EPOCH`], not late.
-fn delivered(
+pub(super) fn delivered(
     message: &SignedMessage,
     origin: Origin,
     conflicts_with: Option<&SignedMessage>,
@@ -597,16 +622,9 @@ fn delivered(
     }))
 }
 
-/// Assert that `effects` are exactly the notifications `expected`, in
-/// order: nothing was sent and nothing reported.
-fn assert_only_notified(effects: &[Effect], expected: &[AppNotification]) {
-    assert_eq!(notifications(effects), expected);
-    assert_eq!(effects.len(), expected.len(), "{:?}", kinds(effects));
-}
-
 /// Assert that `message`, as node `from` delivers it, is dropped for
 /// `cause` with no effect and no change to the state.
-fn assert_dropped_unchanged(
+pub(super) fn assert_dropped_unchanged(
     state: &mut NodeState,
     from: u16,
     message: &SignedMessage,
@@ -1285,8 +1303,10 @@ fn a_message_is_stored_for_its_topics_retention_from_the_epoch_of_acceptance() {
     let later = message(4, 3, b"d");
     let (_, effects) = receive(&mut state, 1, &later);
     assert_eq!(expiry(&state, &later), Some(EPOCH + 2 + 40 + 1));
+    // The four name no parent, which the application is told beside each
+    // delivery but the first.
     match notifications(&effects).as_slice() {
-        [AppNotification::Delivered(delivery)] => {
+        [AppNotification::Delivered(delivery), AppNotification::ChainConflict { .. }] => {
             assert_eq!(delivery.first_epoch, EpochIndex::new(EPOCH + 2));
         }
         _ => panic!("one delivery"),
@@ -1352,50 +1372,55 @@ fn payload_above_a_share(fill: u8) -> Vec<u8> {
     vec![fill; share - overhead + 1]
 }
 
-// A message the store cannot keep is accepted all the same, and the
-// application receives it. It is not forwarded: the store's record of a
-// message is what makes its next copy a duplicate, and a node that forwarded
-// what it does not record would forward every copy that came back to it.
-//
-// Without its body a first content leaves no trace in the store, and the
-// acceptance point in this form knows nothing but the store: the same
-// message arriving again is accepted and delivered again. That is a known
-// limit of this form, and this is a test to turn round when a stream's
-// accepted positions are tracked: the second arrival is then dropped.
+// A message the store cannot keep is accepted all the same: the
+// application receives it and it is sent on, once. The store keeps no trace
+// of it; the stream's track knows its position and its hash, so the same
+// message arriving again is a duplicate, whoever brings it.
 #[test]
-fn a_first_content_the_store_cannot_hold_is_delivered_and_never_forwarded() {
+fn a_first_content_the_store_cannot_hold_is_delivered_and_forwarded_once() {
     let (mut state, _, _) = small_store();
     let large = message(4, 0, &payload_above_a_share(0x61));
 
-    for from in [1, 1, 2] {
-        let (outcome, effects) = receive(&mut state, from, &large);
-        assert_eq!(outcome, Ok(()));
-        assert_only_notified(&effects, &[delivered(&large, Origin::Peer(id(from)), None)]);
-        assert!(!store(&state).contains(&hash_of(&large)));
-        assert!(store(&state)
-            .slot_hashes(&StreamKey::of(&large), 0)
-            .is_empty());
-        assert_eq!(store(&state).len(), 2, "the other topics kept theirs");
+    let (outcome, effects) = receive(&mut state, 1, &large);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&large, Origin::Peer(id(1)), None)]
+    );
+    assert_eq!(forwards(&effects), forwarded(&large, &[2, 3]));
+    assert!(!store(&state).contains(&hash_of(&large)));
+    assert!(store(&state)
+        .slot_hashes(&StreamKey::of(&large), 0)
+        .is_empty());
+    assert_eq!(store(&state).len(), 2, "the other topics kept theirs");
+
+    for from in [1, 2, 3] {
+        assert_dropped_unchanged(&mut state, from, &large, DropCause::Duplicate);
     }
-    assert_eq!(state.received.len(), 3 + 2);
+    assert_eq!(state.received.len(), 1 + 2);
 }
 
 // The node's own publication is held to the same rule: one the store cannot
-// keep reaches the node's application and no link.
+// keep reaches the node's application and every link, once.
 #[test]
-fn a_publication_the_store_cannot_hold_is_delivered_and_sent_to_nobody() {
+fn a_publication_the_store_cannot_hold_is_delivered_and_sent_on_every_link() {
     let (mut state, _, _) = small_store();
     let large = message(NODE, 0, &payload_above_a_share(0x63));
 
     let (outcome, effects) = publish(&mut state, &large);
     assert_eq!(outcome, Ok(()));
-    assert_only_notified(&effects, &[delivered(&large, Origin::Local, None)]);
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&large, Origin::Local, None)]
+    );
+    assert_eq!(forwards(&effects), forwarded(&large, &[1, 2, 3]));
     assert!(!store(&state).contains(&hash_of(&large)));
 
-    // One the store keeps goes to every link, as before.
-    let small = message(NODE, 1, b"small");
-    let (_, effects) = publish(&mut state, &small);
-    assert_eq!(forwards(&effects), forwarded(&small, &[1, 2, 3]));
+    // Published again, or coming back from a peer, it is a duplicate.
+    let (outcome, effects) = publish(&mut state, &large);
+    assert_eq!(outcome, Err(DropCause::Duplicate));
+    assert!(effects.is_empty());
+    assert_dropped_unchanged(&mut state, 2, &large, DropCause::Duplicate);
 }
 
 // A second content the store cannot hold is one of the pair all the same:
@@ -1435,19 +1460,16 @@ fn a_second_content_the_store_cannot_hold_still_completes_the_pair() {
 
 // ---- what the store does not record ----------------------------------------
 //
-// The store forgets a slot with its last body, and the acceptance point in
-// this form knows nothing but the store. A message is forwarded only if the
-// store records it once it is accepted, so that a message no store records
-// stops at the node it reached and none circulates without end. What
-// remains until a stream's accepted positions are tracked is stated by the
-// tests named `until_positions_are_tracked_`: each asserts a limit, and is
-// a test to turn round then. Two of the limits are of forwarding itself: a
-// message the store let go of crosses the mesh again once the store can
-// record it, and a new message the store cannot record is not forwarded.
+// The store forgets a slot with its last body. The stream's track does not:
+// it knows which positions the node accepted whatever the store kept, and
+// for a few positions the hashes accepted there. So a message is forwarded
+// whenever it is accepted, and one that comes back is refused: as a
+// duplicate where the node still knows the hash, as settled where it knows
+// only that the position was accepted.
 
 /// Settings with the smallest bound for a stream, which holds two messages
 /// of [`BULK`] bytes and not three, and the default store.
-fn narrow_streams() -> RecoveryConfig {
+pub(super) fn narrow_streams() -> RecoveryConfig {
     RecoveryConfig {
         stream_max_bytes: MIN_STREAM_MAX_BYTES,
         ..RecoveryConfig::default()
@@ -1456,26 +1478,40 @@ fn narrow_streams() -> RecoveryConfig {
 
 /// The payload length of the messages that fill a stream of
 /// [`narrow_streams`]: accounted at 60,256 bytes each.
-const BULK: usize = 60_000;
+pub(super) const BULK: usize = 60_000;
 
 /// A message of [`BULK`] bytes, every byte `fill`.
-fn bulk(publisher: u16, sequence: u64, fill: u8) -> SignedMessage {
+pub(super) fn bulk(publisher: u16, sequence: u64, fill: u8) -> SignedMessage {
     message(publisher, sequence, &vec![fill; BULK])
+}
+
+/// Let `ticks` ticks pass for the acceptance allowances of `state`, and
+/// for nothing else: the slot clock is not told, so the state stays in its
+/// epoch however many pass.
+pub(super) fn pass_ticks(state: &mut NodeState, ticks: u64) {
+    let recovery = state
+        .recovery
+        .as_mut()
+        .expect("a CIP-profile state has its recovery state");
+    recovery.now += ticks;
 }
 
 // Under the default settings a stream holds 255 messages of the largest
 // payload. Below such a stream a message is the one that leaves when it is
-// inserted, so the store keeps no trace of it: it is delivered, and it is
-// not forwarded, however often and from whomever it arrives.
+// inserted, so the store keeps no trace of it. It is delivered and sent on
+// once, and dropped however often and from whomever it arrives again,
+// published here among that.
 #[test]
-fn a_message_below_a_full_stream_is_delivered_and_never_forwarded() {
+fn a_message_below_a_full_stream_is_delivered_once() {
     let (mut state, _) = ready();
     let largest = vec![0x6c; crate::cip::message::MAX_PAYLOAD_LEN];
-    for sequence in 1000..1255 {
+    for sequence in 1..256 {
         let m = message(4, sequence, &largest);
         let (outcome, effects) = receive(&mut state, 1, &m);
         assert_eq!(outcome, Ok(()));
         assert_eq!(forwards(&effects), forwarded(&m, &[2, 3]));
+        // The stream's allowance regains one such message per tick.
+        pass_ticks(&mut state, 1);
     }
     let stream = StreamKey::of(&message(4, 0, b"old"));
     assert_eq!(store(&state).len(), 255);
@@ -1486,16 +1522,22 @@ fn a_message_below_a_full_stream_is_delivered_and_never_forwarded() {
     );
 
     let old = message(4, 0, b"old");
-    for from in [1, 1, 2, 3] {
-        let (outcome, effects) = receive(&mut state, from, &old);
-        assert_eq!(outcome, Ok(()));
-        assert_only_notified(&effects, &[delivered(&old, Origin::Peer(id(from)), None)]);
-        assert!(store(&state).slot_hashes(&stream, 0).is_empty());
-        assert_eq!(store(&state).len(), 255, "the stream kept its top");
+    let (outcome, effects) = receive(&mut state, 1, &old);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&old, Origin::Peer(id(1)), None)]
+    );
+    assert_eq!(forwards(&effects), forwarded(&old, &[2, 3]));
+    assert!(store(&state).slot_hashes(&stream, 0).is_empty());
+    assert_eq!(store(&state).len(), 255, "the stream kept its top");
+
+    for from in [1, 2, 3] {
+        assert_dropped_unchanged(&mut state, from, &old, DropCause::Duplicate);
     }
     let (outcome, effects) = publish(&mut state, &old);
-    assert_eq!(outcome, Ok(()));
-    assert_only_notified(&effects, &[delivered(&old, Origin::Local, None)]);
+    assert_eq!(outcome, Err(DropCause::Duplicate));
+    assert!(effects.is_empty());
 }
 
 /// Four nodes, numbered 0 to 3, each linked with the three others, under
@@ -1506,7 +1548,7 @@ fn clique() -> Vec<NodeState> {
 }
 
 /// [`clique`] under the recovery settings given.
-fn clique_under(settings: &RecoveryConfig) -> Vec<NodeState> {
+pub(super) fn clique_under(settings: &RecoveryConfig) -> Vec<NodeState> {
     (0..4_u16)
         .map(|n| {
             let mut linked: Vec<u16> = (0..4).filter(|other| *other != n).collect();
@@ -1518,79 +1560,126 @@ fn clique_under(settings: &RecoveryConfig) -> Vec<NodeState> {
         .collect()
 }
 
+/// Where a message enters a mesh of four nodes.
+#[derive(Clone, Copy)]
+pub(super) enum Entry {
+    /// Node `from` delivers it to node `to` of the four.
+    Delivered { from: u16, to: u16 },
+    /// Node `at` of the four publishes it.
+    Published { at: u16 },
+}
+
 /// Deliver `message` from node `from` to node `to` of `nodes` and then
 /// every copy the four send one another, round by round, for at most
 /// `rounds` rounds. Returns how many copies were delivered in each round
 /// and how many times an application was told of the message.
-fn flood(
+pub(super) fn flood(
     nodes: &mut [NodeState],
     from: u16,
     to: u16,
     message: &SignedMessage,
     rounds: usize,
 ) -> (Vec<usize>, usize) {
-    let mut in_flight = vec![(from, to)];
+    spread(nodes, Entry::Delivered { from, to }, message, rounds)
+}
+
+/// [`flood`] for a message that enters the mesh at `entry`. A publication
+/// counts as the one copy of the first round.
+pub(super) fn spread(
+    nodes: &mut [NodeState],
+    entry: Entry,
+    message: &SignedMessage,
+    rounds: usize,
+) -> (Vec<usize>, usize) {
+    let mut in_flight = vec![entry];
     let mut per_round = Vec::new();
-    let mut notified = 0;
+    let mut told = 0;
     while !in_flight.is_empty() && per_round.len() < rounds {
         per_round.push(in_flight.len());
         let mut next = Vec::new();
-        for (from, to) in in_flight {
-            let effects = apply(&mut nodes[usize::from(to)], delivery(from, message));
-            notified += notifications(&effects).len();
+        for copy in in_flight {
+            let (at, effects) = match copy {
+                Entry::Delivered { from, to } => (
+                    to,
+                    apply(&mut nodes[usize::from(to)], delivery(from, message)),
+                ),
+                Entry::Published { at } => (
+                    at,
+                    apply(&mut nodes[usize::from(at)], Event::Publish(message.clone())),
+                ),
+            };
+            told += notifications(&effects)
+                .iter()
+                .filter(|notification| {
+                    matches!(notification, AppNotification::Delivered(delivery)
+                        if &delivery.message == message)
+                })
+                .count();
             for (recipient, sent) in signed_sends(&effects) {
                 assert_eq!(&sent, message);
                 let recipient = (0..CAST)
                     .find(|n| id(*n) == recipient)
                     .expect("a send goes to a numbered node");
                 if recipient < 4 {
-                    next.push((to, recipient));
+                    next.push(Entry::Delivered {
+                        from: at,
+                        to: recipient,
+                    });
                 }
             }
         }
         in_flight = next;
     }
-    (per_round, notified)
+    (per_round, told)
 }
 
 // Dissemination ends: in a mesh where every pair of nodes is linked a
 // message crosses each node once, whether the nodes keep it or not. The
 // two messages that fill the stream reach all four and stop when every copy
 // meets a node that holds the message. The third, of a lower sequence
-// number, is kept by none of them; it is delivered where it arrived and
-// sent no further, so no copy can come back to be accepted again.
+// number, is kept by none of them; it reaches all four all the same, and
+// stops when every copy meets a node whose track of the stream knows it.
 #[test]
 fn a_message_no_node_records_does_not_circulate() {
     let mut nodes = clique();
     for sequence in [1, 2] {
-        let (per_round, notified) = flood(&mut nodes, 4, 0, &bulk(5, sequence, 0x61), 6);
+        let (per_round, told) = flood(&mut nodes, 4, 0, &bulk(5, sequence, 0x61), 6);
         // Node 0, then the three it sends to, then the two copies each of
         // those sends to the other two, which are duplicates.
         assert_eq!(per_round, [1, 3, 6]);
-        assert_eq!(notified, 4, "each of the four was told once");
+        assert_eq!(told, 4, "each of the four was told once");
     }
 
     let below = bulk(5, 0, 0x62);
-    let (per_round, notified) = flood(&mut nodes, 4, 0, &below, 6);
-    assert_eq!(per_round, [1], "the one copy that arrived");
-    assert_eq!(notified, 1);
+    let (per_round, told) = flood(&mut nodes, 4, 0, &below, 6);
+    assert_eq!(per_round, [1, 3, 6], "it ends as the others did");
+    assert_eq!(told, 4, "each of the four was told once");
     for node in &nodes {
         assert!(store(node)
             .slot_hashes(&StreamKey::of(&below), 0)
             .is_empty());
         assert_eq!(store(node).len(), 2);
     }
+
+    // Replayed to any of them it is dropped where it arrives.
+    for to in 0..4 {
+        let from = if to == 0 { 4 } else { 0 };
+        let (per_round, told) = flood(&mut nodes, from, to, &below, 6);
+        assert_eq!(per_round, [1]);
+        assert_eq!(told, 0);
+    }
 }
 
 // A second content that leaves the store with the first, in the insertion
-// that brought it, is reported like any second content and is not
-// forwarded: the slot it completed is gone, so its next copy would be a
-// first content again. Sequence number 0 holds a small first content below
-// two messages that nearly fill the stream; the second content of
-// sequence number 0 takes the stream over its bound, which evicts from the
-// lowest sequence number upwards: the first content, then the second.
+// that brought it, is reported and forwarded like any second content: the
+// track remembers the pair though the slot is gone, so the next copy of
+// either is a duplicate and a third content is beyond the pair. Sequence
+// number 0 holds a small first content below two messages that nearly fill
+// the stream; the second content of sequence number 0 takes the stream
+// over its bound, which evicts from the lowest sequence number upwards:
+// the first content, then the second.
 #[test]
-fn a_second_content_that_leaves_with_the_first_is_reported_and_not_forwarded() {
+fn a_second_content_that_leaves_with_the_first_is_reported_and_forwarded_once() {
     let (mut state, _) = ready_with(narrow_streams());
     let first = message(4, 0, b"one");
     for m in [&first, &bulk(4, 1, 0x61), &bulk(4, 2, 0x61)] {
@@ -1603,9 +1692,9 @@ fn a_second_content_that_leaves_with_the_first_is_reported_and_not_forwarded() {
     let second = bulk(4, 0, 0x62);
     let (outcome, effects) = receive(&mut state, 1, &second);
     assert_eq!(outcome, Ok(()));
-    assert_only_notified(
-        &effects,
-        &[
+    assert_eq!(
+        notifications(&effects),
+        vec![
             delivered(&second, Origin::Peer(id(1)), Some(&first)),
             AppNotification::Equivocation {
                 stream: StreamKey::of(&first),
@@ -1613,51 +1702,83 @@ fn a_second_content_that_leaves_with_the_first_is_reported_and_not_forwarded() {
                 first: hash_of(&first),
                 second: hash_of(&second),
             },
-        ],
+        ]
     );
+    assert_eq!(forwards(&effects), forwarded(&second, &[2, 3]));
     assert!(store(&state)
         .slot_hashes(&StreamKey::of(&first), 0)
         .is_empty());
     assert_eq!(store(&state).len(), 2);
+
+    assert_dropped_unchanged(&mut state, 2, &second, DropCause::Duplicate);
+    assert_dropped_unchanged(&mut state, 2, &first, DropCause::Duplicate);
+    assert_dropped_unchanged(
+        &mut state,
+        2,
+        &message(4, 0, b"three"),
+        DropCause::SequenceConflict,
+    );
 }
 
-// A limit of this form, to turn round when a stream's accepted positions
-// are tracked. A publisher that has filled its own stream can publish any
-// number of contents at a lower sequence number: each leaves the store in
-// the insertion that brought it, so each is the first content of an empty
-// slot. Each is delivered, none is marked as a conflict and no conflict is
-// reported. None is forwarded, so only a node the publisher sends them to
-// itself sees them.
+// A publisher that has filled its own stream cannot publish any number of
+// contents at a lower sequence number. Each leaves the store in the
+// insertion that brought it, and the track holds them to the pair all the
+// same: the first is delivered, the second is delivered and reported
+// against the first, and every further one is refused.
 #[test]
-fn until_positions_are_tracked_contents_below_a_full_stream_are_each_the_first() {
+fn contents_below_a_full_stream_are_held_to_the_pair() {
     let (mut state, _) = ready_with(narrow_streams());
     for sequence in [1, 2] {
         let (outcome, _) = receive(&mut state, 1, &bulk(4, sequence, 0x61));
         assert_eq!(outcome, Ok(()));
     }
+    let [first, second] = [0x62, 0x63].map(|fill| bulk(4, 0, fill));
 
-    for fill in 0x62..0x67 {
-        let content = bulk(4, 0, fill);
-        let (outcome, effects) = receive(&mut state, 1, &content);
-        assert_eq!(outcome, Ok(()));
-        assert_only_notified(&effects, &[delivered(&content, Origin::Peer(id(1)), None)]);
-        assert_eq!(store(&state).len(), 2);
+    let (outcome, effects) = receive(&mut state, 1, &first);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(
+        notifications(&effects),
+        vec![delivered(&first, Origin::Peer(id(1)), None)]
+    );
+    assert_eq!(forwards(&effects), forwarded(&first, &[2, 3]));
+
+    let (outcome, effects) = receive(&mut state, 1, &second);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(
+        notifications(&effects),
+        vec![
+            delivered(&second, Origin::Peer(id(1)), Some(&first)),
+            AppNotification::Equivocation {
+                stream: StreamKey::of(&first),
+                sequence: 0,
+                first: hash_of(&first),
+                second: hash_of(&second),
+            },
+        ]
+    );
+    assert_eq!(forwards(&effects), forwarded(&second, &[2, 3]));
+    assert_eq!(store(&state).len(), 2, "neither body was kept");
+
+    for fill in 0x64..0x67 {
+        assert_dropped_unchanged(
+            &mut state,
+            1,
+            &bulk(4, 0, fill),
+            DropCause::SequenceConflict,
+        );
     }
+    assert_dropped_unchanged(&mut state, 3, &first, DropCause::Duplicate);
+    assert_dropped_unchanged(&mut state, 3, &second, DropCause::Duplicate);
 }
 
-// A limit of this form, to turn round when a stream's accepted positions
-// are tracked. The ceiling of two contents and the report of a conflict
-// hold for as long as the store holds a body of the slot. Once the stream's
-// bound has evicted both bodies the slot is forgotten, and a publisher that
-// goes on to sign a third and a fourth content for it has both accepted
-// and forwarded, as a first and a second: four contents forwarded for one
-// topic, publisher and sequence number. For each further pair the
-// publisher has to push its stream past the bound again.
+// The ceiling of two contents outlasts the bodies. Once the stream's bound
+// has evicted both bodies of a slot the store has forgotten it; the track
+// has not, and a third content the publisher signs for it is refused as it
+// was while the bodies were held.
 #[test]
-fn until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot() {
+fn the_ceiling_outlasts_the_bodies_of_a_slot() {
     let (mut state, _) = ready_with(narrow_streams());
-    let [one, two, three, four, five] =
-        [b"1", b"2", b"3", b"4", b"5"].map(|payload| message(4, 0, payload));
+    let [one, two, three, four] = [b"1", b"2", b"3", b"4"].map(|payload| message(4, 0, payload));
 
     assert_eq!(receive(&mut state, 1, &one).0, Ok(()));
     let (outcome, effects) = receive(&mut state, 1, &two);
@@ -1673,39 +1794,16 @@ fn until_positions_are_tracked_the_ceiling_ends_with_the_last_body_of_a_slot() {
         .slot_hashes(&StreamKey::of(&one), 0)
         .is_empty());
 
-    let (outcome, effects) = receive(&mut state, 1, &three);
-    assert_eq!(outcome, Ok(()));
-    assert_eq!(
-        notifications(&effects),
-        vec![delivered(&three, Origin::Peer(id(1)), None)]
-    );
-    assert_eq!(forwards(&effects), forwarded(&three, &[2, 3]));
-
-    let (outcome, effects) = receive(&mut state, 1, &four);
-    assert_eq!(outcome, Ok(()));
-    assert_eq!(
-        notifications(&effects),
-        vec![
-            delivered(&four, Origin::Peer(id(1)), Some(&three)),
-            AppNotification::Equivocation {
-                stream: StreamKey::of(&three),
-                sequence: 0,
-                first: hash_of(&three),
-                second: hash_of(&four),
-            },
-        ]
-    );
-    assert_eq!(forwards(&effects), forwarded(&four, &[2, 3]));
-
-    assert_dropped_unchanged(&mut state, 1, &five, DropCause::SequenceConflict);
-    // The first pair is unknown again, and beyond the new one.
-    assert_dropped_unchanged(&mut state, 1, &one, DropCause::SequenceConflict);
+    assert_dropped_unchanged(&mut state, 1, &three, DropCause::SequenceConflict);
+    assert_dropped_unchanged(&mut state, 2, &four, DropCause::SequenceConflict);
+    assert_dropped_unchanged(&mut state, 2, &one, DropCause::Duplicate);
+    assert_dropped_unchanged(&mut state, 2, &two, DropCause::Duplicate);
 }
 
 /// Settings with the smallest store `validate` permits, which is also the
 /// bound of a stream: 131,584 bytes, all of them the share of the one topic
 /// of [`ready_with`].
-fn smallest_store() -> RecoveryConfig {
+pub(super) fn smallest_store() -> RecoveryConfig {
     RecoveryConfig {
         store_max_bytes: MIN_STREAM_MAX_BYTES,
         stream_max_bytes: MIN_STREAM_MAX_BYTES,
@@ -1715,22 +1813,21 @@ fn smallest_store() -> RecoveryConfig {
 
 /// A message of node `publisher` at `sequence` with a payload of `len`
 /// bytes, accounted at `len + 256`.
-fn sized(publisher: u16, sequence: u64, len: usize) -> SignedMessage {
+pub(super) fn sized(publisher: u16, sequence: u64, len: usize) -> SignedMessage {
     message(publisher, sequence, &vec![0x73; len])
 }
 
-// The same limit by the topic's share, at no cost to the publisher of the
-// pair: the traffic that empties the slot is other publishers'. Publisher
-// 4's two contents of 30,256 bytes make its stream the largest of the
-// topic, so when the bodies of five other publishers, 25,256 bytes each,
-// take the topic over its share, the share takes the pair, one body at a
-// time. A third and a fourth content, a few bytes each, are then a new
-// pair: accepted, forwarded and reported.
+// The same by the topic's share, where the traffic that empties the slot is
+// other publishers'. Publisher 4's two contents of 30,256 bytes make its
+// stream the largest of the topic, so when the bodies of five other
+// publishers, 25,256 bytes each, take the topic over its share, the share
+// takes the pair, one body at a time. A third content is refused then as
+// before.
 #[test]
-fn until_positions_are_tracked_the_ceiling_ends_when_other_publishers_fill_the_topic() {
+fn the_ceiling_holds_when_other_publishers_fill_the_topic() {
     let (mut state, _) = ready_with(smallest_store());
     let [one, two] = [0x31, 0x32].map(|fill| message(4, 0, &vec![fill; 30_000]));
-    let [three, four, five] = [b"3", b"4", b"5"].map(|payload| message(4, 0, payload));
+    let [three, four] = [b"3", b"4"].map(|payload| message(4, 0, payload));
     let slot = |state: &NodeState| store(state).slot_hashes(&StreamKey::of(&one), 0);
 
     for m in [&one, &two] {
@@ -1760,30 +1857,10 @@ fn until_positions_are_tracked_the_ceiling_ends_when_other_publishers_fill_the_t
     );
     assert_eq!(store(&state).len(), 5, "the five other publishers' bodies");
 
-    let (outcome, effects) = receive(&mut state, 1, &three);
-    assert_eq!(outcome, Ok(()));
-    assert_eq!(
-        notifications(&effects),
-        vec![delivered(&three, Origin::Peer(id(1)), None)]
-    );
-    assert_eq!(forwards(&effects), forwarded(&three, &[2, 3]));
-
-    let (outcome, effects) = receive(&mut state, 1, &four);
-    assert_eq!(outcome, Ok(()));
-    assert_eq!(
-        notifications(&effects),
-        vec![
-            delivered(&four, Origin::Peer(id(1)), Some(&three)),
-            AppNotification::Equivocation {
-                stream: StreamKey::of(&three),
-                sequence: 0,
-                first: hash_of(&three),
-                second: hash_of(&four),
-            },
-        ]
-    );
-    assert_eq!(forwards(&effects), forwarded(&four, &[2, 3]));
-    assert_dropped_unchanged(&mut state, 1, &five, DropCause::SequenceConflict);
+    assert_dropped_unchanged(&mut state, 1, &three, DropCause::SequenceConflict);
+    assert_dropped_unchanged(&mut state, 2, &four, DropCause::SequenceConflict);
+    assert_dropped_unchanged(&mut state, 2, &one, DropCause::Duplicate);
+    assert_dropped_unchanged(&mut state, 2, &two, DropCause::Duplicate);
 }
 
 /// Put every node of `nodes` in the epoch with this index.
@@ -1793,69 +1870,57 @@ fn enter_epoch(nodes: &mut [NodeState], index: u64) {
     }
 }
 
-// A limit of this form, to turn round when a stream's accepted positions
-// are tracked. A message the store recorded and has since let go of is a
-// first content again, and is forwarded again if the store can record it on
-// that arrival: every node that forgot it then delivers it once more and
-// sends it on, so one replayed copy crosses the whole mesh. Any linked peer
-// can replay it; the message is the publisher's own.
+// A message every node accepted and whose body the store has since let go
+// of is not a new message. The track knows its position was accepted, so a
+// replayed copy is dropped at the node it reaches, in the epoch the body
+// left in and in every later one, and crosses no link.
 //
 // The topic's share holds three bodies of 40,256 bytes. Publisher 5's
 // sequence numbers 0 and 1 and one body each of publishers 1 and 2 are four,
 // so each node lets go of the body that expires first in the largest
-// stream: publisher 5's sequence number 0. Replayed in the same epoch it is
-// the one that leaves again, the two of its stream expiring together, and
-// it stops at the node it reached. Replayed in a later epoch it expires
-// after sequence number 1, which leaves in its place: it is recorded,
-// forwarded and delivered by all four. Sequence number 1 is then the
-// forgotten one, and crosses the mesh in its turn. This repeats in every
-// epoch.
+// stream: publisher 5's sequence number 0.
 #[test]
-fn until_positions_are_tracked_a_forgotten_message_crosses_the_mesh_again_in_a_later_epoch() {
+fn a_message_whose_body_the_share_took_is_dropped_where_it_is_replayed() {
     let mut nodes = clique_under(&smallest_store());
     let [zero, one] = [sized(5, 0, 40_000), sized(5, 1, 40_000)];
     for m in [&zero, &one, &sized(1, 0, 40_000), &sized(2, 0, 40_000)] {
-        let (per_round, notified) = flood(&mut nodes, 4, 0, m, 6);
+        let (per_round, told) = flood(&mut nodes, 4, 0, m, 6);
         assert_eq!(per_round, [1, 3, 6]);
-        assert_eq!(notified, 4);
+        assert_eq!(told, 4);
     }
     for node in &nodes {
         assert!(store(node).slot_hashes(&StreamKey::of(&zero), 0).is_empty());
         assert_eq!(store(node).len(), 3);
     }
 
-    let (per_round, notified) = flood(&mut nodes, 4, 0, &zero, 6);
-    assert_eq!(per_round, [1], "in the epoch it was forgotten in");
-    assert_eq!(notified, 1);
+    let (per_round, told) = flood(&mut nodes, 4, 0, &zero, 6);
+    assert_eq!(per_round, [1], "in the epoch its body left in");
+    assert_eq!(told, 0);
 
     for later in 1..=3 {
         enter_epoch(&mut nodes, EPOCH + later);
         for replayed in [&zero, &one] {
-            let (per_round, notified) = flood(&mut nodes, 4, 0, replayed, 6);
-            assert_eq!(per_round, [1, 3, 6], "epoch {later}: across the mesh again");
-            assert_eq!(notified, 4, "epoch {later}: each of the four told again");
+            for to in 0..4 {
+                let from = if to == 0 { 4 } else { 0 };
+                let (per_round, told) = flood(&mut nodes, from, to, replayed, 6);
+                assert_eq!(per_round, [1], "epoch {later}: it crosses no link");
+                assert_eq!(told, 0, "epoch {later}: nobody is told again");
+            }
         }
-        // Both bodies of the stream now expire together, so a further
-        // replay of the lower one is again the one that leaves.
-        let (per_round, notified) = flood(&mut nodes, 4, 0, &zero, 6);
-        assert_eq!(per_round, [1], "epoch {later}: a second time in one epoch");
-        assert_eq!(notified, 1);
         for node in &nodes {
             assert_eq!(store(node).len(), 3);
         }
     }
 }
 
-// The same limit without a change of epoch: what the store can record
-// depends on the other streams of the topic. Publisher 5's sequence number
-// 0 leaves while its stream is the largest of a topic at its share, and a
-// replay then leaves again. Once publisher 3's stream has outgrown publisher
-// 5's, the replay is recorded at the cost of a body of publisher 3: the
-// application is told a third time, and the message is forwarded a second
-// time.
+// The same at one node, whatever room the store has since found: what the
+// store could record on a later arrival does not matter, the position is
+// accepted. Publisher 5's sequence number 0 leaves while its stream is the
+// largest of a topic at its share. Replayed then, and replayed once
+// publisher 3's stream has outgrown publisher 5's, when the store would
+// have room for it at the cost of a body of publisher 3, it is settled.
 #[test]
-fn until_positions_are_tracked_a_forgotten_message_is_forwarded_again_once_another_stream_is_larger(
-) {
+fn a_message_whose_body_the_share_took_stays_dropped_when_the_store_has_room() {
     let (mut state, _) = ready_with(smallest_store());
     let forgotten = sized(5, 0, 20_000);
     let third_of_three = sized(3, 0, 35_000);
@@ -1878,13 +1943,7 @@ fn until_positions_are_tracked_a_forgotten_message_is_forwarded_again_once_anoth
 
     // Publisher 5's stream would be the largest again: 40,512 bytes
     // against publisher 3's 35,256.
-    let (outcome, effects) = receive(&mut state, 1, &forgotten);
-    assert_eq!(outcome, Ok(()));
-    assert_only_notified(
-        &effects,
-        &[delivered(&forgotten, Origin::Peer(id(1)), None)],
-    );
-    assert!(slot(&state, &forgotten).is_empty());
+    assert_dropped_unchanged(&mut state, 1, &forgotten, DropCause::Settled);
 
     // Publisher 3's stream grows to 45,512 bytes, within the share.
     let grown = sized(3, 1, 10_000);
@@ -1892,31 +1951,29 @@ fn until_positions_are_tracked_a_forgotten_message_is_forwarded_again_once_anoth
     assert_eq!(forwards(&effects), forwarded(&grown, &[2, 3]));
     assert_eq!(store(&state).len(), 5);
 
-    let (outcome, effects) = receive(&mut state, 1, &forgotten);
-    assert_eq!(outcome, Ok(()));
+    assert_dropped_unchanged(&mut state, 1, &forgotten, DropCause::Settled);
     assert_eq!(
-        notifications(&effects),
-        vec![delivered(&forgotten, Origin::Peer(id(1)), None)]
+        slot(&state, &third_of_three),
+        vec![hash_of(&third_of_three)]
     );
-    assert_eq!(forwards(&effects), forwarded(&forgotten, &[2, 3]));
-    assert_eq!(slot(&state, &forgotten), vec![hash_of(&forgotten)]);
-    assert!(slot(&state, &third_of_three).is_empty());
-    assert_eq!(state.received.len(), 8, "the forgotten message three times");
+    assert_eq!(state.received.len(), 6, "each message once");
+
+    // Another content for the position is no second content either: the
+    // node no longer knows what it accepted there.
+    assert_dropped_unchanged(&mut state, 1, &sized(5, 0, 8), DropCause::Settled);
 }
 
-// A limit of this form, to turn round when a stream's accepted positions
-// are tracked: whether a new message is forwarded depends on what the store
-// can keep. A topic over its share loses a body of its largest stream. A
-// new message that is alone in its stream is that body when no other
-// stream of the topic is larger, and then the store keeps no trace of it:
-// it is delivered and sent on no link, though it is below both byte bounds
-// and at the head of its stream. The node's own publications are held to
-// the same rule.
+// Whether a new message is forwarded does not depend on what the store can
+// keep. A topic over its share loses a body of its largest stream. A new
+// message that is alone in its stream is that body when no other stream of
+// the topic is larger, and then the store keeps no trace of it: it is
+// delivered and sent on all the same, once. The node's own publications
+// are held to the same rule.
 //
 // The share holds two bodies of 60,256 bytes, of publishers 1 and 2. Every
 // further message here is one byte longer.
 #[test]
-fn until_positions_are_tracked_a_new_message_the_topics_share_evicts_is_not_forwarded() {
+fn a_new_message_the_topics_share_evicts_is_forwarded_once() {
     let (mut state, _) = ready_with(smallest_store());
     for publisher in [1, 2] {
         let m = sized(publisher, 0, BULK);
@@ -1929,34 +1986,45 @@ fn until_positions_are_tracked_a_new_message_the_topics_share_evicts_is_not_forw
         let new = sized(4, sequence, BULK + 1);
         let (outcome, effects) = receive(&mut state, 1, &new);
         assert_eq!(outcome, Ok(()));
-        assert_only_notified(&effects, &[delivered(&new, Origin::Peer(id(1)), None)]);
+        assert_eq!(
+            notifications(&effects),
+            vec![delivered(&new, Origin::Peer(id(1)), None)]
+        );
+        assert_eq!(forwards(&effects), forwarded(&new, &[2, 3]));
         assert!(store(&state)
             .slot_hashes(&StreamKey::of(&new), sequence)
             .is_empty());
+        assert_dropped_unchanged(&mut state, 2, &new, DropCause::Duplicate);
     }
     for sequence in 0..3 {
         let own = sized(NODE, sequence, BULK + 1);
         let (outcome, effects) = publish(&mut state, &own);
         assert_eq!(outcome, Ok(()));
-        assert_only_notified(&effects, &[delivered(&own, Origin::Local, None)]);
+        assert_eq!(
+            notifications(&effects),
+            vec![delivered(&own, Origin::Local, None)]
+        );
+        assert_eq!(forwards(&effects), forwarded(&own, &[1, 2, 3]));
+        assert_dropped_unchanged(&mut state, 2, &own, DropCause::Duplicate);
     }
     assert_eq!(store(&state).len(), 2, "publishers 1 and 2 kept theirs");
 
     // A smaller message finds room at the cost of a larger stream, and is
-    // forwarded.
+    // forwarded as the others were.
     let smaller = sized(4, 4, BULK - 1);
     let (_, effects) = receive(&mut state, 1, &smaller);
     assert_eq!(forwards(&effects), forwarded(&smaller, &[2, 3]));
 }
 
-// The same limit among streams of one size: the store lets go of the stream
-// of the lowest publisher key. Two publishers hold one body each and a
-// third brings one of the same size. If its key is the lowest of the three
-// its message is the one that leaves, and is not forwarded; if not, it is
-// kept in place of the lower holder's and forwarded. Which publisher a full
-// topic stops is thus a matter of the order of the keys.
+// Among streams of one size the store lets go of the stream of the lowest
+// publisher key. Two publishers hold one body each and a third brings one
+// of the same size. If its key is the lowest of the three its body is the
+// one that leaves; if not, it is kept in place of the lower holder's. The
+// message is delivered and forwarded once in either case: which publisher
+// a full topic keeps the bodies of is a matter of the order of the keys,
+// and which messages cross it is not.
 #[test]
-fn until_positions_are_tracked_among_equal_streams_the_lowest_key_is_not_forwarded() {
+fn among_equal_streams_a_new_message_is_forwarded_whichever_key_is_lowest() {
     let mut by_key: Vec<u16> = (0..6).collect();
     by_key.sort_by_key(|n| StreamKey::of(&sized(*n, 0, BULK)).publisher);
     let holders = [by_key[2], by_key[3]];
@@ -1973,49 +2041,48 @@ fn until_positions_are_tracked_among_equal_streams_the_lowest_key_is_not_forward
             .is_empty()
     };
 
-    for lower in [by_key[0], by_key[1]] {
+    for (new, kept) in [
+        (by_key[0], [false, true, true]),
+        (by_key[1], [false, true, true]),
+        (by_key[4], [true, false, true]),
+        (by_key[5], [true, false, true]),
+    ] {
         let mut state = holding();
-        let new = sized(lower, 0, BULK);
-        let (outcome, effects) = receive(&mut state, 1, &new);
+        let message = sized(new, 0, BULK);
+        let (outcome, effects) = receive(&mut state, 1, &message);
         assert_eq!(outcome, Ok(()));
-        assert_only_notified(&effects, &[delivered(&new, Origin::Peer(id(1)), None)]);
         assert_eq!(
-            [lower, holders[0], holders[1]].map(|n| held(&state, n)),
-            [false, true, true]
+            notifications(&effects),
+            vec![delivered(&message, Origin::Peer(id(1)), None)]
         );
-    }
-    for higher in [by_key[4], by_key[5]] {
-        let mut state = holding();
-        let new = sized(higher, 0, BULK);
-        let (outcome, effects) = receive(&mut state, 1, &new);
-        assert_eq!(outcome, Ok(()));
-        assert_eq!(forwards(&effects), forwarded(&new, &[2, 3]));
-        assert_eq!(
-            [higher, holders[0], holders[1]].map(|n| held(&state, n)),
-            [true, false, true]
-        );
+        assert_eq!(forwards(&effects), forwarded(&message, &[2, 3]));
+        assert_eq!([new, holders[0], holders[1]].map(|n| held(&state, n)), kept);
+        assert_dropped_unchanged(&mut state, 2, &message, DropCause::Duplicate);
     }
 }
 
-// The same limit in a mesh: where every node's store is in the same state,
-// a new message stops at the first node it reaches. The bodies of
-// publishers 1 and 2 fill the share at all four nodes; publisher 5's
-// messages, at the head of its stream and one byte longer, reach node 0 and
-// nobody else.
+// The same in a mesh: where every node's store is in the same state, a new
+// message no store keeps reaches every node once. The bodies of publishers
+// 1 and 2 fill the share at all four nodes; publisher 5's messages, at the
+// head of its stream and one byte longer, cross the mesh as any message
+// does, and a copy replayed afterwards is dropped where it arrives.
 #[test]
-fn until_positions_are_tracked_a_new_message_can_stop_at_the_first_node() {
+fn a_new_message_no_store_keeps_reaches_every_node_once() {
     let mut nodes = clique_under(&smallest_store());
     for publisher in [1, 2] {
-        let (per_round, notified) = flood(&mut nodes, 4, 0, &sized(publisher, 0, BULK), 6);
+        let (per_round, told) = flood(&mut nodes, 4, 0, &sized(publisher, 0, BULK), 6);
         assert_eq!(per_round, [1, 3, 6]);
-        assert_eq!(notified, 4);
+        assert_eq!(told, 4);
     }
 
     for sequence in 0..3 {
         let new = sized(5, sequence, BULK + 1);
-        let (per_round, notified) = flood(&mut nodes, 4, 0, &new, 6);
-        assert_eq!(per_round, [1], "sequence number {sequence}");
-        assert_eq!(notified, 1);
+        let (per_round, told) = flood(&mut nodes, 4, 0, &new, 6);
+        assert_eq!(per_round, [1, 3, 6], "sequence number {sequence}");
+        assert_eq!(told, 4, "sequence number {sequence}");
+        let (per_round, told) = flood(&mut nodes, 4, 0, &new, 6);
+        assert_eq!(per_round, [1], "sequence number {sequence}, replayed");
+        assert_eq!(told, 0);
     }
     for node in &nodes {
         assert_eq!(store(node).len(), 2);
@@ -2040,7 +2107,10 @@ fn the_store_is_bounded_per_stream_and_in_total_as_the_settings_say() {
     for m in of_four.iter().chain(&of_five) {
         let (outcome, effects) = receive(&mut state, 1, m);
         assert_eq!(outcome, Ok(()));
-        assert_eq!(notifications(&effects).len(), 1);
+        assert!(matches!(
+            notifications(&effects).first(),
+            Some(AppNotification::Delivered(delivery)) if &delivery.message == m
+        ));
     }
 
     let held = |m: &SignedMessage| store(&state).contains(&hash_of(m));

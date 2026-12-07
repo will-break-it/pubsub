@@ -9,13 +9,23 @@
 //! with a counter in front that records what the measuring thread asks
 //! for.
 //!
-//! What it finds, and holds: no request is larger than the input and a
-//! fixed reserve of 18 bytes, or than the 32 bytes of the text of an error
-//! where that is more; no input costs more than four requests; a message
-//! that is accepted costs exactly what its length and its payload's length
-//! say; a message that is read and refused because it is in another form
-//! than its encoding costs that one encoding; and what the envelope
-//! refuses, or a link message that cannot be read, costs nothing.
+//! What it finds, and holds, for a published message and a link message:
+//! no request is larger than the input and a fixed reserve of 18 bytes,
+//! or than the 32 bytes of the text of an error where that is more; no
+//! input costs more than four requests; a message that is accepted costs
+//! exactly what its length and its payload's length say; a message that
+//! is read and refused because it is in another form than its encoding
+//! costs that one encoding; and what the envelope refuses, or a link
+//! message that cannot be read, costs nothing.
+//!
+//! A recovery request is like a link message. A recovery response carries
+//! lists of messages, and holds them in a list of its own: what reading
+//! one asks for is bounded by the bytes that are there, not by what they
+//! announce. A list is given room for the messages the bytes behind its
+//! head can hold, which is at most the input and a sixth of it; each
+//! message costs what a published one costs; nothing is asked for a list
+//! or a message beyond its limit, or for one the input does not hold; and
+//! a response that is accepted costs exactly what its messages say.
 //!
 //! The counter is the one place in the crate's tests where `unsafe`
 //! appears: an allocator cannot be written without it. Every method hands
@@ -28,6 +38,10 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 use pubsub_node::cip::link::Action;
 use pubsub_node::cip::message::{DecodedMessage, MAX_ENCODED_LEN, MAX_PAYLOAD_LEN};
+use pubsub_node::recovery::wire::{
+    CatchUpRequestBody, CatchUpResponseBody, RangeRequestBody, RangeResponseBody,
+};
+use pubsub_node::recovery::{ResponseStatus, MAX_RESPONSE_BYTES};
 use pubsub_node::wire::{
     decode, encode, Decoded, LinkControl, WireError, WireMessage, MAX_MESSAGE_LEN,
     MAX_MESSAGE_PAYLOAD,
@@ -532,6 +546,354 @@ fn a_message_in_another_form_than_its_encoding_costs_that_encoding() {
     }
 }
 
+// ---- the recovery exchange ----
+
+fn catch_up_request(after: Option<[u8; 32]>) -> WireMessage {
+    WireMessage::CatchUpRequest(CatchUpRequestBody {
+        request_id: 7,
+        epoch: 12,
+        topic: [0x22; 32],
+        after,
+    })
+}
+
+fn range_request() -> WireMessage {
+    WireMessage::RangeRequest(RangeRequestBody {
+        request_id: 9,
+        epoch: 12,
+        topic: [0x22; 32],
+        publisher: [0x11; 32],
+        first: 1000,
+        last: 1063,
+    })
+}
+
+fn heads(heads: Vec<DecodedMessage>) -> WireMessage {
+    WireMessage::CatchUpResponse(CatchUpResponseBody {
+        request_id: 7,
+        status: ResponseStatus::Complete,
+        heads,
+        next: None,
+    })
+}
+
+fn run(run: Vec<DecodedMessage>, conflicts: Vec<DecodedMessage>) -> WireMessage {
+    WireMessage::RangeResponse(RangeResponseBody {
+        request_id: 9,
+        status: ResponseStatus::Complete,
+        run,
+        conflicts,
+    })
+}
+
+/// What a list holds for each of its messages.
+const HELD: usize = std::mem::size_of::<DecodedMessage>();
+
+/// The fewest bytes a message takes in a list: the shortest message
+/// behind the two-byte head of its byte string.
+const SHORTEST_EMBEDDED: usize = SHORTEST_PUBLISHED;
+
+/// What reading an accepted response asks for, exactly, whose lists hold
+/// messages with payloads of these lengths and whose encoding is
+/// `input_len` bytes: for each list that is not empty, room for its
+/// messages; for each message what the CIP's decoder asks, the widest
+/// buffer and the payload; and for the comparison the body once and each
+/// message once more through the CIP's encoder.
+fn usage_of_response(input_len: usize, lists: &[&[usize]]) -> Usage {
+    let mut usage = Usage::NONE;
+    let mut ask = |size: usize| {
+        usage = Usage {
+            requests: usage.requests + 1,
+            largest: usage.largest.max(size),
+            total: usage.total + size,
+        };
+    };
+    for list in lists {
+        if !list.is_empty() {
+            ask(list.len() * HELD);
+        }
+        for payload_len in *list {
+            ask(WIDEST_AROUND_PAYLOAD + payload_len);
+            if *payload_len > 0 {
+                ask(*payload_len);
+            }
+        }
+    }
+    ask(input_len - 2);
+    for payload_len in lists.iter().flat_map(|list| list.iter()) {
+        ask(WIDEST_AROUND_PAYLOAD + payload_len);
+    }
+    usage
+}
+
+#[test]
+fn a_list_holds_200_bytes_for_a_message_of_174_at_least() {
+    assert_eq!(HELD, 200);
+    let one = encode(&heads(vec![shortest(0)]));
+    let none = encode(&heads(vec![]));
+    assert_eq!(one.len() - none.len(), SHORTEST_EMBEDDED);
+}
+
+// So the room of a list is at most the input and a sixth of it.
+const _: () = assert!(HELD * 6 <= SHORTEST_EMBEDDED * 7);
+
+#[test]
+fn an_accepted_recovery_request_costs_its_body_once() {
+    for message in [
+        catch_up_request(None),
+        catch_up_request(Some([0x66; 32])),
+        range_request(),
+    ] {
+        let bytes = encode(&message);
+        let (result, usage) = measured(|| decode(&bytes));
+        assert_eq!(result, Ok(Decoded::Message(message)));
+        let body = bytes.len() - 2;
+        assert_eq!(
+            usage,
+            Usage {
+                requests: 1,
+                largest: body,
+                total: body,
+            },
+        );
+    }
+}
+
+#[test]
+fn a_recovery_request_that_cannot_be_read_costs_nothing() {
+    for message in [catch_up_request(Some([0x66; 32])), range_request()] {
+        let valid = encode(&message);
+        // Cut short anywhere.
+        for len in 0..valid.len() {
+            let (result, usage) = measured(|| decode(&valid[..len]));
+            assert_eq!(result, Err(WireError::Truncated), "the first {len} bytes");
+            assert_eq!(usage, Usage::NONE, "the first {len} bytes");
+        }
+        // A byte string that announces up to 2^64 − 1 bytes where the
+        // topic is.
+        for announced in [u64::MAX, 1 << 40, 70_000] {
+            let mut bytes = valid[..5].to_vec();
+            bytes.extend_from_slice(&announcing(announced));
+            bytes.extend_from_slice(&valid[7..]);
+            let (result, usage) = measured(|| decode(&bytes));
+            assert_eq!(result, Err(WireError::Truncated), "{announced}");
+            assert_eq!(usage, Usage::NONE, "{announced}");
+        }
+    }
+    // A range the exchange does not allow is found after the body was
+    // read and before it is encoded.
+    let bytes = encode(&WireMessage::RangeRequest(RangeRequestBody {
+        request_id: 9,
+        epoch: 12,
+        topic: [0x22; 32],
+        publisher: [0x11; 32],
+        first: 0,
+        last: 64,
+    }));
+    let (result, usage) = measured(|| decode(&bytes));
+    assert_eq!(result, Err(WireError::BadValue { field: "last" }));
+    assert_eq!(usage, Usage::NONE);
+}
+
+#[test]
+fn an_accepted_response_costs_what_its_messages_say() {
+    let cases: [(WireMessage, Vec<&[usize]>); 6] = [
+        (heads(vec![]), vec![&[]]),
+        (run(vec![], vec![]), vec![&[], &[]]),
+        (heads(vec![shortest(0)]), vec![&[0]]),
+        (
+            heads(vec![shortest(5), message(300), shortest(0)]),
+            vec![&[5, 300, 0]],
+        ),
+        (
+            run(vec![message(1000), message(0)], vec![shortest(23)]),
+            vec![&[1000, 0], &[23]],
+        ),
+        (
+            run(vec![], vec![message(MAX_MESSAGE_PAYLOAD)]),
+            vec![&[], &[MAX_MESSAGE_PAYLOAD]],
+        ),
+    ];
+    for (response, lists) in cases {
+        let bytes = encode(&response);
+        let (result, usage) = measured(|| decode(&bytes));
+        assert_eq!(result, Ok(Decoded::Message(response)), "{lists:?}");
+        assert_eq!(usage, usage_of_response(bytes.len(), &lists), "{lists:?}");
+        assert!(usage.largest <= bytes.len() + bytes.len() / 6, "{lists:?}");
+    }
+}
+
+#[test]
+fn a_list_that_announces_more_than_its_limit_costs_nothing() {
+    // The bytes up to the head of the first list.
+    let before_heads = &encode(&heads(vec![]))[..5];
+    let before_run = &encode(&run(vec![], vec![]))[..5];
+    for (before, limit) in [(before_heads, 128_u64), (before_run, 64)] {
+        for announced in [limit + 1, 70_000, 1 << 40, u64::MAX] {
+            let mut bytes = before.to_vec();
+            bytes.push(0x9b);
+            bytes.extend_from_slice(&announced.to_be_bytes());
+            // Whether or not messages follow.
+            for behind in [0, 3 * SHORTEST_EMBEDDED] {
+                let mut bytes = bytes.clone();
+                bytes.resize(bytes.len() + behind, 0x58);
+                let (result, usage) = measured(|| decode(&bytes));
+                assert!(
+                    matches!(result, Err(WireError::TooLarge { .. })),
+                    "{announced}: {result:?}"
+                );
+                assert_eq!(usage, Usage::NONE, "{announced}");
+            }
+        }
+    }
+}
+
+// A response whose status says that it carries nothing and whose list
+// announces messages is refused at the head of the list: no room is made
+// for the list and no message is read, however many are announced and
+// whether or not they follow.
+#[test]
+fn a_list_of_a_response_that_carries_nothing_costs_nothing() {
+    for status in [ResponseStatus::Empty, ResponseStatus::Busy] {
+        let of_status = |message: WireMessage| match message {
+            WireMessage::CatchUpResponse(body) => {
+                WireMessage::CatchUpResponse(CatchUpResponseBody { status, ..body })
+            }
+            WireMessage::RangeResponse(body) => {
+                WireMessage::RangeResponse(RangeResponseBody { status, ..body })
+            }
+            other => other,
+        };
+        // The message itself, the most a list may announce with nothing
+        // behind it, and as many of the longest as a response may hold.
+        let full = encode(&of_status(heads(vec![message(MAX_MESSAGE_PAYLOAD); 3])));
+        let run_full = encode(&of_status(run(
+            vec![shortest(0); 64],
+            vec![message(MAX_MESSAGE_PAYLOAD); 3],
+        )));
+        let conflicts_only = encode(&of_status(run(vec![], vec![shortest(0); 64])));
+        let mut announced = encode(&of_status(heads(vec![])))[..5].to_vec();
+        announced.extend_from_slice(&[0x98, 128]);
+        for bytes in [full, run_full, conflicts_only, announced] {
+            let (result, usage) = measured(|| decode(&bytes));
+            assert_eq!(result, Err(WireError::BadValue { field: "status" }));
+            assert_eq!(usage, Usage::NONE);
+        }
+        // Without a message the response is read, and costs its body.
+        let empty = encode(&of_status(run(vec![], vec![])));
+        let (result, usage) = measured(|| decode(&empty));
+        assert!(result.is_ok());
+        assert_eq!(usage.requests, 1);
+    }
+}
+
+#[test]
+fn a_list_is_given_room_for_what_the_bytes_behind_its_head_can_hold() {
+    let before = &encode(&heads(vec![]))[..5];
+    // 128 messages announced, the most there may be, and behind the head
+    // bytes for none, for one and for three, none of them a message.
+    for (behind, room) in [
+        (0, 0),
+        (SHORTEST_EMBEDDED - 1, 0),
+        (SHORTEST_EMBEDDED, 1),
+        (3 * SHORTEST_EMBEDDED + 100, 3),
+    ] {
+        let mut bytes = before.to_vec();
+        bytes.extend_from_slice(&[0x98, 0x80]);
+        bytes.resize(bytes.len() + behind, 0x00);
+        let (result, usage) = measured(|| decode(&bytes));
+        assert!(result.is_err(), "{behind} bytes behind the head");
+        let expected = if room == 0 {
+            Usage::NONE
+        } else {
+            Usage {
+                requests: 1,
+                largest: room * HELD,
+                total: room * HELD,
+            }
+        };
+        assert_eq!(usage, expected, "{behind} bytes behind the head");
+        assert!(usage.largest <= bytes.len() + bytes.len() / 6);
+    }
+}
+
+#[test]
+fn an_embedded_length_the_input_announces_is_not_allocated() {
+    let valid = encode(&heads(vec![shortest(0), shortest(1)]));
+    // The head of the first embedded message is at offset 6.
+    assert_eq!(valid[6..8], [0x58, 0xac]);
+    for announced in [u64::MAX, 1 << 40, 16 << 20, 70_000, 65_729, 65_728, 1000] {
+        let mut bytes = valid[..6].to_vec();
+        bytes.extend_from_slice(&announcing(announced));
+        bytes.extend_from_slice(&valid[8..]);
+        let (result, usage) = measured(|| decode(&bytes));
+        let expected = if announced > MAX_ENCODED_LEN as u64 {
+            WireError::TooLarge {
+                field: "message",
+                limit: MAX_ENCODED_LEN,
+                got: usize::try_from(announced).expect("a 64-bit machine"),
+            }
+        } else {
+            WireError::Truncated
+        };
+        assert_eq!(result, Err(expected), "{announced}");
+        // The room of the list, for the two messages that are there, and
+        // nothing for the length.
+        assert_eq!(
+            usage,
+            Usage {
+                requests: 1,
+                largest: 2 * HELD,
+                total: 2 * HELD,
+            },
+            "{announced}",
+        );
+    }
+}
+
+#[test]
+fn a_message_that_takes_a_response_over_its_limit_is_not_read() {
+    // Three of the longest message and a fourth: the fourth is refused
+    // for the limit before anything is asked for it.
+    let longest = || DecodedMessage {
+        sequence: u64::MAX,
+        timestamp_ms: u64::MAX,
+        ..message(MAX_MESSAGE_PAYLOAD)
+    };
+    let within = encode(&heads(vec![longest(), longest(), longest()]));
+    let over = encode(&heads(vec![longest(), longest(), longest(), longest()]));
+    let (result, usage) = measured(|| decode(&over));
+    assert_eq!(
+        result,
+        Err(WireError::TooLarge {
+            field: "embedded messages",
+            limit: MAX_RESPONSE_BYTES,
+            got: 4 * MAX_ENCODED_LEN,
+        }),
+    );
+    let (_, usage_within) = measured(|| decode(&within));
+    // What the three cost when they are read, without the comparison that
+    // follows an accepted body, and room for one more.
+    let read = usage_of_response(
+        within.len(),
+        &[&[
+            MAX_MESSAGE_PAYLOAD,
+            MAX_MESSAGE_PAYLOAD,
+            MAX_MESSAGE_PAYLOAD,
+        ]],
+    );
+    assert_eq!(usage_within, read);
+    let compared = within.len() - 2 + 3 * MAX_ENCODED_LEN;
+    assert_eq!(
+        usage,
+        Usage {
+            requests: read.requests - 4,
+            largest: MAX_ENCODED_LEN,
+            total: read.total - compared + HELD,
+        },
+    );
+}
+
 // ---- any bytes ----
 
 /// Integers spread over the five widths of a CBOR head. Drawn uniformly, an
@@ -610,10 +972,89 @@ fn any_message() -> impl Strategy<Value = WireMessage> {
             })
         });
     prop_oneof![
-        3 => any_link,
-        3 => any_published,
-        2 => any_shortest,
+        3 => any_link.boxed(),
+        3 => any_published.boxed(),
+        2 => any_shortest.boxed(),
+        3 => any_recovery().boxed(),
     ]
+}
+
+/// A recovery message the decoder accepts.
+fn any_recovery() -> impl Strategy<Value = WireMessage> {
+    let embedded = || {
+        (any_integer(), any_integer(), 0_usize..300, any::<u8>()).prop_map(
+            |(sequence, timestamp_ms, len, fill)| DecodedMessage {
+                sequence,
+                timestamp_ms,
+                payload: vec![fill; len],
+                ..message(0)
+            },
+        )
+    };
+    let list = move |most: usize| proptest::collection::vec(embedded(), 0..=most);
+    prop_oneof![
+        (
+            any_integer(),
+            any_integer(),
+            proptest::option::of(any::<[u8; 32]>())
+        )
+            .prop_map(|(request_id, epoch, after)| WireMessage::CatchUpRequest(
+                CatchUpRequestBody {
+                    request_id,
+                    epoch,
+                    topic: [0x22; 32],
+                    after,
+                }
+            )),
+        (any_integer(), any_integer(), any_integer(), 0_u64..64).prop_map(
+            |(request_id, epoch, first, above)| WireMessage::RangeRequest(RangeRequestBody {
+                request_id,
+                epoch,
+                topic: [0x22; 32],
+                publisher: [0x11; 32],
+                first,
+                last: first.saturating_add(above),
+            })
+        ),
+        (any_integer(), 0_u8..4, list(4)).prop_map(|(request_id, status, mut heads)| {
+            let status = ResponseStatus::from_byte(status).expect("below four");
+            if !status.carries_messages() {
+                heads.clear();
+            }
+            WireMessage::CatchUpResponse(CatchUpResponseBody {
+                request_id,
+                status,
+                heads,
+                next: (status == ResponseStatus::Partial).then_some([0x66; 32]),
+            })
+        }),
+        (any_integer(), 0_u8..4, list(3), list(2)).prop_map(
+            |(request_id, status, mut run, mut conflicts)| {
+                let status = ResponseStatus::from_byte(status).expect("below four");
+                if !status.carries_messages() {
+                    run.clear();
+                    conflicts.clear();
+                }
+                WireMessage::RangeResponse(RangeResponseBody {
+                    request_id,
+                    status,
+                    run,
+                    conflicts,
+                })
+            }
+        ),
+    ]
+}
+
+/// The lengths of the payloads of the messages of each list of an
+/// accepted response.
+fn payload_lens(message: &WireMessage) -> Vec<Vec<usize>> {
+    let lens = |list: &[DecodedMessage]| list.iter().map(|m| m.payload.len()).collect();
+    match message {
+        WireMessage::CatchUpResponse(body) => vec![lens(&body.heads)],
+        WireMessage::RangeResponse(body) => vec![lens(&body.run), lens(&body.conflicts)],
+        _ => Vec::new(),
+    }
 }
 
 /// Bytes as a peer might send them: anything; a header and anything; the
@@ -664,11 +1105,35 @@ proptest! {
     /// message that is accepted costs exactly what its length and its
     /// payload's say. What is refused before a body was read in full
     /// costs nothing, or that text.
+    ///
+    /// Under the kinds of the two recovery responses the bounds are those
+    /// of a list of messages: no request larger than the input and a
+    /// sixth of it, or than the input and the reserve where that is more;
+    /// for each message the bytes could hold, three requests, and three
+    /// beside them; all of them together at most six times the input and
+    /// the text of an error. A response that is accepted costs exactly
+    /// what its messages say.
     #[test]
     fn reading_any_bytes_allocates_no_more_than_the_bytes_and_a_reserve_at_a_time(
         bytes in peer_bytes(),
     ) {
         let (result, usage) = measured(|| decode(&bytes));
+        if bytes.starts_with(&[0x82, 0x03]) || bytes.starts_with(&[0x82, 0x05]) {
+            let len = bytes.len();
+            prop_assert!(
+                usage.largest <= (len + RESERVE.max(len / 6)).max(ERROR_TEXT),
+                "{:?}",
+                usage
+            );
+            prop_assert!(usage.requests <= 3 + 3 * (len / SHORTEST_EMBEDDED), "{:?}", usage);
+            prop_assert!(usage.total <= 6 * len + ERROR_TEXT, "{:?}", usage);
+            if let Ok(Decoded::Message(message)) = &result {
+                let lists = payload_lens(message);
+                let lists: Vec<&[usize]> = lists.iter().map(Vec::as_slice).collect();
+                prop_assert_eq!(usage, usage_of_response(len, &lists));
+            }
+            return Ok(());
+        }
         prop_assert!(usage.requests <= MOST_REQUESTS, "{:?}", usage);
         prop_assert!(
             usage.largest <= (bytes.len() + RESERVE).max(ERROR_TEXT),
@@ -681,7 +1146,8 @@ proptest! {
                 prop_assert!(usage.largest <= bytes.len() + RESERVE, "{:?}", usage);
                 prop_assert!(message.payload.capacity() <= bytes.len());
             }
-            // A link message: its body, encoded again to be compared.
+            // A link message or a recovery request: its body, encoded
+            // again to be compared.
             Ok(Decoded::Message(_)) => {
                 let body = bytes.len() - 2;
                 prop_assert_eq!(usage, Usage { requests: 1, largest: body, total: body });

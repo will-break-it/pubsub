@@ -10,8 +10,8 @@
 /// The first group is the message path, in the order of its checks: the
 /// link the message arrived on, the topic, the publisher's standing, the
 /// signature, then what the node already holds. The second group is the
-/// link handshake of the CIP profile. The last is a node that is in no
-/// dissemination epoch.
+/// link handshake of the CIP profile. Then a node that is in no
+/// dissemination epoch, and last the recovery exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropCause {
     /// The peer that delivered the message holds no active link with the
@@ -36,12 +36,19 @@ pub enum DropCause {
     /// The node already accepted two different contents for the message's
     /// topic, publisher and sequence number.
     SequenceConflict,
-    /// The message's position was settled long ago: accepted, or given up
-    /// and forgotten.
+    /// The message's position is settled: the node accepted a content
+    /// there that it no longer knows by its hash, or gave the position up
+    /// so long ago that it has forgotten it.
     Settled,
-    /// The topic has as many streams as the node tracks.
+    /// The message lies strictly inside a missing range of its stream,
+    /// which has as many missing ranges as the node tracks. The position
+    /// stays missing.
+    GapLimit,
+    /// The message is the first of its stream, and its topic has as many
+    /// streams as the node tracks, none of which may go.
     StreamLimit,
-    /// The publisher has used up its acceptance allowance for now.
+    /// The acceptance allowance of the publisher's stream does not cover
+    /// the message now.
     RateLimited,
     /// A link message reached a node in the prototype profile, which does
     /// not speak the link vocabulary.
@@ -56,10 +63,22 @@ pub enum DropCause {
     SelfEmitter,
     /// The signature of a link message does not verify for this node.
     InvalidLinkSignature,
-    /// A link message is of another dissemination epoch than the node's.
+    /// A link message, or a request of the recovery exchange, is of another
+    /// dissemination epoch than the node's.
     EpochMismatch,
     /// The node is in no dissemination epoch.
     NotParticipating,
+    /// A message of the recovery exchange reached a node that takes no
+    /// part in it: a node in the prototype profile.
+    RecoveryDisabled,
+    /// A request of the recovery exchange names what no request may name.
+    MalformedRequest,
+    /// A request of the recovery exchange found the peer's allowance or
+    /// the node's too low for a request, or for the first message of its
+    /// answer, and the peer was told to wait in this tick already.
+    ServeBudgetExhausted,
+    /// A response of the recovery exchange answers no request of the node.
+    UnsolicitedResponse,
 }
 
 impl DropCause {
@@ -81,6 +100,7 @@ impl DropCause {
             Self::Duplicate => "duplicate",
             Self::SequenceConflict => "sequence_conflict",
             Self::Settled => "settled",
+            Self::GapLimit => "gap_limit",
             Self::StreamLimit => "stream_limit",
             Self::RateLimited => "rate_limited",
             Self::LinkVocabularyDisabled => "link_vocabulary_disabled",
@@ -90,6 +110,10 @@ impl DropCause {
             Self::InvalidLinkSignature => "invalid_link_signature",
             Self::EpochMismatch => "epoch_mismatch",
             Self::NotParticipating => "not_participating",
+            Self::RecoveryDisabled => "recovery_disabled",
+            Self::MalformedRequest => "malformed_request",
+            Self::ServeBudgetExhausted => "serve_budget_exhausted",
+            Self::UnsolicitedResponse => "unsolicited_response",
         }
     }
 
@@ -120,7 +144,7 @@ mod tests {
 
     /// Every cause, written out: a cause added to the enum is added here by
     /// the `match` below, which does not compile without it.
-    const ALL: [DropCause; 19] = [
+    const ALL: [DropCause; 24] = [
         DropCause::NotLinked,
         DropCause::TopicNotSubscribed,
         DropCause::TopicNotRegistered,
@@ -131,6 +155,7 @@ mod tests {
         DropCause::Duplicate,
         DropCause::SequenceConflict,
         DropCause::Settled,
+        DropCause::GapLimit,
         DropCause::StreamLimit,
         DropCause::RateLimited,
         DropCause::LinkVocabularyDisabled,
@@ -140,6 +165,10 @@ mod tests {
         DropCause::InvalidLinkSignature,
         DropCause::EpochMismatch,
         DropCause::NotParticipating,
+        DropCause::RecoveryDisabled,
+        DropCause::MalformedRequest,
+        DropCause::ServeBudgetExhausted,
+        DropCause::UnsolicitedResponse,
     ];
 
     /// The position of a cause in [`ALL`]. Exhaustive, so that a new cause
@@ -156,15 +185,20 @@ mod tests {
             DropCause::Duplicate => 7,
             DropCause::SequenceConflict => 8,
             DropCause::Settled => 9,
-            DropCause::StreamLimit => 10,
-            DropCause::RateLimited => 11,
-            DropCause::LinkVocabularyDisabled => 12,
-            DropCause::PrototypeVocabularyDisabled => 13,
-            DropCause::EmitterNotSender => 14,
-            DropCause::SelfEmitter => 15,
-            DropCause::InvalidLinkSignature => 16,
-            DropCause::EpochMismatch => 17,
-            DropCause::NotParticipating => 18,
+            DropCause::GapLimit => 10,
+            DropCause::StreamLimit => 11,
+            DropCause::RateLimited => 12,
+            DropCause::LinkVocabularyDisabled => 13,
+            DropCause::PrototypeVocabularyDisabled => 14,
+            DropCause::EmitterNotSender => 15,
+            DropCause::SelfEmitter => 16,
+            DropCause::InvalidLinkSignature => 17,
+            DropCause::EpochMismatch => 18,
+            DropCause::NotParticipating => 19,
+            DropCause::RecoveryDisabled => 20,
+            DropCause::MalformedRequest => 21,
+            DropCause::ServeBudgetExhausted => 22,
+            DropCause::UnsolicitedResponse => 23,
         }
     }
 

@@ -2437,3 +2437,430 @@ outside the checkout, since deleted.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1498 tests pass in the library, and the six of the pin
 with their recorded digests.
+
+## Addendum 24 — 2026-12-07 (WP31: what became of F74, F75, F81, F82 and F84)
+
+Not a review: the stream tracker was built, and five findings above were
+left open for it. Their limits are gone from the code, and the tests that
+asserted them assert the opposite (`deviations.md`, W09-9 as it now
+stands, and W31-1 to W31-4).
+
+- **F74, F81** — a message the store does not record, or has let go of,
+  is accepted once. The track knows its position whatever the store kept,
+  so a copy that arrives again is refused, at the node it was replayed to,
+  in the epoch its body left in and in every later one in which the node
+  tracks the stream. **Closed.**
+- **F75** — the ceiling of two contents outlasts the bodies of a slot
+  whichever byte bound took them: the track remembers the pair. **Closed**
+  for the sixteen highest positions of a stream that have such a record.
+  Beyond them, and for a first content the store recorded and a byte
+  bound took later, the node refuses every further content for the
+  position: no third content is accepted there, and no second either
+  (W31-4, cases 1 and 2). That is short of the design's table (14.2) and
+  within the CIP's "MUST NOT forward more than two".
+- **F82** — forwarding does not depend on what the store can keep. A new
+  message its topic's share evicts on arrival is forwarded once by every
+  node, a node's own publication among them, whichever publisher key is
+  the lowest. **Closed.**
+- **F84** — the events `publication_not_sent` and `message_not_forwarded`
+  are removed: no message is accepted and not forwarded.
+- **New, stated by the package** (W31-2, W31-4 case 3): a stream stops
+  being tracked only at an install, or to make room when it was idle at
+  the last install and since. A message of such a stream whose body no
+  store kept is the first of a new stream when it arrives later: refused
+  while the topic has no room, accepted once when it has. It crosses a
+  mesh once and stops
+  (`a_message_of_a_stream_that_made_room_does_not_circulate`). The
+  design's rule (appendix D 3.2), which removes a track
+  at any moment, was not built: it reopens the loop of F74 for messages
+  in flight.
+
+Gates after the package: formatting clean; clippy clean with all targets
+and all features; 1695 tests pass in the library (1588 before), and the
+six of the pin with their recorded digests.
+
+## Addendum 25 — 2026-12-07 (WP31 review findings F141–F154)
+
+The review of WP31 made sixteen findings, which are fourteen: two were
+reported twice, by two readers with different weights. Each was checked
+against the code, DESIGN 8.2, 14.1 to 14.4 and 17, appendix D 2.5 and
+3.2, and the CIP ("Dissemination, recovery and retention"). All fourteen
+are confirmed. Thirteen are resolved, one of them (F152) in the part that
+was this package's deviation, with the part that is the design's own
+rule recorded; one (F153) is deferred. Three change what a node does
+with a message: F141, F142 and F152. The package has no ADR of its own;
+the record is `deviations.md`, W31-2, W31-3, W31-5, W31-6, W31-9, W31-12
+and W31-13, and ADR 0058 ("Stream tracking, gaps and the second
+content").
+
+Single changes were made to the source one at a time in the checkout,
+the tests of `recovery::`, `cip_recovery`, `cip_message` and `cip_epoch`
+run against each, and the file put back; W31-12 lists the twenty-one
+and what each fails.
+
+- **F141 (MAJOR, reported twice, once as minor; a topic that ends and
+  comes back)** — `on_epoch_installed` dropped every track of a topic
+  the node no longer subscribes to and kept its bodies. Subscribed again
+  within the retention, the first new message of a stream began a track
+  that took every earlier position for missing: the application was
+  told of a gap for positions whose bodies the store held, no copy could
+  close it (a held copy is a duplicate before the track is asked), WP34
+  would have asked for ranges the node has, and once the bodies had
+  expired the same messages were accepted late and forwarded a second
+  time. DESIGN 14.4 says to finalise the gaps and keep the bodies, not
+  to drop the tracks. Checked: confirmed. **Resolution** (`23f18db`):
+  a stream of an ended topic ends, every missing position given up and
+  the floor past the head, and its track stays while the store holds a
+  body of it and until the last message accepted on it would have
+  expired. Five tests through `apply`, three in the tracker. W31-6;
+  W31-4 case 3 now starts where the retention ends.
+- **F142 (MAJOR, reported twice, once as minor; a stream's past spends
+  the allowance of its present)** — the allowance check and the charge
+  applied to every message a peer brings, a late one for a given-up
+  position among them. A node that met a stream late has all its
+  history as given-up positions, so a linked peer that is not the
+  publisher replayed fifteen genuine old messages, each accepted and
+  forwarded, and the stream's new messages were refused as
+  `RateLimited`, for as long as one more was replayed per tick, at that
+  node and at every node downstream that met the stream late. DESIGN 17
+  has the per-publisher byte rate against store exhaustion; an outsider
+  could spend it. This follows DESIGN 14.1 and 14.2 as written. Checked:
+  confirmed. **Resolution** (`23f18db`): a message at or below the head
+  of its stream is accepted only while half the allowance is left after
+  it (`ACCEPT_HEAD_RESERVE`); one above the head may use all of it. One
+  test with the sequence of the finding. W31-9; the note on WP39.
+- **F143 (MINOR; "a refusal changes nothing" not checked on the track)**
+  — the fingerprint compared the number of tracked streams and the gap
+  report, so a refusal that spent the allowance or moved the floor
+  passed. Charging the allowance before the `Duplicate` and `Settled`
+  refusals failed no test. Checked: confirmed. **Resolution**
+  (`23f18db`): the fingerprint holds the whole track and the tick; one
+  test where a settled message and a held one are replayed against an
+  allowance that is nearly spent. Both changes now fail (1 and 11
+  tests).
+- **F144 (MINOR; the fixtures' retention was the default)** — the
+  topics stated 2 epochs and so does a topic that states none, so the
+  horizon and the expiry of remembered contents passed with the topic's
+  retention ignored. Checked: confirmed. **Resolution** (`23f18db`): the
+  fixtures' nodes give a topic that states none 5 epochs; the worked
+  example of appendix D 2.5 keeps its 2. Both changes of the finding now
+  fail, and a constant 2 in place of the retention fails the test of
+  F147.
+- **F145 (MINOR; the topic's share at an install had no test through
+  the state)** — deleting `set_subscribed_topics` from the install, or
+  calling it before `evict_expired`, failed nothing. Checked: confirmed.
+  **Resolution** (`23f18db`): two tests,
+  `a_topics_share_of_the_store_follows_the_subscriptions_of_the_epoch`
+  and `an_install_evicts_what_expired_before_it_divides_the_store`.
+- **F146 (MINOR; "delivered once, late" held by the store)** — in the
+  three examples the late body is held, so its copy is a duplicate
+  whether or not the position leaves the given-up record. Checked:
+  confirmed. **Resolution** (`23f18db`):
+  `a_late_message_whose_body_is_not_kept_is_delivered_once`.
+- **F147 (MINOR; the expiry of a remembered pair)** — the comment said a
+  pair is kept as long as either body would have been held; for a first
+  content that lived in the track's record only, the second's expiry
+  took the place of the first's. With a retention lowered between the
+  two the pair went early and later copies were settled instead of
+  duplicates. Nothing was accepted twice. Checked: confirmed.
+  **Resolution** (`23f18db`): `remember` keeps the later of the two. A
+  test in the tracker and one through `apply` with a retention of five
+  epochs, then one. W31-3.
+- **F148 (MINOR; an invariant asserted on an empty record)** — neither
+  property of the tracker called `remember`, so the bounds on the
+  remembered contents could not fail there. Checked: confirmed.
+  **Resolution** (`23f18db`): every position a script takes is
+  remembered; the first property also runs under limits wide enough for
+  more than sixteen. The three changes (no cap, not let go at the
+  expiry, not at the floor) fail the properties alone.
+- **F149 (MINOR; rustdoc citing a section of the design)** — two lines
+  of the tests in `recovery::chain`. Checked: confirmed. **Resolution**
+  (`2f299e0`): reworded.
+- **F150 (MINOR; the reason of a lint expectation out of date)** — the
+  expectation of dead code on the store named readers that exist.
+  Checked: confirmed; without it the compiler names seven methods.
+  **Resolution** (`23f18db`): the reason names the seven and their
+  readers to come.
+- **F151 (MINOR; a track removed left no log)** — a stream that made
+  room, and the streams of an ended topic, went without an event from
+  which a later second acceptance could be explained. Checked:
+  confirmed. **Resolution** (`23f18db`): `stream_untracked`, with the
+  cause, logged from the state transition; `make_room` names what went.
+  No test reads the log.
+- **F152 (MAJOR; a peer makes a node give up, and then refuse, genuine
+  messages)** — the count rule ran after every fill (a deviation of this
+  package, W31-5), so a peer that brought every other message of a
+  missing range made each further fill give up the lowest range; the
+  record of given-up ranges forgot all but 64, and the genuine messages
+  for the forgotten positions were refused as settled: 384 of 512 in the
+  finding's run, against the CIP's rule that a missing message that
+  arrives later is delivered. Checked: confirmed. **Resolution**
+  (`23f18db`): a fill gives nothing up; one strictly inside a range of a
+  stream at its limit is refused (`GapLimit`) and stays missing. One
+  test through `apply`, two in the tracker, and the property asserts it
+  of every fill. **Not resolved, and recorded**: the second route of the
+  finding, messages above the head in ascending order with one skipped
+  each time, is appendix D 2.5 and DESIGN 14.2 as written; the two ways
+  to close it stop the head of a stream or keep an unbounded record.
+  W31-5; the note on WP39.
+- **F153 (MINOR; a copy of a message whose body is not held is verified
+  again)** — the fast path knows held bodies only, and the track's
+  answer is asked after the verifier. Checked: confirmed by reading.
+  **Deferred**: the remedy that covers a replay of settled positions
+  drops before the verifier, which DESIGN 8.2 rules out for a forged
+  copy; the one that keeps 8.2 covers sixteen positions of a stream. A
+  decision for the owner. W31-13.
+- **F154 (MINOR; the node's own publication refused at the limit on
+  streams)** — every first message of a stream was held to
+  `max_streams_per_topic`, a publication of the node's own included,
+  and W31-2 lets a track go only if it is idle, so as many publishers
+  as the limit, each with a body or a gap, locked the node's own stream
+  out. Checked: confirmed; it is appendix D 3.2 as written, and it also
+  held the node's own head back from catch-up, which the publication
+  gate of DESIGN 14.6 waits for. **Resolution** (`23f18db`): the stream
+  of the node's own key is tracked beyond the limit and never makes
+  room; `make_room` removes as many tracks as it takes or none. Two
+  tests through `apply`, two in the tracker. W31-2.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1713 tests pass in the library (1695 before), and the
+six of the pin with their recorded digests.
+
+## Addendum 26 — 2026-12-07 (the check of the WP31 fixes: F155–F156)
+
+Numbered in the lane that built WP31, like addendum 25.
+
+The check of the fixes for F141–F154 made two findings, both about the
+reserve of F142 (`ACCEPT_HEAD_RESERVE`). Each was checked against the
+code, DESIGN 14.1, 14.2 and 17, and the CIP ("Dissemination, recovery
+and retention"), and reproduced by a test through `apply` before
+anything was changed. Both are confirmed. One is resolved in the code,
+at a price that is recorded; the other is recorded and left to the
+owner.
+
+- **F155 (F142 not closed; old messages above the head)** — the reserve
+  applies to a message at or below the head the node has, and a message
+  above it, or the first of a stream, uses the whole allowance. Old
+  genuine messages that reach a node before any new message of the
+  stream, in ascending order, are above its head. Checked: confirmed,
+  default settings. A peer brings the sequence numbers 0 to 14 of a
+  publisher at the largest payload and one message for what is left of
+  the allowance, all accepted; the stream's new messages from another
+  peer, of the largest payload and of four bytes, are refused as
+  `RateLimited`; for twenty ticks one more old message per tick is
+  accepted (20 of 20) and both new messages of the tick are refused (40
+  of 40). The first new message that is accepted ends it: the head
+  moves to it, what is left of the replay was given up, and the reserve
+  holds. `deviations.md`, W31-9, said that what a stream publishes now
+  "is never held up by its past", which is not so here, and the note on
+  WP39 did not have the case. **Not resolved in the code, and
+  recorded**: the two messages are both genuine and both above the
+  head, and nothing the node holds tells an old one from a new one. A
+  remedy is a decision the design has not made: a share of a stream's
+  allowance per link, at the cost of a record per stream and link and
+  of the burst one honest peer can deliver, or a rule on the signed
+  timestamp, to which the CIP gives no consensus meaning. One test
+  holds the case and its end,
+  `a_stream_met_from_its_beginning_is_held_up_until_a_new_message_is_accepted`.
+  W31-9 states it as the second thing the reserve does not cover; ADR
+  0058; the note on WP39 beside feedback item 25.
+- **F156 (MINOR to MODERATE, introduced by the fix of F142; an honest
+  burst out of order is refused)** — a message that arrives after its
+  successor fills a missing position, so under the reserve it needed its
+  size and 524,288 bytes more. Checked: confirmed, default settings and
+  no peer at fault. Fourteen messages of the largest payload from one
+  peer, each pair in the wrong order (1, 0, 3, 2, and so on), 921,088
+  bytes and within the capacity: the sequence numbers 6, 8, 10 and 12
+  were refused as `RateLimited` and left as four missing ranges. Under
+  reordering the burst of a stream was seven such messages, not the
+  fifteen of DESIGN 14.1, and a refused message comes back only by
+  recovery, which is held to the same reserve. **Resolution**: the
+  reserve is for what the node knows to be past. A message for a
+  position given up, one for a gap the application was told of, and a
+  second content leave it; a message for a gap still in its grace
+  period, which is messages in transit by DESIGN 14.2, uses the whole
+  allowance like one above the head. Two tests, each failing before the
+  change: `a_burst_that_arrives_out_of_order_has_the_whole_allowance`
+  (fifteen messages in three orders, the sixteenth refused, nothing left
+  missing) and `a_fill_leaves_the_reserve_once_its_gap_is_declared`.
+  **The price, recorded for the owner to decide**: a node that meets a
+  stream late by a new message suspects the `backfill_window` positions
+  below it, and for the grace period, two ticks by default and without
+  an upper bound in the settings, a peer that replays them has the whole
+  allowance; the second test asserts where that ends. W31-9, the first
+  thing the reserve does not cover; W31-14; ADR 0058.
+
+Four single changes were made to `decide` in the checkout, the 46 tests
+of `cip_recovery` run against each, and the file put back: no reserve (3
+tests fail); every fill with the whole allowance (1); a given-up position
+with the whole allowance (2); the reserve on a suspected gap and not on a
+declared one (2).
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1716 tests pass in the library (1713 before), and the
+six of the pin with their recorded digests.
+
+## Addendum 27 — 2026-12-07 (WP32 review findings F157–F164)
+
+Numbered in the lane that built WP32, like addenda 25 and 26.
+
+The review of WP32 (`45c19a6` to `dac936a`) made thirteen findings,
+which are eight: three name the unticked task, two the class of a peer,
+two the order of the checks, and two the payload rule of `validate`.
+Each was checked against the code, DESIGN 14.5 to 14.8, appendix D 2.7,
+2.9, 3.5 to 3.7 and R12, and the CIP ("Dissemination, recovery and
+retention": request and response formats, pagination and resource
+limits are left to the activation requirements). All eight are
+confirmed and all are resolved. Four change what a node does: F159,
+F162, F163 and F164. The package has no ADR of its own; the bodies are
+under ADR 0055, which is amended, and the rest is in `deviations.md`,
+WP32, where W32-9 has the tests and the single changes.
+
+- **F157 (MINOR; a peer's class per topic is not pinned)** — W32-4 has a
+  peer selected on one topic and admitted on another draw on the half
+  of the topic it asks about. Checked: confirmed. Every fixture wrote
+  `selected` for the one topic, and a class read for any topic passed
+  every test. **Resolution**: a test,
+  `a_peers_class_is_that_of_the_topic_it_asks_about`, through `apply`
+  with two subscribed topics and two peers, each selected on one and
+  admitted on the other; it also has a peer that used up the admitted
+  half through one topic served on the other.
+- **F158 (MINOR; the order of a request's checks is not pinned)** — the
+  module and W32-5 state the order; each refused request of the tests
+  failed one check. Checked: confirmed, the four checks reversed
+  passed every test. **Resolution**: a test,
+  `a_request_that_fails_two_checks_is_dropped_for_the_first`, with a
+  request for each pair of checks and one that fails all four.
+- **F159 (MINOR; `validate` and the reader name different limits, and
+  the payload rule of `validate` has no test)** — a response with a
+  payload a byte over and both integers at their widest was `payload`
+  to `validate` and `message` to the reader; behind three of the
+  longest it was `payload` and `embedded messages`. The property that
+  holds the two together drew four short messages at most, and
+  deleting the payload rule passed every test. Checked: confirmed,
+  both. **Resolution**: the rules of a list are stated once and
+  applied in the reader's order by both (W32-1; ADR 0055). A second
+  property draws responses around their limits, and
+  `a_message_beyond_a_limit_is_refused_alike_by_validate_and_the_decoder`
+  pins which limit is named where two are broken. The documentation of
+  `to_wire` said a response beyond a limit is refused with the reader's
+  error; `to_wire` converts the messages first, so a payload over the
+  limit is refused for the payload, and it now says that, with a test.
+- **F160 (MINOR; T116 not ticked)** — confirmed. Ticked, with the
+  counts after the review.
+- **F161 (MAJOR; "a stream whose publisher is not authorised is
+  answered `Empty`" is tested for a publisher revoked at the tip
+  only)** — a node holds the bodies of a publisher the next epoch's
+  snapshot leaves out (`cip_recovery`), and a rule that served every
+  stream not revoked at the tip passed every test; the test of a key
+  that never published held nothing of it and passed whatever the
+  rule. Checked: confirmed. The code was right; nothing held it.
+  **Resolution**: a test,
+  `a_stream_of_a_publisher_the_snapshot_does_not_permit_is_answered_empty`,
+  which installs the next epoch from a snapshot without the publisher
+  and asserts that the bodies stay, the range is `Empty`, the heads
+  leave the publisher out, the request is charged, another publisher
+  is served, and a snapshot that permits the publisher again has it
+  served. The vacuous test is removed.
+- **F162 (MINOR; two `Busy` answers to one peer in one tick)** — a
+  `Busy` for an answer the allowance does not cover was sent every
+  time, and a test pinned two in a tick; R12 and the package's own
+  texts say once per peer and tick without exception. Checked:
+  confirmed. Appendix D 2.9 and 3.7 have the same gap: `busy_sent_at`
+  is written by `admit` alone. **Resolution**: the rule holds for
+  both. `ServeBudget::tell_busy` is the one record; what would be a
+  second `Busy` in a tick is not sent, its request stays charged, and
+  it is dropped as `serve_budget_exhausted` (W32-5). The test that
+  pinned two is rewritten, and a second has a `Busy` for an answer
+  followed by a request the allowance does not cover. What it means
+  for a requester with two requests at one peer is noted at WP33.
+- **F163 (MAJOR; a catch-up request costs 512 bytes of allowance and
+  can have the node walk every stream of the topic)** — `serve_heads`
+  passed over streams the node does not serve without counting them,
+  and looked on after a full page; a node keeps such bodies until they
+  expire and holds up to 65,536 streams a topic. Checked: confirmed.
+  Before the change one request over a store of 602 streams, 600 of
+  them not served, asked about all 602; appendix D 2.9 has the same
+  walk. The review's timings were not repeated. **Resolution**: a page ends after
+  `MAX_HEAD_STREAMS_EXAMINED` streams, 256, included or passed over,
+  and a partial page names the last publisher it dealt with (W32-6).
+  Four tests, one with a predicate that counts what it is asked. The
+  requester's check C6 and its limit on pages have to follow; noted at
+  WP33 and for ADR 0059.
+- **F164 (MINOR; an empty or busy response may carry messages)** — the
+  reader and `validate` held a status against `next` only, so
+  `[id, busy, 128 messages, null]` reached the core. Checked:
+  confirmed. The design has the rule as the requester's check C1 and
+  V1. **Resolution**: the reader refuses such a response at the head
+  of the list, before a message is looked for, and `validate` refuses
+  the same (W32-1; ADR 0055). Tests in the module, in the conversion
+  and in the allocation test, which shows that it costs nothing.
+
+Twenty-nine single changes were made in the checkout, the tests named
+in W32-9 run against each, and the files put back; every one fails at
+least one test.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1845 tests pass in the library (1831 before), 21 in
+the allocation test (20), and the six of the pin with their recorded
+digests.
+
+## Addendum 28 — 2026-12-07 (the check of the WP32 fixes: F165–F167)
+
+Numbered in the lane that built WP32, like addendum 27.
+
+The check of the fixes for F157–F164 (`4a6362f` to `f9ef63b`) made
+three findings, all minor and all about F163, the 256 streams a
+catch-up request has the node look at. Each was checked against the
+code, DESIGN 14.8 and `deviations.md`, W32-6. All three are confirmed.
+Nothing a node does was changed.
+
+- **F165 (MINOR, documentation; `next` is described as it was)** — the
+  field documentation of `CatchUpResponse::next` and of
+  `CatchUpResponseBody::next` in `src/recovery/wire.rs` said "the last
+  publisher of the page". Since F163 the responder names the last
+  publisher it included or passed over, which may be above the last
+  head and may come with no head. Checked: confirmed; `serve.rs`,
+  W32-6 and the note at WP33 had the new meaning, and the two comments
+  a reader of the type meets did not. **Resolution**: both say what
+  the responder sends: the last publisher looked at, above the
+  request's `after` and at or above the publisher of the last head,
+  perhaps with no head, and a bound that need not be the key of a
+  publisher the responder serves. `ResponseStatus::Partial` says that
+  a partial catch-up response may hold no message.
+- **F166 (MINOR; a partial page may name a publisher the node does not
+  serve)** — the fix of F163 follows the review's proposal, and with it
+  `next` can be the key of a stream the node passed over. A linked
+  peer learns that the node holds a body of that key on the topic;
+  DESIGN 14.8 has a range request for such a stream answered as if
+  nothing were held. Checked: confirmed, and shown by the test of
+  F167, whose first page names such a key and whose range request for
+  it is answered `Empty`. It discloses a public key that stood as
+  authorised on the topic when the node accepted the body, and no
+  body. **Not changed, and recorded**: the next page has to begin
+  behind what the node looked at, and the count of pages without a
+  head says how many such streams there are whatever a page names.
+  W32-6 has it for ADR 0059, and the note at WP33 points there.
+- **F167 (MINOR, test coverage; the bound is tested on `serve_heads`
+  alone)** — no test drove the 256 streams through `apply`. Checked:
+  confirmed; the behaviour was right. **Resolution**: a test,
+  `a_catch_up_request_has_the_node_look_at_256_streams_whatever_it_holds`,
+  in `cip_serving`. The node accepts a message of each of 300
+  publishers, the snapshot of the next epoch permits the one with the
+  highest key, and a linked peer is sent a partial page without a
+  message that names the 256th publisher, charged as a request and
+  nothing else, and then the one head; both cross the codec. The check
+  had run 2,000 streams in a copy; the test has 300, because the node
+  verifies a signature for each message it accepts and the test takes
+  three seconds unoptimised as it is. A second page without a message
+  would run the same code from another `after`, which the tests of
+  `serve_heads` hold with a thousand streams.
+
+Six single changes were made in the checkout, the new test run against
+each, and the files put back; each fails it: no bound; one stream more;
+one fewer; a stream passed over not named; a page that looked far
+enough answered `Empty`; every stream served.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1846 tests pass in the library (1845 before), and the
+six of the pin with their recorded digests.

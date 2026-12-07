@@ -7,6 +7,7 @@ use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
 use crate::epoch::EpochIndex;
 use crate::peer::PeerId;
 use crate::profile::DeploymentId;
+use crate::recovery::RecoveryMessage;
 use crate::topic::TopicId;
 
 /// Append `bytes` to `out` as a `u32` big-endian length prefix followed by the
@@ -114,13 +115,15 @@ impl MessagePayload {
 /// One dissemination variant plus one connection-control variant **per
 /// handshake kind** — the vocabulary names the establishment protocol, so the
 /// receive path routes each control message to its handshake's handler
-/// without interrogating a kind field (ADR 0034). All variants are signed;
+/// without interrogating a kind field (ADR 0034). All variants but
+/// [`Recovery`](Self::Recovery) are signed;
 /// the handshake kind is bound into the control preimage (see
 /// [`PlainConnection::signed_bytes`]), so a message cannot be replayed across
 /// vocabularies. The three connection variants are the prototype profile's
 /// vocabulary; the CIP profile's link handshake is the one variant
-/// [`Link`](Self::Link), and a node drops the vocabulary of the profile it
-/// is not in. The enum is `#[non_exhaustive]` so future protocol-message
+/// [`Link`](Self::Link) and its recovery exchange the one variant
+/// [`Recovery`](Self::Recovery), and a node drops the vocabulary of the
+/// profile it is not in. The enum is `#[non_exhaustive]` so future protocol-message
 /// kinds (peer sampling, registry lookups, …) can be added as sibling
 /// variants without breaking external consumers — pattern-matches outside
 /// this crate must include a catch-all arm.
@@ -144,6 +147,13 @@ pub enum Message {
     /// binds the deployment, the emitter, the recipient, the action, the
     /// topic and the epoch (see [`PlainLink::signed_bytes`]).
     Link(LinkMessage),
+    /// A message of the recovery exchange of the **CIP profile**: a request
+    /// for messages the sender missed, or the answer to one. It carries no
+    /// signature of its own: a request is attributed to the peer that
+    /// delivered it, and an answer is authenticated by the publishers'
+    /// signatures on the messages inside it. A node of the prototype
+    /// profile drops it.
+    Recovery(RecoveryMessage),
 }
 
 impl Message {
@@ -160,13 +170,13 @@ impl Message {
 
     /// The handshake kind and control content of a connection variant, or
     /// `None` for a dissemination message and for the CIP profile's link
-    /// message, which has no handshake kind — the variant→kind inverse, used
+    /// and recovery messages, which have no handshake kind — the variant→kind inverse, used
     /// by tests that assert on emitted control effects and by the
     /// experiments driver's kind-agnostic message routing.
     #[cfg(any(test, feature = "experiments"))]
     pub(crate) fn connection_parts(&self) -> Option<(HandshakeKind, &ConnectionMessage)> {
         match self {
-            Self::Dissemination(_) | Self::Link(_) => None,
+            Self::Dissemination(_) | Self::Link(_) | Self::Recovery(_) => None,
             Self::RelayConnection(m) => Some((HandshakeKind::Relay, m)),
             Self::PublisherConnection(m) => Some((HandshakeKind::Publisher, m)),
             Self::SymmetricConnection(m) => Some((HandshakeKind::Symmetric, m)),

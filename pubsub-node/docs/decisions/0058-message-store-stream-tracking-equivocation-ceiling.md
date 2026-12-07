@@ -221,6 +221,54 @@ Decided here; built by WP31 on the store above.
   recorded and is recovered later as a gap. The record of conflicting pairs
   is pruned with the bodies and capped per stream.
 
+As built by WP31 (`specs/018-cip-reference-node/deviations.md`, W31-1 to
+W31-9), with three differences from the bullets above:
+
+- The record of conflicting pairs also holds a first content alone where
+  the store did not record it, so that its next copy is known for what it
+  is and a different content for a second. A second content whose first
+  the store's slot does not record is kept in that record and not in the
+  store.
+- A stream stops being tracked, to make room under
+  `max_streams_per_topic`, only if it held no body and missed nothing at
+  the last epoch install and nothing was accepted on it since. A track
+  removed at any other moment would take with it the node's knowledge of
+  messages whose copies are still in flight.
+- A second content is recognised while the node knows the first: by the
+  store's slot, or by that record. For a position whose first content the
+  store recorded and a byte bound took later, and beyond sixteen positions
+  of a stream, the node knows only that the position is accepted and
+  refuses every further content for it.
+
+After the review of WP31 (`analysis.md`, addendum 25; `deviations.md`,
+W31-2, W31-5, W31-6 and W31-9), with four more:
+
+- The count of missing ranges gives a position up only where a message
+  above the head reveals one range too many. A message for a missing
+  position gives nothing up: one that would split a range of a stream at
+  its limit is refused (`DropCause::GapLimit`) and the position stays
+  missing. Otherwise a peer that brings every other message of a range
+  makes the node give up, and then refuse, the messages in between.
+- A message the node knows to be of its stream's past is accepted only
+  while half the stream's allowance is left after it: one for a position
+  given up, one for a gap the application was told of, and a second
+  content. A message above the head, and one for a gap still in its
+  grace period, may use all of it. Otherwise a peer that replays a
+  stream's old messages has its new ones refused. After the check of
+  this fix (`analysis.md`, addendum 26): a gap in its grace period was
+  first held to the half as well, which refused messages of an honest
+  burst that arrived out of order. Two cases stay open, for the owner to
+  decide (W31-9): the replay of a gap during its grace period, and a
+  replay above the head of a node that has not met the stream's new
+  messages, which the node cannot tell from the stream.
+- A topic that ends for the node ends its streams: their missing
+  positions are given up and reported. The tracks stay while the store
+  holds a body of the stream and until the last message accepted on it
+  would have expired, so a topic that comes back within its retention is
+  not met anew.
+- The stream of the node's own key is not held to
+  `max_streams_per_topic` and never makes room for another.
+
 ### What the application is told
 
 `AppNotification` (`#[non_exhaustive]`): `Delivered`, `GapDetected`,
@@ -444,6 +492,13 @@ this one (ADR 0060).
   tracker has accepted whether or not the store records it, and refuses
   the copy that returns. W09-9 of `deviations.md` states these as its
   limits 4 and 5, and limit 3, with their tests.
+- **With the tracker (WP31)** the three bullets above describe a form
+  that is gone. A message is forwarded whenever it is accepted, and it is
+  accepted once: the track knows the position whatever the store kept. The
+  five limits of W09-9 are closed, and the tests that asserted them assert
+  the opposite. What remains bounded is stated under "Stream tracking,
+  gaps and the second content" above and in W31-3 and W31-4 of
+  `deviations.md`.
 - **The store's caller names the subscribed topics** at every epoch
   install, after `evict_expired`. A caller that never does gets shares that
   only ever shrink as topics appear, which is safe and wasteful.
