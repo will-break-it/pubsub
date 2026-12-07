@@ -185,6 +185,11 @@ use crate::topic_registry::PublicationPolicy;
 /// was given, that epoch is the last one given, which is never the one
 /// let go: it is followed for as long as no later one is given. So this
 /// count does not bound how long a node may keep an ended epoch.
+///
+/// An epoch that is followed is narrowed by a poll that reads the chain,
+/// and by no other. While the source cannot be asked no revocation is
+/// given for any epoch, and what bounds the time a node then goes on
+/// without one is its own setting of how long it keeps an ended epoch.
 pub const EPOCHS_KEPT_BEHIND: u64 = 4;
 
 /// How often one range of blocks is fetched at most: once, and once more

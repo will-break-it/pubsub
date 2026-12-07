@@ -1700,7 +1700,11 @@ signer whose signatures are not Ed25519 signatures of the identity key
 than the node's (`StrategyIdentityMismatch`). It takes every `max_hold_epochs`: the follower
 follows the last epoch it gave for as long as it gives no later one, so
 the bound the note from WP17 asks about is not needed (`deviations.md`,
-W18-10). `Node` has two
+W18-10). That is so while the reader can read the chain. A reader that
+reports `Unavailable`, or one that has ended after a poll that panicked,
+tells a node that keeps an ended epoch nothing of what the chain revokes,
+for the whole hold, and `max_hold_epochs` is then the only limit on the
+time the node goes on with the policies it knew last. `Node` has two
 getters for the CIP profile, `epoch_status` and `epoch_context`.
 
 ---
@@ -2045,11 +2049,20 @@ read the book stays as last written (`deviations.md`, W17-10).
 **Note (from WP18)**: two settings have bounds the configuration can
 refuse before a node is built, and `max_hold_epochs` has none: every
 value is taken by `Node::from_parts` and by the engine (`deviations.md`,
-W18-10). With a `prepare_ahead` of 4 or more the
+W18-10). The hold is the time a node may act on publication policies it
+cannot refresh. While the reader can read the chain a node that keeps an
+ended epoch is told what the chain revokes, however long the hold is;
+while the reader reports `Unavailable`, or after it has ended on a poll
+that panicked (W18-2), no revocation reaches the node, `max_hold_epochs`
+is the only limit on that time, and `u64::MAX` is none. A long hold is
+therefore not without cost, and what the configuration says of the
+setting has to say so. With a `prepare_ahead` of 4 or more the
 follower can give a state more epochs than it keeps prepared (four,
 `MAX_PREPARED` in `src/state/epoch.rs`: with 4, when the inputs of the
 running epoch and of the four after it come before the first slot is
-told), and the state then lets go of the one that starts first; nothing
+told, or when a poll made in a new epoch gives the inputs of the fourth
+epoch after it before the state is told a slot of the new epoch), and
+the state then lets go of the one that starts first; nothing
 refuses that yet. The slot ticker and the
 follower loop read a period and a poll interval below one millisecond as
 one millisecond (`epoch::SHORTEST_TICK_PERIOD`,

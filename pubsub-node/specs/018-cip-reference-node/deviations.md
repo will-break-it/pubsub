@@ -2948,7 +2948,9 @@ registers the identity afterwards.
   (`NodeError::HoldBeyondReader`); its review showed that the ground does
   not hold, and the refusal and the error are gone (W18-10). The engine
   takes every value: a hold whose end no slot can express does not end
-  (ADR 0052).
+  (ADR 0052). While the reader cannot read the chain a node that holds
+  is told of no revocation, and this setting alone bounds that time
+  (W18-10).
 - **The signer signs with the identity key**
   (`NodeError::SignerNotEd25519`). `into_cip` checks that the identity is
   a valid Ed25519 key and cannot see the signer (ADR 0062, "Not checked";
@@ -3130,14 +3132,29 @@ The plan lists `src/node.rs`, `src/epoch/clock.rs`,
   phase. So a node that keeps epoch E past its end has been given no
   later epoch that has started, E is the greatest index the follower
   follows, and E's narrowings go on being given for a hold of any
-  length. (The one exception is a state that let go of the inputs of
-  E+1 because it held more than `MAX_PREPARED`, which takes a
-  `prepare_ahead` of 5 or more: it keeps E until E+2 starts, one epoch
-  length, which is within the count.) The other way an epoch is let go,
+  length, by every poll that reads the chain. (The one exception is a
+  state that let go of the inputs of E+1 because it held more than
+  `MAX_PREPARED`, which takes a `prepare_ahead` of 4 or more: with 4,
+  and a cutoff that lies four epoch lengths or more before its epoch,
+  a poll made in E+1 gives the inputs of E+5 before the state is told a
+  slot of E+1, and the state, which holds those of E+1 to E+4, lets go
+  of E+1. It keeps E until E+2 starts, one epoch length, which is
+  within the count. Test, of the state:
+  `a_fifth_prepared_epoch_before_the_next_has_started_costs_the_next_one`.
+  An earlier text of this entry said 5 or more.) The other way an epoch
+  is let go,
   one the chain no longer holds as given, comes with `SnapshotDiverged`,
   which stops the node.
   `NodeError::HoldBeyondReader` and its check are removed; under
   `DegradedPolicy::Stop` the check refused a setting that is never read.
+  What no count of the follower's helps: a poll that cannot read the
+  chain gives no narrowings for any epoch, and a reader that has ended
+  (W18-2) gives none again. A node keeps its ended epoch through both,
+  with the publication policies it knew last, and `max_hold_epochs` is
+  the only limit on that time; `u64::MAX` is none. DESIGN 9.5 states no
+  bound and none is built. The hold is the time a node may act on
+  policies it cannot refresh, and the configuration is told so (the
+  note for WP25 in `tasks.md`).
   Tests: `the_last_epoch_given_is_narrowed_for_as_long_as_no_later_one_is_given`
   (the follower, an epoch kept for more than six epoch lengths while the
   randomness of the next cannot be read, and a revocation in a view of

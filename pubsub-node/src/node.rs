@@ -666,9 +666,15 @@ pub struct NodeParts<N: Network> {
     pub fanout_strategy: Arc<dyn FanoutStrategy>,
     /// The settings of the epoch engine: what the node does when its
     /// epoch has ended and it has no later one, and how often it asks for
-    /// links again. Every value is taken. While the node keeps an ended
-    /// epoch the chain reader goes on telling it what the chain revokes,
-    /// however long the hold is.
+    /// links again. Every value is taken.
+    ///
+    /// While the node keeps an ended epoch and the chain reader can read
+    /// the chain, the reader goes on telling it what the chain revokes,
+    /// however long the hold is. A reader that cannot read the chain, or
+    /// one that has ended, tells it nothing: the node then goes on with
+    /// the publication policies it knew last until the hold is spent.
+    /// `max_hold_epochs` is the only limit on that time, and `u64::MAX`
+    /// is none.
     pub epoch: EpochConfig,
     /// The settings of recovery: the bounds of the message store among
     /// them.

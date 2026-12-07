@@ -832,6 +832,59 @@ fn beyond_four_prepared_epochs_the_smallest_index_is_let_go() {
     }
 }
 
+// A state that is in an epoch keeps the inputs of the four after it. When
+// those of the fifth come before it is told a slot of the next epoch, the
+// next one is let go: the node keeps its epoch past the end, for one epoch
+// length, and goes on with the one after. A reader that prepares four
+// epochs ahead and polls in a new epoch before the slot is told does this.
+#[test]
+fn a_fifth_prepared_epoch_before_the_next_has_started_costs_the_next_one() {
+    let in_epoch_1_with_four_prepared = || {
+        let mut state = idle();
+        apply(&mut state, prepared(cip_inputs(1, topic_snapshot(1))));
+        apply(&mut state, tick(cip_epoch_start(1).0));
+        for index in 2..=5 {
+            apply(&mut state, prepared(cip_inputs(index, topic_snapshot(1))));
+        }
+        assert_eq!(index_of(&state), Some(1));
+        assert_eq!(phase_of(&state), EpochPhase::Running);
+        state
+    };
+
+    let mut state = in_epoch_1_with_four_prepared();
+    apply(&mut state, prepared(cip_inputs(6, topic_snapshot(1))));
+    // Epoch 2 was let go: at its first slot the node is still in epoch 1,
+    // past the end, and stays there to the last slot of epoch 2.
+    let held = EpochPhase::Overrun {
+        since: cip_epoch_start(2),
+    };
+    apply(&mut state, tick(cip_epoch_start(2).0));
+    assert_eq!((index_of(&state), phase_of(&state)), (Some(1), held));
+    apply(&mut state, tick(cip_epoch_start(3).0 - 1));
+    assert_eq!((index_of(&state), phase_of(&state)), (Some(1), held));
+    // The four others are kept, and installed each in its turn.
+    for index in 3..=6 {
+        apply(&mut state, tick(cip_epoch_start(index).0));
+        assert_eq!(
+            (index_of(&state), phase_of(&state)),
+            (Some(index), EpochPhase::Running)
+        );
+    }
+
+    // The control: the same inputs after the first slot of epoch 2 was
+    // told let go of nothing, and no epoch is kept past its end.
+    let mut state = in_epoch_1_with_four_prepared();
+    apply(&mut state, tick(cip_epoch_start(2).0));
+    apply(&mut state, prepared(cip_inputs(6, topic_snapshot(1))));
+    for index in 2..=6 {
+        apply(&mut state, tick(cip_epoch_start(index).0));
+        assert_eq!(
+            (index_of(&state), phase_of(&state)),
+            (Some(index), EpochPhase::Running)
+        );
+    }
+}
+
 /// One step of an interleaving of the two events the engine is fed.
 #[derive(Clone, Debug)]
 enum Fed {

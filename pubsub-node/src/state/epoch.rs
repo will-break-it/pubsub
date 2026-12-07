@@ -119,6 +119,11 @@ pub struct EpochConfig {
     pub redial_interval_slots: u64,
     /// For how many epoch lengths at most a node keeps the topology of an
     /// epoch that ended.
+    ///
+    /// A node that keeps an ended epoch while nothing reads the chain for
+    /// it is told of no revocation, so this is also for how long, past
+    /// the end of its epoch, it may go on with publication policies it
+    /// cannot refresh.
     pub max_hold_epochs: u64,
 }
 

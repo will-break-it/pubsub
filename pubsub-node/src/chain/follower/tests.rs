@@ -2329,8 +2329,9 @@ fn a_topic_left_without_an_entry_is_narrowed_to_nobody() {
 
 // The last epoch given is followed for as long as no later one can be
 // given, however long that is: a node that keeps it past its end is told
-// what the chain revokes. `EPOCHS_KEPT_BEHIND` counts the epochs before
-// the last one given, and does not bound this.
+// what the chain revokes, by every poll that reads the chain.
+// `EPOCHS_KEPT_BEHIND` counts the epochs before the last one given, and
+// does not bound this.
 #[test]
 fn the_last_epoch_given_is_narrowed_for_as_long_as_no_later_one_is_given() {
     // Epochs 3 to 12 start in ledger epoch 12, whose nonce the chain has.

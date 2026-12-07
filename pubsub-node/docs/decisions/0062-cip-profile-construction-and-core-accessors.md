@@ -236,8 +236,11 @@ The constructor refuses no epoch settings. It first refused a
 `max_hold_epochs` above the number of epochs the chain reader keeps
 behind the last one it gave; the review of the package showed that the
 reader follows the last epoch it gave for as long as it gives no later
-one, so a hold of any length is told what the chain revokes, and the
-refusal was removed (`deviations.md`, W17-9, W18-4 and W18-10). The lint
+one, so a hold of any length is told what the chain revokes while the
+reader can read the chain, and the refusal was removed (`deviations.md`,
+W17-9, W18-4 and W18-10). While the reader cannot read the chain, or
+after it has ended, no revocation reaches a node that holds, and
+`max_hold_epochs` is the only limit on that time. The lint
 allowances on `CipParts`, `into_cip` and
 `NodeState::epoch_status` are gone: each has a caller outside the tests.
 `Node::epoch_status` and `Node::epoch_context` give a node's caller the
