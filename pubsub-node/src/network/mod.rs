@@ -10,9 +10,18 @@
 //! There is one kind of sender for each network ([`NetworkSender`]): an
 //! enum and not a boxed trait, so that every sender's future is `Send` by
 //! inspection.
+//!
+//! A network that reads its messages off sockets must not read faster than
+//! the node applies them. [`InboundWindow`] is the bound: a reader takes a
+//! place in it before it delivers a frame, and the node's event loop gives
+//! the place back once the frame is applied.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::Semaphore;
 
 use crate::error::NetworkError;
 use crate::message::Message;
@@ -20,6 +29,8 @@ use crate::peer::PeerId;
 
 mod directory;
 mod in_memory;
+#[cfg(test)]
+pub(crate) mod probe;
 #[cfg_attr(
     not(test),
     expect(
@@ -96,6 +107,9 @@ pub trait Network: Send + Sync + 'static {
 pub(crate) enum NetworkSender {
     /// The in-process network.
     InMemory(in_memory::InMemorySender),
+    /// A sender that keeps what it is asked, for the tests of the shell.
+    #[cfg(test)]
+    Probe(probe::ProbeSender),
 }
 
 impl NetworkSender {
@@ -109,6 +123,11 @@ impl NetworkSender {
     ) -> Result<(), NetworkError> {
         match self {
             Self::InMemory(sender) => sender.send(from, to, message).await,
+            #[cfg(test)]
+            Self::Probe(sender) => {
+                sender.sent(to, message);
+                Ok(())
+            }
         }
     }
 }
@@ -127,16 +146,26 @@ pub struct NetworkHandle {
     self_id: PeerId,
     tx: NetworkSender,
     rx: Option<UnboundedReceiver<Inbound>>,
+    /// The bound on the frames the network has delivered and the node has
+    /// not applied yet; `None` for a network that needs none.
+    inbound_window: Option<Arc<InboundWindow>>,
 }
 
 impl NetworkHandle {
     /// The handle of the node `self_id` on a network that sends with `tx`
-    /// and delivers into the mailbox `rx` reads.
-    fn new(self_id: PeerId, tx: NetworkSender, rx: UnboundedReceiver<Inbound>) -> Self {
+    /// and delivers into the mailbox `rx` reads, under `inbound_window` if
+    /// the network bounds what it delivers.
+    fn new(
+        self_id: PeerId,
+        tx: NetworkSender,
+        rx: UnboundedReceiver<Inbound>,
+        inbound_window: Option<Arc<InboundWindow>>,
+    ) -> Self {
         Self {
             self_id,
             tx,
             rx: Some(rx),
+            inbound_window,
         }
     }
 
@@ -169,15 +198,307 @@ impl NetworkHandle {
     pub(crate) fn sender(&self) -> NetworkSender {
         self.tx.clone()
     }
+
+    /// The window the network's readers wait on, for the event loop to
+    /// give a place back after each frame it applies. `None` for a network
+    /// that bounds nothing, as the in-memory network.
+    pub(crate) fn inbound_window(&self) -> Option<Arc<InboundWindow>> {
+        self.inbound_window.clone()
+    }
+}
+
+/// The bound on the frames a network has delivered to a node's mailbox and
+/// the node has not applied yet.
+///
+/// The mailbox itself has no bound. Without this one, peers that send
+/// faster than the node applies would fill it for as long as they liked.
+/// With it a reader waits, reading nothing off its socket, until the node
+/// has caught up, and the peer's own sends back up behind it.
+///
+/// A reader calls [`admit`](Self::admit) before it delivers a frame; the
+/// event loop calls [`release_one`](Self::release_one) after it has applied
+/// a message event. The places taken and the places free always add up to
+/// the window's size.
+pub(crate) struct InboundWindow {
+    /// The places free.
+    permits: Semaphore,
+    /// The places taken: frames admitted and not released yet.
+    outstanding: AtomicUsize,
+}
+
+impl InboundWindow {
+    /// A window of `frames` places.
+    ///
+    /// A window of no place would admit nothing, ever, and is taken as a
+    /// window of one. A size above what the semaphore counts is taken as
+    /// that.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "built by a network that reads frames off sockets, which the TCP network is the first to do"
+        )
+    )]
+    pub(crate) fn new(frames: usize) -> Self {
+        Self {
+            permits: Semaphore::new(frames.clamp(1, Semaphore::MAX_PERMITS)),
+            outstanding: AtomicUsize::new(0),
+        }
+    }
+
+    /// The reader's side: wait for a free place and take it, for one frame
+    /// about to be delivered. Places are given in the order they were
+    /// asked for.
+    ///
+    /// A caller that stops waiting has taken nothing.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "called by a network that reads frames off sockets, which the TCP network is the first to do"
+        )
+    )]
+    pub(crate) async fn admit(&self) {
+        // The semaphore is never closed, so a place is always given in the
+        // end; were it closed, nothing would be taken and nothing counted.
+        if let Ok(permit) = self.permits.acquire().await {
+            permit.forget();
+            self.outstanding.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The event loop's side: one message event has been applied; give
+    /// back the place of one frame.
+    ///
+    /// With no place taken it does nothing. An event that was put on the
+    /// node's queue directly, and not delivered by the network, took no
+    /// place, and the window must not grow by it.
+    ///
+    /// The loop calls this for every message event it applies and cannot
+    /// tell the two apart. So an event put on the queue directly, applied
+    /// while frames hold places, gives one of those places back early, and
+    /// the release for that frame then finds nothing taken. The places
+    /// taken and free still add up to the window. What the queue can hold
+    /// beyond the window is one message for each event put on it
+    /// directly, which the node's own application can do and no peer can.
+    pub(crate) fn release_one(&self) {
+        let released = self
+            .outstanding
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |taken| {
+                taken.checked_sub(1)
+            })
+            .is_ok();
+        if released {
+            self.permits.add_permits(1);
+        }
+    }
+
+    /// The places taken: the frames admitted and not released yet.
+    #[cfg(test)]
+    pub(crate) fn outstanding(&self) -> usize {
+        self.outstanding.load(Ordering::SeqCst)
+    }
+
+    /// The places free.
+    #[cfg(test)]
+    pub(crate) fn free(&self) -> usize {
+        self.permits.available_permits()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Network;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use proptest::prelude::*;
+
+    use super::{InboundWindow, Network};
     use crate::node::{Node, NodeParts};
     use crate::peer::PeerId;
 
     fn is_send<T: Send>(_: T) {}
+
+    /// Ask the window for a place and say whether it is given at once. A
+    /// caller that is not given one stops waiting.
+    fn admitted_at_once(window: &InboundWindow) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        let asking = pin!(window.admit());
+        matches!(asking.poll(&mut cx), Poll::Ready(()))
+    }
+
+    /// Let the tasks that are ready run.
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The end of a task that is expected to end: a test that would hang
+    /// fails here.
+    async fn ends(task: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the reader was given a place")
+            .expect("the reader did not panic");
+    }
+
+    // A window of two frames admits two at once. A third reader waits: it
+    // is given no place while both are taken, however long it waits, and
+    // is given one as soon as a frame is released.
+    #[tokio::test]
+    async fn admit_waits_when_every_place_is_taken() {
+        let window = Arc::new(InboundWindow::new(2));
+        assert!(admitted_at_once(&window));
+        assert!(admitted_at_once(&window));
+        assert_eq!((window.outstanding(), window.free()), (2, 0));
+        assert!(!admitted_at_once(&window));
+
+        let reader = tokio::spawn({
+            let window = Arc::clone(&window);
+            async move { window.admit().await }
+        });
+        settle().await;
+        assert!(!reader.is_finished(), "a reader waits at capacity");
+        assert_eq!((window.outstanding(), window.free()), (2, 0));
+
+        window.release_one();
+        ends(reader).await;
+        // One frame was released and the waiting one admitted.
+        assert_eq!((window.outstanding(), window.free()), (2, 0));
+    }
+
+    // A reader that stops waiting has taken nothing: the place it asked
+    // for goes to the next one that asks.
+    #[test]
+    fn a_reader_that_stops_waiting_takes_no_place() {
+        let window = InboundWindow::new(1);
+        assert!(admitted_at_once(&window));
+        for _ in 0..3 {
+            assert!(!admitted_at_once(&window));
+        }
+        assert_eq!((window.outstanding(), window.free()), (1, 0));
+        window.release_one();
+        assert_eq!((window.outstanding(), window.free()), (0, 1));
+        assert!(admitted_at_once(&window));
+    }
+
+    // One release gives back one place: after it exactly one more frame is
+    // admitted, and after two more exactly two.
+    #[test]
+    fn release_one_gives_back_one_place_for_each_frame() {
+        let window = InboundWindow::new(3);
+        for _ in 0..3 {
+            assert!(admitted_at_once(&window));
+        }
+        assert!(!admitted_at_once(&window));
+
+        window.release_one();
+        assert_eq!((window.outstanding(), window.free()), (2, 1));
+        assert!(admitted_at_once(&window));
+        assert!(!admitted_at_once(&window));
+
+        window.release_one();
+        window.release_one();
+        assert_eq!((window.outstanding(), window.free()), (1, 2));
+        assert!(admitted_at_once(&window));
+        assert!(admitted_at_once(&window));
+        assert!(!admitted_at_once(&window));
+    }
+
+    // A release with no place taken does nothing: the count of places
+    // taken does not go below zero and the window does not grow. This is
+    // the release the event loop makes for a message event that was put on
+    // its queue directly.
+    #[test]
+    fn release_one_with_no_place_taken_does_nothing() {
+        let window = InboundWindow::new(2);
+        for _ in 0..5 {
+            window.release_one();
+        }
+        assert_eq!((window.outstanding(), window.free()), (0, 2));
+
+        // And after frames: more releases than frames give back no more
+        // than the frames took.
+        assert!(admitted_at_once(&window));
+        for _ in 0..4 {
+            window.release_one();
+        }
+        assert_eq!((window.outstanding(), window.free()), (0, 2));
+        assert!(admitted_at_once(&window));
+        assert!(admitted_at_once(&window));
+        assert!(!admitted_at_once(&window), "the window is still of two");
+    }
+
+    // Readers that wait are given their places in the order they asked.
+    #[tokio::test]
+    async fn places_are_given_in_the_order_they_were_asked_for() {
+        let window = Arc::new(InboundWindow::new(1));
+        assert!(admitted_at_once(&window));
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            readers.push(tokio::spawn({
+                let window = Arc::clone(&window);
+                async move { window.admit().await }
+            }));
+            // Each reader is waiting before the next one asks.
+            settle().await;
+        }
+        for served in 0..3 {
+            window.release_one();
+            settle().await;
+            let finished: Vec<bool> = readers
+                .iter()
+                .map(tokio::task::JoinHandle::is_finished)
+                .collect();
+            let expected: Vec<bool> = (0..3).map(|n| n <= served).collect();
+            assert_eq!(finished, expected, "after release {served}");
+        }
+        for reader in readers {
+            ends(reader).await;
+        }
+    }
+
+    // A window of no place would admit nothing, ever: it is a window of
+    // one.
+    #[test]
+    fn a_window_of_no_place_is_a_window_of_one() {
+        let window = InboundWindow::new(0);
+        assert_eq!(window.free(), 1);
+        assert!(admitted_at_once(&window));
+        assert!(!admitted_at_once(&window));
+    }
+
+    proptest! {
+        // Any sequence of frames asked for and releases, over a window of
+        // any size: a frame is admitted at once exactly when a place is
+        // free, a release frees a place exactly when one is taken, and the
+        // places taken and the places free always add up to the window.
+        #[test]
+        fn the_places_taken_and_free_add_up_to_the_window(
+            size in 1usize..6,
+            // `true` asks for a place, `false` releases one.
+            asks in proptest::collection::vec(any::<bool>(), 0..64),
+        ) {
+            let window = InboundWindow::new(size);
+            let mut taken = 0usize;
+            for ask in asks {
+                if ask {
+                    let room = taken < size;
+                    prop_assert_eq!(admitted_at_once(&window), room);
+                    taken += usize::from(room);
+                } else {
+                    window.release_one();
+                    taken = taken.saturating_sub(1);
+                }
+                prop_assert_eq!(window.outstanding(), taken);
+                prop_assert_eq!(window.free(), size - taken);
+            }
+        }
+    }
 
     // What the trait promises of a network that is not named: its
     // registration can be awaited on a spawned task, and so can the

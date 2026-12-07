@@ -1,0 +1,120 @@
+//! A network of one node whose other end is a test.
+//!
+//! The test delivers what a network would deliver, a frame as a reader
+//! would (waiting on the window when the network has one) or the word that
+//! a session ended, and reads back what the node sent.
+
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+use super::{Inbound, InboundWindow, Network, NetworkHandle, NetworkSender, RoutingFrame};
+use crate::error::NetworkError;
+use crate::message::Message;
+use crate::peer::PeerId;
+
+/// What the node asked of the network, in the order it asked.
+#[derive(Default)]
+struct Asked {
+    sent: Vec<(PeerId, Message)>,
+}
+
+/// The sender of a [`ProbeNetwork`]: it keeps what it is asked.
+#[derive(Clone, Default)]
+pub(crate) struct ProbeSender {
+    asked: Arc<Mutex<Asked>>,
+}
+
+impl ProbeSender {
+    pub(super) fn sent(&self, to: &PeerId, message: Message) {
+        let mut asked = self.asked.lock().expect("not poisoned");
+        asked.sent.push((to.clone(), message));
+    }
+}
+
+/// The network: it registers one node, once.
+pub(crate) struct ProbeNetwork {
+    mailbox: Mutex<Option<UnboundedReceiver<Inbound>>>,
+    sender: ProbeSender,
+    window: Option<Arc<InboundWindow>>,
+}
+
+/// The test's end of a [`ProbeNetwork`].
+pub(crate) struct Probe {
+    inbound: UnboundedSender<Inbound>,
+    sender: ProbeSender,
+    window: Option<Arc<InboundWindow>>,
+}
+
+impl ProbeNetwork {
+    /// A network whose handle has a window of `window` frames, or none,
+    /// and the test's end of it.
+    pub(crate) fn new(window: Option<usize>) -> (Self, Probe) {
+        let (inbound, mailbox) = unbounded_channel();
+        let sender = ProbeSender::default();
+        let window = window.map(|frames| Arc::new(InboundWindow::new(frames)));
+        let network = Self {
+            mailbox: Mutex::new(Some(mailbox)),
+            sender: sender.clone(),
+            window: window.clone(),
+        };
+        let probe = Probe {
+            inbound,
+            sender,
+            window,
+        };
+        (network, probe)
+    }
+}
+
+impl Network for ProbeNetwork {
+    async fn register(&self, id: PeerId) -> Result<NetworkHandle, NetworkError> {
+        let mailbox = self.mailbox.lock().expect("not poisoned").take();
+        let Some(mailbox) = mailbox else {
+            return Err(NetworkError::DuplicateRegistration(id));
+        };
+        Ok(NetworkHandle::new(
+            id,
+            NetworkSender::Probe(self.sender.clone()),
+            mailbox,
+            self.window.clone(),
+        ))
+    }
+}
+
+impl Probe {
+    /// Deliver `message` as from `from`, as a reader of the network does:
+    /// it takes a place in the window first, waiting for one, when the
+    /// network has a window.
+    pub(crate) async fn deliver(&self, from: PeerId, message: Message) {
+        if let Some(window) = &self.window {
+            window.admit().await;
+        }
+        self.hand_over(Inbound::Frame(RoutingFrame { from, message }));
+    }
+
+    /// Put `inbound` in the mailbox as it is, taking no place in the
+    /// window: for a frame whose place the test took itself.
+    pub(crate) fn hand_over(&self, inbound: Inbound) {
+        let _ = self.inbound.send(inbound);
+    }
+
+    /// Say that the session with `peer` ended.
+    pub(crate) fn disconnect(&self, peer: PeerId) {
+        self.hand_over(Inbound::PeerDisconnected(peer));
+    }
+
+    /// The network's window.
+    ///
+    /// # Panics
+    ///
+    /// If the network was made without one.
+    pub(crate) fn window(&self) -> &InboundWindow {
+        self.window.as_deref().expect("a network with a window")
+    }
+
+    /// What the node sent, in order.
+    pub(crate) fn sent(&self) -> Vec<(PeerId, Message)> {
+        self.sender.asked.lock().expect("not poisoned").sent.clone()
+    }
+}

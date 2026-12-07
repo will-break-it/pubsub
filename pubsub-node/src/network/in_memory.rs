@@ -117,12 +117,17 @@ impl Network for InMemoryNetwork {
         guard.insert(id.clone(), tx);
         drop(guard);
 
+        // The mailbox has no bound and the handle no window: nothing reads
+        // this network's messages off a socket, so there is no reader to
+        // hold back, and what one node of the process can queue at another
+        // is the process's own doing.
         Ok(NetworkHandle::new(
             id,
             NetworkSender::InMemory(InMemorySender {
                 registry: Arc::clone(&self.registry),
             }),
             rx,
+            None,
         ))
     }
 }

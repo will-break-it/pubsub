@@ -318,6 +318,9 @@ impl Node {
         // id inside the loop task (to stamp outbound frames as `from`).
         let sender = handle.sender();
         let loop_self_id = handle.id().clone();
+        // The bound on what the network's readers deliver ahead of the
+        // loop, for a network that has one.
+        let inbound_window = handle.inbound_window();
 
         let state: Arc<Mutex<NodeState>> = Arc::new(Mutex::new(state));
         let state_for_task = Arc::clone(&state);
@@ -340,12 +343,25 @@ impl Node {
                 // that termination is the signal `shutdown` awaits, guaranteeing
                 // the notices were handed to the network first.
                 let is_shutdown = matches!(event, Event::Shutdown);
+                // The same kind of carve-out, for a resource of the shell:
+                // a frame the network delivered holds a place in the
+                // network's window until it is applied.
+                let is_message = matches!(event, Event::MessageReceived { .. });
                 let effects = {
                     let mut guard = state_for_task
                         .lock()
                         .expect("event loop: state mutex poisoned");
                     apply(&mut guard, event)
                 };
+                // Once for each message event applied. The loop cannot tell
+                // a frame from a message event that was put on the queue
+                // directly; the window does nothing for a release that
+                // finds no place taken.
+                if is_message {
+                    if let Some(window) = &inbound_window {
+                        window.release_one();
+                    }
+                }
                 for effect in effects {
                     execute_effect(&sender, &loop_self_id, notifications.as_ref(), effect).await;
                 }
@@ -1173,8 +1189,12 @@ mod tests {
         };
         use crate::error::{NetworkError, NodeError};
         use crate::event::Event;
-        use crate::message::{MessagePayload, PlainMessage, PublisherId, SignedMessage};
-        use crate::network::{InMemoryNetwork, Network};
+        use crate::message::{
+            ConnectionAction, LinkMessage, Message, MessagePayload, PlainLink, PlainMessage,
+            PublisherId, SignedMessage,
+        };
+        use crate::network::probe::{Probe, ProbeNetwork};
+        use crate::network::{InMemoryNetwork, Inbound, Network, RoutingFrame};
         use crate::peer::PeerId;
         use crate::profile::{CipProfile, DeploymentId, Profile, ProfileError};
         use crate::received::Origin;
@@ -1227,7 +1247,7 @@ mod tests {
 
         /// Parts that make a node of the CIP profile for the numbered node.
         /// A test changes one of them and reads what the constructor says.
-        fn parts(n: u8, network: &Arc<InMemoryNetwork>) -> NodeParts<InMemoryNetwork> {
+        fn parts<N: Network>(n: u8, network: &Arc<N>) -> NodeParts<N> {
             NodeParts {
                 profile: profile(),
                 self_id: identity(n),
@@ -1901,6 +1921,275 @@ mod tests {
             );
             // The network producer and the one that follows the registries.
             assert_eq!(node.producers.len(), 2);
+        }
+
+        // ---- over a network that bounds what it delivers -----------------------
+
+        /// A node of the CIP profile for node 1 over a network whose other
+        /// end the test holds, with a window of `window` frames or none.
+        async fn probed(window: Option<usize>) -> (Node, Probe) {
+            let (network, probe) = ProbeNetwork::new(window);
+            let node = Node::from_parts(parts(1, &Arc::new(network)))
+                .await
+                .expect("a node");
+            (node, probe)
+        }
+
+        /// A message for the node to apply. It is one the node drops: what
+        /// the window counts is that it was applied.
+        fn some_message(sequence: u64) -> Message {
+            Message::Dissemination(super::message(sequence))
+        }
+
+        /// The places of the window: those taken and those free.
+        fn places(probe: &Probe) -> (usize, usize) {
+            (probe.window().outstanding(), probe.window().free())
+        }
+
+        // Six frames through a window of two. A reader takes a place for
+        // each frame before it delivers it, so the third is delivered only
+        // because the loop gave back the place of one it had applied, and
+        // so on. When all are applied every place is free, and there are
+        // two of them, no more.
+        #[tokio::test(start_paused = true)]
+        async fn the_loop_gives_a_place_back_for_each_frame_it_applies() {
+            let (_node, probe) = probed(Some(2)).await;
+            for sequence in 0..6 {
+                let delivering = probe.deliver(identity(2), some_message(sequence));
+                tokio::time::timeout(Duration::from_secs(60), delivering)
+                    .await
+                    .expect("the reader is given a place");
+            }
+            settle().await;
+            assert_eq!(places(&probe), (0, 2));
+
+            // One place for one frame: of two frames that were read, the
+            // one that is applied frees its place and the other keeps its
+            // own until it is applied too.
+            probe.window().admit().await;
+            probe.window().admit().await;
+            for (sequence, left) in [(6, (1, 1)), (7, (0, 2))] {
+                probe.hand_over(Inbound::Frame(RoutingFrame {
+                    from: identity(2),
+                    message: some_message(sequence),
+                }));
+                settle().await;
+                assert_eq!(places(&probe), left);
+            }
+        }
+
+        // The places are given back for message events only. While two
+        // frames hold the window's places, having been read and not
+        // delivered yet, every other event the node applies leaves them
+        // taken: a dial tick, a slot, the end of a session.
+        #[tokio::test(start_paused = true)]
+        async fn the_loop_gives_no_place_back_for_an_event_that_is_no_message() {
+            let (node, probe) = probed(Some(2)).await;
+            probe.window().admit().await;
+            probe.window().admit().await;
+
+            let queue = node.events();
+            queue.push(Event::Heartbeat);
+            queue.push(Event::SlotTick { slot: Slot(3) });
+            queue.push(Event::Epoch { nonce: 9 });
+            probe.disconnect(identity(2));
+            settle().await;
+            assert_eq!(node.epoch_status().now, Slot(3), "the events were applied");
+            assert_eq!(places(&probe), (2, 0));
+        }
+
+        // A message event that was put on the node's queue directly took
+        // no place in the window. The loop's release for it finds nothing
+        // taken and does nothing: the count does not go below zero and the
+        // window does not grow.
+        #[tokio::test(start_paused = true)]
+        async fn a_message_event_put_on_the_queue_directly_frees_no_place() {
+            let (node, probe) = probed(Some(2)).await;
+            let queue = node.events();
+            for sequence in 0..5 {
+                queue.push(Event::MessageReceived {
+                    from: identity(2),
+                    message: some_message(sequence),
+                });
+            }
+            queue.push(Event::SlotTick { slot: Slot(3) });
+            settle().await;
+            assert_eq!(node.epoch_status().now, Slot(3), "the events were applied");
+            assert_eq!(places(&probe), (0, 2));
+        }
+
+        // What the loop cannot tell: such an event from a frame. While a
+        // frame holds a place, a message event put on the queue directly
+        // gives that place back early, and the frame's own release then
+        // finds nothing taken. The places taken and free still add up to
+        // the window, so the readers are never given more than the window
+        // at once; what the queue may hold beyond it is one message for
+        // each event put there directly, which only the node's own
+        // application can do.
+        #[tokio::test(start_paused = true)]
+        async fn a_message_event_put_on_the_queue_directly_can_free_a_frame_s_place_early() {
+            let (node, probe) = probed(Some(2)).await;
+            // A frame that was read and is not delivered yet.
+            probe.window().admit().await;
+            assert_eq!(places(&probe), (1, 1));
+
+            node.events().push(Event::MessageReceived {
+                from: identity(2),
+                message: some_message(0),
+            });
+            settle().await;
+            assert_eq!(places(&probe), (0, 2));
+
+            // The frame arrives and is applied: nothing more is freed.
+            let frame = Inbound::Frame(RoutingFrame {
+                from: identity(2),
+                message: some_message(1),
+            });
+            probe.hand_over(frame);
+            settle().await;
+            assert_eq!(places(&probe), (0, 2));
+        }
+
+        // A node over a network that has no window gives nothing back and
+        // needs none: the in-memory network's handle carries none.
+        #[tokio::test(start_paused = true)]
+        async fn a_network_without_a_window_is_served_as_before() {
+            let (node, probe) = probed(None).await;
+            for sequence in 0..4 {
+                probe.deliver(identity(2), some_message(sequence)).await;
+            }
+            node.events().push(Event::SlotTick { slot: Slot(3) });
+            settle().await;
+            assert_eq!(node.epoch_status().now, Slot(3));
+
+            let network = InMemoryNetwork::new();
+            let handle = network.register(identity(5)).await.expect("registers");
+            assert!(handle.inbound_window().is_none());
+        }
+
+        // ---- over a network that holds sessions --------------------------------
+
+        /// A link message from the numbered node for node 1, carrying
+        /// `action` on the topic in epoch zero, signed by the emitter.
+        fn link(emitter: u8, action: fn(TopicId) -> ConnectionAction) -> Message {
+            let plain = PlainLink {
+                emitter: identity(emitter),
+                action: action(topic()),
+                epoch: EpochIndex::ZERO,
+            };
+            let preimage = plain
+                .signed_bytes(&deployment(), &identity(1))
+                .expect("a message with a CIP form");
+            let signature = signer(emitter).sign(&preimage);
+            Message::Link(LinkMessage { plain, signature })
+        }
+
+        fn request(topic: TopicId) -> ConnectionAction {
+            ConnectionAction::Request { topic }
+        }
+
+        fn accepted(topic: TopicId) -> ConnectionAction {
+            ConnectionAction::Accepted { topic }
+        }
+
+        /// What the node sent from the `from`-th message on: the peer and
+        /// the action of each, which must be a link message on the topic.
+        fn link_sends(probe: &Probe, from: usize) -> Vec<(PeerId, ConnectionAction)> {
+            probe
+                .sent()
+                .into_iter()
+                .skip(from)
+                .map(|(to, message)| {
+                    let Message::Link(link) = message else {
+                        panic!("the node sent something that is no link message");
+                    };
+                    (to, link.plain.action)
+                })
+                .collect()
+        }
+
+        /// Node 1 in epoch zero with nodes 2 and 3 on the topic, linked
+        /// with both: it asked both and both accepted.
+        async fn linked_with_two() -> (Node, Probe) {
+            let (node, probe) = probed(None).await;
+            let queue = node.events();
+            queue.push(Event::SlotTick { slot: Slot(0) });
+            queue.push(Event::EpochInputs(Box::new(inputs(0, &[1, 2, 3]))));
+            settle().await;
+            let asks = link_sends(&probe, 0);
+            assert!(asks.iter().all(|(_, action)| *action == request(topic())));
+            let asked: BTreeSet<PeerId> = asks.into_iter().map(|(to, _)| to).collect();
+            assert_eq!(asked, BTreeSet::from([identity(2), identity(3)]));
+            for n in [2, 3] {
+                probe.deliver(identity(n), link(n, accepted)).await;
+            }
+            settle().await;
+            assert_eq!(linked(&node), BTreeSet::from([identity(2), identity(3)]));
+            (node, probe)
+        }
+
+        // The network says that the session with a peer ended. The node
+        // gives up its links with that peer and with no other, tells
+        // nobody, and asks that peer again at its next dial pass; the
+        // peer's answer forms the link again.
+        #[tokio::test(start_paused = true)]
+        async fn a_session_that_ends_takes_the_links_with_its_peer_until_the_next_dial_pass() {
+            let (node, probe) = linked_with_two().await;
+            let sent = probe.sent().len();
+
+            probe.disconnect(identity(2));
+            settle().await;
+            assert_eq!(linked(&node), BTreeSet::from([identity(3)]));
+            let with_two = |peers: Vec<PeerId>| peers.contains(&identity(2));
+            assert!(!with_two(
+                node.upstream_relays()
+                    .into_iter()
+                    .map(|(peer, _, _)| peer)
+                    .collect()
+            ));
+            assert!(!with_two(
+                node.downstream_relays()
+                    .into_iter()
+                    .map(|(peer, _)| peer)
+                    .collect()
+            ));
+            assert_eq!(probe.sent().len(), sent, "nobody is told");
+
+            // The slot clock brings the next dial passes of the epoch.
+            let queue = node.events();
+            for slot in 1..=40 {
+                queue.push(Event::SlotTick { slot: Slot(slot) });
+            }
+            settle().await;
+            let asked = link_sends(&probe, sent);
+            assert!(!asked.is_empty(), "a dial pass asks again");
+            assert!(
+                asked
+                    .iter()
+                    .all(|ask| *ask == (identity(2), request(topic()))),
+                "only the peer whose session ended is asked, and only for a link: {asked:?}"
+            );
+
+            probe.deliver(identity(2), link(2, accepted)).await;
+            settle().await;
+            assert_eq!(linked(&node), BTreeSet::from([identity(2), identity(3)]));
+        }
+
+        // The peer whose session ended asks for the link itself, over its
+        // new session: it is answered `Accepted` and the link is formed
+        // again.
+        #[tokio::test(start_paused = true)]
+        async fn a_peer_whose_session_ended_is_accepted_again_when_it_asks() {
+            let (node, probe) = linked_with_two().await;
+            probe.disconnect(identity(3));
+            settle().await;
+            assert_eq!(linked(&node), BTreeSet::from([identity(2)]));
+            let sent = probe.sent().len();
+
+            probe.deliver(identity(3), link(3, request)).await;
+            settle().await;
+            assert_eq!(link_sends(&probe, sent), [(identity(3), accepted(topic()))]);
+            assert_eq!(linked(&node), BTreeSet::from([identity(2), identity(3)]));
         }
     }
 }
