@@ -3571,16 +3571,17 @@ The plan lists `src/network/mod.rs`, `src/network/in_memory.rs`,
   refunded; the upstream map left, and the downstream map; a pending
   dial kept; one topic only; every peer's links; a report emitted; a
   `Terminated` sent; a dial pass made at once; an epoch required; the
-  prototype state acting; the CIP state ignoring. The window, the loop and the producer (10): a release for
-  every event, none, two, one for the end of a session only; a release
-  that does not look at the count; an `admit` that does not count; a
-  permit given back when the reader returns; a window of zero left as
-  zero; the end of a session dropped by the producer, or passed on with
-  another peer. The report (4): every `Misbehaved` reported; the node
-  itself reported; two reports for one; the report naming another peer
-  than the one that delivered. The trait (1): with `async fn register`
-  the check of `Send` does not compile. The window's and the shell's
-  tests were run 50 times without a failure.
+  prototype state acting; the CIP state ignoring. The window, the loop
+  and the producer (10): a release for every event, none, two, one for
+  the end of a session only; a release that does not look at the count;
+  an `admit` that does not count; a permit given back when the reader
+  returns; a window of zero left as zero; the end of a session dropped
+  by the producer, or passed on with another peer. The report (4): every
+  `Misbehaved` reported; the node itself reported; two reports for one;
+  the report naming another peer than the one that delivered. The trait
+  (1): with `async fn register` the check of `Send` does not compile.
+  The window's and the shell's tests were run 50 times without a
+  failure.
 
 ### W21-9 — the experiments and the seam
 
