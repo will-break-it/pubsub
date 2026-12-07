@@ -2625,3 +2625,77 @@ and what each fails.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1713 tests pass in the library (1695 before), and the
 six of the pin with their recorded digests.
+
+## Addendum 26 — 2026-12-07 (the check of the WP31 fixes: F155–F156)
+
+Numbered in the lane that built WP31, like addendum 25.
+
+The check of the fixes for F141–F154 made two findings, both about the
+reserve of F142 (`ACCEPT_HEAD_RESERVE`). Each was checked against the
+code, DESIGN 14.1, 14.2 and 17, and the CIP ("Dissemination, recovery
+and retention"), and reproduced by a test through `apply` before
+anything was changed. Both are confirmed. One is resolved in the code,
+at a price that is recorded; the other is recorded and left to the
+owner.
+
+- **F155 (F142 not closed; old messages above the head)** — the reserve
+  applies to a message at or below the head the node has, and a message
+  above it, or the first of a stream, uses the whole allowance. Old
+  genuine messages that reach a node before any new message of the
+  stream, in ascending order, are above its head. Checked: confirmed,
+  default settings. A peer brings the sequence numbers 0 to 14 of a
+  publisher at the largest payload and one message for what is left of
+  the allowance, all accepted; the stream's new messages from another
+  peer, of the largest payload and of four bytes, are refused as
+  `RateLimited`; for twenty ticks one more old message per tick is
+  accepted (20 of 20) and both new messages of the tick are refused (40
+  of 40). The first new message that is accepted ends it: the head
+  moves to it, what is left of the replay was given up, and the reserve
+  holds. `deviations.md`, W31-9, said that what a stream publishes now
+  "is never held up by its past", which is not so here, and the note on
+  WP39 did not have the case. **Not resolved in the code, and
+  recorded**: the two messages are both genuine and both above the
+  head, and nothing the node holds tells an old one from a new one. A
+  remedy is a decision the design has not made: a share of a stream's
+  allowance per link, at the cost of a record per stream and link and
+  of the burst one honest peer can deliver, or a rule on the signed
+  timestamp, to which the CIP gives no consensus meaning. One test
+  holds the case and its end,
+  `a_stream_met_from_its_beginning_is_held_up_until_a_new_message_is_accepted`.
+  W31-9 states it as the second thing the reserve does not cover; ADR
+  0058; the note on WP39 beside feedback item 25.
+- **F156 (MINOR to MODERATE, introduced by the fix of F142; an honest
+  burst out of order is refused)** — a message that arrives after its
+  successor fills a missing position, so under the reserve it needed its
+  size and 524,288 bytes more. Checked: confirmed, default settings and
+  no peer at fault. Fourteen messages of the largest payload from one
+  peer, each pair in the wrong order (1, 0, 3, 2, and so on), 921,088
+  bytes and within the capacity: the sequence numbers 6, 8, 10 and 12
+  were refused as `RateLimited` and left as four missing ranges. Under
+  reordering the burst of a stream was seven such messages, not the
+  fifteen of DESIGN 14.1, and a refused message comes back only by
+  recovery, which is held to the same reserve. **Resolution**: the
+  reserve is for what the node knows to be past. A message for a
+  position given up, one for a gap the application was told of, and a
+  second content leave it; a message for a gap still in its grace
+  period, which is messages in transit by DESIGN 14.2, uses the whole
+  allowance like one above the head. Two tests, each failing before the
+  change: `a_burst_that_arrives_out_of_order_has_the_whole_allowance`
+  (fifteen messages in three orders, the sixteenth refused, nothing left
+  missing) and `a_fill_leaves_the_reserve_once_its_gap_is_declared`.
+  **The price, recorded for the owner to decide**: a node that meets a
+  stream late by a new message suspects the `backfill_window` positions
+  below it, and for the grace period, two ticks by default and without
+  an upper bound in the settings, a peer that replays them has the whole
+  allowance; the second test asserts where that ends. W31-9, the first
+  thing the reserve does not cover; W31-14; ADR 0058.
+
+Four single changes were made to `decide` in the checkout, the 46 tests
+of `cip_recovery` run against each, and the file put back: no reserve (3
+tests fail); every fill with the whole allowance (1); a given-up position
+with the whole allowance (2); the reserve on a suspected gap and not on a
+declared one (2).
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1716 tests pass in the library (1713 before), and the
+six of the pin with their recorded digests.

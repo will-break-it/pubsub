@@ -3035,27 +3035,83 @@ delivered twice within the life of a track.
   permitted rate"). The tick is the last one the slot clock told; a state
   that was never told one is at tick 0, where every stream has its
   capacity and regains nothing.
-- **The reserve for the head** (review of WP31, `analysis.md`, F142; not
-  in the design). The design has one allowance per stream, and every
-  message a peer brings draws on it, also one for a given-up position
-  below the floor. A node that met a stream late has the whole of its
-  history as given-up positions, so a linked peer that replayed fifteen
-  old messages of the largest payload, each genuine and each accepted
-  late and sent on, had the stream's new messages refused as
-  `RateLimited`, and one more per tick kept it so; the replay being
-  forwarded, at every node downstream that met the stream late as well.
-  **Built now**: a message above the head of its stream, or the first of
-  a stream, may use the whole allowance. One at or below the head is
-  accepted only if the allowance covers it and `ACCEPT_HEAD_RESERVE`
-  more, half the capacity, a constant of the implementation like the
-  two of DESIGN 14.1. What a stream publishes now, at up to the rate the
-  allowance regains, is therefore never held up by its past; the burst a
-  replay can take from it is half the capacity.
-  `old_messages_leave_half_the_allowance_to_the_head_of_the_stream`.
-  **Consequence for recovery**: a recovered message is at or below the
-  head, so recovery proceeds while the allowance is above its half, and
-  waits while a stream publishes at the full rate from an allowance
-  below it. Carried to the note on WP39 beside feedback item 25.
+- **The reserve for a stream's past** (review of WP31, `analysis.md`,
+  F142, and the check of its fix, F155 and F156; not in the design). The
+  design has one allowance per stream, and every message a peer brings
+  draws on it, also one for a given-up position below the floor. A node
+  that met a stream late has the whole of its history as given-up
+  positions, so a linked peer that replayed fifteen old messages of the
+  largest payload, each genuine and each accepted late and sent on, had
+  the stream's new messages refused as `RateLimited`, and one more per
+  tick kept it so; the replay being forwarded, at every node downstream
+  that met the stream late as well.
+  **Built**: where the node knows a message to be of its stream's past,
+  the message is accepted only if the allowance covers it and
+  `ACCEPT_HEAD_RESERVE` more, half the capacity, a constant of the
+  implementation like the two of DESIGN 14.1. That is a message for a
+  position given up, one for a gap the application was told of, and a
+  second content for an accepted position. A message above the head of
+  its stream, the first of a stream, and one for a gap still in its grace
+  period may use the whole allowance. What a stream publishes now, at up
+  to the rate the allowance regains, is therefore not held up by the
+  positions the node gave up or declared missing; the burst a replay of
+  those can take is half the capacity.
+  `old_messages_leave_half_the_allowance_to_the_head_of_the_stream`,
+  `a_fill_leaves_the_reserve_once_its_gap_is_declared`.
+- **Why a gap in its grace period is not held to the reserve** (F156).
+  As first built (`23f18db`) every message at or below the head left the
+  reserve, and a message that arrives after its successor is such a
+  message. Fourteen messages of the largest payload from one peer, each
+  pair in the wrong order, 921,088 bytes and within the capacity, had
+  four refused, with no peer at fault: under the reordering of a mesh
+  the burst a stream could deliver was seven such messages and not the
+  fifteen of DESIGN 14.1, and a refused message is not sent again by
+  dissemination. A gap in its grace period is messages in transit by the
+  design's own definition (14.2), so its fill is taken as the stream's
+  present. A node whose `gap_grace_ticks` is zero declares every gap at
+  once and so holds every such message to the reserve.
+  `a_burst_that_arrives_out_of_order_has_the_whole_allowance`, in three
+  orders.
+- **What the reserve does not cover**: two cases in which genuine old
+  messages still take the allowance of new ones. Neither is closed, and
+  both are **a decision for the owner**.
+  1. *The grace period of a stream met late* (F156, the price of the
+     bullet above). A node that meets a stream late by a new message has
+     the `backfill_window` positions below it as one suspected gap. For
+     `gap_grace_ticks` ticks, two under the default settings, a peer that
+     replays those positions has the whole allowance: fifteen of the
+     largest payload at once and one for each further tick, and the new
+     messages of those ticks are refused. The tick that declares the gap
+     ends it. The setting has no upper bound, so an operator who raises
+     the grace period raises this with it. The other choice is the one
+     first built, which halves the burst of every stream under
+     reordering.
+  2. *A stream whose present the node has not met* (F155). The node
+     knows a stream's past only below its own head. Old messages that a
+     peer brings in ascending order to a node that is new to the stream,
+     or whose head is behind them, are above the head and are taken for
+     the stream: sixteen take the whole allowance, and then one of the
+     largest payload per tick is accepted while every new message of the
+     tick, of the largest payload or of four bytes, is refused
+     (reproduced for twenty ticks). It ends with the first new message
+     that is accepted, one that arrives before the old one of its tick:
+     the head is then where the stream is, the rest of the replay was
+     given up, and the reserve holds. Until then it lasts as long as the
+     peer has history to bring.
+     `a_stream_met_from_its_beginning_is_held_up_until_a_new_message_is_accepted`
+     asserts both halves. Both messages are genuine and above the head,
+     and nothing the node holds tells them apart. A remedy needs
+     something the design does not have: a share of a stream's allowance
+     for each link, which costs a record per stream and link and takes
+     from the burst one honest peer can deliver; or a rule on the
+     message's timestamp, which the publisher signs and which the CIP
+     gives no consensus meaning and forbids relying on for ordering. Not
+     built.
+- **Consequence for recovery**: a recovered message is for a declared
+  gap or a given-up position, so recovery proceeds while the allowance
+  is above its half, and waits while a stream publishes at the full rate
+  from an allowance below it. All of the above is carried to the note on
+  WP39 beside feedback item 25.
 - **A refusal takes nothing from the allowance**, whatever the refusal:
   `a_refused_message_takes_nothing_from_the_allowance`, and the
   fingerprint of `assert_dropped_unchanged`, which holds the whole track.
@@ -3191,6 +3247,28 @@ package that pass with the rule they are about removed. What was done:
   verification for. Which of the two, or a charge per refused copy on
   the peer that sent it, is a decision for the owner; nothing unverified
   is recorded either way.
+
+### W31-14 — after the check of the review's fixes: the reserve
+
+The check of the fixes (`analysis.md`, addendum 26, F155 and F156) found
+the reserve of W31-9 too wide in one place and not wide enough in
+another.
+
+- **Changed**: a message for a gap still in its grace period uses the
+  whole allowance. W31-9 has the rule as it now is, why, and the two
+  cases the reserve does not cover, which are for the owner to decide.
+- **Tests**, three through `apply`. Two failed before the change: a
+  burst of fifteen in three orders, and a fill before and after its gap
+  is declared. The third passed before and after: it holds the case
+  that is not closed, old messages above the head of a node that has
+  not met the stream's new ones, and what ends it.
+- **Single changes**, four, each made to `decide` in the checkout, run
+  against `cip_recovery` (46 tests) and taken back: no reserve (3 tests
+  fail, 1 before); every fill with the whole allowance (1); a given-up
+  position with the whole allowance (2); the reserve on a suspected gap
+  and not on a declared one (2).
+- **Counts**: 46 tests in `src/state/tests/cip_recovery.rs` (43); 1716
+  in the library with all features (1713).
 
 ## WP37 — Indexer-backed reader
 

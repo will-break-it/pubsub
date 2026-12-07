@@ -249,10 +249,18 @@ W31-2, W31-5, W31-6 and W31-9), with four more:
   its limit is refused (`DropCause::GapLimit`) and the position stays
   missing. Otherwise a peer that brings every other message of a range
   makes the node give up, and then refuse, the messages in between.
-- A message at or below the head of its stream is accepted only while
-  half the stream's allowance is left after it; a message above the head
-  may use all of it. Otherwise a peer that replays a stream's old
-  messages has its new ones refused.
+- A message the node knows to be of its stream's past is accepted only
+  while half the stream's allowance is left after it: one for a position
+  given up, one for a gap the application was told of, and a second
+  content. A message above the head, and one for a gap still in its
+  grace period, may use all of it. Otherwise a peer that replays a
+  stream's old messages has its new ones refused. After the check of
+  this fix (`analysis.md`, addendum 26): a gap in its grace period was
+  first held to the half as well, which refused messages of an honest
+  burst that arrived out of order. Two cases stay open, for the owner to
+  decide (W31-9): the replay of a gap during its grace period, and a
+  replay above the head of a node that has not met the stream's new
+  messages, which the node cannot tell from the stream.
 - A topic that ends for the node ends its streams: their missing
   positions are given up and reported. The tracks stay while the store
   holds a body of the stream and until the last message accepted on it

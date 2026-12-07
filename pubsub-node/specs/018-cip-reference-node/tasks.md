@@ -2471,11 +2471,12 @@ strictly inside a missing range of a stream that has
 `max_gaps_per_stream` ranges is refused (`GapLimit`), so a run for such
 a stream is applied from an end of the range it lies in, the last
 message first for the highest chunk, or its first message is refused
-and the rest with it. And a recovered message is at or below the head
-of its stream, so it is accepted only while half the stream's allowance
-is left after it: a refusal as `RateLimited` is a reason to ask again
-later, not a strike. The property of T121 holds for a stream that is not
-publishing at the full rate of its allowance meanwhile.
+and the rest with it. And a recovered message is for a gap the
+application was told of or for a position given up, so it is accepted
+only while half the stream's allowance is left after it: a refusal as
+`RateLimited` is a reason to ask again later, not a strike. The property
+of T121 holds for a stream that is not publishing at the full rate of
+its allowance meanwhile.
 
 - [ ] T121 [US7] Tests first, failing for the right reason before T122: a gap
       filled from one peer; chunks of 64; at most eight requests in flight and
@@ -2826,9 +2827,22 @@ feedback is that the CIP say which gives way, or give the bound.
 byte rate per publisher is not enough. Old messages of a publisher,
 genuine and replayed by any peer to a node that met the stream late,
 are accepted late and draw on the same rate as its new ones. This
-implementation reserves half the allowance for messages above the head
-of the stream; the feedback is that a rate limit in the CIP, if it
-names one, distinguish the two.
+implementation keeps half the allowance from the messages it knows to
+be old, those for positions it gave up or declared missing; the
+feedback is that a rate limit in the CIP, if it names one, distinguish
+the two. From the check of that fix (`analysis.md`, F155 and F156;
+`deviations.md`, W31-9), what the feedback also has to say: a node can
+make the distinction only below the head it has. Old messages brought
+in ascending order to a node that has not yet accepted a new message of
+the stream are above its head, are taken for the stream, and hold its
+new messages up until one of them is accepted; and a message that
+arrives after its successor cannot be held to the smaller share without
+refusing honest bursts out of order, so for the grace period of a gap
+its old messages are taken as new. Nothing in a message says when it
+was published except a timestamp to which the CIP gives no consensus
+meaning. The feedback is that the CIP say whether a rate limit is per
+publisher or also per link, or give a node a way to tell a message's
+age.
 
 - [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
       behaviour. Doc tests pass; every test named in `correspondence.md`
