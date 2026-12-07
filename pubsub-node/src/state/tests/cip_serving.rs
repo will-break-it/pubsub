@@ -18,9 +18,12 @@
 use super::super::recovery::receive_recovery;
 use super::super::*;
 use super::cip_link;
-use super::cip_message::{hash_of, id, link, message, plain, receive, sign, store, topic_t, EPOCH};
+use super::cip_message::{
+    hash_of, id, link, message, plain, profile, receive, sign, store, topic_t, EPOCH, NODE,
+};
 use super::cip_recovery::{
-    chained, install, install_as, largest, node, restricting, snapshot_leaving_out, tick_to, START,
+    chained, install, install_as, largest, node, restricting, snapshot_leaving_out, snapshot_with,
+    tick_to, START,
 };
 use super::*;
 use crate::message::PublisherId;
@@ -1190,5 +1193,107 @@ fn a_stream_of_a_publisher_the_snapshot_does_not_permit_is_answered_empty() {
     assert_eq!(
         answer(&mut state, 3, range_in(EPOCH + 2, 4, 0, 2)),
         range_answer(ResponseStatus::Complete, &left_out, &[])
+    );
+}
+
+// ---- the streams a request has the node look at -----------------------------
+
+/// How many publishers the test of the bound has beside the numbered
+/// nodes: more than one request looks at.
+const CROWD: u16 = 300;
+
+/// The identities of [`CROWD`] nodes beside the numbered ones, and one
+/// signed message of each on the topic, in the order of the publishers'
+/// keys.
+fn crowd() -> Vec<(PeerId, SignedMessage)> {
+    let mut crowd: Vec<(PeerId, SignedMessage)> = (0..CROWD)
+        .map(|n| {
+            let key = cip_signer(1000 + n);
+            let id = PeerId::new(key.public_key());
+            let unsigned = PlainMessage {
+                publisher_id: id.as_public_key().clone().into(),
+                ..plain(NODE, topic_t(), 0, b"head")
+            };
+            let signed = profile()
+                .sign_message(&key, unsigned)
+                .expect("the publisher holds the key and the message has a CIP form");
+            (id, signed)
+        })
+        .collect();
+    crowd.sort_by(|(_, left), (_, right)| left.plain.publisher_id.cmp(&right.plain.publisher_id));
+    crowd
+}
+
+// A catch-up request has the node look at 256 streams of the topic at
+// most, whatever it holds. The node accepted a message of each of 300
+// publishers, as a node's store is filled, and the snapshot of the next
+// epoch permits one of them, the one with the highest key. A linked peer
+// that asks for the heads is sent a page without a message: it is
+// partial and names the 256th publisher the node looked at, which is one
+// the node does not serve. Such a page costs the peer a request and
+// nothing else. Asked from there, the node looks at the 44 streams that
+// are left and sends the one head it serves. Asked for the stream of the
+// publisher the first page named, it answers as if it held nothing.
+#[test]
+fn a_catch_up_request_has_the_node_look_at_256_streams_whatever_it_holds() {
+    let settings = RecoveryConfig::default();
+    let peer_full = settings.serve_peer_capacity_bytes;
+    let mut state = serving(settings, &[]);
+    let crowd = crowd();
+    let registered = |members: &[(PeerId, SignedMessage)]| {
+        snapshot_with(members.iter().map(|(id, _)| id.clone()))
+    };
+    install_as(&mut state, EPOCH + 1, registered(&crowd), &[1, 2, 3]);
+    for (_, message) in &crowd {
+        hold(&mut state, std::slice::from_ref(message));
+    }
+    let stored = store(&state).len();
+    assert_eq!(stored, usize::from(CROWD));
+
+    let (served, passed_over) = crowd.split_last().expect("a crowd");
+    install_as(
+        &mut state,
+        EPOCH + 2,
+        registered(std::slice::from_ref(served)),
+        &[1, 2, 3],
+    );
+    select(&mut state, &[]);
+    assert_eq!(store(&state).len(), stored, "the bodies stay");
+    let last_looked_at = passed_over[255].1.plain.publisher_id.clone();
+    let heads_above = |after| catch_up_in(EPOCH + 2, after);
+
+    assert_eq!(
+        answer(&mut state, 3, heads_above(None)),
+        heads_answer(ResponseStatus::Partial, &[], Some(last_looked_at.clone()))
+    );
+    assert_eq!(left_to(&state, 3), Some(peer_full - COST));
+
+    let head = std::slice::from_ref(&served.1);
+    assert_eq!(
+        answer(&mut state, 3, heads_above(Some(last_looked_at.clone()))),
+        heads_answer(ResponseStatus::Complete, head, None)
+    );
+    assert_eq!(left_to(&state, 3), Some(peer_full - 2 * COST - bytes(head)));
+
+    // What a page names is where the next begins and not a publisher the
+    // node serves.
+    let stream_of = |publisher| {
+        RecoveryMessage::RangeRequest(RangeRequest {
+            request_id: ID,
+            epoch: EpochIndex::new(EPOCH + 2),
+            topic: topic_t(),
+            publisher,
+            first: 0,
+            last: 0,
+        })
+    };
+    assert_eq!(
+        answer(&mut state, 3, stream_of(last_looked_at)),
+        nothing(ResponseStatus::Empty)
+    );
+    let served = served.1.plain.publisher_id.clone();
+    assert_eq!(
+        answer(&mut state, 3, stream_of(served)),
+        range_answer(ResponseStatus::Complete, head, &[])
     );
 }

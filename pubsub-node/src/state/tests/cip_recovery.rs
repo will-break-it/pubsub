@@ -96,6 +96,25 @@ pub(super) fn snapshot_leaving_out(left_out: u16) -> RegistrySnapshot {
     )
 }
 
+/// [`snapshot_of`] the topic with the nodes `others` registered beside the
+/// nodes 0 to 7, and active on the topic like them.
+pub(super) fn snapshot_with(others: impl IntoIterator<Item = PeerId>) -> RegistrySnapshot {
+    cip_snapshot(
+        (0..CAST)
+            .map(id)
+            .chain(others)
+            .map(|node| (node, cip_active([topic_t()]))),
+        [(
+            topic_t(),
+            TopicRecord {
+                policy: PublicationPolicy::Open,
+                retention: RETENTION,
+                ends_at: None,
+            },
+        )],
+    )
+}
+
 /// Have `state` install the epoch `index` from `snapshot`, and give it
 /// active links with the nodes numbered `linked` on every topic it then
 /// subscribes to. Returns what the install told the application.
