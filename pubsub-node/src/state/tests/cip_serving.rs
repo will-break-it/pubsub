@@ -748,13 +748,21 @@ fn a_peer_that_used_up_its_allowance_is_told_once_per_tick() {
 }
 
 // The allowance covers a request and not its answer: the peer is told
-// to wait, and the request is charged.
+// to wait, and the request is charged. It is told once in a tick, as a
+// peer whose allowance does not cover a request is: a further request
+// the allowance does not cover the answer of was looked up, is charged
+// and is left unanswered. One it does cover is answered.
 #[test]
-fn a_request_whose_answer_the_allowance_does_not_cover_is_told_to_wait() {
+fn a_request_whose_answer_the_allowance_does_not_cover_is_told_to_wait_once_per_tick() {
     let mut state = serving(allowing(MIN_SERVE_PEER_CAPACITY_BYTES, 1 << 40), &[]);
     let large = largest(4, 0);
+    let small = chained(5, 1);
     let size = bytes(std::slice::from_ref(&large));
     hold(&mut state, std::slice::from_ref(&large));
+    hold(&mut state, &small);
+    // A page of heads that begins with the large message.
+    let after = Some(publisher(5)).filter(|small| *small < publisher(4));
+    let heads_from_the_large = || catch_up(after.clone());
 
     // 262,656 bytes are three such answers and not four.
     for _ in 0..3 {
@@ -763,7 +771,7 @@ fn a_request_whose_answer_the_allowance_does_not_cover_is_told_to_wait() {
             range_answer(ResponseStatus::Complete, std::slice::from_ref(&large), &[])
         );
     }
-    let left = MIN_SERVE_PEER_CAPACITY_BYTES - 3 * (COST + size);
+    let mut left = MIN_SERVE_PEER_CAPACITY_BYTES - 3 * (COST + size);
     assert_eq!(left_to(&state, 2), Some(left));
     assert!(left - COST < size);
 
@@ -771,11 +779,91 @@ fn a_request_whose_answer_the_allowance_does_not_cover_is_told_to_wait() {
         answer(&mut state, 2, range(4, 0, 0)),
         nothing(ResponseStatus::Busy)
     );
+    left -= COST;
+    assert_eq!(left_to(&state, 2), Some(left));
+
+    // Told once: the same again, and a page of heads that begins with
+    // the large message, are charged and not answered.
+    for request in [range(4, 0, 0), heads_from_the_large()] {
+        assert!(ask(&mut state, 2, request.clone()).is_empty());
+        left -= COST;
+        assert_eq!(left_to(&state, 2), Some(left));
+        let (outcome, effects) = receive_recovery(&mut state, &id(2), request);
+        assert_eq!(outcome, Err(DropCause::ServeBudgetExhausted));
+        assert!(effects.is_empty());
+        left -= COST;
+        assert_eq!(left_to(&state, 2), Some(left));
+    }
+    // What the allowance covers is answered in the same tick, and
+    // another peer is told for itself.
     assert_eq!(
-        answer(&mut state, 2, catch_up(None)),
+        answer(&mut state, 2, range(5, 0, 0)),
+        range_answer(ResponseStatus::Complete, &small, &[])
+    );
+    left -= COST + bytes(&small);
+    assert_eq!(left_to(&state, 2), Some(left));
+
+    // In the next tick the peer is told again, once, whichever request
+    // comes first.
+    tick_to(&mut state, START + 1);
+    assert_eq!(
+        answer(&mut state, 2, heads_from_the_large()),
         heads_answer(ResponseStatus::Busy, &[], None)
     );
+    assert!(ask(&mut state, 2, range(4, 0, 0)).is_empty());
     assert_eq!(left_to(&state, 2), Some(left - 2 * COST));
+}
+
+// One `Busy` in a tick, whatever it is for: a peer told to wait for an
+// answer is not told again in the tick when its allowance no longer
+// covers a request.
+#[test]
+fn a_peer_told_to_wait_for_an_answer_is_not_told_again_for_a_request() {
+    let large = largest(4, 0);
+    let size = bytes(std::slice::from_ref(&large));
+    let mut state = serving(allowing(MIN_SERVE_PEER_CAPACITY_BYTES, 1 << 40), &[]);
+    hold(&mut state, std::slice::from_ref(&large));
+    for _ in 0..3 {
+        let _ = answer(&mut state, 2, range(4, 0, 0));
+    }
+    // Use the allowance up to one request and less than another.
+    let left = MIN_SERVE_PEER_CAPACITY_BYTES - 3 * (COST + size);
+    let nothing_held = range(5, 0, 0);
+    for _ in 0..(left / COST - 1) {
+        assert_eq!(
+            answer(&mut state, 2, nothing_held.clone()),
+            nothing(ResponseStatus::Empty)
+        );
+    }
+    let left = left % COST + COST;
+    assert_eq!(left_to(&state, 2), Some(left));
+
+    // The answer is not covered: told, and charged.
+    assert_eq!(
+        answer(&mut state, 2, range(4, 0, 0)),
+        nothing(ResponseStatus::Busy)
+    );
+    assert_eq!(left_to(&state, 2), Some(left - COST));
+    // Now a request is not covered: not told again, and not charged.
+    assert_unanswered(
+        &mut state,
+        2,
+        &range(4, 0, 0),
+        DropCause::ServeBudgetExhausted,
+    );
+    assert_unanswered(
+        &mut state,
+        2,
+        &nothing_held,
+        DropCause::ServeBudgetExhausted,
+    );
+
+    // In the next tick it is told again.
+    tick_to(&mut state, START + 1);
+    assert_eq!(
+        answer(&mut state, 2, nothing_held),
+        nothing(ResponseStatus::Busy)
+    );
 }
 
 // What the node serves all the peers it admitted is bounded by a half of

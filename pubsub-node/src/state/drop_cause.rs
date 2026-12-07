@@ -74,7 +74,8 @@ pub enum DropCause {
     /// A request of the recovery exchange names what no request may name.
     MalformedRequest,
     /// A request of the recovery exchange found the peer's allowance or
-    /// the node's used up, and the peer was told so in this tick already.
+    /// the node's too low for a request, or for the first message of its
+    /// answer, and the peer was told to wait in this tick already.
     ServeBudgetExhausted,
     /// A response of the recovery exchange answers no request of the node.
     UnsolicitedResponse,

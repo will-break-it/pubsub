@@ -24,7 +24,11 @@
 //! A request that finds either allowance below the cost of a request is
 //! answered `Busy`, once per peer and tick, and after that not at all
 //! until the next tick. Otherwise the answer is built within what the
-//! two allowances and [`MAX_RESPONSE_BYTES`] leave.
+//! two allowances and [`MAX_RESPONSE_BYTES`] leave. If that does not
+//! cover the first message of the answer, the answer is `Busy` as well,
+//! and the request, which was looked up, stays charged. A peer is told
+//! `Busy` once in a tick, whichever of the two it is for
+//! ([`ServeBudget::tell_busy`]): what would be a second one is not sent.
 //!
 //! The allowances are those of one epoch: an install clears them
 //! ([`ServeBudget::clear`]), the links having been cleared with it. The
@@ -39,6 +43,16 @@
 //! [`serve_range`] and [`serve_heads`] read the store and change nothing.
 //! Both hold to the limits of the exchange whatever they are asked and
 //! whatever allowance they are given.
+//!
+//! # The work of an answer
+//!
+//! The allowance is counted in bytes, and what a request costs the node
+//! is bounded beside it: a range request has the node look at
+//! [`MAX_RUN_MESSAGES`] positions of one stream at most, and a catch-up
+//! request at [`MAX_HEAD_STREAMS_EXAMINED`] streams of its topic, though
+//! the node may hold many more of publishers it does not serve. A peer
+//! has the node do more only by a further request, each of which is
+//! charged.
 
 use std::collections::BTreeMap;
 
@@ -55,6 +69,19 @@ use crate::peer::PeerId;
 
 /// The most bytes of messages in one response, as an allowance is counted.
 const RESPONSE_BYTES: u64 = MAX_RESPONSE_BYTES as u64;
+
+/// The most streams the node looks at to answer one catch-up request,
+/// whether they end up in the page or are passed over.
+///
+/// A request costs its sender [`REQUEST_COST_BYTES`] of allowance, and
+/// the streams a node holds of publishers it would not serve cost the
+/// sender nothing. Without this bound one request could have the node
+/// walk every stream of the topic, as many as `max_streams_per_topic`,
+/// and the allowance in bytes would not bound the work a peer can draw.
+/// The node's own limit and no part of the exchange: a requester sees it
+/// only as a partial page that may hold fewer publishers than a page may,
+/// or none.
+pub(crate) const MAX_HEAD_STREAMS_EXAMINED: usize = 4 * MAX_HEAD_PUBLISHERS;
 
 /// The four serving settings of [`RecoveryConfig`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,8 +136,8 @@ pub(crate) enum Charge {
     Allowance(u64),
     /// An allowance does not cover a request now. The peer is told so.
     Busy,
-    /// An allowance does not cover a request now, and the peer was told so
-    /// in this tick already. Nothing is sent.
+    /// An allowance does not cover a request now, and the peer was told
+    /// `Busy` in this tick already. Nothing is sent.
     Silent,
 }
 
@@ -152,8 +179,20 @@ impl Bucket {
 #[derive(Clone, Copy, Debug)]
 struct PeerBucket {
     bucket: Bucket,
-    /// The tick in which the peer was last told `Busy` by the budget.
+    /// The tick in which the peer was last told `Busy`.
     busy_sent_at: Option<Tick>,
+}
+
+impl PeerBucket {
+    /// Whether the peer may be told `Busy` at the tick `now`: it was not
+    /// in this tick. If so, it now was.
+    fn tell_busy(&mut self, now: Tick) -> bool {
+        if self.busy_sent_at == Some(now) {
+            return false;
+        }
+        self.busy_sent_at = Some(now);
+        true
+    }
 }
 
 /// What the node may still serve: the allowance of each peer that asked in
@@ -192,7 +231,7 @@ impl ServeBudget {
     /// the node's that `class` names, are first brought up to `now`; a
     /// peer that has not asked in this epoch has a full one. If either is
     /// below [`REQUEST_COST_BYTES`] nothing is charged: the peer is told
-    /// `Busy` the first time in a tick and not answered after that.
+    /// `Busy` if it was not in this tick, and is not answered if it was.
     /// Otherwise the cost is taken from both, and the answer may carry
     /// what the lower of the two leaves, at most [`MAX_RESPONSE_BYTES`].
     pub(crate) fn admit(&mut self, peer: &PeerId, class: PeerClass, now: Tick) -> Charge {
@@ -210,17 +249,29 @@ impl ServeBudget {
             .bucket
             .refill(now, limits.peer_capacity, limits.peer_refill);
         if entry.bucket.level < REQUEST_COST_BYTES || half_level < REQUEST_COST_BYTES {
-            if entry.busy_sent_at == Some(now) {
-                return Charge::Silent;
-            }
-            entry.busy_sent_at = Some(now);
-            return Charge::Busy;
+            return if entry.tell_busy(now) {
+                Charge::Busy
+            } else {
+                Charge::Silent
+            };
         }
         entry.bucket.take(REQUEST_COST_BYTES);
         let peer_level = entry.bucket.level;
         let half = self.half_mut(class);
         half.take(REQUEST_COST_BYTES);
         Charge::Allowance(peer_level.min(half.level).min(RESPONSE_BYTES))
+    }
+
+    /// Whether `peer` may be told `Busy` at the tick `now` for a request
+    /// that was charged and whose answer its allowance does not cover: it
+    /// was not told `Busy` in this tick, for a request or for an answer.
+    /// If so, it now was.
+    pub(crate) fn tell_busy(&mut self, peer: &PeerId, now: Tick) -> bool {
+        // A peer without an allowance had no request charged, and there
+        // is nothing to remember it by.
+        self.per_peer
+            .get_mut(peer)
+            .is_none_or(|entry| entry.tell_busy(now))
     }
 
     /// Take the bytes of an answer from the two allowances its request
@@ -364,6 +415,19 @@ pub(crate) fn serve_range(
     }
 }
 
+/// Why a page of heads ended.
+#[derive(Clone, Copy)]
+enum PageEnd {
+    /// The topic has no further stream.
+    NoStreamLeft,
+    /// Before a publisher the page has no room for: the allowance does
+    /// not cover its bodies, or the page holds as many publishers as a
+    /// response may.
+    NoRoom,
+    /// After as many streams as one request has the node look at.
+    LookedFarEnough,
+}
+
 /// Answer a catch-up request from the store, within `allowance` bytes of
 /// messages.
 ///
@@ -374,11 +438,21 @@ pub(crate) fn serve_range(
 /// sequence number: one body, or two, the lower hash first.
 ///
 /// The page ends before a publisher whose bodies the allowance does not
-/// cover, and after [`MAX_HEAD_PUBLISHERS`] publishers. If it ended
-/// before the publishers did, the response is `Partial` and names the
-/// last publisher of the page, from which the next page is asked; if it
-/// ended before the first for lack of allowance it is `Busy`. A page
-/// that reached the end is `Complete`, or `Empty` if it holds nobody.
+/// cover, before the publisher that would be one more than
+/// [`MAX_HEAD_PUBLISHERS`], and after [`MAX_HEAD_STREAMS_EXAMINED`]
+/// streams, included or passed over. If it ended before the streams did,
+/// the response is `Partial` and names the last publisher the page
+/// included or passed over, from which the next page is asked: such a
+/// page may hold fewer publishers than a page may, or none. If it ended
+/// before its first publisher for lack of allowance it is `Busy`,
+/// whatever it passed over. A page that reached the end is `Complete`, or
+/// `Empty` if it holds nobody.
+///
+/// So one request has the node ask `acceptable` about no more than
+/// [`MAX_HEAD_STREAMS_EXAMINED`] streams and read the bodies of no more
+/// than [`MAX_HEAD_PUBLISHERS`] and one, whatever the store holds; and a
+/// requester that asks page after page, each from where the page before
+/// says, is handed every acceptable head once.
 pub(crate) fn serve_heads(
     store: &MessageStore,
     request: &CatchUpRequest,
@@ -389,36 +463,50 @@ pub(crate) fn serve_heads(
     let mut heads = Vec::new();
     let mut spent = 0_u64;
     let mut publishers = 0_usize;
-    let mut last = None;
-    let mut ended_early = false;
-    for publisher in store.streams_of_topic(&request.topic, request.after.as_ref()) {
+    // The last publisher the page included or passed over.
+    let mut dealt_with = None;
+    let mut end = PageEnd::NoStreamLeft;
+    let streams = store.streams_of_topic(&request.topic, request.after.as_ref());
+    for (examined, publisher) in streams.enumerate() {
+        if examined == MAX_HEAD_STREAMS_EXAMINED {
+            end = PageEnd::LookedFarEnough;
+            break;
+        }
         let stream = StreamKey {
             topic: request.topic.clone(),
             publisher: publisher.clone(),
         };
-        if !acceptable(&stream) {
-            continue;
-        }
-        let Some(top) = store.highest_held(&stream, u64::MAX) else {
+        let top = if acceptable(&stream) {
+            store.highest_held(&stream, u64::MAX)
+        } else {
+            None
+        };
+        let Some(top) = top else {
+            dealt_with = Some(publisher);
             continue;
         };
         let mut held = store.slot_bodies(&stream, top);
         held.sort_by_key(|(hash, _)| *hash);
         let cost = sizes(held.iter().map(|(_, message)| *message));
         if publishers == MAX_HEAD_PUBLISHERS || spent.saturating_add(cost) > allowance {
-            ended_early = true;
+            end = PageEnd::NoRoom;
             break;
         }
         spent = spent.saturating_add(cost);
         publishers += 1;
         heads.extend(held.into_iter().map(|(_, message)| message.clone()));
-        last = Some(stream.publisher);
+        dealt_with = Some(publisher);
     }
-    let (status, next) = match (ended_early, last) {
-        (true, None) => (ResponseStatus::Busy, None),
-        (true, last) => (ResponseStatus::Partial, last),
-        (false, None) => (ResponseStatus::Empty, None),
-        (false, Some(_)) => (ResponseStatus::Complete, None),
+    let (status, next) = match (end, dealt_with) {
+        (PageEnd::NoStreamLeft, _) if publishers == 0 => (ResponseStatus::Empty, None),
+        (PageEnd::NoStreamLeft, _) => (ResponseStatus::Complete, None),
+        (PageEnd::NoRoom, _) if publishers == 0 => (ResponseStatus::Busy, None),
+        (PageEnd::NoRoom | PageEnd::LookedFarEnough, Some(last)) => {
+            (ResponseStatus::Partial, Some(last.clone()))
+        }
+        // A page that ended early dealt with a stream, so this is not
+        // reached; the answer that asks for the same page again.
+        (PageEnd::NoRoom | PageEnd::LookedFarEnough, None) => (ResponseStatus::Busy, None),
     };
     CatchUpResponse {
         request_id: request.request_id,
@@ -430,13 +518,14 @@ pub(crate) fn serve_heads(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
 
     use super::{
         catch_up_response_bytes, embedded_size, range_response_bytes, serve_heads, serve_range,
-        Charge, PeerClass, ServeBudget, ServeLimits, RESPONSE_BYTES,
+        Charge, PeerClass, ServeBudget, ServeLimits, MAX_HEAD_STREAMS_EXAMINED, RESPONSE_BYTES,
     };
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
@@ -1208,6 +1297,33 @@ mod tests {
         );
     }
 
+    // The next page begins behind the last publisher the page dealt with,
+    // which may be one it passed over: the next request does not look at
+    // it again.
+    #[test]
+    fn a_page_names_the_last_publisher_it_included_or_passed_over() {
+        let chains = [chain(1, 1, 4), chain(2, 1, 4), chain(3, 1, 4)];
+        let store = store_of(chains.iter().flatten());
+        let not_the_second = |served: &StreamKey| *served != stream(2);
+        let one = size(tops(&chains[..1]));
+
+        assert_eq!(
+            serve_heads(&store, &catch_up(None), one, &not_the_second),
+            heads_answer(ResponseStatus::Partial, bodies(tops(&chains[..1])), Some(2))
+        );
+        assert_eq!(
+            serve_heads(&store, &catch_up(Some(2)), one, &not_the_second),
+            heads_answer(ResponseStatus::Complete, bodies(tops(&chains[2..])), None)
+        );
+        // A first publisher the allowance does not cover is busy,
+        // whatever was passed over before it.
+        let not_the_first = |served: &StreamKey| *served != stream(1);
+        assert_eq!(
+            serve_heads(&store, &catch_up(None), one - 1, &not_the_first),
+            heads_answer(ResponseStatus::Busy, Vec::new(), None)
+        );
+    }
+
     #[test]
     fn a_page_ends_before_a_publisher_the_allowance_does_not_cover() {
         let chains = [chain(1, 1, 4), chain(2, 1, 4), chain(3, 1, 4)];
@@ -1318,6 +1434,173 @@ mod tests {
         assert_eq!(page.next, None);
     }
 
+    // ---- the streams a request has the node look at ----
+
+    /// The key of the publisher numbered `n` among as many as a test
+    /// needs. The keys are in the order of their numbers.
+    fn numbered(n: u16) -> PublisherId {
+        let mut key = [0_u8; 32];
+        key[..2].copy_from_slice(&n.to_be_bytes());
+        PublisherId::new(PublicKey::new(key.to_vec()))
+    }
+
+    /// One message of each publisher numbered below `count`.
+    fn one_of_each(count: u16) -> Vec<Held> {
+        (0..count)
+            .map(|n| {
+                let plain = PlainMessage {
+                    publisher_id: numbered(n),
+                    ..message(0, None, b"head").1.plain
+                };
+                let hash = hash_of(&plain);
+                let signed = SignedMessage {
+                    plain,
+                    signature: Signature::new(vec![0xaa; 64]),
+                };
+                (hash, signed)
+            })
+            .collect()
+    }
+
+    /// The number of the publisher of a stream of [`one_of_each`].
+    fn number_of(stream: &StreamKey) -> u16 {
+        let key = stream.publisher.as_public_key().as_bytes();
+        u16::from_be_bytes([key[0], key[1]])
+    }
+
+    /// [`serve_heads`], and how many streams it asked `acceptable` about.
+    fn page_and_asked(
+        store: &MessageStore,
+        after: Option<PublisherId>,
+        allowance: u64,
+        acceptable: &dyn Fn(&StreamKey) -> bool,
+    ) -> (CatchUpResponse, usize) {
+        let asked = Cell::new(0_usize);
+        let request = CatchUpRequest {
+            after,
+            ..catch_up(None)
+        };
+        let page = serve_heads(store, &request, allowance, &|stream| {
+            asked.set(asked.get() + 1);
+            acceptable(stream)
+        });
+        (page, asked.get())
+    }
+
+    const EXAMINED: u16 = 256;
+
+    // A request has the node look at 256 streams at most. A store of
+    // streams the node does not serve is walked 256 at a time, each page
+    // partial and empty, and the page that reaches the end says so.
+    #[test]
+    fn a_request_has_the_node_look_at_a_bounded_number_of_streams() {
+        assert_eq!(MAX_HEAD_STREAMS_EXAMINED, usize::from(EXAMINED));
+        let nobody = |_: &StreamKey| false;
+        let partial = |next: u16| CatchUpResponse {
+            request_id: ID,
+            status: ResponseStatus::Partial,
+            heads: Vec::new(),
+            next: Some(numbered(next)),
+        };
+        let empty = heads_answer(ResponseStatus::Empty, Vec::new(), None);
+
+        // As many streams as a request looks at: the walk reaches the end.
+        let exactly = store_of(&one_of_each(EXAMINED));
+        assert_eq!(
+            page_and_asked(&exactly, None, ALL, &nobody),
+            (empty.clone(), 256)
+        );
+
+        // One more: the page ends behind the 256th, and the next reaches
+        // the end.
+        let one_more = store_of(&one_of_each(EXAMINED + 1));
+        assert_eq!(
+            page_and_asked(&one_more, None, ALL, &nobody),
+            (partial(255), 256)
+        );
+        assert_eq!(
+            page_and_asked(&one_more, Some(numbered(255)), ALL, &nobody),
+            (empty.clone(), 1)
+        );
+
+        // Many more, with no allowance at all: nothing the node does not
+        // serve makes a page busy.
+        let many = store_of(&one_of_each(1000));
+        let mut after = None;
+        let mut pages = Vec::new();
+        loop {
+            let (page, asked) = page_and_asked(&many, after.clone(), 0, &nobody);
+            assert!(asked <= 256);
+            pages.push(page.next.as_ref().map(|next| {
+                number_of(&StreamKey {
+                    topic: topic(1),
+                    publisher: next.clone(),
+                })
+            }));
+            if page.status != ResponseStatus::Partial {
+                assert_eq!(page, empty);
+                break;
+            }
+            assert!(page.heads.is_empty());
+            after = page.next;
+        }
+        assert_eq!(pages, vec![Some(255), Some(511), Some(767), None]);
+    }
+
+    // The streams the node serves are found behind any number it does
+    // not: 300 it passes over, two it serves, 300 more it passes over.
+    #[test]
+    fn the_heads_behind_streams_that_are_passed_over_are_reached() {
+        let held = one_of_each(602);
+        let store = store_of(&held);
+        let two = |served: &StreamKey| matches!(number_of(served), 300 | 301);
+
+        let (first, asked) = page_and_asked(&store, None, ALL, &two);
+        assert_eq!((first.status, asked), (ResponseStatus::Partial, 256));
+        assert_eq!((first.heads.len(), &first.next), (0, &Some(numbered(255))));
+
+        let (second, asked) = page_and_asked(&store, first.next, ALL, &two);
+        assert_eq!((second.status, asked), (ResponseStatus::Partial, 256));
+        assert_eq!(second.heads, bodies(&held[300..302]));
+        assert_eq!(second.next, Some(numbered(511)));
+
+        let (third, asked) = page_and_asked(&store, second.next, ALL, &two);
+        assert_eq!(third, heads_answer(ResponseStatus::Empty, Vec::new(), None));
+        assert_eq!(asked, 90);
+    }
+
+    // A full page does not have the node look further than a request
+    // may: 64 publishers it serves and 300 behind them that it does not.
+    // The page is partial, and the node was not walked to the end to
+    // find that out.
+    #[test]
+    fn a_full_page_is_not_followed_beyond_the_streams_a_request_looks_at() {
+        let held = one_of_each(364);
+        let store = store_of(&held);
+        let the_first_64 = |served: &StreamKey| number_of(served) < 64;
+
+        let (first, asked) = page_and_asked(&store, None, ALL, &the_first_64);
+        assert_eq!(asked, 256);
+        assert_eq!(first.status, ResponseStatus::Partial);
+        assert_eq!(first.heads, bodies(&held[..64]));
+        assert_eq!(first.next, Some(numbered(255)));
+
+        let (second, asked) = page_and_asked(&store, first.next, ALL, &the_first_64);
+        assert_eq!(
+            second,
+            heads_answer(ResponseStatus::Empty, Vec::new(), None)
+        );
+        assert_eq!(asked, 108);
+
+        // With a publisher left the page names the last it included, as
+        // before, and looks at one stream more than it holds.
+        let all = |_: &StreamKey| true;
+        let (page, asked) = page_and_asked(&store, None, ALL, &all);
+        assert_eq!(asked, 65);
+        assert_eq!(page.heads, bodies(&held[..64]));
+        assert_eq!(page.next, Some(numbered(63)));
+    }
+
     // Publishers with two heads each: a page holds two messages for each
     // of as many publishers as it may, and no more.
     #[test]
@@ -1388,11 +1671,16 @@ mod tests {
                 let request = CatchUpRequest { after: after.clone(), ..catch_up(None) };
                 let page = serve_heads(&store, &request, allowance, &accepts);
                 prop_assert!(catch_up_response_bytes(&page) <= allowance);
+                // A page begins above the bound it was asked from, and
+                // the next one at or above its last publisher.
+                let first = page.heads.first().map(|head| head.plain.publisher_id.clone());
+                let last = page.heads.last().map(|head| head.plain.publisher_id.clone());
+                prop_assert!(first.is_none() || first > after);
+                prop_assert!(page.next.is_none() || page.next > after);
+                prop_assert!(page.next.is_none() || page.next >= last);
                 prop_assert_eq!(page.next.is_some(), page.status == ResponseStatus::Partial);
-                prop_assert_eq!(
-                    page.heads.is_empty(),
-                    matches!(page.status, ResponseStatus::Empty | ResponseStatus::Busy)
-                );
+                prop_assert!(page.status.carries_messages() || page.heads.is_empty());
+                prop_assert!(page.status != ResponseStatus::Complete || !page.heads.is_empty());
                 match page.status {
                     ResponseStatus::Busy => {
                         // Asked again with all a response may hold, the
@@ -1410,8 +1698,13 @@ mod tests {
                         after = room.next;
                     }
                     ResponseStatus::Partial => {
-                        let last = page.heads.last().map(|head| head.plain.publisher_id.clone());
-                        prop_assert_eq!(&page.next, &last);
+                        // The publishers between the last of the page
+                        // and where the next begins were passed over.
+                        let passed_over = publishers
+                            .iter()
+                            .filter(|(n, _)| Some(publisher(**n)) > last && Some(publisher(**n)) <= page.next)
+                            .all(|(_, (_, _, accepted))| !*accepted);
+                        prop_assert!(passed_over);
                         got.extend(page.heads);
                         after = page.next;
                     }
@@ -1571,6 +1864,44 @@ mod tests {
         assert_eq!(budget.admit(&peer(1), Selected, 6), Charge::Silent);
         // A tick that does not bring enough: told again, once.
         assert_eq!(budget.admit(&peer(1), Selected, 7), Charge::Busy);
+        assert_eq!(budget.admit(&peer(1), Selected, 7), Charge::Silent);
+    }
+
+    // A peer that is told `Busy` for an answer its allowance does not
+    // cover is told once in a tick too, and the one `Busy` of a tick is
+    // the one, whichever it was for.
+    #[test]
+    fn a_peer_is_told_to_wait_for_an_answer_once_per_tick() {
+        let mut budget = ServeBudget::new(limits());
+        // A peer that never asked has not been told.
+        assert!(budget.tell_busy(&peer(9), 5));
+        assert_eq!(budget.peer_level(&peer(9)), None);
+
+        let _ = budget.admit(&peer(1), Selected, 5);
+        let level = budget.peer_level(&peer(1));
+        assert!(budget.tell_busy(&peer(1), 5));
+        assert!(!budget.tell_busy(&peer(1), 5));
+        assert!(!budget.tell_busy(&peer(1), 5));
+        // Telling takes nothing, and another peer is told for itself.
+        assert_eq!(budget.peer_level(&peer(1)), level);
+        let _ = budget.admit(&peer(2), Selected, 5);
+        assert!(budget.tell_busy(&peer(2), 5));
+
+        // Told for an answer, the peer is not told for a request.
+        budget.spend(&peer(1), Selected, u64::MAX);
+        assert_eq!(budget.admit(&peer(1), Selected, 5), Charge::Silent);
+
+        // The next tick: told for a request, and not for an answer.
+        let mut budget = ServeBudget::new(ServeLimits {
+            peer_refill: 0,
+            ..limits()
+        });
+        let _ = budget.admit(&peer(1), Selected, 5);
+        assert!(budget.tell_busy(&peer(1), 5));
+        budget.spend(&peer(1), Selected, u64::MAX);
+        assert_eq!(budget.admit(&peer(1), Selected, 6), Charge::Busy);
+        assert!(!budget.tell_busy(&peer(1), 6));
+        assert!(budget.tell_busy(&peer(1), 7));
         assert_eq!(budget.admit(&peer(1), Selected, 7), Charge::Silent);
     }
 

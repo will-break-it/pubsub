@@ -99,11 +99,18 @@
 //! draws on the half of the node's allowance kept for such peers, any
 //! other on the half of the peers the node admitted.
 //!
-//! A request that passed is charged and answered, whatever the answer. A
-//! stream whose publisher does not stand as authorised on the topic is
-//! not served: a range request for it is answered `Empty`, and a
-//! catch-up response leaves its head out. The node would not accept the
-//! stream's messages itself, and does not hand them on.
+//! A request that passed is charged and looked up, whatever the answer.
+//! The answer is sent, with one exception: where the allowance covers
+//! the request and not the first message of its answer, the answer is
+//! `Busy` too, and a peer is sent one `Busy` in a tick, whichever
+//! allowance it is for. A second one is not sent, and its request stays
+//! charged. A stream whose publisher does not stand as authorised on the
+//! topic is not served: a range request for it is answered `Empty`, and
+//! a catch-up response leaves its head out. The node would not accept
+//! the stream's messages itself, and does not hand them on. What a
+//! request has the node look at is bounded whatever the store holds
+//! (`recovery::serve`): the positions of one range, or a fixed number of
+//! the topic's streams, served or passed over.
 //!
 //! The node sends no request yet, so a response a peer sends answers
 //! nothing and is dropped; the messages it carries do not reach the
@@ -728,7 +735,7 @@ pub(crate) fn receive_recovery(
     let answer = match message {
         RecoveryMessage::CatchUpRequest(request) => {
             admit_request(state, from, request.epoch, &request.topic, true)
-                .map(|admission| answer_catch_up(state, from, &request, admission))
+                .and_then(|admission| answer_catch_up(state, from, &request, admission))
                 .map(RecoveryMessage::CatchUpResponse)
         }
         RecoveryMessage::RangeRequest(request) => admit_request(
@@ -738,7 +745,7 @@ pub(crate) fn receive_recovery(
             &request.topic,
             request.is_well_formed(),
         )
-        .map(|admission| answer_range(state, from, &request, admission))
+        .and_then(|admission| answer_range(state, from, &request, admission))
         .map(RecoveryMessage::RangeResponse),
         RecoveryMessage::CatchUpResponse(_) | RecoveryMessage::RangeResponse(_) => {
             Err(DropCause::UnsolicitedResponse)
@@ -825,17 +832,39 @@ fn is_served(state: &NodeState, stream: &StreamKey) -> bool {
         == Standing::Authorised
 }
 
+/// Charge an answer from the store that carries `bytes` of messages to
+/// the two allowances its request was charged against, and say whether
+/// it is sent: a `Busy` is, unless the peer was told `Busy` in this tick
+/// already.
+fn settle(
+    state: &mut NodeState,
+    from: &PeerId,
+    class: PeerClass,
+    status: ResponseStatus,
+    bytes: u64,
+) -> Result<(), DropCause> {
+    let Some(recovery) = state.recovery.as_mut() else {
+        return Err(DropCause::RecoveryDisabled);
+    };
+    recovery.serve.spend(from, class, bytes);
+    if status == ResponseStatus::Busy && !recovery.serve.tell_busy(from, recovery.now) {
+        return Err(DropCause::ServeBudgetExhausted);
+    }
+    Ok(())
+}
+
 /// The answer to a range request that passed the checks, charged for the
-/// messages it carries.
+/// messages it carries; the cause for which it is not sent, if it is a
+/// second `Busy` in a tick.
 fn answer_range(
     state: &mut NodeState,
     from: &PeerId,
     request: &RangeRequest,
     admission: Admission,
-) -> RangeResponse {
+) -> Result<RangeResponse, DropCause> {
     let without = |status| RangeResponse::without_messages(request.request_id, status);
     let Admission::Serve { class, allowance } = admission else {
-        return without(ResponseStatus::Busy);
+        return Ok(without(ResponseStatus::Busy));
     };
     let stream = StreamKey {
         topic: request.topic.clone(),
@@ -847,25 +876,23 @@ fn answer_range(
         }
         _ => without(ResponseStatus::Empty),
     };
-    if let Some(recovery) = state.recovery.as_mut() {
-        recovery
-            .serve
-            .spend(from, class, range_response_bytes(&response));
-    }
-    response
+    let bytes = range_response_bytes(&response);
+    settle(state, from, class, response.status, bytes)?;
+    Ok(response)
 }
 
 /// The answer to a catch-up request that passed the checks, charged for
-/// the messages it carries.
+/// the messages it carries; the cause for which it is not sent, if it is
+/// a second `Busy` in a tick.
 fn answer_catch_up(
     state: &mut NodeState,
     from: &PeerId,
     request: &CatchUpRequest,
     admission: Admission,
-) -> CatchUpResponse {
+) -> Result<CatchUpResponse, DropCause> {
     let without = |status| CatchUpResponse::without_messages(request.request_id, status);
     let Admission::Serve { class, allowance } = admission else {
-        return without(ResponseStatus::Busy);
+        return Ok(without(ResponseStatus::Busy));
     };
     let response = match state.recovery.as_ref() {
         Some(recovery) => serve_heads(&recovery.store, request, allowance, &|stream| {
@@ -873,10 +900,7 @@ fn answer_catch_up(
         }),
         None => without(ResponseStatus::Empty),
     };
-    if let Some(recovery) = state.recovery.as_mut() {
-        recovery
-            .serve
-            .spend(from, class, catch_up_response_bytes(&response));
-    }
-    response
+    let bytes = catch_up_response_bytes(&response);
+    settle(state, from, class, response.status, bytes)?;
+    Ok(response)
 }
