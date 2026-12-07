@@ -330,6 +330,7 @@ mod tests {
     use std::time::Duration;
 
     use proptest::prelude::*;
+    use tokio::sync::Semaphore;
 
     use super::{InboundWindow, Network};
     use crate::node::{Node, NodeParts};
@@ -353,7 +354,9 @@ mod tests {
     }
 
     /// The end of a task that is expected to end: a test that would hang
-    /// fails here.
+    /// fails here. The tests that call it run on a paused clock, so the
+    /// limit is reached only when every task is idle, and no time of the
+    /// wall clock is waited for.
     async fn ends(task: tokio::task::JoinHandle<()>) {
         tokio::time::timeout(Duration::from_secs(10), task)
             .await
@@ -364,7 +367,7 @@ mod tests {
     // A window of two frames admits two at once. A third reader waits: it
     // is given no place while both are taken, however long it waits, and
     // is given one as soon as a frame is released.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn admit_waits_when_every_place_is_taken() {
         let window = Arc::new(InboundWindow::new(2));
         assert!(admitted_at_once(&window));
@@ -449,7 +452,7 @@ mod tests {
     }
 
     // Readers that wait are given their places in the order they asked.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn places_are_given_in_the_order_they_were_asked_for() {
         let window = Arc::new(InboundWindow::new(1));
         assert!(admitted_at_once(&window));
@@ -485,6 +488,30 @@ mod tests {
         assert_eq!(window.free(), 1);
         assert!(admitted_at_once(&window));
         assert!(!admitted_at_once(&window));
+    }
+
+    // A window of more places than the semaphore counts is a window of as
+    // many as it counts: a size out of an operator's configuration, however
+    // large, makes a window and not a panic.
+    #[test]
+    fn a_window_of_more_places_than_can_be_counted_is_one_of_as_many_as_can() {
+        let window = InboundWindow::new(usize::MAX);
+        assert_eq!(window.free(), Semaphore::MAX_PERMITS);
+        assert!(admitted_at_once(&window));
+        assert_eq!(
+            (window.outstanding(), window.free()),
+            (1, Semaphore::MAX_PERMITS - 1)
+        );
+        window.release_one();
+        assert_eq!(
+            (window.outstanding(), window.free()),
+            (0, Semaphore::MAX_PERMITS)
+        );
+
+        // One place more than can be counted, and exactly as many as can.
+        for frames in [Semaphore::MAX_PERMITS + 1, Semaphore::MAX_PERMITS] {
+            assert_eq!(InboundWindow::new(frames).free(), Semaphore::MAX_PERMITS);
+        }
     }
 
     proptest! {
