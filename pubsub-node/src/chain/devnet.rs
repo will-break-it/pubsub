@@ -4467,6 +4467,7 @@ mod tests {
             ChainError::Unavailable(_) => "unavailable",
             ChainError::Malformed(_) => "malformed",
             ChainError::DeepRollback { .. } => "deep rollback",
+            ChainError::RangeTooLarge { .. } => "range too large",
             ChainError::Io(_) => "storage",
         })
     }

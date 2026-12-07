@@ -64,11 +64,13 @@
 //!   after an epoch's cutoff into what they leave permitted. Beside them,
 //!   and the one part that reads and writes files: the chain of a devnet
 //!   ([`chain::DevnetChain`]), a log that every process of the devnet reads
-//!   by the same rules and any of them may append to. Over those, the
-//!   follower ([`chain::FollowerCore`]): polled, it reads the confirmed
-//!   part of a chain and gives the inputs of each epoch, the narrowings and
-//!   the endpoints of the registered nodes; and the address book
-//!   ([`chain::AddressBook`]), where the transport asks what was read.
+//!   by the same rules and any of them may append to. With the `indexer`
+//!   feature there is a second part that performs I/O: `chain::koios`, the
+//!   chain of a Cardano network read over HTTP from a Koios indexer. Over
+//!   those, the follower ([`chain::FollowerCore`]): polled, it reads the
+//!   confirmed part of a chain and gives the inputs of each epoch, the
+//!   narrowings and the endpoints of the registered nodes; and the address
+//!   book ([`chain::AddressBook`]), where the transport asks what was read.
 //! - [`PeerDirectory`] — the two questions the transport has about a peer
 //!   before it spends anything on it: where the registry says the peer can
 //!   be reached, and whether it is registered at all.

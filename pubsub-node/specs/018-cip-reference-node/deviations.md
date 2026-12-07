@@ -2812,3 +2812,70 @@ follower logs nothing; what it found is in its outputs.
   epoch ended the pass; an epoch given before not read at its cutoff
   when the horizon has no parameters. Each fails at least one of the
   three new tests.
+
+## WP37 — Indexer-backed reader
+
+Starting commit `289288d`. New code only, behind the `indexer` feature,
+which is off by default (`src/chain/koios.rs`); nothing the prototype
+profile or the experiments run was touched, and the pin digests are
+unedited. One dependency was added, `ureq`, optional and enabled by the
+feature alone. The package amends ADR 0054, and what was built against the
+design is recorded there: the section "The indexer reader, as built" and
+differences 23 to 38, and from the review of the package differences 39
+to 45. What follows is what belongs to the package and not
+to the reader.
+
+### W37-1 — the endpoints and fields were not verified
+
+- **Plan**: "First step, before any code: check each endpoint and field of
+  DESIGN 11.8 against the Koios API documentation, correct the table and
+  the fixtures" (T131); "Amend ADR 0054 with the verified endpoint list"
+  (T132).
+- **Done**: the documentation was not read. It is served by the Koios
+  instances, and the machine the package was built on has no route to
+  them. The table was checked against three second-hand sources (the
+  change log of the query layer, the types of a published client library,
+  a third party's copy of an older specification) and corrected in two
+  places. ADR 0054 lists every request and field with what it rests on
+  and what nothing read confirms.
+- **What it means**: every endpoint and field is unverified, and is
+  marked so in ADR 0054, at the top of `src/chain/koios.rs` and in
+  `tests/fixtures/koios/README.md`. The fixtures are written by hand from
+  the published shapes, not recorded. Every test runs against a stub
+  that answers what the table says. The first run against an instance
+  has to confirm each line and record the fixtures again: that is task
+  T133a, open, which gates the first use on a testnet and comes before
+  WP38's wiring is accepted.
+
+### W37-2 — the tests were not written first
+
+- **Plan**: "Tests first […], failing for the right reason before T131"
+  (T130).
+- **Done**: the reader was written, then its tests. They were then run
+  against a reader whose bodies answer nothing (74 of 88 fail) and
+  against 95 single changes, in a copy outside the checkout; ten changes
+  passed every test and three failed generated properties only, and each
+  has a test or a case now. ADR 0054, "How the tests were shown to be
+  able to fail", has the record.
+
+### W37-3 — files beyond the plan's list
+
+- `src/lib.rs`: one sentence of the crate's documentation, which lists
+  the modules that do I/O.
+- `tests/fixtures/koios/README.md`: says what the fixtures are and are
+  not, beside the `*.json` the plan names.
+- `specs/018-cip-reference-node/tasks.md` and this file: the package's
+  record, and notes at WP25 and WP38 on what they find built.
+
+### W37-4 — the lock file is resolved for the crate's minimum Rust version
+
+- **Design**: silent.
+- **Built**: `Cargo.lock` was resolved with
+  `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback`, so that every new
+  entry declares a minimum Rust version of 1.83 or less. A plain
+  resolution takes `idna_adapter` 1.2.2 and the `icu` crates at 2.4,
+  which need 1.86 and 1.88, above the crate's 1.85 (ADR 0049). No
+  package that was in the lock changed its version: 51 were added, and
+  where a second version of a name came in with them (`syn`,
+  `windows-sys`), the entries that depend on that name now state which.
+  No 1.85 toolchain is installed here, so the build was not run with it.

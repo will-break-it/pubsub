@@ -17,6 +17,7 @@ required-features = ["experiments"]
 
 [features]
 experiments = ["dep:serde_json"]
+indexer = ["dep:ureq", "dep:serde_json"]
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
@@ -37,6 +38,7 @@ ed25519-dalek = { version = "2", features = ["zeroize"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 bech32 = "0.11"
 zeroize = { version = "1", features = ["derive"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

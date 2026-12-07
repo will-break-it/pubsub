@@ -35,6 +35,15 @@ pub enum ChainError {
         /// reader holds.
         height: u64,
     },
+    /// The source does not answer this many blocks at once. Asking for
+    /// the range in narrower parts may succeed.
+    #[error("the chain source does not answer the blocks above height {after} up to {upto} at once; ask for fewer")]
+    RangeTooLarge {
+        /// The height the range is above.
+        after: u64,
+        /// The last height of the range.
+        upto: u64,
+    },
     /// Reading or writing the chain's storage failed.
     #[error("chain storage: {0}")]
     Io(#[from] std::io::Error),
@@ -62,6 +71,12 @@ pub trait ChainSource: Send + 'static {
     /// Every valid transaction in the blocks with a height above `after`
     /// and up to `upto` that spends an output paying to one of `watched` or
     /// pays to one of them, ascending by position.
+    ///
+    /// A source may bound how much it answers at once: a range over that
+    /// bound is [`ChainError::RangeTooLarge`], and the caller asks for it
+    /// again in narrower ranges of heights. The chain in memory and the
+    /// devnet chain have no such bound; the indexer reader has one, which
+    /// a range of one block is within at its default limits.
     fn transactions(
         &mut self,
         watched: &[Hash28],
