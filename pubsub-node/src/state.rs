@@ -789,6 +789,10 @@ impl Effect {
 /// two registry streams, the readiness signal and the epoch nonce: what
 /// they carry would otherwise replace, between two installs, what the
 /// epoch's snapshot fixed.
+///
+/// The end of a peer's session is acted on by a state of the CIP profile
+/// alone ([`link::handle_peer_disconnected`]): the prototype profile's
+/// network holds no session, and its state ignores the event.
 // FR-008 purity (ambient tracing permitted per spec Assumptions / ADR 0011);
 // one dispatch arm per Event variant and registry mode — new variants add a
 // handler, not edits to existing arms (FR-012).
@@ -817,6 +821,9 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
         (Event::ChainStatus(status), RegistryMode::Snapshots) => {
             epoch::handle_chain_status(state, status)
         }
+        (Event::PeerDisconnected { peer }, RegistryMode::Snapshots) => {
+            link::handle_peer_disconnected(state, &peer)
+        }
         (
             Event::MembershipUpdate(_)
             | Event::TopicRegistryUpdate(_)
@@ -828,7 +835,8 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
             Event::SlotTick { .. }
             | Event::EpochInputs(_)
             | Event::TipView(_)
-            | Event::ChainStatus(_),
+            | Event::ChainStatus(_)
+            | Event::PeerDisconnected { .. },
             RegistryMode::Streams,
         ) => {
             tracing::debug!(

@@ -269,7 +269,10 @@ pub(super) fn enters(state: &mut NodeState, epoch: u64, peers: u16) -> Vec<Effec
 /// [`on_topic`] for a state that verifies with the remembering verifier
 /// and signs with the node's remembering signer: for the properties, which
 /// put the same messages to a state thousands of times.
-fn on_topic_remembering(strategies: NodeStrategies, peers: u16) -> (NodeState, Vec<Effect>) {
+pub(super) fn on_topic_remembering(
+    strategies: NodeStrategies,
+    peers: u16,
+) -> (NodeState, Vec<Effect>) {
     let signer: Arc<dyn Signer> = Arc::clone(&member(NODE).signer) as Arc<dyn Signer>;
     let mut state = cip_state_with(remembering_verifier(), signer, strategies);
     let effects = enters(&mut state, 0, peers);
@@ -1945,6 +1948,11 @@ enum Op {
     Misdirected(u16),
     /// A valid Request from a node that is not on the topic.
     Outsider,
+    /// The network says the session with the peer ended.
+    SessionLost(u16),
+    /// The network says the session with a node that is not on the topic
+    /// ended.
+    OutsiderSessionLost,
 }
 
 /// What the handshake of the CIP profile must do, written apart from the
@@ -2031,6 +2039,14 @@ impl Model {
         }
     }
 
+    /// The session with the peer ended: the links with it are gone, the
+    /// pending dial among them, and nothing else is. In particular the
+    /// peer is as admitted, as refused and as selected as it was.
+    fn session_lost(&mut self, n: u16) {
+        self.pending.remove(&n);
+        self.active.remove(&n);
+    }
+
     fn rejected(&mut self, n: u16) {
         if self.pending.remove(&n) {
             self.refused.insert(n);
@@ -2113,8 +2129,10 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(members, absent)| Op::NextEpoch { members, absent }),
         1 => (peer.clone(), 1..4u64).prop_map(|(n, epoch)| Op::OtherEpoch(n, epoch)),
         1 => (peer.clone(), peer.clone()).prop_map(|(emitter, via)| Op::Relayed { emitter, via }),
-        1 => peer.prop_map(Op::Misdirected),
+        1 => peer.clone().prop_map(Op::Misdirected),
         1 => Just(Op::Outsider),
+        4 => peer.prop_map(Op::SessionLost),
+        1 => Just(Op::OutsiderSessionLost),
     ]
 }
 
@@ -2177,14 +2195,15 @@ proptest! {
     }
 
     // Any interleaving of requests, terminations, the node's own dials and
-    // their answers, installs of a next epoch with other members, and
-    // messages that are not valid here, from `m` peers: the handler does
-    // what the model says at every step.
+    // their answers, sessions that end, installs of a next epoch with
+    // other members, and messages that are not valid here, from `m` peers:
+    // the handler does what the model says at every step.
     // In particular the peers admitted on the topic are never more than
     // those that asked, than `m`, than the budget; a peer already admitted,
     // or one a dial pass of the epoch picked, asked or found held, is never
-    // rejected, and the latter is never charged; and a message that is not
-    // valid here changes nothing.
+    // rejected, and the latter is never charged; a session that ends takes
+    // the links with its peer and no admission, refusal or selection; and
+    // a message that is not valid here changes nothing.
     #[test]
     fn any_interleaving_keeps_the_admissions_within_the_budget(
         members in 1..=MAX_PEERS,
@@ -2340,6 +2359,19 @@ proptest! {
                 Op::Outsider => {
                     let before = snapshot(&state);
                     prop_assert!(apply(&mut state, request(outsider)).is_empty());
+                    prop_assert_eq!(snapshot(&state), before);
+                }
+                Op::SessionLost(n) => {
+                    let n = of(n);
+                    model.session_lost(n);
+                    let lost = Event::PeerDisconnected { peer: id(n) };
+                    prop_assert!(apply(&mut state, lost).is_empty());
+                    prop_assert!(holds_nothing_for(&state, n));
+                }
+                Op::OutsiderSessionLost => {
+                    let before = snapshot(&state);
+                    let lost = Event::PeerDisconnected { peer: id(outsider) };
+                    prop_assert!(apply(&mut state, lost).is_empty());
                     prop_assert_eq!(snapshot(&state), before);
                 }
             }

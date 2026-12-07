@@ -108,6 +108,23 @@ pub enum Event {
     /// snapshot of the epoch it is in turns out to have changed; a node of
     /// the prototype profile ignores the event.
     ChainStatus(ChainStatus),
+    /// The network's session with `peer` ended, and no other session with
+    /// that peer took its place. Pushed by the node's network producer for
+    /// a network that holds sessions; the in-memory network holds none and
+    /// gives no cause for it.
+    ///
+    /// The peer may have restarted and know nothing of the links it held.
+    /// A node of the CIP profile drops every link it holds with the peer,
+    /// on every topic and in both directions, and tells nobody. It keeps
+    /// what the epoch fixed about the peer: the admission it granted it,
+    /// the refusal it had from it, and its own selection of it. The links
+    /// the node selected are asked for again by its next dial pass, and
+    /// the peer's own request is granted again without a second admission.
+    /// A node of the prototype profile ignores the event.
+    PeerDisconnected {
+        /// The peer whose session ended.
+        peer: PeerId,
+    },
     /// The graceful-teardown trigger, pushed by
     /// [`Node::shutdown`](crate::Node::shutdown). The node notifies every
     /// connection counterpart, and this event doubles as the event loop's

@@ -33,6 +33,10 @@
 //! admission set and the node's own selections of the epoch, which decide
 //! what an admission is ([`request`]). A node that is in no epoch, as
 //! before its first install, has dropped the request at check 2.
+//!
+//! A link also ends without a message: when the network's session with the
+//! peer ends, the node drops the links it holds with that peer and keeps
+//! what the epoch fixed about it ([`handle_peer_disconnected`]).
 
 use std::sync::Arc;
 
@@ -234,6 +238,58 @@ fn rejected(state: &mut NodeState, emitter: PeerId, topic: TopicId) -> Vec<Effec
         state.refused_dials.insert((topic, emitter));
     } else {
         log_unsolicited(state, "unsolicited_reject", &emitter, &topic);
+    }
+    Vec::new()
+}
+
+/// Transition for the end of the network's session with `peer`: the
+/// session ended and no other session with the peer took its place.
+///
+/// The peer may have restarted and know nothing of the links it held, and
+/// would drop what the node went on sending over them. The node drops
+/// every link it holds with the peer, on every topic and in both
+/// directions, a dial that is still pending among them, as a `Terminated`
+/// for each of them would. It tells nobody: the peer is not reported, a
+/// lost session being nobody's fault, and it is sent nothing, since a
+/// notice would have to open a session to be delivered.
+///
+/// **What it keeps.** Whether a session ends is the peer's to decide, and
+/// anyone on the path between the two nodes can end it too. So the event
+/// can be caused by a stranger, as often as it likes, and it takes nothing
+/// the epoch fixed:
+///
+/// - the peer stays in the admission set, and the count the acceptance
+///   strategy reads stays what it was. The budget is counted as granted
+///   and is not restored when a link is closed, however it is closed:
+///   were a lost session to refund it, peers could take turns through one
+///   node's budget within an epoch, and a peer whose session someone else
+///   cut would have to be admitted a second time, and could be refused;
+/// - a refusal the node had from the peer stays, so the dial pass does not
+///   ask a peer again that ended its session after refusing;
+/// - the node's own selections stay, so a selected peer's request is as
+///   free after the loss as before it.
+///
+/// The links come back by the handshake: the node's next dial pass asks
+/// again for those it selected, and the peer's own request, for a link it
+/// asked for or one the node selected, is granted without spending
+/// ([`request`]). A reply to a dial that was pending answers nothing the
+/// node holds any more and is dropped; the dial pass that follows asks
+/// again.
+///
+/// A node that holds no link with the peer is not changed.
+pub(super) fn handle_peer_disconnected(state: &mut NodeState, peer: &PeerId) -> Vec<Effect> {
+    let held = state.upstream.len() + state.downstream.len();
+    state.upstream.retain(|key, _| key.peer != *peer);
+    state.downstream.retain(|key, _| key.peer != *peer);
+    let dropped = held.saturating_sub(state.upstream.len() + state.downstream.len());
+    if dropped > 0 {
+        tracing::info!(
+            target: "pubsub_node::node",
+            event = "peer_disconnected",
+            self_id = %state.self_id,
+            peer = %peer,
+            links_dropped = dropped,
+        );
     }
     Vec::new()
 }
