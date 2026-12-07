@@ -20,6 +20,9 @@
 //!   the stream's acceptance allowance.
 //! - `chain`: the parent-hash checks between a message and its
 //!   neighbours in the store.
+//! - [`wire`]: the recovery exchange, the two requests a node sends a
+//!   linked peer for messages it missed and the answer to each
+//!   ([`RecoveryMessage`]), and their bodies as a session carries them.
 //! - `Recovery`: what a node in the CIP profile holds of all this, its
 //!   settings, its store, its tracks and the last tick it was told. The
 //!   acceptance point that reads and writes it is part of the node's
@@ -40,6 +43,7 @@ pub mod config;
 mod store;
 mod tracker;
 pub mod types;
+pub mod wire;
 
 use crate::cip::message::MAX_ENCODED_LEN;
 
@@ -50,6 +54,9 @@ pub(crate) use tracker::{Contents, SlotClass, StreamTrack, TrackEvent, TrackLimi
 pub use types::{
     AppNotification, ChainCheck, Delivery, DeliverySource, EquivocationEvidence, GapEntry,
     NotificationSink, RecoveryStatus, SeqRange, StreamKey, Tick, UnrecoverableReason,
+};
+pub use wire::{
+    CatchUpRequest, CatchUpResponse, RangeRequest, RangeResponse, RecoveryMessage, ResponseStatus,
 };
 
 /// The most sequence numbers one range request may cover.
@@ -62,6 +69,10 @@ pub const MAX_RUN_MESSAGES: usize = 64;
 /// The most publishers one catch-up response covers. Each may have two
 /// conflicting heads, so a response holds at most twice as many messages.
 pub const MAX_HEAD_PUBLISHERS: usize = 64;
+
+/// The most messages in one catch-up response: two for each publisher it
+/// covers.
+pub const MAX_HEAD_MESSAGES: usize = 2 * MAX_HEAD_PUBLISHERS;
 
 /// The most bytes of messages in one response: the sum of the sizes of the
 /// messages it carries.

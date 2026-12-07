@@ -10,8 +10,8 @@
 /// The first group is the message path, in the order of its checks: the
 /// link the message arrived on, the topic, the publisher's standing, the
 /// signature, then what the node already holds. The second group is the
-/// link handshake of the CIP profile. The last is a node that is in no
-/// dissemination epoch.
+/// link handshake of the CIP profile. Then a node that is in no
+/// dissemination epoch, and last the recovery exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropCause {
     /// The peer that delivered the message holds no active link with the
@@ -67,6 +67,9 @@ pub enum DropCause {
     EpochMismatch,
     /// The node is in no dissemination epoch.
     NotParticipating,
+    /// A message of the recovery exchange reached a node that takes no
+    /// part in it: a node in the prototype profile.
+    RecoveryDisabled,
 }
 
 impl DropCause {
@@ -98,6 +101,7 @@ impl DropCause {
             Self::InvalidLinkSignature => "invalid_link_signature",
             Self::EpochMismatch => "epoch_mismatch",
             Self::NotParticipating => "not_participating",
+            Self::RecoveryDisabled => "recovery_disabled",
         }
     }
 
@@ -128,7 +132,7 @@ mod tests {
 
     /// Every cause, written out: a cause added to the enum is added here by
     /// the `match` below, which does not compile without it.
-    const ALL: [DropCause; 20] = [
+    const ALL: [DropCause; 21] = [
         DropCause::NotLinked,
         DropCause::TopicNotSubscribed,
         DropCause::TopicNotRegistered,
@@ -149,6 +153,7 @@ mod tests {
         DropCause::InvalidLinkSignature,
         DropCause::EpochMismatch,
         DropCause::NotParticipating,
+        DropCause::RecoveryDisabled,
     ];
 
     /// The position of a cause in [`ALL`]. Exhaustive, so that a new cause
@@ -175,6 +180,7 @@ mod tests {
             DropCause::InvalidLinkSignature => 17,
             DropCause::EpochMismatch => 18,
             DropCause::NotParticipating => 19,
+            DropCause::RecoveryDisabled => 20,
         }
     }
 

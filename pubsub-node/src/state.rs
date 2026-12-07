@@ -1284,6 +1284,16 @@ fn handle_message_received(state: &mut NodeState, from: PeerId, message: Message
     match message {
         Message::Dissemination(signed) => handle_dissemination(state, from, signed),
         Message::Link(message) => link::handle(state, &from, message),
+        Message::Recovery(_) => {
+            tracing::info!(
+                target: "pubsub_node::node",
+                event = "message_dropped",
+                cause = DropCause::RecoveryDisabled.log_tag(),
+                self_id = %state.self_id,
+                from = %from,
+            );
+            Vec::new()
+        }
         Message::RelayConnection(_)
         | Message::PublisherConnection(_)
         | Message::SymmetricConnection(_)
