@@ -78,10 +78,28 @@ fn snapshot_without_the_topic() -> RegistrySnapshot {
     )
 }
 
+/// [`snapshot_of`] the topic without the node `left_out`: the topic is
+/// open, so the node may not publish on it.
+pub(super) fn snapshot_leaving_out(left_out: u16) -> RegistrySnapshot {
+    cip_snapshot(
+        (0..CAST)
+            .filter(|n| *n != left_out)
+            .map(|n| (id(n), cip_active([topic_t()]))),
+        [(
+            topic_t(),
+            TopicRecord {
+                policy: PublicationPolicy::Open,
+                retention: RETENTION,
+                ends_at: None,
+            },
+        )],
+    )
+}
+
 /// Have `state` install the epoch `index` from `snapshot`, and give it
 /// active links with the nodes numbered `linked` on every topic it then
 /// subscribes to. Returns what the install told the application.
-fn install_as(
+pub(super) fn install_as(
     state: &mut NodeState,
     index: u64,
     snapshot: RegistrySnapshot,
@@ -1440,17 +1458,7 @@ fn a_publisher_the_next_snapshot_leaves_out_has_its_gaps_parked_at_the_install()
     take(&mut state, 1, &chain[3]);
     tick_to(&mut state, START + 2);
     let not_acceptable = UnrecoverableReason::PublisherNotAcceptable;
-    let without_node_4 = cip_snapshot(
-        [0, 1, 2, 3, 5].map(|n| (id(n), cip_active([topic_t()]))),
-        [(
-            topic_t(),
-            TopicRecord {
-                policy: PublicationPolicy::Open,
-                retention: RETENTION,
-                ends_at: None,
-            },
-        )],
-    );
+    let without_node_4 = snapshot_leaving_out(4);
 
     assert_eq!(
         install_as(&mut state, EPOCH + 1, without_node_4, &[1, 2, 3]),

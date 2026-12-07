@@ -19,7 +19,9 @@ use super::super::recovery::receive_recovery;
 use super::super::*;
 use super::cip_link;
 use super::cip_message::{hash_of, id, link, message, plain, receive, sign, store, topic_t, EPOCH};
-use super::cip_recovery::{chained, install, largest, node, restricting, tick_to, START};
+use super::cip_recovery::{
+    chained, install, install_as, largest, node, restricting, snapshot_leaving_out, tick_to, START,
+};
 use super::*;
 use crate::message::PublisherId;
 use crate::recovery::config::{MIN_SERVE_GLOBAL_CAPACITY_BYTES, MIN_SERVE_PEER_CAPACITY_BYTES};
@@ -525,6 +527,64 @@ fn a_range_no_request_may_name_is_left_unanswered() {
     );
 }
 
+// A request that fails more than one check is dropped for the first of
+// them, in the order the module states: the epoch, the subscription, the
+// link, the range. Each case fails two checks that follow one another,
+// and the last fails all four.
+#[test]
+fn a_request_that_fails_two_checks_is_dropped_for_the_first() {
+    let mut state = serving(RecoveryConfig::default(), &[]);
+    hold(&mut state, &chained(4, 2));
+    let other = cip_topic(0x78);
+    let reversed = range(4, 1, 0);
+    let elsewhere = EPOCH + 1;
+    assert!(!state.subscriptions.contains(&other));
+
+    // Another epoch and a topic the node does not subscribe to, from a
+    // peer that holds a link.
+    for request in [range_in(elsewhere, 4, 0, 1), catch_up_in(elsewhere, None)] {
+        assert_unanswered(
+            &mut state,
+            2,
+            &on_topic(request, &other),
+            DropCause::EpochMismatch,
+        );
+    }
+    // A topic the node does not subscribe to, from a peer without a link.
+    for request in [range(4, 0, 1), catch_up(None)] {
+        assert_unanswered(
+            &mut state,
+            4,
+            &on_topic(request, &other),
+            DropCause::TopicNotSubscribed,
+        );
+    }
+    // A range no request may name, from a peer without a link.
+    assert_unanswered(&mut state, 4, &reversed, DropCause::NotLinked);
+    // And the two that do not follow one another.
+    assert_unanswered(
+        &mut state,
+        4,
+        &range_in(elsewhere, 4, 0, 1),
+        DropCause::EpochMismatch,
+    );
+    assert_unanswered(
+        &mut state,
+        2,
+        &on_topic(reversed, &other),
+        DropCause::TopicNotSubscribed,
+    );
+    // Everything at once.
+    assert_unanswered(
+        &mut state,
+        4,
+        &on_topic(range_in(elsewhere, 4, 1, 0), &other),
+        DropCause::EpochMismatch,
+    );
+    assert_eq!(left_to(&state, 2), None);
+    assert_eq!(left_to(&state, 4), None);
+}
+
 // The node sends no request yet, so a response answers nothing: it is
 // dropped, and the messages it carries are not accepted.
 #[test]
@@ -826,6 +886,81 @@ fn a_selected_peer_that_uses_up_its_half_leaves_admitted_peers_served() {
     );
 }
 
+// Which half a peer draws on is decided for the topic it asks about. The
+// node subscribes to two topics and holds links with peer 2 on both; it
+// selected the peer itself on the first and admitted it on the second.
+// What the peer asks about the second is charged to the half of the
+// admitted peers, and once that half is used up the peer is still served
+// on the first. The other way round for peer 3.
+#[test]
+fn a_peers_class_is_that_of_the_topic_it_asks_about() {
+    let half_full = MIN_SERVE_GLOBAL_CAPACITY_BYTES / 2;
+    let mut state = serving(allowing(1 << 30, MIN_SERVE_GLOBAL_CAPACITY_BYTES), &[2]);
+    let second = cip_topic(0x78);
+    state.subscriptions.insert(second.clone());
+    link(&mut state, &second, 2);
+    link(&mut state, &second, 3);
+    state.selected.insert((second.clone(), id(3)));
+    let chain = chained(4, 2);
+    hold(&mut state, &chain);
+    let on_first = range(4, 0, 1);
+    let on_second = on_topic(on_first.clone(), &second);
+    let levels = |state: &NodeState| {
+        (
+            left_in(state, PeerClass::Selected),
+            left_in(state, PeerClass::Admitted),
+        )
+    };
+    assert_eq!(levels(&state), (half_full, half_full));
+
+    // Peer 2, selected on the first topic and admitted on the second.
+    assert_eq!(
+        answer(&mut state, 2, on_second.clone()),
+        nothing(ResponseStatus::Empty)
+    );
+    assert_eq!(levels(&state), (half_full, half_full - COST));
+    assert_eq!(
+        answer(&mut state, 2, on_first.clone()),
+        range_answer(ResponseStatus::Complete, &chain, &[])
+    );
+    let selected_left = half_full - COST - bytes(&chain);
+    assert_eq!(levels(&state), (selected_left, half_full - COST));
+
+    // Peer 3, admitted on the first topic and selected on the second.
+    assert_eq!(
+        answer(&mut state, 3, on_second.clone()),
+        nothing(ResponseStatus::Empty)
+    );
+    assert_eq!(levels(&state), (selected_left - COST, half_full - COST));
+    assert_eq!(
+        answer(&mut state, 3, catch_up(None)),
+        heads_answer(ResponseStatus::Complete, &chain[1..], None)
+    );
+    let admitted_left = half_full - 2 * COST - bytes(&chain[1..]);
+    assert_eq!(levels(&state), (selected_left - COST, admitted_left));
+
+    // Peer 2 uses up the half of the admitted peers through the second
+    // topic, and is served on the first as before.
+    while left_in(&state, PeerClass::Admitted) >= COST {
+        assert_eq!(
+            answer(&mut state, 2, on_second.clone()),
+            nothing(ResponseStatus::Empty)
+        );
+    }
+    assert_eq!(
+        answer(&mut state, 2, on_second),
+        nothing(ResponseStatus::Busy)
+    );
+    assert_eq!(
+        answer(&mut state, 2, on_first),
+        range_answer(ResponseStatus::Complete, &chain, &[])
+    );
+    assert_eq!(
+        left_in(&state, PeerClass::Selected),
+        selected_left - 2 * COST - bytes(&chain)
+    );
+}
+
 // An install begins the allowances anew: the links of the epoch before
 // are gone, and a peer that had used its allowance up is served in the
 // new epoch.
@@ -916,23 +1051,56 @@ fn a_revoked_publishers_stream_is_answered_empty() {
     );
 }
 
-// A key the topic's policy never listed has no stream the node would
-// serve, and none it holds: the answer is the same.
+// The snapshot of the next epoch does not permit a publisher. The node
+// still holds the bodies it accepted of the stream in the epoch before,
+// and serves none of them: a range request for the stream is answered as
+// if nothing were held, and the heads of the topic leave the publisher
+// out. The request is charged like any other, and the streams of the
+// other publishers are served.
 #[test]
-fn a_stream_of_a_key_that_may_not_publish_is_answered_empty() {
-    let mut state = serving(RecoveryConfig::default(), &[]);
-    hold(&mut state, &chained(4, 2));
-    let stranger = PublisherId::new(PublicKey::new(vec![0x42; 32]));
-    let request = RecoveryMessage::RangeRequest(RangeRequest {
-        request_id: ID,
-        epoch: EpochIndex::new(EPOCH),
-        topic: topic_t(),
-        publisher: stranger,
-        first: 0,
-        last: 1,
-    });
+fn a_stream_of_a_publisher_the_snapshot_does_not_permit_is_answered_empty() {
+    let settings = RecoveryConfig::default();
+    let peer_full = settings.serve_peer_capacity_bytes;
+    let half_full = settings.serve_global_capacity_bytes / 2;
+    let mut state = serving(settings, &[]);
+    let left_out = chained(4, 3);
+    let standing = chained(5, 2);
+    hold(&mut state, &left_out);
+    hold(&mut state, &standing);
+    let held = store(&state).len();
+
+    install_as(&mut state, EPOCH + 1, snapshot_leaving_out(4), &[1, 2, 3]);
+    select(&mut state, &[]);
+    assert_eq!(store(&state).len(), held, "the bodies stay");
+    for message in &left_out {
+        assert!(store(&state).contains(&hash_of(message)));
+    }
+    let range_of = |n: u16, last: u64| range_in(EPOCH + 1, n, 0, last);
+    let heads_above = |after| catch_up_in(EPOCH + 1, after);
+
     assert_eq!(
-        answer(&mut state, 2, request),
+        answer(&mut state, 3, range_of(4, 2)),
         nothing(ResponseStatus::Empty)
+    );
+    assert_eq!(left_to(&state, 3), Some(peer_full - COST));
+    assert_eq!(left_in(&state, PeerClass::Admitted), half_full - COST);
+    assert_eq!(
+        answer(&mut state, 3, heads_above(None)),
+        heads_answer(ResponseStatus::Complete, &standing[1..], None)
+    );
+    assert_eq!(
+        answer(&mut state, 3, range_of(5, 1)),
+        range_answer(ResponseStatus::Complete, &standing, &[])
+    );
+    assert_eq!(
+        left_to(&state, 3),
+        Some(peer_full - 3 * COST - bytes(&standing) - bytes(&standing[1..]))
+    );
+
+    // A snapshot that permits the publisher again: it is served.
+    install(&mut state, EPOCH + 2);
+    assert_eq!(
+        answer(&mut state, 3, range_in(EPOCH + 2, 4, 0, 2)),
+        range_answer(ResponseStatus::Complete, &left_out, &[])
     );
 }
