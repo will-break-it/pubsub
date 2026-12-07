@@ -2232,8 +2232,21 @@ entry below says otherwise. Four things it leaves open were decided
   `Unavailable` would say that asking again helps. A status of its own
   would be a change to `ChainStatus`, which is WP12's, for a case the
   operator acts on in the same way: the deployment's registries cannot be
-  read at that cutoff. Held by
-  `registries_that_make_no_snapshot_make_the_epoch_unreadable`.
+  read at that cutoff.
+- **Held by** two tests through `step`. No chain a test can write has
+  registries that make no snapshot (`build_snapshot` fails only for a
+  schedule no datum that decodes states and for more entries than a
+  digest counts), so `FollowerCore` holds the function it makes a
+  snapshot with as a private value, set to `build_snapshot` by `new`,
+  and the tests put one in its place that answers either error.
+  `registries_that_make_no_snapshot_make_the_epoch_unreadable`: the
+  status at each of two polls, no keys and no inputs, nothing said of the
+  next epoch though its cutoff is final, and both epochs given once a
+  snapshot is made.
+  `an_epoch_given_before_whose_registries_make_no_snapshot_any_more_has_diverged`:
+  the status and `SnapshotDiverged` at every poll after a rollback. (The
+  first run had a test of the private function that names the status,
+  which compared its answer with the constant it returns; it is removed.)
 
 ### W17-2 — a topic left with no entry is narrowed to nobody
 
@@ -2359,7 +2372,11 @@ entry below says otherwise. Four things it leaves open were decided
     schedule and no `e`. The status is `ParameterUnreadable` for the epoch
     after the last one given, or epoch 0 if none was. The core stops at
     the end of its epoch for any epoch after its own, and this one always
-    is.
+    is. "The last one given" is the greatest epoch whose inputs were ever
+    given, also when that epoch has been let go since (W17-8). The status
+    is given after the epochs given before a rollback were looked at
+    again (W17-8), and not when one of them ended the pass with a status
+    of its own.
   - *The wall clock is before the schedule's first epoch*:
     `epoch_at(wall_slot)` is `None`. The first epoch is then the first of
     those ahead: with `prepare_ahead` 1 it is prepared, with 0 nothing
@@ -2388,6 +2405,19 @@ entry below says otherwise. Four things it leaves open were decided
     `ScheduleInconsistent`; `TestBeaconOffDevnet`, `NonceSourceMissing`,
     `DescriptorMismatch` and `MarginBelowFloor` are `ParameterUnreadable`:
     the parameters name a beacon this node cannot take randomness from.
+    Each case that a chain can reach has a test through `step`
+    (`a_nonce_source_that_does_not_answer_is_the_chain_being_unavailable`,
+    `a_beacon_whose_ledger_epochs_have_no_number_for_the_epoch_makes_it_inconsistent`,
+    `a_deployment_with_the_test_beacon_off_a_devnet_has_no_epoch`,
+    `the_ledger_nonce_beacon_without_a_nonce_source_has_no_epoch`).
+    Nothing produces `DescriptorMismatch` or `MarginBelowFloor` yet
+    (WP38): their mapping is held by the test of `without_randomness`
+    only.
+  - *The slot the beacon is asked at* is the epoch's start slot (step
+    4.4). With the ledger beacon that slot chooses the ledger epoch whose
+    nonce the randomness is derived from, so another slot of the epoch
+    would give another topology for an epoch that ends on a ledger epoch
+    boundary. Held by `the_randomness_is_that_of_the_slot_the_epoch_starts_at`.
   - A status that names an epoch is given at every poll for as long as it
     holds, and the pass ends at that epoch: the epochs after it are not
     looked at.
@@ -2412,7 +2442,34 @@ entry below says otherwise. Four things it leaves open were decided
     not the digest alone: the keys of those snapshots are what
     `SnapshotKeys` is made of, and they are not withdrawn by a rollback.
     The addresses and the keys last given, and the beacon with the nonces
-    it has read (ADR 0053), stay as well.
+    it has read (ADR 0053), stay as well
+    (`the_beacon_keeps_the_nonces_it_has_read_also_when_the_chain_is_read_again`).
+    So do the narrowings last given for each epoch (below). The
+    parameters read at the horizon do not: they are those of the chain
+    that was replaced
+    (`after_a_rollback_to_a_chain_with_no_deployment_an_epoch_given_is_measured_where_it_was_read`).
+  - *The narrowings of an epoch given again.* The inputs given again
+    carry the narrowings of the chain as it is now. A node that is in the
+    epoch drops them with the inputs (DESIGN 9.2: an index at or below
+    its current one) and takes narrowings from a `Tip` only (9.6). So the
+    narrowings last given are kept while the chain is read again, and
+    when the epoch is given again with other narrowings, a `Tip` with the
+    narrowings of every epoch followed comes after the inputs, in the
+    same poll, also when a later epoch ends the poll with a source that
+    does not answer. Without it a revocation that only the replacing
+    chain confirms after the cutoff was not applied by a node that ran
+    through the rollback, for the rest of the epoch, and a narrowing that
+    chain does not hold stayed. Held by
+    `a_revocation_confirmed_by_the_chain_that_took_the_place_reaches_an_epoch_given_before`,
+    `a_narrowing_the_chain_no_longer_confirms_is_taken_back_from_an_epoch_given_before`,
+    `narrowings_that_a_rollback_leaves_as_last_given_are_in_no_view_of_the_tip`,
+    `one_view_of_the_tip_follows_the_inputs_given_again_and_names_every_epoch`,
+    `an_epoch_given_again_is_in_a_view_of_the_tip_though_a_later_one_ends_the_poll`,
+    `after_a_rollback_the_narrowings_are_those_of_the_chain_as_it_is`, and
+    the property `a_node_in_an_epoch_holds_the_narrowings_of_the_chain_as_it_is`:
+    over histories in which blocks after the cutoff are replaced, a node
+    that takes the inputs once and narrowings from the views of the tip
+    holds what a follower that reads the chain for the first time gives.
   - *After `SnapshotDiverged` the inputs are given.* The design gives
     nothing. A node that has the epoch prepared and is not in it yet
     would then enter it with the inputs of a chain that no longer exists;
@@ -2433,15 +2490,56 @@ entry below says otherwise. Four things it leaves open were decided
     have diverged, once, and is let go, with no status that asks for it
     to be prepared: the epochs after it are then read as by a follower
     that never gave it, so that two nodes do not differ by what one of
-    them gave before.
-- **Left open, for WP38**: while the parameters cannot be read at the
-  horizon after a rollback, no epoch is looked at again, since there is
-  no schedule to find a cutoff by; the node stops at the end of its epoch
-  by the status of W17-7. An epoch given before that lies after the
+    them gave before. After an epoch is let go the same poll goes on to
+    the epochs of the window
+    (`after_an_epoch_that_is_over_is_let_go_the_poll_goes_on_to_those_ahead`).
+    An epoch behind those given before the rollback is passed over, not
+    given for the first time
+    (`after_a_rollback_an_epoch_behind_those_given_before_is_passed_over`).
+  - *Where an epoch given before is looked at.* At the cutoff the
+    parameters at the horizon give it, as any epoch, with two exceptions
+    in which they give none and nothing the epoch was derived from has
+    changed. (a) The schedule at the horizon is anchored at a later epoch,
+    once an announced change of the epoch length is in force (rule P5),
+    and has no start for the epochs before its anchor
+    (`ScheduleError::BeforeAnchor`). Such an epoch, which the wall clock
+    has always left, was said to have diverged and let go, though its
+    snapshot and randomness were what they had been; a node still in it
+    stopped at once. (b) The parameters cannot be read at the horizon at
+    all, so there is no schedule. Then no epoch given before was looked
+    at, and a node in an epoch that the chain as it is no longer holds
+    was never told: it ran to the end of its epoch, and installed and ran
+    an epoch it had prepared from the replaced chain as well. In both
+    cases the epoch is now read at the cutoff its snapshot was read at,
+    where the parameters have to place it as they did; the same snapshot
+    and randomness give the inputs again, anything else is the divergence
+    it is for any epoch. In (b) there is no window, so each epoch given
+    before is looked at in its order, and the wall clock has left it once
+    it is past the end the epoch was given with; no epoch that was not
+    given is looked at, and the status of W17-7 follows. A schedule that
+    has a start for the epoch and no cutoff is no such case: it places
+    the epoch elsewhere than it was given, and the epoch is
+    `ScheduleInconsistent` and has diverged. Held by
+    `an_epoch_the_schedule_no_longer_places_is_measured_at_the_cutoff_it_was_read_at`,
+    `an_epoch_the_schedule_no_longer_places_has_diverged_if_its_cutoff_reads_otherwise`,
+    `an_epoch_given_before_that_the_schedule_knows_and_gives_no_cutoff_has_diverged`,
+    `after_a_rollback_to_a_chain_with_no_deployment_an_epoch_given_is_measured_where_it_was_read`,
+    `an_epoch_given_before_that_reads_as_it_did_is_given_again_though_the_horizon_cannot_be_read`
+    and
+    `after_a_rollback_to_a_chain_with_no_deployment_the_running_epoch_has_diverged_first`.
+- **Left open, for WP38**: an epoch given before that lies after the
   window (the clock went back as well) is not looked at until the window
-  reaches it. The follower takes a rollback from the source's word and
-  from one hash; a source that lies about either is WP38's
-  (`CrossChecked`).
+  reaches it. A prepared epoch that has diverged and has no inputs to
+  take its place (the chain as it is holds no snapshot for it) stays
+  prepared in the core, which acts on `SnapshotDiverged` only for the
+  epoch it is in (DESIGN 9.5) and installs a prepared epoch also when
+  stopped (9.3, step 1). The follower says `SnapshotDiverged` for that
+  epoch at every poll from the moment the pass reaches it, so the node
+  stops once it is in it; a core that dropped such a prepared epoch
+  would not enter it at all. That is the core's (WP15), and the
+  hardening of the deep rollback is WP38's. The follower takes a
+  rollback from the source's word and from one hash; a source that lies
+  about either is WP38's (`CrossChecked`).
 
 ### W17-9 — the snapshot keys
 
@@ -2461,6 +2559,13 @@ entry below says otherwise. Four things it leaves open were decided
   core's setting, which the follower is not given; a deployment that
   sets `max_hold_epochs` above 4 needs it raised, and WP18, which has
   both, is where that is seen.
+- **When it is made**: where the epochs followed change, when an epoch is
+  given and when one is let go, and not at every poll: the union is made
+  over every key of every snapshot followed. For an epoch let go it is
+  made after the epochs ahead were looked at, so that a key of a snapshot
+  given in the same poll is not taken back in between, and also when the
+  source ends the pass there
+  (`the_keys_of_an_epoch_let_go_are_taken_back_though_the_source_ends_the_poll`).
 
 ### W17-10 — the addresses
 
@@ -2594,7 +2699,10 @@ follower logs nothing; what it found is in its outputs.
   and each was looked at:
   - a horizon at height 0 exempted from the comparison of hashes, or
     not: the exemption was code no test needed and no chain built so far
-    tells apart, and it was removed;
+    tells apart, and it was removed. The removal is in commit `463a91c`,
+    whose subject names tests only: a follower whose horizon is at height
+    0 asks `block_at(0)` at every poll from that commit on. The branch is
+    not rewritten to split it out;
   - a new horizon's slot not checked when its block holds no transaction:
     `a_horizon_with_nothing_in_it_in_a_slot_before_the_last_is_refused`
     was added;
@@ -2623,3 +2731,28 @@ follower logs nothing; what it found is in its outputs.
   the confirmed chain, set in the file: a case of the second reads its
   chain again from the start after every move, and at the default of 256
   the test ran for more than two minutes.
+- **After the review** (`analysis.md`, Addendum 22, F123 to F132). The
+  follower had 63 tests at the review and has 82. Three rules were
+  changed, each with tests written first that failed against the code as
+  it was: the narrowings of an epoch given again reach a node in it in a
+  `Tip` (W17-8; six tests and a property, `387082e`); an epoch before the
+  schedule's anchor is read at the cutoff of its snapshot (W17-8; two
+  tests, `2e13038`, narrowed to that one error by `c8b7d7b`, one test);
+  an epoch given before is looked at again when the horizon has no
+  parameters (W17-8; three tests, `06daa8c`). The snapshot keys are made
+  where the epochs followed change (W17-9; one test, `c9a9930`). Tests
+  were added for rules that held and that a single change broke with
+  every test passing (`67ddd63`): the slot the beacon is asked at, the
+  nonces kept across a rollback, a beacon schedule error through `step`,
+  the poll that goes on after an epoch is let go, and an epoch behind
+  those given before a rollback passed over. The function that makes a
+  snapshot became a private value that a test replaces, so that W17-1 is
+  held through `step` (`6718a46`). Each single change the review named
+  now fails a test. For the change of `06daa8c` six single changes were
+  run against the 82 tests, the file restored after each: the parameters
+  kept across a rollback; the status naming the epoch after the last one
+  followed instead of the last one given; an epoch never taken as left,
+  always taken as left; the status for the horizon given also after an
+  epoch ended the pass; an epoch given before not read at its cutoff
+  when the horizon has no parameters. Each fails at least one of the
+  three new tests.

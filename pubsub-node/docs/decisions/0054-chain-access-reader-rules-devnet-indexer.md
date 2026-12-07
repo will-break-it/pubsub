@@ -1,6 +1,6 @@
 # ADR 0054: Chain access: source trait, reader rules, devnet file chain, indexer reader
 
-**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 18): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below. The check of those changes (Addendum 19) corrected what difference 21 says of the cases that change, and what the validator is relied on for once an entry is withdrawing. **Amended on 2026-12-06 with WP17**: the follower as built ("The follower" below; `deviations.md`, W17-1 to W17-12).
+**Status**: Accepted. **Amended on 2026-12-06 after the review of WP13** (`analysis.md`, Addendum 18): a registration that says it is withdrawing is no entry; of several spent node outputs with one key the valid one is continued; a topic output that derives nothing is not held; `apply` reports a topic left without an entry; differences 17 to 22 below. The check of those changes (Addendum 19) corrected what difference 21 says of the cases that change, and what the validator is relied on for once an entry is withdrawing. **Amended on 2026-12-06 with WP17**: the follower as built ("The follower" below; `deviations.md`, W17-1 to W17-13), and as changed after its review (`analysis.md`, Addendum 22).
 **Date**: 2026-12-06
 **Feature**: 018-cip-reference-node (work package WP13; the devnet file chain is built by WP16, the follower by WP17, the indexer reader by WP37, which amends this record)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 11.1 to 11.5, 19 and 21; `design/epochs-chain.md` decisions D5 and D12 to D18, sections 2.5 to 2.7 and 7
@@ -188,7 +188,7 @@ epochs given when a confirmed policy state changes one, and the inputs of
 each epoch once a block after its cutoff is confirmed and the beacon has
 its randomness. What the design leaves open, and what was built
 otherwise than it says, is decided as follows; `deviations.md`, W17-1 to
-W17-12, has the reasons and the tests.
+W17-12, has the reasons, and W17-13 the tests.
 
 - **A range is applied whole or not at all**, to a copy of the index. It
   is fetched a second time when the copy watches other credentials than
@@ -221,7 +221,13 @@ W17-12, has the reasons and the tests.
   a tip below the horizon, and by the source's own word. The chain is
   read again from its start. Every epoch given before, also those the
   wall clock has left, is measured against it: given again if the same,
-  `SnapshotDiverged` and then the inputs as they are now if not (W17-8).
+  `SnapshotDiverged` and then the inputs as they are now if not. Where
+  the parameters at the horizon give such an epoch no cutoff because the
+  schedule is anchored at a later epoch, or cannot be read at all, the
+  epoch is read at the cutoff of its snapshot. An epoch given again with
+  other narrowings than were last given for it has them in a `Tip` after
+  the inputs, since a node in the epoch takes no inputs for it twice
+  (W17-8).
 - **`SnapshotKeys`** is the union over the epochs the follower follows
   (those given, up to `prepare_ahead + 1 + 4`), given before the `Inputs`
   that change it and only when it changes (W17-9).

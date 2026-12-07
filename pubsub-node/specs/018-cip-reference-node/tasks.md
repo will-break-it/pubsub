@@ -1396,6 +1396,17 @@ is refused. Transactions out of the chain's order (`OutOfOrder`), outside
 the blocks asked for or in slots that go back are a source that did not
 answer: `Unavailable`, nothing applied (W17-5).
 
+**Note**: after the review of this package (`analysis.md`, Addendum 22, F123
+to F132): an epoch given again after a deep rollback with other narrowings
+than were last given for it has them in a `Tip` after the inputs, in the
+same poll; an epoch the schedule at the horizon has no start for, and every
+epoch given before while the parameters cannot be read at the horizon, is
+read at the cutoff of its snapshot; the snapshot keys are made where the
+epochs followed change. The follower has 82 tests (63 at the review). The
+review's finding on commit `463a91c`, which removed the exemption of a
+horizon at height 0 under a `test(chain)` subject, is recorded in W17-13;
+the branch is not rewritten (W17-8, W17-9, W17-13).
+
 ---
 
 ## WP18 — Shell: `Node::from_parts`, slot ticker, follower loop; first end-to-end test
@@ -1438,7 +1449,9 @@ outputs of one poll in the order in which they are to be acted on, and
 whose snapshot changes the keys, so the book knows a snapshot's keys by the
 time the core can act on the snapshot; after a deep rollback
 `Status(SnapshotDiverged)` for an epoch comes before the `Inputs` that
-replace what was given for it (`deviations.md`, W17-8, W17-9). `Addresses`
+replace what was given for it, and a `Tip` comes after `Inputs` given again
+with other narrowings, since the core drops those inputs for its current
+epoch (`deviations.md`, W17-8, W17-9). `Addresses`
 and `SnapshotKeys` are given only when they change, and both go to
 `AddressBook` (`replace_horizon`, `set_snapshot_keys`); a new book holds
 nothing. A status that names an epoch is given at every poll for as long
@@ -2451,10 +2464,16 @@ the wall clock has left; the same `(digest, eta)` gives the `Inputs` again,
 another gives `Status(SnapshotDiverged)` and then the `Inputs` as they are
 now; an epoch that cannot be prepared any more has its status and
 `SnapshotDiverged` at every poll, or, if the wall clock has left it,
-`SnapshotDiverged` once. Left open there: while the parameters cannot be
-read at the horizon after a rollback no epoch is looked at again; an epoch
-given before that lies after the window is not looked at until the window
-reaches it; and the follower believes the one source it has. The beacon
+`SnapshotDiverged` once. An epoch the schedule at the horizon has no start
+for (it lies before the anchor), or that is looked at while the parameters
+cannot be read at the horizon, is read at the cutoff of its snapshot. An
+epoch given again with other narrowings than were last given has them in
+a `Tip` after the inputs. Left open there: an epoch given before that lies
+after the window is not looked at until the window reaches it; a prepared
+epoch that has diverged with no inputs to replace it stays prepared in the
+core, which acts on `SnapshotDiverged` for its current epoch only, so the
+node enters it and then stops (the core is WP15's); and the follower
+believes the one source it has. The beacon
 is built again only when the parameters at a cutoff name another
 descriptor, so the ledger beacon keeps the nonces it has read across a
 rollback (ADR 0053). `without_randomness` in `src/chain/follower.rs` maps
