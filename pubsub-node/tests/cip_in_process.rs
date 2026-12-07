@@ -81,6 +81,23 @@ fn publish_everywhere(world: &World, message: &SignedMessage) {
     }
 }
 
+/// Sends `message` from the numbered node straight to every other node
+/// of the world, as a message of the topic that a peer hands over: each
+/// takes it on the receive path, from that sender, and decides for itself.
+/// The sender does not take it itself.
+async fn send_to_the_others(world: &World, from: u8, message: &SignedMessage) {
+    let sender = world.member(from);
+    for member in &world.members {
+        if member.n != from {
+            sender
+                .node
+                .send(&member.id, Message::Dissemination(message.clone()))
+                .await
+                .expect("the network takes the message");
+        }
+    }
+}
+
 // ---- epoch 0 --------------------------------------------------------------------------
 
 async fn five_nodes_reach_the_full_mesh_in_epoch_0(kind: ChainKind) {
@@ -233,7 +250,19 @@ async fn a_message_that_is_not_signed_as_the_cip_says_reaches_nobody() {
     let forged_hash = hash_of(&forged);
     publish_everywhere(&world, &forged);
 
-    // A message that is signed as the CIP says, after it.
+    // Node 3's message, signed by node 3's own key over the bytes the
+    // prototype profile signs.
+    let prototype = world.message_signed_as_the_prototype(3, 3, b"the prototype's bytes");
+    let prototype_hash = hash_of(&prototype);
+    assert_ne!(
+        prototype.signature,
+        world
+            .message(3, 3, None, b"the prototype's bytes")
+            .signature
+    );
+    publish_everywhere(&world, &prototype);
+
+    // A message that is signed as the CIP says, after them.
     let honest = world.message(3, 2, None, b"honest");
     let honest_hash = hash_of(&honest);
     world.member(0).node.publish(honest);
@@ -245,6 +274,75 @@ async fn a_message_that_is_not_signed_as_the_cip_says_reaches_nobody() {
     for member in &world.members {
         assert_eq!(member.told.delivered_hashes(), vec![honest_hash.clone()]);
         assert!(!member.told.delivered_hashes().contains(&forged_hash));
+        assert!(!member.told.delivered_hashes().contains(&prototype_hash));
+    }
+}
+
+// The same two messages handed over a link, by a node that holds one with
+// every other: none takes either, and each gives up its link with the
+// node that handed it one.
+#[tokio::test(start_paused = true)]
+async fn a_message_a_linked_node_hands_over_that_is_not_signed_as_the_cip_says_is_taken_by_nobody()
+{
+    let mut world = meshed(ChainKind::Devnet, DatumPolicy::Open).await;
+    let topic = world.topic();
+    // Past the slots at which the links of the epoch are asked for again:
+    // a link given up from here on stays given up for the epoch.
+    world.advance_to(start_of(0) + 5).await;
+    assert!(world.full_mesh(0, &FIVE));
+
+    // Node 4 hands every other node a message of node 2 with the
+    // signature of another message.
+    let mut forged = world.message(2, 1, None, b"signed");
+    forged.signature = world.message(2, 1, None, b"another").signature;
+    send_to_the_others(&world, 4, &forged).await;
+    // Node 3 hands every other node a message of its own, signed by its
+    // own key over the bytes the prototype profile signs.
+    let prototype = world.message_signed_as_the_prototype(3, 1, b"the prototype's bytes");
+    send_to_the_others(&world, 3, &prototype).await;
+    world.settle().await;
+
+    for member in &world.members {
+        assert!(member.told.deliveries().is_empty(), "node {}", member.n);
+        assert!(member.node.received_messages().is_empty());
+        // No link is held any more with a node that handed over one of
+        // the two; the links with the others stand.
+        let kept: BTreeSet<_> = [0, 1, 2]
+            .into_iter()
+            .filter(|n| *n != member.n)
+            .map(identity)
+            .collect();
+        match member.n {
+            0..=2 => assert_eq!(member.linked(&topic), kept, "node {}", member.n),
+            // Nodes 3 and 4 were told nothing by the nodes that gave
+            // them up, and gave each other up.
+            3 => assert!(!member.linked(&topic).contains(&identity(4))),
+            _ => assert!(!member.linked(&topic).contains(&identity(3))),
+        }
+    }
+
+    // A message signed as the CIP says goes on among the three that hold
+    // their links, and is not sent to the two.
+    let honest = world.message(2, 2, None, b"honest");
+    let honest_hash = hash_of(&honest);
+    world.member(0).node.publish(honest);
+    world
+        .until("the honest message reaches the three", SOON, |world| {
+            world.all_told(&[0, 1, 2], &honest_hash)
+        })
+        .await;
+    for member in &world.members {
+        let expected = if member.n <= 2 {
+            vec![honest_hash.clone()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            member.told.delivered_hashes(),
+            expected,
+            "node {}",
+            member.n
+        );
     }
 }
 
@@ -255,6 +353,16 @@ async fn the_next_epoch_has_other_randomness_and_forms_the_links_again() {
     let mut world = meshed(ChainKind::Devnet, DatumPolicy::Open).await;
     let topic = world.topic();
     let digest_0 = world.members[0].node.epoch_status().snapshot_digest;
+
+    // A message of epoch 0, which every node takes.
+    let early = world.message(1, 1, None, b"in epoch 0");
+    let early_hash = hash_of(&early);
+    world.member(1).node.publish(early.clone());
+    world
+        .until("a message of epoch 0 reaches every node", SOON, |world| {
+            world.all_told(&FIVE, &early_hash)
+        })
+        .await;
 
     // Node 4 goes without a word, in epoch 0. The others keep the links
     // they hold with it: nothing tells them, and a link is not given up
@@ -325,6 +433,13 @@ async fn the_next_epoch_has_other_randomness_and_forms_the_links_again() {
             .any(|(peer, _)| *peer == identity(4)));
     }
 
+    // The message of epoch 0, handed over the links of epoch 1 again by
+    // a node that holds them, is one every node has: none takes it a
+    // second time, and none gives up a link for it.
+    send_to_the_others(&world, 1, &early).await;
+    world.settle().await;
+    assert!(world.full_mesh(1, &four));
+
     // The links of epoch 1 carry a message.
     let message = world.message(0, 1, None, b"in epoch 1");
     let hash = hash_of(&message);
@@ -336,8 +451,12 @@ async fn the_next_epoch_has_other_randomness_and_forms_the_links_again() {
         .await;
     for member in &world.members {
         let deliveries = member.told.deliveries();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].first_epoch.get(), 1);
+        assert_eq!(
+            member.told.delivered_hashes(),
+            vec![early_hash.clone(), hash.clone()]
+        );
+        assert_eq!(deliveries[0].first_epoch.get(), 0);
+        assert_eq!(deliveries[1].first_epoch.get(), 1);
     }
 }
 
@@ -379,6 +498,13 @@ async fn a_policy_change_at_the_tip_revokes_a_publisher() {
     let after = world.message(0, 2, Some(before_hash.clone()), b"after the change");
     let after_hash = hash_of(&after);
     publish_everywhere(&world, &after);
+    // So is one that node 0 hands the others over the links it holds with
+    // them. It costs node 0 no link: its signature is its own.
+    let handed = world.message(0, 3, Some(before_hash.clone()), b"over a link");
+    let handed_hash = hash_of(&handed);
+    send_to_the_others(&world, 0, &handed).await;
+    world.settle().await;
+    assert!(world.full_mesh(0, &FIVE));
     // Node 1 is still listed, and its message goes through after it.
     let kept = world.message(1, 1, None, b"still listed");
     let kept_hash = hash_of(&kept);
@@ -396,6 +522,7 @@ async fn a_policy_change_at_the_tip_revokes_a_publisher() {
             member.n,
         );
         assert!(!member.told.delivered_hashes().contains(&after_hash));
+        assert!(!member.told.delivered_hashes().contains(&handed_hash));
         assert!(!member.told.delivered_hashes().contains(&unlisted_hash));
     }
 
@@ -466,6 +593,12 @@ async fn a_node_registered_after_the_cutoff_takes_part_from_the_next_epoch() {
     world.member(0).node.publish(message);
     let early = world.message(5, 1, None, b"too early");
     publish_everywhere(&world, &early);
+    // Nor is a message taken from node 5: one of node 0, signed as the
+    // CIP says, that node 5 hands each of the five. It holds no link with
+    // them, and a message is taken from a peer over a link only.
+    let stray = world.message(0, 2, Some(hash.clone()), b"from a node with no link");
+    let stray_hash = hash_of(&stray);
+    send_to_the_others(&world, 5, &stray).await;
     world
         .until("a message of epoch 0", SOON, |world| {
             world.all_told(&FIVE, &hash)
@@ -474,7 +607,23 @@ async fn a_node_registered_after_the_cutoff_takes_part_from_the_next_epoch() {
     assert!(world.member(5).told.deliveries().is_empty());
     for n in FIVE {
         assert_eq!(world.member(n).told.delivered_hashes(), vec![hash.clone()]);
+        assert!(!world
+            .member(n)
+            .told
+            .delivered_hashes()
+            .contains(&stray_hash));
     }
+    // The same message published at node 0 is taken by the five: it was
+    // refused for where it came from, not for what it is.
+    world.member(0).node.publish(stray);
+    world
+        .until(
+            "the message, from a node that may publish it",
+            SOON,
+            |world| world.all_told(&FIVE, &stray_hash),
+        )
+        .await;
+    assert!(world.member(5).told.deliveries().is_empty());
 
     // Up to the last slot of epoch 0 nothing changes for node 5.
     world.advance_to(start_of(1) - 1).await;

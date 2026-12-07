@@ -707,6 +707,25 @@ impl World {
     }
 
     /// The message with this sequence number and payload on the world's
+    /// topic, of the numbered node as its publisher, not yet signed.
+    fn plain(
+        &self,
+        publisher: u8,
+        sequence: u64,
+        parent: Option<MessageHash>,
+        payload: &[u8],
+    ) -> PlainMessage {
+        PlainMessage {
+            topic: self.topic(),
+            publisher_id: PublisherId::new(signer(publisher).public_key()),
+            parent_hash: parent,
+            sequence,
+            timestamp: Timestamp::from_millis(self.wall.now_unix_ms()),
+            payload: MessagePayload::Opaque(Arc::from(payload)),
+        }
+    }
+
+    /// The message with this sequence number and payload on the world's
     /// topic, published and signed by the numbered node's key under the
     /// CIP's encodings.
     pub fn message(
@@ -716,18 +735,29 @@ impl World {
         parent: Option<MessageHash>,
         payload: &[u8],
     ) -> SignedMessage {
-        let signer = signer(publisher);
-        let plain = PlainMessage {
-            topic: self.topic(),
-            publisher_id: PublisherId::new(signer.public_key()),
-            parent_hash: parent,
-            sequence,
-            timestamp: Timestamp::from_millis(self.wall.now_unix_ms()),
-            payload: MessagePayload::Opaque(Arc::from(payload)),
-        };
         profile()
-            .sign_message(&signer, plain)
+            .sign_message(
+                &signer(publisher),
+                self.plain(publisher, sequence, parent, payload),
+            )
             .expect("a message with a CIP form, signed by its publisher")
+    }
+
+    /// The same message with the numbered node's Ed25519 signature over
+    /// the bytes the prototype profile signs, which are not the CIP's: a
+    /// signature of the right key over the wrong bytes.
+    pub fn message_signed_as_the_prototype(
+        &self,
+        publisher: u8,
+        sequence: u64,
+        payload: &[u8],
+    ) -> SignedMessage {
+        Profile::Prototype
+            .sign_message(
+                &signer(publisher),
+                self.plain(publisher, sequence, None, payload),
+            )
+            .expect("the prototype profile signs any message")
     }
 }
 
