@@ -1069,6 +1069,7 @@ mod tests {
     mod from_parts {
         use std::collections::BTreeSet;
         use std::str::FromStr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -1081,8 +1082,8 @@ mod tests {
         use crate::crypto::mock::{MockCryptoScheme, TestVerifier};
         use crate::crypto::{PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError};
         use crate::epoch::{
-            EpochIndex, EpochInputs, EpochRandomness, EpochSchedule, Narrowings, NodeRecord,
-            RegistrySnapshot, TopicRecord,
+            DegradedPolicy, EpochIndex, EpochInputs, EpochRandomness, EpochSchedule, Narrowings,
+            NodeRecord, RegistrySnapshot, TopicRecord,
         };
         use crate::error::{NetworkError, NodeError};
         use crate::event::Event;
@@ -1399,6 +1400,137 @@ mod tests {
                 deliveries(&sinks[1]),
                 vec![(message, hash, Origin::Peer(identity(1)))],
             );
+        }
+
+        // ---- the parts the node goes on using ----------------------------------
+
+        /// A verifier that asks the crate's Ed25519 verifier, and counts
+        /// how often it is asked.
+        #[derive(Default)]
+        struct Counting(AtomicUsize);
+
+        impl Counting {
+            fn asked(&self) -> usize {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+
+        impl Verifier for Counting {
+            fn verify(
+                &self,
+                key: &PublicKey,
+                msg: &[u8],
+                sig: &Signature,
+            ) -> Result<(), VerifyError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ed25519Verifier.verify(key, msg, sig)
+            }
+        }
+
+        // The verifier of the parts is the one the node asks from then on:
+        // for what a peer signs to form a link, and for a message a peer
+        // hands it. A caller that wraps the crate's verifier sees every
+        // question.
+        #[tokio::test(start_paused = true)]
+        async fn the_node_asks_the_verifier_of_its_parts() {
+            let network = Arc::new(InMemoryNetwork::new());
+            let counting = Arc::new(Counting::default());
+            let mut first = parts(1, &network);
+            first.verifier = counting.clone();
+            let nodes = [
+                Node::from_parts(first).await.expect("a node"),
+                Node::from_parts(parts(2, &network)).await.expect("a node"),
+            ];
+            settle().await;
+            // The two questions of the constructor, and none since.
+            assert_eq!(counting.asked(), 2);
+
+            for node in &nodes {
+                node.events()
+                    .push(Event::EpochInputs(Box::new(inputs(3, &[1, 2]))));
+                node.events().push(Event::SlotTick {
+                    slot: Slot(3 * EPOCH_SLOTS),
+                });
+            }
+            settle().await;
+            assert_eq!(linked(&nodes[0]), BTreeSet::from([identity(2)]));
+            let asked_for_the_link = counting.asked();
+            assert!(asked_for_the_link > 2, "{asked_for_the_link}");
+
+            // A message of node 2, published at node 2, reaches node 1
+            // over the link.
+            let plain = PlainMessage {
+                topic: topic(),
+                publisher_id: PublisherId::new(signer(2).public_key()),
+                parent_hash: None,
+                sequence: 1,
+                timestamp: Timestamp::from_millis(7),
+                payload: MessagePayload::Opaque(Arc::from(b"to be verified".as_slice())),
+            };
+            let message = Profile::Cip(profile())
+                .sign_message(&signer(2), plain)
+                .expect("signed");
+            nodes[1].publish(message.clone());
+            settle().await;
+            assert_eq!(nodes[0].received_messages().len(), 1);
+            assert!(
+                counting.asked() > asked_for_the_link,
+                "{}",
+                counting.asked()
+            );
+        }
+
+        // The epoch settings of the parts are the node's. Each node here
+        // is handed the inputs of epoch 3 and of no later epoch, and is
+        // told a slot at or after the epoch's end: what it does then is
+        // what its settings say.
+        #[tokio::test(start_paused = true)]
+        async fn the_node_acts_on_the_epoch_settings_of_its_parts() {
+            let end = 4 * EPOCH_SLOTS;
+            let overrun = EpochPhase::Overrun { since: Slot(end) };
+            let stopped_at = |slot: u64| EpochPhase::Stopped { since: Slot(slot) };
+            let no_hold = EpochConfig {
+                max_hold_epochs: 0,
+                ..EpochConfig::default()
+            };
+            let stop = EpochConfig {
+                degraded_policy: DegradedPolicy::Stop,
+                ..EpochConfig::default()
+            };
+            let cases = [
+                // The default: the ended epoch is kept for one epoch length.
+                (EpochConfig::default(), end, overrun),
+                (EpochConfig::default(), end + EPOCH_SLOTS - 1, overrun),
+                (
+                    EpochConfig::default(),
+                    end + EPOCH_SLOTS,
+                    stopped_at(end + EPOCH_SLOTS),
+                ),
+                // A hold of no epoch length, and the policy to stop.
+                (no_hold, end, stopped_at(end)),
+                (stop, end, stopped_at(end)),
+            ];
+            for (settings, told, phase) in cases {
+                let network = Arc::new(InMemoryNetwork::new());
+                let mut parts = parts(1, &network);
+                parts.epoch = settings.clone();
+                let node = Node::from_parts(parts).await.expect("a node");
+                node.events()
+                    .push(Event::EpochInputs(Box::new(inputs(3, &[1]))));
+                node.events().push(Event::SlotTick {
+                    slot: Slot(3 * EPOCH_SLOTS),
+                });
+                settle().await;
+                assert_eq!(node.epoch_status().phase, EpochPhase::Running);
+
+                node.events().push(Event::SlotTick { slot: Slot(told) });
+                settle().await;
+                assert_eq!(
+                    node.epoch_status().phase,
+                    phase,
+                    "{settings:?}, told slot {told}"
+                );
+            }
         }
 
         // ---- what the constructor refuses --------------------------------------
