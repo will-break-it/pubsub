@@ -1284,9 +1284,11 @@ impl Told {
                     }
                     troubles.push(trouble);
                 }
+                // A record of its own: the node logs `epoch_prepared` for
+                // the inputs it keeps, and may drop these.
                 FollowerOutput::Inputs(inputs) => tracing::info!(
                     target: "pubsub_node::chain",
-                    event = "epoch_prepared",
+                    event = "epoch_read",
                     epoch = %inputs.index,
                     start_slot = inputs.start_slot.0,
                     end_slot = inputs.end_slot.0,

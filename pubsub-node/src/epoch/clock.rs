@@ -171,6 +171,12 @@ pub const SHORTEST_TICK_PERIOD: Duration = Duration::from_millis(1);
 /// then, and a clock that is set back tells nothing until it is past the
 /// last slot told.
 ///
+/// The node keeps the greatest slot it was told, so a clock that read too
+/// far ahead, even once, leaves the node at that slot until the clock is
+/// past it or the node is started again. Nothing can be told to undo it;
+/// the ticker says so in the log when the clock first reads a slot before
+/// the last one told, and again when the clock has caught up.
+///
 /// The period is how often the clock is looked at, and not a time to the
 /// next slot worked out from the clock: a wall clock need not move as the
 /// runtime's timers do (a devnet's may be its chain log, a test's is set
@@ -186,14 +192,76 @@ pub async fn slot_ticker(
     min_period: Duration,
 ) {
     let period = min_period.max(SHORTEST_TICK_PERIOD);
-    let mut told = None;
+    let mut told = Told::default();
     loop {
         let now = clock.slot_at(wall.now_unix_ms());
-        if let Some(slot) = next_tick(told, now) {
+        let (tick, note) = told.read(now);
+        if let Some(slot) = tick {
             queue.push(Event::SlotTick { slot });
-            told = Some(slot);
+        }
+        match note {
+            Some(ClockNote::Behind { last_told }) => tracing::warn!(
+                target: "pubsub_node::node",
+                event = "wall_clock_behind",
+                slot = now.0,
+                last_told = last_told.0,
+                "the wall clock reads a slot before the last one the node was told; \
+                 the node stays at the later slot until the clock is past it",
+            ),
+            Some(ClockNote::CaughtUp) => tracing::info!(
+                target: "pubsub_node::node",
+                event = "wall_clock_caught_up",
+                slot = now.0,
+                "the wall clock is no longer before the last slot the node was told",
+            ),
+            None => {}
         }
         tokio::time::sleep(period).await;
+    }
+}
+
+/// What a slot ticker has told, and how the clock stood to it at the last
+/// reading.
+#[derive(Debug, Default)]
+struct Told {
+    /// The last slot told.
+    slot: Option<Slot>,
+    /// Whether the last reading was of a slot before it.
+    behind: bool,
+}
+
+/// What a reading of the clock changes for the operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClockNote {
+    /// The clock reads a slot before the last one told, and did not at the
+    /// reading before.
+    Behind {
+        /// The last slot told, which the node stays at.
+        last_told: Slot,
+    },
+    /// The clock no longer reads a slot before the last one told, and did
+    /// at the reading before.
+    CaughtUp,
+}
+
+impl Told {
+    /// Takes the reading `now`: the slot to tell, if there is one
+    /// ([`next_tick`]), and what to tell the operator, if the clock has
+    /// gone behind the last slot told or has caught up with it. A clock
+    /// that stays behind over many readings is said once.
+    fn read(&mut self, now: Slot) -> (Option<Slot>, Option<ClockNote>) {
+        let tick = next_tick(self.slot, now);
+        if tick.is_some() {
+            self.slot = tick;
+        }
+        let behind = self.slot.filter(|told| now < *told);
+        let note = match (behind, self.behind) {
+            (Some(last_told), false) => Some(ClockNote::Behind { last_told }),
+            (None, true) => Some(ClockNote::CaughtUp),
+            (Some(_), true) | (None, false) => None,
+        };
+        self.behind = behind.is_some();
+        (tick, note)
     }
 }
 
@@ -213,8 +281,8 @@ mod tests {
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
     use super::{
-        next_tick, slot_ticker, unix_ms_of, whole_ms, ClockError, ManualClock, SlotClock,
-        WallClock, DEFAULT_TICK_PERIOD, SHORTEST_TICK_PERIOD,
+        next_tick, slot_ticker, unix_ms_of, whole_ms, ClockError, ClockNote, ManualClock,
+        SlotClock, Told, WallClock, DEFAULT_TICK_PERIOD, SHORTEST_TICK_PERIOD,
     };
     use crate::chain::{ClockAnchor, Slot};
     use crate::event::{Event, EventQueue};
@@ -789,15 +857,52 @@ mod tests {
         assert_eq!(next_tick(Some(Slot(u64::MAX)), Slot(u64::MAX)), None);
     }
 
+    // The operator is told when the clock goes behind the last slot told
+    // and when it has caught up, once each, and nothing while it stays as
+    // it was.
+    #[test]
+    fn a_clock_behind_the_last_slot_told_is_said_once_and_so_is_its_catching_up() {
+        let mut told = Told::default();
+        assert_eq!(told.read(Slot(5)), (Some(Slot(5)), None));
+        assert_eq!(told.read(Slot(5)), (None, None));
+        // One reading far ahead, which the node is told and keeps.
+        assert_eq!(told.read(Slot(220)), (Some(Slot(220)), None));
+        // The clock is right again: before the slot told.
+        let behind = ClockNote::Behind {
+            last_told: Slot(220),
+        };
+        assert_eq!(told.read(Slot(6)), (None, Some(behind)));
+        assert_eq!(told.read(Slot(7)), (None, None));
+        assert_eq!(told.read(Slot(219)), (None, None));
+        // At the slot told the clock is not before it, and tells nothing.
+        assert_eq!(told.read(Slot(220)), (None, Some(ClockNote::CaughtUp)));
+        assert_eq!(told.read(Slot(220)), (None, None));
+        assert_eq!(told.read(Slot(221)), (Some(Slot(221)), None));
+        // Behind again, and past the slot told in one reading.
+        let behind = ClockNote::Behind {
+            last_told: Slot(221),
+        };
+        assert_eq!(told.read(Slot(0)), (None, Some(behind)));
+        assert_eq!(
+            told.read(Slot(300)),
+            (Some(Slot(300)), Some(ClockNote::CaughtUp))
+        );
+    }
+
+    /// Readings of a clock among which the same slot comes again and
+    /// again: small slots, where two of a few readings often coincide,
+    /// beside slots of any size.
+    fn any_readings() -> impl Strategy<Value = Vec<u64>> {
+        proptest::collection::vec(prop_oneof![3 => 0_u64..8, 1 => any_u64()], 0..40)
+    }
+
     proptest! {
         // Whatever the clock reads, in whatever order: the slots told
         // increase, each is the slot the clock read when it was told, and
         // after every reading the last slot told is the greatest slot the
         // clock has read.
         #[test]
-        fn the_slots_told_are_the_new_greatest_readings(
-            readings in proptest::collection::vec(any_u64(), 0..40),
-        ) {
+        fn the_slots_told_are_the_new_greatest_readings(readings in any_readings()) {
             let mut told = None;
             let mut all = Vec::new();
             let mut greatest = None;
@@ -813,6 +918,34 @@ mod tests {
                 prop_assert_eq!(told.map(|slot| slot.0), greatest);
             }
             prop_assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+
+        // Whatever the clock reads: what is told is what `next_tick`
+        // tells, and the operator is told exactly when the clock, which
+        // was not before the greatest slot it has read, now is, or the
+        // other way round.
+        #[test]
+        fn the_operator_is_told_each_time_the_clock_goes_behind_or_catches_up(
+            readings in any_readings(),
+        ) {
+            let mut told = Told::default();
+            let mut last_told = None;
+            let mut greatest: Option<u64> = None;
+            let mut was_behind = false;
+            for reading in readings {
+                let (tick, note) = told.read(Slot(reading));
+                prop_assert_eq!(tick, next_tick(last_told, Slot(reading)));
+                last_told = tick.or(last_told);
+                greatest = greatest.max(Some(reading));
+                let is_behind = greatest.is_some_and(|greatest| reading < greatest);
+                let expected = match (is_behind, was_behind) {
+                    (true, false) => greatest.map(|slot| ClockNote::Behind { last_told: Slot(slot) }),
+                    (false, true) => Some(ClockNote::CaughtUp),
+                    _ => None,
+                };
+                prop_assert_eq!(note, expected);
+                was_behind = is_behind;
+            }
         }
     }
 }
