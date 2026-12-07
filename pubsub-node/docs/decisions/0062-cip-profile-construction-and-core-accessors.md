@@ -224,10 +224,13 @@ a node cannot be built that way. A state can still be, by code inside the
 crate that calls `into_cip` itself, which is the fixture and this
 constructor.
 
-The constructor also refuses epoch settings whose `max_hold_epochs` is
-above the number of epoch lengths the chain reader goes on following an
-ended epoch (`NodeError::HoldBeyondReader`; `deviations.md`, W17-9 and
-W18-4). The lint allowances on `CipParts`, `into_cip` and
+The constructor refuses no epoch settings. It first refused a
+`max_hold_epochs` above the number of epochs the chain reader keeps
+behind the last one it gave; the review of the package showed that the
+reader follows the last epoch it gave for as long as it gives no later
+one, so a hold of any length is told what the chain revokes, and the
+refusal was removed (`deviations.md`, W17-9, W18-4 and W18-10). The lint
+allowances on `CipParts`, `into_cip` and
 `NodeState::epoch_status` are gone: each has a caller outside the tests.
 `Node::epoch_status` and `Node::epoch_context` give a node's caller the
 two accessors of the state it has most use for. The record of what was

@@ -96,17 +96,4 @@ pub enum NodeError {
     /// signed, or none at all.
     #[error("the node's verifier does not verify Ed25519 signatures")]
     VerifierNotEd25519,
-
-    /// The epoch settings keep the topology of an ended epoch for longer
-    /// than the chain reader goes on following that epoch. A publisher the
-    /// chain revokes late in such a hold would not be refused.
-    #[error(
-        "max_hold_epochs is {max_hold_epochs}; the chain reader follows an ended epoch for {limit} epoch lengths at most"
-    )]
-    HoldBeyondReader {
-        /// The setting that was refused.
-        max_hold_epochs: u64,
-        /// The greatest value that is taken.
-        limit: u64,
-    },
 }

@@ -2614,7 +2614,9 @@ entry below says otherwise. Four things it leaves open were decided
   revocation has to reach it there. The count is a constant and not the
   core's setting, which the follower is not given; a deployment that
   sets `max_hold_epochs` above 4 needs it raised, and WP18, which has
-  both, is where that is seen.
+  both, is where that is seen. (WP18's review found that it does not:
+  the epoch a core holds is the last one given, which is never the one
+  let go. W18-10.)
 - **When it is made**: where the epochs followed change, when an epoch is
   given and when one is let go, and not at every poll: the union is made
   over every key of every snapshot followed. For an epoch let go it is
@@ -2909,14 +2911,15 @@ registers the identity afterwards.
 
 - **The signer's key is the identity** (`NodeError::IdentityMismatch`), as
   in `Node::new`. ADR 0062 left the question to this constructor.
-- **`max_hold_epochs` is at most `chain::follower::EPOCHS_KEPT_BEHIND`**
-  (4), otherwise `NodeError::HoldBeyondReader` with both numbers. The
-  follower narrows an ended epoch for four epoch lengths; a node that
-  holds one longer would not refuse a publisher revoked late in the hold.
-  W17-9 left the choice between refusing and raising the constant to this
-  package. Refusing was chosen: the constant bounds what the follower
-  keeps, and no deployment is known to need a longer hold. The default is
-  1.
+- **No value of `max_hold_epochs` is refused.** W17-9 left this package
+  the choice between refusing a hold above
+  `chain::follower::EPOCHS_KEPT_BEHIND` (4) and raising the constant, on
+  the ground that the follower narrows an ended epoch for four epoch
+  lengths only. The package first refused
+  (`NodeError::HoldBeyondReader`); its review showed that the ground does
+  not hold, and the refusal and the error are gone (W18-10). The engine
+  takes every value: a hold whose end no slot can express does not end
+  (ADR 0052).
 - **The signer signs with the identity key**
   (`NodeError::SignerNotEd25519`). `into_cip` checks that the identity is
   a valid Ed25519 key and cannot see the signer (ADR 0062, "Not checked";
@@ -2936,11 +2939,11 @@ registers the identity afterwards.
   `verifier` field was kept, and not replaced by the crate's own
   verifier, so that a caller can wrap it (to count, to cache); a wrapping
   verifier has a test.
-- The order is: identity, hold, what `into_cip` refuses
+- The order is: identity, what `into_cip` refuses
   (`NodeError::Profile`), signer, verifier, then the registration
   (`NodeError::Network`).
 
-`NodeError` gained the three variants. Their messages name no requirement.
+`NodeError` gained the two variants. Their messages name no requirement.
 
 ### W18-5 — two getters on `Node`
 
@@ -3012,7 +3015,7 @@ The plan lists `src/node.rs`, `src/epoch/clock.rs`,
 - `Cargo.toml`: a dev-dependency on tokio with `test-util`, for the paused
   clock the plan asks the tests to use. `Cargo.lock` did not change: the
   feature adds no crate.
-- `src/error.rs`: the three variants of W18-4.
+- `src/error.rs`: the variants of W18-4.
 - `src/state.rs`: the three lint allowances of W18-5 removed, nothing
   else.
 - `src/event.rs`: the documentation of `Event::ChainStatus` (W18-2).
@@ -3072,12 +3075,43 @@ The plan lists `src/node.rs`, `src/epoch/clock.rs`,
   two of the loop's unit tests (no end-to-end test tells the two parts of
   the book apart: every key of a snapshot in them is also on the chain at
   the horizon); the constructor registering before its checks fails the
-  seven refusal tests; the hold limit off by one fails its test; the
-  verifier asked one question fails two. Two changes to the tests'
+  refusal tests; the verifier asked one question fails two. Two changes to the tests'
   set-up: without the policy change the revocation test fails, and with
   the registration two slots before the cutoff the late-registration
   test fails. The loop's and the ticker's tests were run 30 times and the
   end-to-end tests 10 times without a failure.
+
+### W18-10 — what the review of the package changed
+
+- **The hold is not bounded by the constructor.** The follower lets an
+  epoch go by count and not by time: it keeps `prepare_ahead + 1 +
+  EPOCHS_KEPT_BEHIND` of the epochs it gave and lets go of the one with
+  the smallest index. It gives epochs in their order from the one the
+  wall clock is in and stops at the first it cannot give, and the state
+  installs an epoch it holds as soon as that epoch has started, in every
+  phase. So a node that keeps epoch E past its end has been given no
+  later epoch that has started, E is the greatest index the follower
+  follows, and E's narrowings go on being given for a hold of any
+  length. (The one exception is a state that let go of the inputs of
+  E+1 because it held more than `MAX_PREPARED`, which takes a
+  `prepare_ahead` of 5 or more: it keeps E until E+2 starts, one epoch
+  length, which is within the count.) The other way an epoch is let go,
+  one the chain no longer holds as given, comes with `SnapshotDiverged`,
+  which stops the node.
+  `NodeError::HoldBeyondReader` and its check are removed; under
+  `DegradedPolicy::Stop` the check refused a setting that is never read.
+  Tests: `the_last_epoch_given_is_narrowed_for_as_long_as_no_later_one_is_given`
+  (the follower, an epoch kept for more than six epoch lengths while the
+  randomness of the next cannot be read, and a revocation in a view of
+  the tip) and the long and the endless hold in
+  `the_node_acts_on_the_epoch_settings_of_its_parts`.
+- **The verifier and the epoch settings of the parts reach the state.**
+  No test showed it: with the crate's verifier or the default settings in
+  their place every test passed. Tests:
+  `the_node_asks_the_verifier_of_its_parts` (a wrapping verifier that
+  counts is asked for a peer's link and for a peer's message) and
+  `the_node_acts_on_the_epoch_settings_of_its_parts`. Each fails against
+  the change it is for.
 
 ## WP37 — Indexer-backed reader
 

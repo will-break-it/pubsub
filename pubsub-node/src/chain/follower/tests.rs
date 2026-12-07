@@ -9,6 +9,7 @@ use proptest::prelude::*;
 
 use super::{
     without_randomness, BuildSnapshot, FollowerConfig, FollowerCore, FollowerOutput, Interrupted,
+    EPOCHS_KEPT_BEHIND,
 };
 use crate::chain::{
     build_snapshot, encode_node, encode_parameters, encode_topic, Authority, BeaconSource,
@@ -2324,6 +2325,54 @@ fn a_topic_left_without_an_entry_is_narrowed_to_nobody() {
     let node_keys = keys(&[1, 2]);
     assert!(!nobody.permits(&key(1), &node_keys));
     assert!(!nobody.permits(&key(2), &node_keys));
+}
+
+// The last epoch given is followed for as long as no later one can be
+// given, however long that is: a node that keeps it past its end is told
+// what the chain revokes. `EPOCHS_KEPT_BEHIND` counts the epochs before
+// the last one given, and does not bound this.
+#[test]
+fn the_last_epoch_given_is_narrowed_for_as_long_as_no_later_one_is_given() {
+    // Epochs 3 to 12 start in ledger epoch 12, whose nonce the chain has.
+    // Epoch 13 starts at slot 3000, in ledger epoch 13, whose nonce it
+    // does not have: its registries can be read and its randomness cannot.
+    let mut world = on_a_ledger();
+    world.source.chain().set_ledger_nonce(12, [0x77; 32]);
+    world.block(2821, Vec::new());
+    let mut given = Vec::new();
+    for epoch in 3..=12 {
+        given.extend(epochs_given(&world.poll_at(2000 + (epoch - 3) * 100 + 50)));
+    }
+    assert_eq!(given, (3..=12).collect::<Vec<_>>());
+
+    // The wall clock is in epoch 19: epoch 12 ended at slot 3000, more
+    // than `EPOCHS_KEPT_BEHIND` epoch lengths ago, and nothing was given
+    // since.
+    let now = 3650;
+    assert!(now > 3000 + (EPOCHS_KEPT_BEHIND + 1) * 100);
+    let before = world.poll_at(now);
+    assert_eq!(epochs_given(&before), Vec::<u64>::new());
+    assert!(world.source.asked().contains(&Asked::Nonce(13)));
+
+    // The topic becomes restricted to node 1.
+    let b = world.block(
+        now,
+        vec![tx(0x40)
+            .spends(0xd0, 1)
+            .topic(&topic_datum(topic_one(), listing(&[1])))],
+    );
+    let to_one = Narrowings::from([(topic(topic_one()), narrowed(&[restricted_to(&[1])]))]);
+    let outputs = world.poll();
+    let Some(Seen::Tip {
+        horizon,
+        narrowings,
+    }) = outputs.iter().find(|seen| matches!(seen, Seen::Tip { .. }))
+    else {
+        panic!("no view of the tip: {outputs:?}");
+    };
+    assert_eq!(*horizon, b);
+    assert_eq!(narrowings.last(), Some(&(12, to_one)));
+    assert_eq!(epochs_given(&outputs), Vec::<u64>::new());
 }
 
 /// One change of a topic's entry in a generated history.

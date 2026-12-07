@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use tokio::task::JoinHandle;
 
-use crate::chain::follower::EPOCHS_KEPT_BEHIND;
 use crate::connection_state::LinkState;
 use crate::crypto::ed25519::Ed25519Verifier;
 use crate::crypto::{PublicKey, Signature, Signer, Verifier};
@@ -226,10 +225,6 @@ impl Node {
     ///
     /// - [`NodeError::IdentityMismatch`]: the signer's key is not the
     ///   node's identity.
-    /// - [`NodeError::HoldBeyondReader`]: the epoch settings keep an ended
-    ///   epoch for more epoch lengths than the chain reader goes on
-    ///   following one, so a publisher revoked late in such a hold would
-    ///   not be refused.
     /// - [`NodeError::Profile`]: the strategies, the identity or the
     ///   recovery settings are not ones the CIP profile takes (the relay
     ///   links are not symmetric, there are publisher links, the identity
@@ -258,12 +253,6 @@ impl Node {
         // node emits one its peers drop.
         if *self_id.as_public_key() != signer.public_key() {
             return Err(NodeError::IdentityMismatch(self_id));
-        }
-        if epoch.max_hold_epochs > EPOCHS_KEPT_BEHIND {
-            return Err(NodeError::HoldBeyondReader {
-                max_hold_epochs: epoch.max_hold_epochs,
-                limit: EPOCHS_KEPT_BEHIND,
-            });
         }
         // The state is built in the prototype configuration and put in the
         // CIP profile at once, before any event reaches it: the one way
@@ -649,7 +638,8 @@ pub struct NodeParts<N: Network> {
     /// `self_id` is ([`Ed25519Signer`](crate::Ed25519Signer)).
     pub signer: Arc<dyn Signer>,
     /// What checks every signature the node receives: a verifier of
-    /// Ed25519 signatures ([`Ed25519Verifier`](crate::Ed25519Verifier)).
+    /// Ed25519 signatures, the crate's ([`Ed25519Verifier`]) or one that
+    /// wraps it.
     pub verifier: Arc<dyn Verifier>,
     /// The link strategies: symmetric relay links and no publisher links,
     /// with an acceptance that counts admissions as it grants them
@@ -657,9 +647,11 @@ pub struct NodeParts<N: Network> {
     pub strategies: NodeStrategies,
     /// The fan-out policy consulted when a message is accepted.
     pub fanout_strategy: Arc<dyn FanoutStrategy>,
-    /// The settings of the epoch engine. `max_hold_epochs` is at most
-    /// [`EPOCHS_KEPT_BEHIND`]: the chain reader goes on telling what the
-    /// chain revokes for that many epochs behind the wall clock's.
+    /// The settings of the epoch engine: what the node does when its
+    /// epoch has ended and it has no later one, and how often it asks for
+    /// links again. Every value is taken. While the node keeps an ended
+    /// epoch the chain reader goes on telling it what the chain revokes,
+    /// however long the hold is.
     pub epoch: EpochConfig,
     /// The settings of recovery: the bounds of the message store among
     /// them.
@@ -1497,6 +1489,15 @@ mod tests {
                 degraded_policy: DegradedPolicy::Stop,
                 ..EpochConfig::default()
             };
+            let long = EPOCHS_KEPT_BEHIND + 2;
+            let long_hold = EpochConfig {
+                max_hold_epochs: long,
+                ..EpochConfig::default()
+            };
+            let endless = EpochConfig {
+                max_hold_epochs: u64::MAX,
+                ..EpochConfig::default()
+            };
             let cases = [
                 // The default: the ended epoch is kept for one epoch length.
                 (EpochConfig::default(), end, overrun),
@@ -1509,6 +1510,17 @@ mod tests {
                 // A hold of no epoch length, and the policy to stop.
                 (no_hold, end, stopped_at(end)),
                 (stop, end, stopped_at(end)),
+                // A hold of more epoch lengths than the chain reader keeps
+                // epochs behind the last one it gave: the reader follows
+                // the last one for as long as it gives no later one.
+                (long_hold.clone(), end + long * EPOCH_SLOTS - 1, overrun),
+                (
+                    long_hold,
+                    end + long * EPOCH_SLOTS,
+                    stopped_at(end + long * EPOCH_SLOTS),
+                ),
+                // A hold whose end no slot can express does not end.
+                (endless, u64::MAX, overrun),
             ];
             for (settings, told, phase) in cases {
                 let network = Arc::new(InMemoryNetwork::new());
@@ -1621,36 +1633,6 @@ mod tests {
                 error,
                 NodeError::Profile(ProfileError::Recovery(_))
             ));
-        }
-
-        // The node keeps an ended epoch for at most as many epoch lengths
-        // as the chain reader goes on following it. A longer hold is
-        // refused, the longest the reader covers is taken.
-        #[tokio::test]
-        async fn a_hold_longer_than_the_reader_follows_an_ended_epoch_is_refused() {
-            for beyond in [EPOCHS_KEPT_BEHIND + 1, u64::MAX] {
-                let error = refused(|parts| parts.epoch.max_hold_epochs = beyond).await;
-                assert!(matches!(
-                    error,
-                    NodeError::HoldBeyondReader { max_hold_epochs, limit }
-                        if max_hold_epochs == beyond && limit == EPOCHS_KEPT_BEHIND
-                ));
-                // The message says both numbers and cites nothing.
-                assert_eq!(
-                    error.to_string(),
-                    format!(
-                        "max_hold_epochs is {beyond}; the chain reader follows an ended epoch \
-                         for {EPOCHS_KEPT_BEHIND} epoch lengths at most"
-                    ),
-                );
-            }
-
-            for within in [0, 1, EPOCHS_KEPT_BEHIND] {
-                let network = Arc::new(InMemoryNetwork::new());
-                let mut parts = parts(1, &network);
-                parts.epoch.max_hold_epochs = within;
-                assert!(Node::from_parts(parts).await.is_ok(), "{within}");
-            }
         }
 
         // The identity is an Ed25519 key and the signer answers with it,

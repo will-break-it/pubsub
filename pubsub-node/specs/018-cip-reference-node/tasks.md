@@ -1695,9 +1695,11 @@ engine takes the greatest slot it was told. The loop pushes every status
 of every poll and, itself, logs a trouble when it begins and when it
 ends. `Node::from_parts` refuses, before it registers on the network, a
 signer whose signatures are not Ed25519 signatures of the identity key
-(`NodeError::SignerNotEd25519`), a verifier that does not verify them
-(`VerifierNotEd25519`) and a `max_hold_epochs` above
-`chain::follower::EPOCHS_KEPT_BEHIND` (`HoldBeyondReader`). `Node` has two
+(`NodeError::SignerNotEd25519`) and a verifier that does not verify them
+(`VerifierNotEd25519`). It takes every `max_hold_epochs`: the follower
+follows the last epoch it gave for as long as it gives no later one, so
+the bound the note from WP17 asks about is not needed (`deviations.md`,
+W18-10). `Node` has two
 getters for the CIP profile, `epoch_status` and `epoch_context`.
 
 ---
@@ -2039,10 +2041,10 @@ read the book stays as last written (`deviations.md`, W17-10).
 
 **Story**: US6 · **Depends on**: WP18, WP24 · **Size**: M · **ADR**: 0060
 
-**Note (from WP18)**: three settings have bounds the configuration can
-refuse before a node is built. `Node::from_parts` refuses a
-`max_hold_epochs` above 4 (`chain::follower::EPOCHS_KEPT_BEHIND`,
-`NodeError::HoldBeyondReader`). With a `prepare_ahead` of 4 or more the
+**Note (from WP18)**: two settings have bounds the configuration can
+refuse before a node is built, and `max_hold_epochs` has none: every
+value is taken by `Node::from_parts` and by the engine (`deviations.md`,
+W18-10). With a `prepare_ahead` of 4 or more the
 follower can give a state more epochs than it keeps prepared (four,
 `MAX_PREPARED` in `src/state/epoch.rs`: with 4, when the inputs of the
 running epoch and of the four after it come before the first slot is
@@ -2051,8 +2053,7 @@ refuses that yet. The slot ticker and the
 follower loop read a period and a poll interval below one millisecond as
 one millisecond (`epoch::SHORTEST_TICK_PERIOD`,
 `chain::follower::SHORTEST_POLL_INTERVAL`); the ticker's default is
-`epoch::DEFAULT_TICK_PERIOD`, 100 ms (`deviations.md`, W18-1, W18-2,
-W18-4).
+`epoch::DEFAULT_TICK_PERIOD`, 100 ms (`deviations.md`, W18-1, W18-2).
 
 **Note (from WP37)**: "plain HTTP only to loopback" is
 `chain::koios::check_base_url`, which exists with the `indexer` feature and

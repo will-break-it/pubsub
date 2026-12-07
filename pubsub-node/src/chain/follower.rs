@@ -181,7 +181,10 @@ use crate::topic_registry::PublicationPolicy;
 /// keys still count as keys in use.
 ///
 /// A node that cannot prepare the next epoch keeps the one that ended for
-/// a while, and a revocation has to reach it there.
+/// a while, and a revocation has to reach it there. When no later epoch
+/// was given, that epoch is the last one given, which is never the one
+/// let go: it is followed for as long as no later one is given. So this
+/// count does not bound how long a node may keep an ended epoch.
 pub const EPOCHS_KEPT_BEHIND: u64 = 4;
 
 /// How often one range of blocks is fetched at most: once, and once more
