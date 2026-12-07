@@ -1673,6 +1673,11 @@ the note on WP15). In short:
 - **W15-5** — `recovery::on_authorisation_changed` (DESIGN 9.6) is not
   called: it does not exist yet, and comes with the package that builds
   recovery in the state.
+- **W15-7** — a stop tells no peer (D10: a stopped node sends nothing);
+  its peers keep their links with it until their own next install, and
+  their sends on them are dropped. Recorded in ADR 0052 after the review
+  of WP15 and kept, since a `Terminated` would not give the peer a link
+  it could use within the epoch.
 - `Stopped { since }` is the slot of the stop, as DESIGN 9.3 says, and not
   the end slot of appendix B 2.11.
 

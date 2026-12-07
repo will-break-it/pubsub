@@ -644,9 +644,11 @@ fn overrun_or_stop(state: &mut NodeState) {
 }
 
 /// Stop taking part: the links in both directions are cleared and the
-/// node is in no epoch until it installs one. No peer is told, as at an
-/// install. What the node read from its epoch's snapshot is kept, and so
-/// is the epoch it reports.
+/// node is in no epoch until it installs one. No peer is told: a stopped
+/// node sends nothing. Unlike at an install, its peers have not reached a
+/// boundary and keep their links with it until their own next install
+/// (ADR 0052). What the node read from its epoch's snapshot is kept, and
+/// so is the epoch it reports.
 fn stop(state: &mut NodeState, cause: &'static str) {
     state.upstream.clear();
     state.downstream.clear();

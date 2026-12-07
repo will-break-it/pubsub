@@ -480,6 +480,19 @@ differences from what `DESIGN.md` lists, for WP14:
   engine keeps the greater of the two; only an install that reaches the
   epoch clears it. Test: the two-status sequence in
   `parameter_unreadable_and_schedule_inconsistent_stop_the_node_at_the_end_of_its_epoch`.
+- **A stop tells no peer, and its peers keep their links until their own
+  next install.** Unlike an install, a stop happens when only this node
+  chooses: `degraded_policy` and `max_hold_epochs` are per-node settings,
+  and `SnapshotDiverged` stops only the nodes whose reader reports it. A
+  peer that holds a link with the stopped node keeps it `Active`, does
+  not dial it again, and sends on it messages the stopped node drops
+  (`NotLinked`), for up to `max_hold_epochs` epoch lengths. This follows
+  D10 ("nothing is sent or accepted until an epoch is installed"), which
+  the moment of stopping is taken to fall under, and is kept: a
+  `Terminated` would not give the peer a link it could use, since within
+  the epoch its selection is fixed and a request to the stopped node is
+  answered by nothing; it would only spare the peer the sends into the
+  void. Raised with the design owner as a possible refinement.
 - **The recovery hook of DESIGN 9.6 is not called.**
   `recovery::on_authorisation_changed` does not exist yet; the package
   that builds recovery in the state adds the call with the other two.
@@ -635,8 +648,9 @@ phases `Overrun` and `Stopped` under each cause, what a stopped node does
 not do (dial, answer a link message, accept a message) and what it keeps
 (subscriptions, members, readiness, the epoch it reports), the resumption
 at the next install after each of the four ways of stopping, the statuses
-that change nothing but the report, the tip view replacing the
-narrowings whole and ignored for unknown epochs, `PublisherRevoked` on
+that change nothing but the report, the tip view narrowing the current
+epoch further (replacing the narrowings whole, before the review) and
+ignored for unknown epochs, `PublisherRevoked` on
 the receive and the publish paths before the signature is checked, a
 publisher removed and listed again, the narrowings of a prepared epoch
 and `epoch_status` with `overrun_slots` and the chain. One property feeds
@@ -663,6 +677,17 @@ called; the narrowing not read, or read against no node keys; the
 narrowings of ended epochs, or of a prepared epoch let go, kept. One
 change passes every test and changes nothing a test could see: the
 install not clearing `unreadable` (above).
+
+The corrections made after the review of WP15 added three tests and two
+properties (one in `src/epoch/inputs.rs`) and rewrote the tip view test,
+and each of these single changes was shown to fail at least one of them:
+`SnapshotDiverged` not letting a prepared epoch go; an unreadable status
+letting go only the epoch it names, or none; `unreadable` overwritten by
+a smaller index; rule 2 not applied after an install, or a stopped
+install still sending its dial pass; a tip view replacing the current
+epoch's narrowings, or folded into a prepared epoch's; `absorb` taking
+the other list in place of intersecting it. The control of the
+dropped-inputs tests now installs from the `Overrun` state they drop in.
 
 ## Alternatives considered
 
