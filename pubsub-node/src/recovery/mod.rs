@@ -21,6 +21,14 @@
 //! The constants below are part of the recovery exchange: both ends respect
 //! them, so they are not configuration.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the acceptance point checks the edges of every message it accepts"
+    )
+)]
+mod chain;
 pub mod config;
 #[cfg_attr(
     not(test),
@@ -30,6 +38,14 @@ pub mod config;
     )
 )]
 mod store;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the acceptance point and the epoch engine drive the tracks"
+    )
+)]
+mod tracker;
 pub mod types;
 
 use crate::cip::message::MAX_ENCODED_LEN;
@@ -68,6 +84,17 @@ pub const REQUEST_COST_BYTES: u64 = 512;
 /// What a stored message counts for beyond its payload, in bytes: the store
 /// accounts a message as its payload length plus this.
 pub const STORED_OVERHEAD_BYTES: u64 = 256;
+
+/// The most bytes of messages one publisher can have accepted on one topic
+/// in a burst: the capacity of the stream's acceptance allowance. A message
+/// counts as it does in the store, its payload length plus
+/// [`STORED_OVERHEAD_BYTES`]. A constant of the implementation, not a
+/// setting.
+pub const ACCEPT_BUCKET_CAPACITY: u64 = 1_048_576;
+
+/// The bytes a stream's acceptance allowance regains per tick: one message
+/// of the largest payload.
+pub const ACCEPT_BUCKET_REFILL: u64 = 65_792;
 
 /// The recovery state of a node: its settings and the message store they
 /// bound. A node in the CIP profile has one; a node in the prototype
