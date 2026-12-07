@@ -1650,8 +1650,13 @@ the note on WP15). In short:
 - **W15-3** — inputs sent again for a prepared epoch replace the
   narrowings held for it, a tip view's among them; the install puts in
   force the narrowings held for the epoch; a tip view's narrowings for an
-  epoch that is neither current nor prepared are not kept; of two maps
-  for one epoch in a view the later is kept.
+  epoch that is neither current nor prepared are not kept. A tip view
+  replaces a prepared epoch's narrowings whole (of two maps in a view the
+  later is kept) but is folded into the current epoch's, topic by topic,
+  so a view that omits a topic or narrows it less restores nobody within
+  the epoch (DESIGN 9.6 says "replaced"; folding was added after the
+  review of WP15, so that the sticky narrowing of DESIGN 17 does not rest
+  on the reader alone).
 - **W15-4** — `SnapshotDiverged` stops a node that is in its epoch; for a
   prepared epoch it lets that epoch go with its narrowings (the reader
   sends the status instead of rebuilt inputs, DESIGN 11.7 step 4.5), and

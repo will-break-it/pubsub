@@ -2200,13 +2200,15 @@ fn two_topic_snapshot() -> RegistrySnapshot {
     )
 }
 
-// A tip view takes the place of the narrowings the node held for the
-// epoch, whole: a topic the new view does not name is no longer narrowed.
-// The standing `RevokedAtTip` is for a key the snapshot authorises and the
-// narrowing does not permit; a key the snapshot does not authorise stays
-// `NotInSnapshot`.
+// A tip view narrows the current epoch further and never widens it: what
+// it says of each topic is taken with what the node held, and a topic the
+// view does not name keeps its narrowing. A revocation therefore stays in
+// force for the rest of the epoch, whatever the reader sends after it.
+// The standing `RevokedAtTip` is for a key the snapshot authorises and
+// the narrowing does not permit; a key the snapshot does not authorise
+// stays `NotInSnapshot`.
 #[test]
-fn a_tip_view_replaces_narrowings_wholesale() {
+fn a_tip_view_narrows_the_current_epoch_and_never_widens_it() {
     let u = other_topic(0x78);
     let mut state = idle_and_quiet();
     cip_install(&mut state, 0, two_topic_snapshot());
@@ -2219,29 +2221,40 @@ fn a_tip_view_replaces_narrowings_wholesale() {
     assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
     assert_eq!(snapshot(&state), before, "nothing else changes");
 
-    // The next view names the other topic only.
+    // The next view names the other topic only: the first keeps its
+    // narrowing.
     apply(&mut state, tip_view([(0, revoking(u.clone(), [1, 3]))]));
-    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Ok_, Ok_, Out]);
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Rev, Ok_, Out]);
     assert_eq!(standings(&state, &u, 1..=3), [Ok_, Rev, Out]);
 
     // An open state confirmed for the restricted topic narrows it to the
-    // node keys, which its list is part of.
+    // node keys as well, and does not undo its list.
     let opened = Narrowings::from([(u.clone(), narrowed_by(&[PublicationPolicy::Open]))]);
     apply(&mut state, tip_view([(0, opened)]));
-    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
-    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Ok_, Ok_, Out]);
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Rev, Out]);
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Rev, Ok_, Out]);
 
-    // A view with no narrowing for the epoch: the snapshot alone.
+    // A view with no narrowing for the epoch, or one that lists the
+    // revoked key again, restores nobody.
     apply(&mut state, tip_view([(0, Narrowings::new())]));
-    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Ok_, Ok_, Out]);
-    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
-
-    // Of two maps for one epoch in a view, the later is the one kept.
     apply(
         &mut state,
-        tip_view([(0, revoking(topic_t(), [1])), (0, revoking(topic_t(), [2]))]),
+        tip_view([(0, revoking(topic_t(), [1, 2, 3, 4]))]),
     );
-    assert_eq!(standings(&state, &topic_t(), 1..=3), [Rev, Ok_, Rev]);
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Rev, Ok_, Out]);
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Rev, Out]);
+
+    // Two maps for the epoch in one view are both taken.
+    apply(
+        &mut state,
+        tip_view([(0, revoking(topic_t(), [1])), (0, revoking(topic_t(), [3]))]),
+    );
+    assert_eq!(standings(&state, &topic_t(), 1..=3), [Rev, Rev, Rev]);
+
+    // The next install restores what its snapshot authorises.
+    cip_install(&mut state, 1, two_topic_snapshot());
+    assert_eq!(standings(&state, &topic_t(), 1..=4), [Ok_, Ok_, Ok_, Out]);
+    assert_eq!(standings(&state, &u, 1..=3), [Ok_, Ok_, Out]);
 }
 
 // A tip view's narrowings for an epoch that is neither the node's nor
@@ -2416,12 +2429,51 @@ proptest! {
         cip_install(&mut state, 1, topic_snapshot(3));
         prop_assert_eq!(standings(&state, &topic_t(), 0..=4), [Ok_, Ok_, Ok_, Ok_, Out]);
     }
+
+    // The same when the views are not cumulative: each tells one state, or
+    // none, as a reader that rebuilt its view after a rollback might. A key
+    // may publish exactly while every state told so far in the epoch
+    // permits it.
+    #[test]
+    fn a_publisher_revoked_at_the_tip_stays_revoked_whatever_the_later_views_omit(
+        views in proptest::collection::vec(proptest::option::of(policy_state()), 1..10),
+    ) {
+        let mut state = idle_and_quiet();
+        cip_install(&mut state, 0, topic_snapshot(3));
+        let mut told = Vec::new();
+        for view in &views {
+            let narrowings = match view {
+                Some(policy) => {
+                    told.push(policy.clone());
+                    Narrowings::from([(topic_t(), narrowed_by(std::slice::from_ref(policy)))])
+                }
+                None => Narrowings::new(),
+            };
+            prop_assert!(apply(&mut state, tip_view([(0, narrowings)])).is_empty());
+            for n in 0..=4u16 {
+                let permitted = told.iter().all(|policy| match policy {
+                    PublicationPolicy::Open => n <= 3,
+                    PublicationPolicy::Restricted(listed) => listed.contains(&key(n)),
+                });
+                let expected = match (n <= 3, permitted) {
+                    (false, _) => Out,
+                    (true, true) => Ok_,
+                    (true, false) => Rev,
+                };
+                prop_assert_eq!(
+                    state.publisher_standing(&topic_t(), &key(n)),
+                    expected,
+                    "node {} after {:?}", n, &told
+                );
+            }
+        }
+    }
 }
 
 // The narrowings a prepared epoch's inputs carry are in force from its
 // install and not before. A tip view for a prepared epoch takes the place
-// of what its inputs carried, and inputs sent again for the epoch take the
-// place of both. The narrowings of an epoch end with it.
+// of what its inputs carried and of an earlier view's, and inputs sent
+// again for the epoch take the place of both. The narrowings of an epoch end with it.
 #[test]
 fn a_prepared_epochs_narrowing_is_in_force_from_its_install() {
     let with_narrowings = |index: u64, narrowings: Narrowings| {
@@ -2441,6 +2493,9 @@ fn a_prepared_epochs_narrowing_is_in_force_from_its_install() {
     // Epoch 2, prepared with no narrowing; a tip view narrows it before
     // its install.
     apply(&mut state, with_narrowings(2, Narrowings::new()));
+    apply(&mut state, tip_view([(2, revoking(topic_t(), [1, 3]))]));
+    // A later view for a prepared epoch takes the place of the earlier:
+    // nobody acted on it yet, and the reader rebuilds it from the cutoff.
     apply(&mut state, tip_view([(2, revoking(topic_t(), [1, 2]))]));
     assert_eq!(standings(&state, &topic_t(), 1..=3), [Ok_, Rev, Ok_]);
     apply(&mut state, tick(cip_epoch_start(2).0));

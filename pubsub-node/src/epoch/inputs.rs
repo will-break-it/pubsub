@@ -164,6 +164,20 @@ impl TipNarrowing {
         }
     }
 
+    /// Takes into account every state `other` observed, as if each had
+    /// been [observed](Self::observe) here. Absorbing a narrowing that
+    /// observed nothing changes nothing, and absorbing one twice changes
+    /// nothing more than absorbing it once.
+    pub fn absorb(&mut self, other: &Self) {
+        self.node_keys_only |= other.node_keys_only;
+        if let Some(listed) = &other.listed_only {
+            match &mut self.listed_only {
+                Some(kept) => kept.retain(|key| listed.contains(key)),
+                None => self.listed_only = Some(listed.clone()),
+            }
+        }
+    }
+
     /// Whether every observed state permits `key`, where `node_keys` are
     /// the identity keys of the epoch's snapshot
     /// ([`RegistrySnapshot::node_keys`]).
@@ -707,6 +721,22 @@ mod tests {
                 narrowing.observe(policy);
                 prop_assert!(!narrowing.permits(&key(removed), &node_keys));
             }
+        }
+
+        /// Absorbing the narrowing of some states is observing them: the
+        /// result is the narrowing of both sequences of states, one after
+        /// the other.
+        #[test]
+        fn absorbing_a_narrowing_observes_its_states(
+            first in any_policies(),
+            second in any_policies(),
+        ) {
+            let mut narrowing = narrowing_of(&first);
+            narrowing.absorb(&narrowing_of(&second));
+            let both: Vec<_> = first.iter().chain(&second).cloned().collect();
+            prop_assert_eq!(&narrowing, &narrowing_of(&both));
+            narrowing.absorb(&narrowing_of(&second));
+            prop_assert_eq!(&narrowing, &narrowing_of(&both));
         }
 
         /// The narrowing is the same value in whatever order the states are

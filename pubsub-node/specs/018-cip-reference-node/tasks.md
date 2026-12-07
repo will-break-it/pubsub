@@ -1316,7 +1316,8 @@ records the engine writes now (`epoch_prepared`, `epoch_inputs_dropped`,
       is bounded from the end slot in every phase; a bound the slots cannot
       express is never reached; inputs sent again replace the narrowings
       held for the epoch, the install puts in force those held, a view's
-      narrowings for an unknown epoch are not kept; `SnapshotDiverged` stops
+      narrowings for an unknown epoch are not kept, a view is folded into
+      the current epoch's narrowings; `SnapshotDiverged` stops
       a node in its epoch and lets a prepared epoch it names go; only the two statuses that can
       stop a node run `advance`; `recovery::on_authorisation_changed` is not
       called, since it does not exist. Files beyond the plan's list:
@@ -1428,11 +1429,12 @@ observed for which topic, not on their order nor on the poll they came in
 builds it). DESIGN 11.7, step 4.4, says nothing of a build that fails, so
 what the follower emits for either is this package's to state.
 
-**Note (from WP15)**: the state replaces an epoch's narrowings whole with
-each `TipView` that names it, and keeps a view's map only for the epoch it
-is in and the ones it has prepared; it does not intersect a view with the
-one before. Stickiness within an epoch therefore rests on the follower
-sending the cumulative map of each epoch. Inputs sent again for a prepared
+**Note (from WP15)**: the state replaces a prepared epoch's narrowings
+whole with each `TipView` that names it, folds a view into the narrowings
+of the epoch it is in (a topic the view omits keeps its narrowing), and
+keeps a view's map only for those epochs. The follower should still send
+the cumulative map of each epoch, which the fold leaves as it is; a
+prepared epoch's map is in force from its install as last sent. Inputs sent again for a prepared
 epoch replace the narrowings held for it, a view's among them, so rebuilt
 inputs carry the narrowings as of their build. `ParameterUnreadable` or
 `ScheduleInconsistent` naming an epoch later than the node's stops it at

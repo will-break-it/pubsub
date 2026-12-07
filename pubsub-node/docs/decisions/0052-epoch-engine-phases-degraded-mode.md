@@ -269,7 +269,9 @@ epoch's cutoff is refused from then on, and a later transaction that adds
 the key again does not restore it before the next snapshot: two nodes may
 have seen the two transactions at different horizons (DESIGN 20, item
 13). The narrowing of each prepared and current epoch is kept by the
-engine and read through `publisher_standing` (ADR 0062).
+engine and read through `publisher_standing` (ADR 0062). Each tip view
+for the current epoch narrows what the engine holds further and never
+widens it, so the rule holds whatever views the reader sends.
 
 ### What the node reports
 
@@ -414,8 +416,28 @@ differences from what `DESIGN.md` lists, for WP14:
   Tests: `a_prepared_epochs_narrowing_is_in_force_from_its_install`,
   `a_tip_view_is_ignored_for_unknown_epochs`, which also require that
   the engine holds narrowings for the current and prepared epochs only.
-- **Of two maps for one epoch in a view, the later is kept.** The view is
-  a list; the design does not say what a repeated index means.
+- **A tip view narrows the current epoch further; it replaces a
+  prepared epoch's narrowings.** DESIGN 9.6 replaces the stored map with
+  the view's for every epoch, so stickiness within the epoch rested on
+  the reader alone: a view that omitted a topic, or carried a weaker
+  narrowing, restored a revoked publisher in the middle of the epoch, and
+  DESIGN 11.7 step 1 has the follower discard its accumulators on a deep
+  rollback and rebuild them over later polls. DESIGN 17 makes stickiness
+  a security decision. For the epoch the node installed last, the engine
+  therefore folds each topic's narrowing of the view into the one it
+  holds (`TipNarrowing::absorb`, the same as observing the view's states
+  here), and a topic the view does not name keeps its own. On the
+  cumulative views a correct reader sends this is the same as taking the
+  view. A prepared epoch's map is still replaced whole: nobody has acted
+  on it, and the reader rebuilds it from the cutoff. Of two maps for one
+  epoch in a view, both are folded for the current epoch and the later is
+  kept for a prepared one (the view is a list; the design does not say
+  what a repeated index means). Tests:
+  `a_tip_view_narrows_the_current_epoch_and_never_widens_it`, the
+  property `a_publisher_revoked_at_the_tip_stays_revoked_whatever_the_later_views_omit`
+  (views that are not cumulative), the replacement of a prepared epoch's
+  view in `a_prepared_epochs_narrowing_is_in_force_from_its_install`, and
+  `absorbing_a_narrowing_observes_its_states` in `src/epoch/inputs.rs`.
 - **`SnapshotDiverged` stops a node that is in its epoch.** Said of the
   current epoch while the node is stopped already, it changes nothing,
   and the node reports the slot it first stopped at. Said of an epoch the

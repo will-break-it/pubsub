@@ -168,7 +168,8 @@ pub(crate) struct EpochState {
     /// What is left of each topic's publication policy at the chain tip,
     /// for the current epoch and the prepared ones, by index. A prepared
     /// epoch's map comes with its inputs and is replaced by every tip view
-    /// that names the epoch; the current epoch's is in force.
+    /// that names the epoch; the current epoch's is in force, and every
+    /// tip view that names it narrows it further.
     narrowings: BTreeMap<EpochIndex, Arc<Narrowings>>,
     /// The slot from which the next dial pass of the epoch is due.
     next_dial: Slot,
@@ -306,16 +307,6 @@ impl EpochState {
     #[cfg(test)]
     pub(super) fn narrowed_epochs(&self) -> impl Iterator<Item = EpochIndex> + '_ {
         self.narrowings.keys().copied()
-    }
-
-    /// Whether `index` is the epoch the node installed last or a prepared
-    /// one: the epochs whose narrowings the node keeps.
-    fn knows(&self, index: EpochIndex) -> bool {
-        self.prepared.contains_key(&index)
-            || self
-                .current
-                .as_ref()
-                .is_some_and(|current| current.index == index)
     }
 
     /// The slots from the dial pass being scheduled to the one after it.
@@ -673,24 +664,44 @@ fn stop(state: &mut NodeState, cause: &'static str) {
 
 /// Transition for the chain reader's tip view.
 ///
-/// For each epoch the view names that is the node's or a prepared one,
-/// the view's narrowings take the place of those the node held, whole: a
-/// topic the view does not name is no longer narrowed. The reader
-/// accumulates every policy state it has confirmed since the epoch's
-/// cutoff, so a publisher it revoked stays revoked in every later view of
-/// the epoch. Narrowings for any other epoch are ignored and not kept.
+/// For the epoch the node installed last, the view narrows what the node
+/// held further and never widens it: each topic's narrowing takes the
+/// view's into account ([`TipNarrowing::absorb`]), and a topic the view
+/// does not name keeps its own. A publisher revoked once in the epoch
+/// stays revoked until the next install, whatever the reader sends later,
+/// a view it rebuilt after a rollback among them. For a reader that
+/// accumulates every policy state since the cutoff, as it should, this is
+/// the same as taking its view.
+///
+/// For a prepared epoch the view takes the place of the narrowings held,
+/// whole: nobody has acted on them yet, and the reader rebuilds them from
+/// the epoch's cutoff. Narrowings for any other epoch are ignored and not
+/// kept.
 ///
 /// The current epoch's narrowings are in force at once: a publisher they
 /// do not permit has the standing `RevokedAtTip` from here on
 /// ([`NodeState::publisher_standing`]).
 pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effect> {
     let engine = &mut state.epoch_state;
+    let current = engine.current.as_ref().map(|current| current.index);
     let mut taken = 0_usize;
     for (index, narrowings) in &view.narrowings {
-        if engine.knows(*index) {
+        if current == Some(*index) {
+            let mut held = engine
+                .narrowings
+                .get(index)
+                .map(|held| Narrowings::clone(held))
+                .unwrap_or_default();
+            for (topic, narrowing) in narrowings.iter() {
+                held.entry(topic.clone()).or_default().absorb(narrowing);
+            }
+            engine.narrowings.insert(*index, Arc::new(held));
+        } else if engine.prepared.contains_key(index) {
             engine.narrowings.insert(*index, Arc::clone(narrowings));
-            taken = taken.saturating_add(1);
+        } else {
+            continue;
         }
+        taken = taken.saturating_add(1);
     }
     tracing::debug!(
         target: "pubsub_node::node",
