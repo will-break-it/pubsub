@@ -34,6 +34,7 @@
 //!                     , run        : [* bytes .cbor message]
 //!                     , conflicts  : [* bytes .cbor message] ]
 //! ; status: 0 complete, 1 partial, 2 empty, 3 busy
+//! ; heads, run and conflicts are empty if status = 2 or 3
 //! ```
 //!
 //! Each embedded message is a byte string that holds the message's own
@@ -53,8 +54,11 @@
 //! anything is allocated for what the bytes announce: a list is counted
 //! against its limit at its head and given room for no more messages than
 //! the bytes behind the head can hold, and a message is counted against
-//! the response's limit before it is read. A body that was built and not
-//! read is held to the same rules by its `validate`.
+//! the response's limit before it is read. A response whose status says
+//! that it carries nothing, empty or busy, is refused at the head of a
+//! list that announces a message. A body that was built and not read is
+//! held to the same rules by its `validate`, in the reader's order: a
+//! body that breaks more than one is refused for the same one by both.
 
 use super::{MAX_HEAD_MESSAGES, MAX_RANGE_LEN, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES};
 use crate::cip::message::{self, DecodedMessage, MAX_ENCODED_LEN, MAX_PAYLOAD_LEN};
@@ -95,6 +99,14 @@ impl ResponseStatus {
             Self::Empty => 2,
             Self::Busy => 3,
         }
+    }
+
+    /// Whether a response of this status may carry messages: a complete
+    /// and a partial one. An empty one says the responder holds nothing,
+    /// and a busy one that it does not answer now.
+    #[must_use]
+    pub const fn carries_messages(self) -> bool {
+        matches!(self, Self::Complete | Self::Partial)
     }
 
     /// The status written as `byte`, if there is one.
@@ -360,13 +372,15 @@ impl CatchUpResponseBody {
     const FIELDS: usize = 4;
 
     /// Whether [`decode`](crate::wire::decode) would accept the body back:
-    /// at most [`MAX_HEAD_MESSAGES`] heads, each with a payload within
-    /// the limit, together at most [`MAX_RESPONSE_BYTES`] encoded, and
-    /// `next` present exactly when the status is
-    /// [`ResponseStatus::Partial`].
+    /// at most [`MAX_HEAD_MESSAGES`] heads, and none unless the status
+    /// [carries messages](ResponseStatus::carries_messages); each at most
+    /// [`MAX_ENCODED_LEN`] bytes encoded and with a payload within the
+    /// limit, together at most [`MAX_RESPONSE_BYTES`]; and `next` present
+    /// exactly when the status is [`ResponseStatus::Partial`]. The error
+    /// is the one the body's reader has for the encoding.
     pub fn validate(&self) -> Result<(), WireError> {
         let mut total = 0;
-        check_list("heads", &self.heads, MAX_HEAD_MESSAGES, &mut total)?;
+        MessageList::heads(self.status).check(&self.heads, &mut total)?;
         check_next(self.status, self.next.is_some())
     }
 }
@@ -393,12 +407,15 @@ impl RangeResponseBody {
 
     /// Whether [`decode`](crate::wire::decode) would accept the body back:
     /// at most [`MAX_RUN_MESSAGES`] messages in the run and as many
-    /// conflicts, each with a payload within the limit, together at most
-    /// [`MAX_RESPONSE_BYTES`] encoded.
+    /// conflicts, and none unless the status
+    /// [carries messages](ResponseStatus::carries_messages); each at most
+    /// [`MAX_ENCODED_LEN`] bytes encoded and with a payload within the
+    /// limit, together at most [`MAX_RESPONSE_BYTES`]. The error is the
+    /// one the body's reader has for the encoding.
     pub fn validate(&self) -> Result<(), WireError> {
         let mut total = 0;
-        check_list("run", &self.run, MAX_RUN_MESSAGES, &mut total)?;
-        check_list("conflicts", &self.conflicts, MAX_RUN_MESSAGES, &mut total)
+        MessageList::run(self.status).check(&self.run, &mut total)?;
+        MessageList::conflicts(self.status).check(&self.conflicts, &mut total)
     }
 }
 
@@ -411,33 +428,124 @@ fn check_next(status: ResponseStatus, present: bool) -> Result<(), WireError> {
     }
 }
 
-/// The rules of a list of messages that was built: its number, each
-/// payload, and the encoded bytes of the response so far, which `total`
-/// carries from one list to the next.
-fn check_list(
+/// A list of embedded messages of a response: the name an error gives
+/// it, the most messages it may hold, and the status of its response.
+///
+/// [`check`](Self::check) holds a list that was built to the rules, and
+/// [`read`](Self::read) one that came from a peer. Both apply them in one
+/// order, so that a list that breaks more than one is refused for the
+/// same one by both:
+///
+/// 1. the number of messages against the list's limit;
+/// 2. a list of a response that carries nothing holds no message;
+/// 3. for each message in turn, the length of its encoding against
+///    [`MAX_ENCODED_LEN`]; the bytes of the response so far against
+///    [`MAX_RESPONSE_BYTES`]; then what the CIP's decoder requires of
+///    the message, of which a message that was built can break one
+///    rule, the length of its payload.
+#[derive(Clone, Copy)]
+struct MessageList {
     field: &'static str,
-    messages: &[DecodedMessage],
     limit: usize,
-    total: &mut usize,
-) -> Result<(), WireError> {
-    if messages.len() > limit {
-        return Err(WireError::TooLarge {
-            field,
-            limit,
-            got: messages.len(),
-        });
+    status: ResponseStatus,
+}
+
+impl MessageList {
+    /// The heads of a catch-up response of this status.
+    const fn heads(status: ResponseStatus) -> Self {
+        Self {
+            field: "heads",
+            limit: MAX_HEAD_MESSAGES,
+            status,
+        }
     }
-    for message in messages {
-        if message.payload.len() > MAX_PAYLOAD_LEN {
+
+    /// The run of a range response of this status.
+    const fn run(status: ResponseStatus) -> Self {
+        Self {
+            field: "run",
+            limit: MAX_RUN_MESSAGES,
+            status,
+        }
+    }
+
+    /// The conflicts of a range response of this status.
+    const fn conflicts(status: ResponseStatus) -> Self {
+        Self {
+            field: "conflicts",
+            limit: MAX_RUN_MESSAGES,
+            status,
+        }
+    }
+
+    /// The first two rules, of a list of `count` messages.
+    fn check_count(self, count: usize) -> Result<(), WireError> {
+        if count > self.limit {
             return Err(WireError::TooLarge {
-                field: "payload",
-                limit: MAX_PAYLOAD_LEN,
-                got: message.payload.len(),
+                field: self.field,
+                limit: self.limit,
+                got: count,
             });
         }
-        count_towards_response(total, embedded_len(message))?;
+        if count > 0 && !self.status.carries_messages() {
+            return Err(WireError::BadValue { field: STATUS });
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// The rules, of a list that was built. `total` carries the encoded
+    /// bytes of the response from one list to the next.
+    fn check(self, messages: &[DecodedMessage], total: &mut usize) -> Result<(), WireError> {
+        self.check_count(messages.len())?;
+        for message in messages {
+            let len = embedded_len(message);
+            if len > MAX_ENCODED_LEN {
+                return Err(WireError::TooLarge {
+                    field: MESSAGE,
+                    limit: MAX_ENCODED_LEN,
+                    got: len,
+                });
+            }
+            count_towards_response(total, len)?;
+            if message.payload.len() > MAX_PAYLOAD_LEN {
+                return Err(WireError::TooLarge {
+                    field: "payload",
+                    limit: MAX_PAYLOAD_LEN,
+                    got: message.payload.len(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the list. `total` carries the encoded bytes of the response
+    /// from one list to the next.
+    ///
+    /// Each rule is applied before anything is allocated for what it is
+    /// about: the first two at the head of the list, whatever follows
+    /// it; the length a message's byte string announces before the bytes
+    /// are looked for; the bytes of the response before the message is
+    /// read by the CIP's decoder. The list is given room for as many
+    /// messages as the head announces, or as the bytes behind it can
+    /// hold if that is fewer: no message is shorter than
+    /// [`SHORTEST_EMBEDDED_LEN`] bytes, so a list that is read to its end
+    /// never needs more.
+    fn read(
+        self,
+        reader: &mut Reader<'_>,
+        total: &mut usize,
+    ) -> Result<Vec<DecodedMessage>, WireError> {
+        let announced = reader.array_up_to(self.field, self.limit)?;
+        self.check_count(announced)?;
+        let room = announced.min(reader.remaining() / SHORTEST_EMBEDDED_LEN);
+        let mut messages = Vec::with_capacity(room);
+        for _ in 0..announced {
+            let bytes = reader.bytes_up_to(MESSAGE, MAX_ENCODED_LEN)?;
+            count_towards_response(total, bytes.len())?;
+            messages.push(message::decode_cbor(bytes)?);
+        }
+        Ok(messages)
+    }
 }
 
 /// Adds the length of one embedded message to the bytes of its response,
@@ -480,35 +588,6 @@ fn read_status(reader: &mut Reader<'_>) -> Result<ResponseStatus, WireError> {
         .ok()
         .and_then(ResponseStatus::from_byte)
         .ok_or(WireError::BadValue { field: STATUS })
-}
-
-/// Reads a list of at most `limit` embedded messages. `total` carries the
-/// encoded bytes of the response from one list to the next.
-///
-/// In order, and each before anything is allocated for what it is about:
-/// the number the head announces against `limit`; for each message, the
-/// length its byte string announces against [`MAX_ENCODED_LEN`] and
-/// against the bytes that follow, and the bytes of the response so far
-/// against [`MAX_RESPONSE_BYTES`]; then the message is read by the CIP's
-/// decoder. The list is given room for as many messages as the head
-/// announces, or as the bytes behind it can hold if that is fewer: no
-/// message is shorter than [`SHORTEST_EMBEDDED_LEN`] bytes, so a list
-/// that is read to its end never needs more.
-fn read_messages(
-    reader: &mut Reader<'_>,
-    field: &'static str,
-    limit: usize,
-    total: &mut usize,
-) -> Result<Vec<DecodedMessage>, WireError> {
-    let announced = reader.array_up_to(field, limit)?;
-    let room = announced.min(reader.remaining() / SHORTEST_EMBEDDED_LEN);
-    let mut messages = Vec::with_capacity(room);
-    for _ in 0..announced {
-        let bytes = reader.bytes_up_to(MESSAGE, MAX_ENCODED_LEN)?;
-        count_towards_response(total, bytes.len())?;
-        messages.push(message::decode_cbor(bytes)?);
-    }
-    Ok(messages)
 }
 
 impl WireBody for CatchUpRequestBody {
@@ -561,7 +640,7 @@ impl WireBody for CatchUpResponseBody {
         let request_id = reader.uint(REQUEST_ID)?;
         let status = read_status(&mut reader)?;
         let mut total = 0;
-        let heads = read_messages(&mut reader, "heads", MAX_HEAD_MESSAGES, &mut total)?;
+        let heads = MessageList::heads(status).read(&mut reader, &mut total)?;
         let next = reader.null_or_bytes("next")?;
         reader.end()?;
         check_next(status, next.is_some())?;
@@ -635,8 +714,8 @@ impl WireBody for RangeResponseBody {
         let request_id = reader.uint(REQUEST_ID)?;
         let status = read_status(&mut reader)?;
         let mut total = 0;
-        let run = read_messages(&mut reader, "run", MAX_RUN_MESSAGES, &mut total)?;
-        let conflicts = read_messages(&mut reader, "conflicts", MAX_RUN_MESSAGES, &mut total)?;
+        let run = MessageList::run(status).read(&mut reader, &mut total)?;
+        let conflicts = MessageList::conflicts(status).read(&mut reader, &mut total)?;
         reader.end()?;
         Ok(Self {
             request_id,
@@ -1197,6 +1276,84 @@ pub(crate) mod tests {
         }
     }
 
+    // A response that says the responder holds nothing, or that it will
+    // not answer now, carries no message: one that does is refused, by
+    // the decoder at the head of the list and by `validate`.
+    #[test]
+    fn an_empty_or_busy_response_carries_no_message() {
+        let bad = WireError::BadValue { field: "status" };
+        let next = Some(vector_publisher());
+        let one = || vec![shortest(1)];
+        for status in [
+            ResponseStatus::Complete,
+            ResponseStatus::Partial,
+            ResponseStatus::Empty,
+            ResponseStatus::Busy,
+        ] {
+            let carries = matches!(status, ResponseStatus::Complete | ResponseStatus::Partial);
+            assert_eq!(status.carries_messages(), carries);
+            let responses = [
+                WireMessage::CatchUpResponse(CatchUpResponseBody {
+                    request_id: 7,
+                    status,
+                    heads: one(),
+                    next: next.filter(|_| status == ResponseStatus::Partial),
+                }),
+                WireMessage::RangeResponse(RangeResponseBody {
+                    request_id: 9,
+                    status,
+                    run: one(),
+                    conflicts: vec![],
+                }),
+                WireMessage::RangeResponse(RangeResponseBody {
+                    request_id: 9,
+                    status,
+                    run: vec![],
+                    conflicts: one(),
+                }),
+            ];
+            for response in responses {
+                let (valid, read) = if carries {
+                    (Ok(()), Ok(decoded(&response)))
+                } else {
+                    (Err(bad.clone()), Err(bad.clone()))
+                };
+                assert_eq!(validated(&response), valid, "{status:?}");
+                assert_eq!(decode(&encode(&response)), read, "{status:?}");
+            }
+        }
+    }
+
+    // The status is held against the number a list announces, before a
+    // message is looked for: whatever follows the head, and after the
+    // list's own limit.
+    #[test]
+    fn a_list_of_a_response_that_carries_nothing_is_refused_at_its_head() {
+        let bad = Err(WireError::BadValue { field: "status" });
+        for status in [ResponseStatus::Empty, ResponseStatus::Busy] {
+            for (message, field, limit) in [
+                (catch_up_response(status, None), "heads", 128_u64),
+                (range_response(status), "run", 64),
+            ] {
+                let items = items_of(&message);
+                let before: Vec<u8> = bytes_of(&items[..FIRST_LIST]);
+                for announced in [1, 2, limit] {
+                    let bytes = [before.clone(), head(ARRAY, announced)].concat();
+                    assert_eq!(decode(&bytes), bad, "{field} of {announced}");
+                }
+                let bytes = [before.clone(), head(ARRAY, limit + 1)].concat();
+                assert!(
+                    matches!(decode(&bytes), Err(WireError::TooLarge { field: named, .. }) if named == field)
+                );
+            }
+            // The second list of a range response, behind an empty first.
+            let items = items_of(&range_response(status));
+            let before = bytes_of(&items[..=FIRST_LIST]);
+            let bytes = [before, head(ARRAY, 1)].concat();
+            assert_eq!(decode(&bytes), bad);
+        }
+    }
+
     #[test]
     fn next_is_present_exactly_in_a_partial_response() {
         let next = Some(vector_publisher());
@@ -1519,6 +1676,69 @@ pub(crate) mod tests {
         for message in [heads_of(filling(rest + 1)), split(rest + 1)] {
             assert_eq!(validated(&message), Err(refused.clone()));
             assert_eq!(decode(&encode(&message)), Err(refused.clone()));
+        }
+    }
+
+    // A message that breaks more than one limit is refused for the same
+    // one by `validate` and by the decoder: its encoded length, then the
+    // bytes of the response, then its payload.
+    #[test]
+    fn a_message_beyond_a_limit_is_refused_alike_by_validate_and_the_decoder() {
+        let over = |sequence: u64| DecodedMessage {
+            sequence,
+            timestamp_ms: sequence,
+            payload: vec![0x5a; MAX_PAYLOAD_LEN + 1],
+            ..shortest(0)
+        };
+        let payload = WireError::TooLarge {
+            field: "payload",
+            limit: MAX_PAYLOAD_LEN,
+            got: MAX_PAYLOAD_LEN + 1,
+        };
+        let message = WireError::TooLarge {
+            field: "message",
+            limit: MAX_ENCODED_LEN,
+            got: MAX_ENCODED_LEN + 1,
+        };
+        let together = |got: usize| WireError::TooLarge {
+            field: "embedded messages",
+            limit: MAX_RESPONSE_BYTES,
+            got,
+        };
+        // With short integers the encoding is within the longest: only
+        // the payload is over.
+        let narrow = over(0);
+        assert!(embedded_len(&narrow) <= MAX_ENCODED_LEN);
+        // With the widest integers the encoding is a byte over, too.
+        let wide = over(u64::MAX);
+        assert_eq!(embedded_len(&wide), MAX_ENCODED_LEN + 1);
+        // Behind three of the longest, the response is over as well.
+        let fourth = 3 * MAX_ENCODED_LEN + embedded_len(&narrow);
+        assert!(fourth > MAX_RESPONSE_BYTES);
+        let cases = [
+            (heads_of(vec![narrow.clone()]), payload.clone()),
+            (run_of(vec![narrow.clone()], vec![]), payload.clone()),
+            (run_of(vec![shortest(1)], vec![narrow.clone()]), payload),
+            (heads_of(vec![wide.clone()]), message.clone()),
+            (run_of(vec![], vec![wide.clone()]), message.clone()),
+            (
+                heads_of(vec![longest(), longest(), longest(), narrow.clone()]),
+                together(fourth),
+            ),
+            (
+                run_of(vec![longest(), longest()], vec![longest(), narrow]),
+                together(fourth),
+            ),
+            // The length of the one message comes before the bytes of
+            // them all.
+            (
+                heads_of(vec![longest(), longest(), longest(), wide]),
+                message,
+            ),
+        ];
+        for (response, refused) in cases {
+            assert_eq!(validated(&response), Err(refused.clone()));
+            assert_eq!(decode(&encode(&response)), Err(refused));
         }
     }
 
@@ -2007,6 +2227,70 @@ pub(crate) mod tests {
             })
     }
 
+    /// A message with a payload around the longest: the longest but one,
+    /// the longest, and one and two bytes over.
+    fn any_long_message() -> impl Strategy<Value = DecodedMessage> {
+        (
+            any_integer(),
+            any_integer(),
+            MAX_PAYLOAD_LEN - 1..=MAX_PAYLOAD_LEN + 2,
+        )
+            .prop_map(|(sequence, timestamp_ms, len)| DecodedMessage {
+                sequence,
+                timestamp_ms,
+                payload: vec![0x5a; len],
+                ..shortest(0)
+            })
+    }
+
+    /// A list around a limit: about as many of the shortest message as a
+    /// list of the limit `limit` may hold, or up to five messages about
+    /// as long as a message may be, four of which a response cannot hold.
+    fn any_list_at_a_limit(limit: usize) -> BoxedStrategy<Vec<DecodedMessage>> {
+        prop_oneof![
+            2 => Just(Vec::new()),
+            1 => (limit - 1..=limit + 2).prop_map(|count| vec![shortest(2); count]),
+            3 => proptest::collection::vec(any_long_message(), 1..=5),
+        ]
+        .boxed()
+    }
+
+    /// A response of any status whose lists are around their limits, and
+    /// beyond them more often than not.
+    fn any_response_at_a_limit() -> BoxedStrategy<WireMessage> {
+        prop_oneof![
+            (
+                any_status(),
+                any_list_at_a_limit(MAX_HEAD_MESSAGES),
+                any::<bool>()
+            )
+                .prop_map(|(status, heads, next)| {
+                    WireMessage::CatchUpResponse(CatchUpResponseBody {
+                        request_id: 7,
+                        status,
+                        heads,
+                        next: next.then_some([0x6e; 32]),
+                    })
+                })
+                .boxed(),
+            (
+                any_status(),
+                any_list_at_a_limit(MAX_RUN_MESSAGES),
+                any_list_at_a_limit(MAX_RUN_MESSAGES),
+            )
+                .prop_map(|(status, run, conflicts)| {
+                    WireMessage::RangeResponse(RangeResponseBody {
+                        request_id: 9,
+                        status,
+                        run,
+                        conflicts,
+                    })
+                })
+                .boxed(),
+        ]
+        .boxed()
+    }
+
     /// A recovery body of any content, within its limits or not. The
     /// strategies are boxed: side by side, their values are larger than a
     /// test thread's stack takes in an unoptimised build.
@@ -2038,7 +2322,17 @@ pub(crate) mod tests {
                     } else {
                         body.next = None;
                     }
+                    if !body.status.carries_messages() {
+                        body.heads.clear();
+                    }
                     WireMessage::CatchUpResponse(body)
+                }
+                WireMessage::RangeResponse(mut body) => {
+                    if !body.status.carries_messages() {
+                        body.run.clear();
+                        body.conflicts.clear();
+                    }
+                    WireMessage::RangeResponse(body)
                 }
                 WireMessage::RangeRequest(mut body) => {
                     if !matches!(body.last.checked_sub(body.first), Some(above) if above < 64) {
@@ -2065,6 +2359,29 @@ pub(crate) mod tests {
         #[test]
         fn validate_and_the_decoder_refuse_the_same_bodies(message in any_body()) {
             let read = decode(&encode(&message));
+            match validated(&message) {
+                Ok(()) => prop_assert_eq!(read, Ok(decoded(&message))),
+                Err(error) => prop_assert_eq!(read, Err(error)),
+            }
+        }
+    }
+
+    proptest! {
+        // Each case encodes and reads up to a third of a megabyte.
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        /// The same of a response around its limits: as many messages as
+        /// a list may hold and more, messages as long as a message may be
+        /// and longer, more bytes than a response may hold, and a status
+        /// that carries nothing with messages behind it. The two name the
+        /// same limit, whichever of them the response breaks.
+        #[test]
+        fn validate_and_the_decoder_refuse_the_same_responses_at_their_limits(
+            message in any_response_at_a_limit(),
+        ) {
+            let bytes = encode(&message);
+            prop_assert!(bytes.len() <= crate::wire::MAX_MESSAGE_LEN);
+            let read = decode(&bytes);
             match validated(&message) {
                 Ok(()) => prop_assert_eq!(read, Ok(decoded(&message))),
                 Err(error) => prop_assert_eq!(read, Err(error)),

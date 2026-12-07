@@ -748,6 +748,45 @@ fn a_list_that_announces_more_than_its_limit_costs_nothing() {
     }
 }
 
+// A response whose status says that it carries nothing and whose list
+// announces messages is refused at the head of the list: no room is made
+// for the list and no message is read, however many are announced and
+// whether or not they follow.
+#[test]
+fn a_list_of_a_response_that_carries_nothing_costs_nothing() {
+    for status in [ResponseStatus::Empty, ResponseStatus::Busy] {
+        let of_status = |message: WireMessage| match message {
+            WireMessage::CatchUpResponse(body) => {
+                WireMessage::CatchUpResponse(CatchUpResponseBody { status, ..body })
+            }
+            WireMessage::RangeResponse(body) => {
+                WireMessage::RangeResponse(RangeResponseBody { status, ..body })
+            }
+            other => other,
+        };
+        // The message itself, the most a list may announce with nothing
+        // behind it, and as many of the longest as a response may hold.
+        let full = encode(&of_status(heads(vec![message(MAX_MESSAGE_PAYLOAD); 3])));
+        let run_full = encode(&of_status(run(
+            vec![shortest(0); 64],
+            vec![message(MAX_MESSAGE_PAYLOAD); 3],
+        )));
+        let conflicts_only = encode(&of_status(run(vec![], vec![shortest(0); 64])));
+        let mut announced = encode(&of_status(heads(vec![])))[..5].to_vec();
+        announced.extend_from_slice(&[0x98, 128]);
+        for bytes in [full, run_full, conflicts_only, announced] {
+            let (result, usage) = measured(|| decode(&bytes));
+            assert_eq!(result, Err(WireError::BadValue { field: "status" }));
+            assert_eq!(usage, Usage::NONE);
+        }
+        // Without a message the response is read, and costs its body.
+        let empty = encode(&of_status(run(vec![], vec![])));
+        let (result, usage) = measured(|| decode(&empty));
+        assert!(result.is_ok());
+        assert_eq!(usage.requests, 1);
+    }
+}
+
 #[test]
 fn a_list_is_given_room_for_what_the_bytes_behind_its_head_can_hold() {
     let before = &encode(&heads(vec![]))[..5];
@@ -977,8 +1016,11 @@ fn any_recovery() -> impl Strategy<Value = WireMessage> {
                 last: first.saturating_add(above),
             })
         ),
-        (any_integer(), 0_u8..4, list(4)).prop_map(|(request_id, status, heads)| {
+        (any_integer(), 0_u8..4, list(4)).prop_map(|(request_id, status, mut heads)| {
             let status = ResponseStatus::from_byte(status).expect("below four");
+            if !status.carries_messages() {
+                heads.clear();
+            }
             WireMessage::CatchUpResponse(CatchUpResponseBody {
                 request_id,
                 status,
@@ -987,10 +1029,15 @@ fn any_recovery() -> impl Strategy<Value = WireMessage> {
             })
         }),
         (any_integer(), 0_u8..4, list(3), list(2)).prop_map(
-            |(request_id, status, run, conflicts)| {
+            |(request_id, status, mut run, mut conflicts)| {
+                let status = ResponseStatus::from_byte(status).expect("below four");
+                if !status.carries_messages() {
+                    run.clear();
+                    conflicts.clear();
+                }
                 WireMessage::RangeResponse(RangeResponseBody {
                     request_id,
-                    status: ResponseStatus::from_byte(status).expect("below four"),
+                    status,
                     run,
                     conflicts,
                 })

@@ -64,13 +64,13 @@ const SIGNATURE_LEN: WireError = WireError::NotEncodable("the signature is not 6
 ///
 /// [`WireError::NotEncodable`] for a value of the prototype profile, for
 /// a link message whose emitter is not a valid Ed25519 key and for a range
-/// request whose publisher is not one; a recovery message beyond a limit
-/// of the exchange is refused with the error its body's reader has for
-/// it; and
-/// [`WireError::TooLarge`] for a payload above
-/// [`MAX_MESSAGE_PAYLOAD`](super::MAX_MESSAGE_PAYLOAD): neither would a
-/// peer accept. The publisher key of a published message is checked for
-/// its length only.
+/// request whose publisher is not one; and [`WireError::TooLarge`] for a
+/// payload above [`MAX_MESSAGE_PAYLOAD`](super::MAX_MESSAGE_PAYLOAD),
+/// also of a message a recovery response carries: neither would a peer
+/// accept. A recovery message whose parts all have a wire value and
+/// that breaks a rule of the exchange is refused with the error its
+/// body's reader has for its encoding. The publisher key of a published
+/// message is checked for its length only.
 pub(crate) fn to_wire(message: &Message) -> Result<WireMessage, WireError> {
     match message {
         Message::Dissemination(signed) => published_to_wire(signed).map(WireMessage::Dissemination),
@@ -132,8 +132,11 @@ fn link_to_wire(link: &LinkMessage) -> Result<LinkControl, WireError> {
     })
 }
 
-/// The wire value of a recovery message, held to the limits of the
+/// The wire value of a recovery message, held to the rules of the
 /// exchange: what [`decode`](super::decode) would refuse is refused here.
+/// Each message of a response is converted first, so one that has no
+/// wire value, or a payload over the limit, is refused for that before
+/// the body is held to its rules.
 fn recovery_to_wire(message: &RecoveryMessage) -> Result<WireMessage, WireError> {
     match message {
         RecoveryMessage::CatchUpRequest(request) => {
@@ -222,9 +225,9 @@ fn check_payload_len(len: usize) -> Result<(), WireError> {
 /// The emitter of a link message, the publisher of a published message,
 /// also of one a recovery response carries, and the publisher a range
 /// request names must be valid Ed25519 public keys, else
-/// [`WireError::BadValue`]. A recovery body beyond a limit of the exchange,
-/// which [`decode`](super::decode) never yields, is refused as its reader
-/// refuses it. A
+/// [`WireError::BadValue`]. A recovery body that breaks a rule of the
+/// exchange, which [`decode`](super::decode) never yields, is refused
+/// with the error its reader has for its encoding. A
 /// parent hash of 32 zero bytes is no parent. A payload above
 /// [`MAX_MESSAGE_PAYLOAD`](super::MAX_MESSAGE_PAYLOAD), which
 /// [`decode`](super::decode) never yields, is [`WireError::TooLarge`].
@@ -1299,6 +1302,116 @@ mod tests {
         }
     }
 
+    // A response that holds nothing, or that is not an answer, carries no
+    // message: the node sends no such response and takes none.
+    #[test]
+    fn a_response_that_carries_nothing_holds_no_message_in_both_directions() {
+        let one = shortest(1);
+        let refused = WireError::BadValue { field: "status" };
+        for status in [ResponseStatus::Empty, ResponseStatus::Busy] {
+            let cases = [
+                (
+                    WireMessage::CatchUpResponse(CatchUpResponseBody {
+                        request_id: 7,
+                        status,
+                        heads: vec![one.clone()],
+                        next: None,
+                    }),
+                    RecoveryMessage::CatchUpResponse(CatchUpResponse {
+                        request_id: 7,
+                        status,
+                        heads: vec![core_of(&one)],
+                        next: None,
+                    }),
+                ),
+                (
+                    WireMessage::RangeResponse(RangeResponseBody {
+                        request_id: 9,
+                        status,
+                        run: vec![one.clone()],
+                        conflicts: vec![],
+                    }),
+                    RecoveryMessage::RangeResponse(RangeResponse {
+                        request_id: 9,
+                        status,
+                        run: vec![core_of(&one)],
+                        conflicts: vec![],
+                    }),
+                ),
+                (
+                    WireMessage::RangeResponse(RangeResponseBody {
+                        request_id: 9,
+                        status,
+                        run: vec![],
+                        conflicts: vec![one.clone()],
+                    }),
+                    RecoveryMessage::RangeResponse(RangeResponse {
+                        request_id: 9,
+                        status,
+                        run: vec![],
+                        conflicts: vec![core_of(&one)],
+                    }),
+                ),
+            ];
+            for (wire, core) in cases {
+                assert_refused_in_both_directions(wire, core, &refused);
+            }
+            // Without a message both are what the node sends.
+            for core in [
+                RecoveryMessage::CatchUpResponse(CatchUpResponse::without_messages(7, status)),
+                RecoveryMessage::RangeResponse(RangeResponse::without_messages(9, status)),
+            ] {
+                let message = Message::Recovery(core);
+                let bytes = as_wire(&message).expect("a response without messages");
+                assert_eq!(from_bytes(&bytes), Ok(message));
+            }
+        }
+    }
+
+    // A message of a response is converted before the response is held
+    // to its rules: a payload over the limit is refused for the payload,
+    // whatever else the response breaks.
+    #[test]
+    fn a_payload_over_the_limit_in_a_response_is_refused_for_the_payload() {
+        let over = SignedMessage {
+            plain: PlainMessage {
+                payload: MessagePayload::Opaque(vec![0x5a; MAX_MESSAGE_PAYLOAD + 1].into()),
+                ..core_of(&shortest(1)).plain
+            },
+            ..core_of(&shortest(1))
+        };
+        let refused = Err(WireError::TooLarge {
+            field: "payload",
+            limit: MAX_MESSAGE_PAYLOAD,
+            got: MAX_MESSAGE_PAYLOAD + 1,
+        });
+        let long = core_of(&longest());
+        for response in [
+            RecoveryMessage::CatchUpResponse(CatchUpResponse {
+                request_id: 7,
+                status: ResponseStatus::Complete,
+                heads: vec![over.clone()],
+                next: None,
+            }),
+            // Over the bytes of a response, too.
+            RecoveryMessage::RangeResponse(RangeResponse {
+                request_id: 9,
+                status: ResponseStatus::Complete,
+                run: vec![long.clone(), long.clone()],
+                conflicts: vec![long, over.clone()],
+            }),
+            // And of a status that carries nothing.
+            RecoveryMessage::RangeResponse(RangeResponse {
+                request_id: 9,
+                status: ResponseStatus::Busy,
+                run: vec![over],
+                conflicts: vec![],
+            }),
+        ] {
+            assert_eq!(to_wire(&Message::Recovery(response)), refused);
+        }
+    }
+
     // ---- properties ----
 
     fn any_key() -> impl Strategy<Value = [u8; 32]> {
@@ -1425,9 +1538,12 @@ mod tests {
             proptest::collection::vec(any_published(), 0..4),
             any::<[u8; 32]>(),
         )
-            .prop_map(|(request_id, status, heads, next)| {
+            .prop_map(|(request_id, status, mut heads, next)| {
                 let next = (status == ResponseStatus::Partial)
                     .then(|| PublisherId::new(PublicKey::new(next.to_vec())));
+                if !status.carries_messages() {
+                    heads.clear();
+                }
                 RecoveryMessage::CatchUpResponse(CatchUpResponse {
                     request_id,
                     status,
@@ -1459,7 +1575,11 @@ mod tests {
             proptest::collection::vec(any_published(), 0..3),
             proptest::collection::vec(any_published(), 0..3),
         )
-            .prop_map(|(request_id, status, run, conflicts)| {
+            .prop_map(|(request_id, status, mut run, mut conflicts)| {
+                if !status.carries_messages() {
+                    run.clear();
+                    conflicts.clear();
+                }
                 RecoveryMessage::RangeResponse(RangeResponse {
                     request_id,
                     status,
