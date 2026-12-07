@@ -1282,7 +1282,7 @@ remembered). The reasons for stopping belong in the log beside the
 records the engine writes now (`epoch_prepared`, `epoch_inputs_dropped`,
 `epoch_installed`).
 
-- [ ] T058 [US4] Tests first, failing for the right reason before T059:
+- [x] T058 [US4] Tests first, failing for the right reason before T059:
       `Overrun` at the end slot when nothing is prepared; `Stopped` after
       `max_hold_epochs`; the `Stop` policy; `ParameterUnreadable` and
       `ScheduleInconsistent` stop the node at the end of its epoch;
@@ -1292,16 +1292,46 @@ records the engine writes now (`epoch_prepared`, `epoch_inputs_dropped`,
       message is dropped with `PublisherRevoked`; property: remove then re-add
       stays revoked until the next install; a prepared epoch's narrowing is in
       force from its install; `epoch_status` including `overrun_slots`.
-- [ ] T059 [US4] Implement. Scope: DESIGN 6.2 (`TipView`, `ChainStatus`), 9.5,
+      Done: 15 tests in `src/state/tests/cip_epoch.rs` (47 in the file),
+      through `apply` on states built by `into_cip`. Against handlers of the
+      two events that do nothing, an `advance` without rule 2 and a standing
+      that does not read the narrowing, all 15 fail, and so does the
+      interleaving property of WP14 once its model has the phases. Beyond
+      the list: a stopped node dials nobody, answers no link message and
+      refuses at the acceptance point, keeping its subscriptions, members
+      and readiness (from `idle_with_members`' assertions, as the note
+      below asks); the statuses `Healthy`, `Unavailable` and `DeepRollback`
+      change nothing but the report; a removed and re-listed publisher as a
+      unit test beside the property; the engine holds narrowings for the
+      current and prepared epochs only. 25 single changes were made, one at
+      a time: 24 fail a test, and the one that passes (the install not
+      clearing `unreadable`) changes nothing a test could see (ADR 0052,
+      "Tests").
+- [x] T059 [US4] Implement. Scope: DESIGN 6.2 (`TipView`, `ChainStatus`), 9.5,
       9.6, 6.5 (`publisher_standing` with `RevokedAtTip`), 8.1 check 3. Files:
       `src/event.rs`, `src/state.rs`, `src/state/epoch.rs`,
       `src/state/tests/cip_epoch.rs`.
-- [ ] T060 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Found, each with its reason in ADR 0052 ("Where the design documents
+      differ, for WP15") and summarised in `deviations.md`, WP15: the hold
+      is bounded from the end slot in every phase; a bound the slots cannot
+      express is never reached; inputs sent again replace the narrowings
+      held for the epoch, the install puts in force those held, a view's
+      narrowings for an unknown epoch are not kept; `SnapshotDiverged` is
+      acted on by a node in its epoch only; only the two statuses that can
+      stop a node run `advance`; `recovery::on_authorisation_changed` is not
+      called, since it does not exist. Files beyond the plan's list:
+      `src/lib.rs` (a line of documentation), `src/state/tests/mod.rs` (the
+      imports), `src/state/tests/cip_link.rs` (`Snapshot::with_chain`). No
+      dependency, `Cargo.lock` unchanged.
+- [x] T060 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: `state.rs` and `state/epoch.rs`
       only, behind the mode. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: all three pass at each of the package's commits; 1452 tests in
+      the library with all features (1437 before), and the six pin tests
+      with their recorded digests.
 
 ---
 
@@ -1397,6 +1427,19 @@ observed for which topic, not on their order nor on the poll they came in
 `SnapshotError`, which is a `ScheduleError` or `NoDigest` (W12-1; WP13
 builds it). DESIGN 11.7, step 4.4, says nothing of a build that fails, so
 what the follower emits for either is this package's to state.
+
+**Note (from WP15)**: the state replaces an epoch's narrowings whole with
+each `TipView` that names it, and keeps a view's map only for the epoch it
+is in and the ones it has prepared; it does not intersect a view with the
+one before. Stickiness within an epoch therefore rests on the follower
+sending the cumulative map of each epoch. Inputs sent again for a prepared
+epoch replace the narrowings held for it, a view's among them, so rebuilt
+inputs carry the narrowings as of their build. `ParameterUnreadable` or
+`ScheduleInconsistent` naming an epoch later than the node's stops it at
+the end of its epoch, whatever the policy; `SnapshotDiverged` stops it at
+once when it names the epoch the node is in, and is only reported
+otherwise; the other three statuses are only reported (ADR 0052, "Where
+the design documents differ, for WP15").
 
 **Note (from WP13)**: `RegistryIndex::apply` returns `Result<Applied,
 OutOfOrder>`. `OutOfOrder` is a source that returned transactions out of the
@@ -1522,6 +1565,14 @@ has no need to send it. `CipParts.epoch` takes an `EpochConfig`, whose default
 is `Hold`, 30 slots, one epoch length; a `redial_interval_slots` of zero
 is read as one by the engine, and the configuration (WP25) may refuse it
 earlier.
+
+**Note (from WP15)**: the follower's tip views and statuses reach the state
+as `Event::TipView` and `Event::ChainStatus`, which a prototype state
+ignores. A node of the CIP profile that stops (the `Stop` policy, a hold
+of `max_hold_epochs` epoch lengths spent, an unreadable next epoch, a
+diverged snapshot) clears its links without telling its peers and sends
+nothing until the next install; `epoch_status` says so (`Stopped`) and,
+while it holds an ended epoch, for how many slots (`overrun_slots`).
 
 **Note (from WP09)**: under `DeliveryRecord::Both`, the default of
 `RecoveryConfig`, every message a CIP-profile state accepts is appended to
@@ -2159,6 +2210,12 @@ exist. The first goes after `advance` in `handle_slot_tick`
 (`src/state/epoch.rs`), the second at the end of `install_epoch`, which
 knows the index installed and, from `EpochState.current` before it is
 replaced, the one before (ADR 0052).
+
+**Note (from WP15)**: nor does it call `recovery::on_authorisation_changed`
+(DESIGN 9.6). Its place is `handle_tip_view` (`src/state/epoch.rs`), when
+the map stored for the current epoch is replaced by a different one; the
+narrowing in force is read through `EpochState::narrowing` and
+`NodeState::publisher_standing`, which answers `RevokedAtTip`.
 
 **Note (from WP09)**: the acceptance point (`src/state/recovery.rs`) decides
 from the store's slot alone, and the store forgets a slot with its last

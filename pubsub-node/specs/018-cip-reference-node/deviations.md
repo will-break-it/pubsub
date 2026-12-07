@@ -1632,6 +1632,37 @@ crate root has no new alias, as after WP11.
   ascending order was held before by `the_digest_is_sha256_over_the_layout`
   and the vectors, so the 104 changes above each failed a test then too.
 
+## WP15 — Core epoch engine II: tip narrowing, chain status, degraded mode
+
+Starting commit `ebd47b0`. The package has no ADR of its own: it builds the
+second half of ADR 0052's decision, and records its corrections there, in
+"Where the design documents differ, for WP15", beside WP14's (`tasks.md`,
+the note on WP15). In short:
+
+- **W15-1** — the hold of an ended epoch is bounded from the end slot in
+  every phase, not only in `Overrun` (DESIGN 9.3): a running node whose
+  clock jumps past the bound stops at once, and `max_hold_epochs = 0`
+  stops it at the end slot.
+- **W15-2** — a bound the slots cannot express is never reached (checked
+  arithmetic over values from the chain), so the node holds without end.
+- **W15-3** — inputs sent again for a prepared epoch replace the
+  narrowings held for it, a tip view's among them; the install puts in
+  force the narrowings held for the epoch; a tip view's narrowings for an
+  epoch that is neither current nor prepared are not kept; of two maps
+  for one epoch in a view the later is kept.
+- **W15-4** — `SnapshotDiverged` stops a node that is in its epoch; for a
+  stopped node, a prepared epoch or an unknown one it is stored only.
+  Only `ParameterUnreadable` and `ScheduleInconsistent` run `advance`.
+- **W15-5** — `recovery::on_authorisation_changed` (DESIGN 9.6) is not
+  called: it does not exist yet, and comes with the package that builds
+  recovery in the state.
+- `Stopped { since }` is the slot of the stop, as DESIGN 9.3 says, and not
+  the end slot of appendix B 2.11.
+
+No code the prototype profile or the experiments run was changed: the two
+events are ignored in streams mode and every new path is behind the
+snapshots mode; the pin digests are unedited. No dependency was added.
+
 ## WP16 — Devnet file chain
 
 Starting commit `8451444`. New code only (`src/chain/devnet.rs`); nothing the

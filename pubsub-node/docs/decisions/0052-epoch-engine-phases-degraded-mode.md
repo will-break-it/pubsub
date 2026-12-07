@@ -289,11 +289,12 @@ the phases `Overrun` and `Stopped`, the events that carry the chain
 reader's status and the view of the tip, and the narrowing with the
 standing `RevokedAtTip`.
 
-Between the two packages a node whose epoch has ended with nothing
-prepared stays `Running` in that epoch. The fields `overrun_slots` and
-`chain` of `EpochStatus` exist and are `None`. The inputs' `narrowings` are
-carried and not read; the install takes the value apart by name, so the
-compiler shows the place when a part is added.
+Between the two packages a node whose epoch had ended with nothing
+prepared stayed `Running` in that epoch, the fields `overrun_slots` and
+`chain` of `EpochStatus` were `None`, and the inputs' `narrowings` were
+carried and not read. WP15 built the rest; what it decided where the
+design is silent or differs is below ("Where the design documents differ,
+for WP15").
 
 ### Where the design documents differ, and what was built
 
@@ -370,6 +371,66 @@ differences from what `DESIGN.md` lists, for WP14:
   `a_request_before_the_first_epoch_is_installed_is_dropped_silently`,
   which was `a_request_before_the_node_is_synced_is_dropped_silently`.
 
+### Where the design documents differ, for WP15
+
+- **The hold is bounded from the end slot in every phase.** DESIGN 9.3
+  stops a node that holds an ended epoch when "the phase is `Overrun` and
+  `now ≥ end_slot + max_hold_epochs × (end_slot − start_slot)`". Read so,
+  a node still `Running` when the clock jumps past that slot goes to
+  `Overrun` first and stops at the next tick, holding past the bound,
+  and `max_hold_epochs = 0` holds for a slot. The engine compares with
+  the bound whatever the phase: past it, a running node stops at once,
+  and with no epoch length to hold it stops at the end slot. Tests:
+  `stopped_after_max_hold_epochs` (a jump past the limit, a hold of
+  none).
+- **A bound the slots cannot express is never reached.** The bound is
+  computed with checked arithmetic over values that came from the chain;
+  where `max_hold_epochs × length` or the sum with the end slot does not
+  fit in a slot, the node holds without end rather than stopping at the
+  last slot a saturated sum gives. Test: the same, with
+  `max_hold_epochs = u64::MAX`.
+- **`Stopped { since }` is the slot the node stopped at**, as DESIGN 9.3
+  says; appendix B 2.11 writes the end slot. They differ for a node that
+  held its epoch or stopped on a diverged snapshot in the middle of one.
+- **Where an epoch's narrowings are kept.** DESIGN 9.2 stores the
+  inputs' narrowings beside the prepared epoch, and 9.6 replaces them by
+  a tip view. Inputs sent again for a prepared epoch replace both what
+  they replace and the narrowings held for it, a tip view's among them:
+  the reader sends inputs again after it rebuilt the epoch, and they are
+  then its latest word. At the install the narrowings held for the epoch
+  come into force, which are the inputs' unless a tip view replaced them
+  since; those of earlier epochs are let go, and a prepared epoch let go
+  beyond `MAX_PREPARED` takes its own with it. A tip view's narrowings
+  for any other epoch are not kept: inputs for it bring their own.
+  Tests: `a_prepared_epochs_narrowing_is_in_force_from_its_install`,
+  `a_tip_view_is_ignored_for_unknown_epochs`, which also require that
+  the engine holds narrowings for the current and prepared epochs only.
+- **Of two maps for one epoch in a view, the later is kept.** The view is
+  a list; the design does not say what a repeated index means.
+- **`SnapshotDiverged` stops a node that is in its epoch.** Said of the
+  current epoch while the node is stopped already, it changes nothing,
+  and the node reports the slot it first stopped at. Said of a prepared
+  epoch, or of none the node knows, it is stored and changes nothing
+  else: the reader sends the rebuilt inputs, which replace the prepared
+  ones.
+- **Only the statuses that can stop a node run `advance`.** A
+  `ParameterUnreadable` or `ScheduleInconsistent` that arrives while the
+  node holds an ended epoch stops it at once; the other statuses are
+  stored and change nothing else, so a status never makes a dial pass.
+- **The recovery hook of DESIGN 9.6 is not called.**
+  `recovery::on_authorisation_changed` does not exist yet; the package
+  that builds recovery in the state adds the call with the other two.
+- **The install still clears `unreadable` when it names the installed
+  epoch or an earlier one** (DESIGN 9.4 step 6), and no test can see it:
+  the stop condition compares `unreadable` with the index of the current
+  epoch, which after that install is at least as great. The other side,
+  a later epoch named by `unreadable` surviving an install, has its test
+  (`parameter_unreadable_and_schedule_inconsistent_stop_the_node_at_the_end_of_its_epoch`).
+- **The reasons for leaving an epoch are logged** beside the records of
+  WP14: `epoch_overrun` (the end slot and the slot the hold ends at) and
+  `epoch_stopped` with the cause `stop_policy`, `hold_expired`,
+  `next_epoch_unreadable` or `snapshot_diverged`. No test reads them.
+
 ### What changed in the tests of earlier packages
 
 - `src/state/tests/cip_link.rs` reached its topic and members through the
@@ -393,6 +454,13 @@ differences from what `DESIGN.md` lists, for WP14:
   The interleaving property of ADR 0051 has one step for a new epoch, with
   the members it has and whether the node is among them, in place of the
   three steps for an epoch change, a peer leaving and a peer joining.
+- With WP15 a node whose epoch has ended with nothing prepared no longer
+  stays in it. `is_dropped` in `cip_epoch.rs` holds an ended epoch for
+  ten epoch lengths, so that its state is still in epoch 3 at the first
+  slot of epoch 7. The interleaving property's model has the phases: an
+  ended epoch is held for one epoch length and the node then stops, and
+  its epoch context is the epoch's while it is in one. The test that a
+  prototype state ignores the engine's events covers the two new ones.
 - `src/state/tests/cip_message.rs` and `epoch_context.rs` enter their
   epoch by an install. The message tests install a snapshot with no
   entries and then write the topics, retentions, node keys and links of
@@ -437,8 +505,8 @@ differences from what `DESIGN.md` lists, for WP14:
 ### Tests
 
 In `src/state/tests/cip_epoch.rs`, through `apply`, on states with Ed25519
-keys built by `into_cip`: 32 tests. The install is tested on a snapshot
-with open, restricted, ended, ending and unlisted topics and with active,
+keys built by `into_cip`: 32 tests from WP14. The install is tested on a
+snapshot with open, restricted, ended, ending and unlisted topics and with active,
 withdrawing and absent entries. Each cause for which inputs are dropped
 has a test in which only that cause differs from inputs that are
 installed. One property feeds any interleaving of ticks and prepared
@@ -498,6 +566,40 @@ The first form of this record named those two and no other, while the
 guard of the dial pass could be removed with every test passing: the
 test of an idle node ran on a state with nobody to dial (`analysis.md`,
 F127).
+
+WP15 added 15 tests to the same file (47 in all), through `apply`: the
+phases `Overrun` and `Stopped` under each cause, what a stopped node does
+not do (dial, answer a link message, accept a message) and what it keeps
+(subscriptions, members, readiness, the epoch it reports), the resumption
+at the next install after each of the four ways of stopping, the statuses
+that change nothing but the report, the tip view replacing the
+narrowings whole and ignored for unknown epochs, `PublisherRevoked` on
+the receive and the publish paths before the signature is checked, a
+publisher removed and listed again, the narrowings of a prepared epoch
+and `epoch_status` with `overrun_slots` and the chain. One property feeds
+any sequence of policy states, accumulated as the reader accumulates
+them, and requires that a key may publish exactly while the snapshot
+authorises it and every state so far permits it, that a refused key is
+never restored within the epoch, and that the next install restores it.
+Against handlers of the two events that do nothing, an `advance` without
+rule 2 and a standing that does not read the narrowing, every one of the
+15 fails, and so does the interleaving
+property with its model of the phases.
+
+Each of the following single changes fails at least one test:
+`overrun_slots` not counted from the end slot, or the chain status not
+reported; the inputs' narrowings not stored, or the install taking them
+over a tip view's; `unreadable` cleared by every install; a stop on an
+unreadable epoch not later than the current one, or never; the `Stop`
+policy not read; the hold bound strict, or never reached; rule 2 one slot
+late; `Overrun` since the current slot; a stop leaving the downstream
+links, or stopping since slot zero; a tip view kept for any epoch, or
+for no prepared one; `SnapshotDiverged` acted on by a stopped node, or
+for any epoch; an unreadable status not running `advance`; rule 2 not
+called; the narrowing not read, or read against no node keys; the
+narrowings of ended epochs, or of a prepared epoch let go, kept. One
+change passes every test and changes nothing a test could see: the
+install not clearing `unreadable` (above).
 
 ## Alternatives considered
 
