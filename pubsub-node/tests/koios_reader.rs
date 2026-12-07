@@ -1073,32 +1073,27 @@ fn content_that_does_not_fit_the_list_is_unavailable() {
 /// pages were read, whichever of the two the content then agrees with.
 #[test]
 fn a_transaction_listed_at_two_heights_is_unavailable() {
-    for other in [3_000_002_u64, 3_000_008] {
-        for first in [true, false] {
-            let mut answer: Value =
-                serde_json::from_slice(&recorded("credential_txs.json")).expect("JSON");
-            let rows = answer.as_array_mut().expect("rows");
-            let mut again = rows[0].clone();
-            again["block_height"] = json!(other);
-            if first {
-                rows.insert(0, again);
+    // Below the first listing, then above it, each in the order of height.
+    for (other, at) in [(3_000_002_u64, 0), (3_000_008, 2)] {
+        let mut answer: Value =
+            serde_json::from_slice(&recorded("credential_txs.json")).expect("JSON");
+        let rows = answer.as_array_mut().expect("rows");
+        let mut again = rows[0].clone();
+        again["block_height"] = json!(other);
+        rows.insert(at, again);
+        let listed = Reply::json(&answer);
+        let stub = Stub::serve(move |request: &Request| {
+            if request.path == "/credential_txs" && request.param("offset") == Some("0") {
+                listed.clone()
             } else {
-                rows.push(again);
+                from_fixtures(request)
             }
-            let listed = Reply::json(&answer);
-            let stub = Stub::serve(move |request: &Request| {
-                if request.path == "/credential_txs" && request.param("offset") == Some("0") {
-                    listed.clone()
-                } else {
-                    from_fixtures(request)
-                }
-            });
-            let error = read_recorded(&stub).expect_err("one transaction at two heights");
-            assert!(
-                matches!(error, ChainError::Unavailable(_)),
-                "at {other}, first: {first}: {error}"
-            );
-        }
+        });
+        let error = read_recorded(&stub).expect_err("one transaction at two heights");
+        assert!(
+            matches!(error, ChainError::Unavailable(_)),
+            "at {other}: {error}"
+        );
     }
 }
 
@@ -1752,6 +1747,8 @@ struct Ledger {
     /// The stub lists every row from the height asked for on, whatever
     /// last height the request filters by.
     unfiltered: bool,
+    /// The stub lists the rows latest first, whatever order is asked for.
+    descending: bool,
 }
 
 impl Ledger {
@@ -1872,6 +1869,7 @@ impl Ledger {
             .map(|(height, _, _, tx)| (height, tx.hash))
             .collect();
         match request.param("order") {
+            _ if self.descending => found.sort_unstable_by(|a, b| b.cmp(a)),
             Some("block_height.asc,tx_hash.asc") => found.sort_unstable(),
             Some(other) => panic!("an order the stub does not know: {other}"),
             None => found.sort_unstable_by(|a, b| b.cmp(a)),
@@ -2322,6 +2320,91 @@ fn only_the_transactions_of_the_range_count_against_its_bound() {
             "{error}"
         );
     }
+}
+
+/// The rows come in ascending order of height, so the first row above the
+/// range's last height is the last row read: an instance that does not
+/// apply the filter is not read to its tip.
+#[test]
+fn rows_are_read_up_to_the_first_above_the_range() {
+    let mut history = seven_transactions();
+    history.ledger.lock().expect("the ledger").unfiltered = true;
+    let mut config = history.stub.config();
+    config.page_size = 1;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let read = client.transactions(&[WATCHED_A], 0, 2).expect("the range");
+    assert_eq!(
+        read,
+        history
+            .memory
+            .transactions(&[WATCHED_A], 0, 2)
+            .expect("the chain in memory")
+    );
+    let offsets: Vec<String> = history
+        .stub
+        .asked_for("/credential_txs")
+        .iter()
+        .map(|request| request.param("offset").expect("an offset").to_owned())
+        .collect();
+    // Heights 1, 1 and 2, then 4, above the range.
+    assert_eq!(offsets, ["0", "1", "2", "3"]);
+}
+
+/// However many rows an instance that does not apply the filter lists
+/// above the range, the range is read: they are not rows beside the range
+/// that a block's bound applies to.
+#[test]
+fn rows_above_the_range_beyond_what_a_block_holds_are_not_malformed() {
+    let mut history = seven_transactions();
+    let ledger = Arc::clone(&history.ledger);
+    let stub = Stub::serve(move |request: &Request| {
+        let ledger = ledger.lock().expect("the ledger");
+        if request.path != "/credential_txs" {
+            return ledger.answer(request);
+        }
+        let mut rows = ledger.credential_txs(request);
+        if request.param("offset") == Some("0") {
+            rows.extend((0_u32..20_000).map(|n| {
+                let mut hash = [0_u8; 32];
+                hash[..4].copy_from_slice(&n.to_be_bytes());
+                json!({ "tx_hash": hex::encode(hash), "block_height": 3 + u64::from(n / 4) })
+            }));
+        }
+        Reply::json(&Value::Array(rows))
+    });
+    let mut config = stub.config();
+    config.page_size = 100_000;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let read = client.transactions(&[WATCHED_A], 0, 2).expect("the range");
+    assert_eq!(
+        read,
+        history
+            .memory
+            .transactions(&[WATCHED_A], 0, 2)
+            .expect("the chain in memory")
+    );
+}
+
+/// Rows that are not in the ascending order asked for are malformed
+/// within one answer. From one page to the next a lower height can be a
+/// chain that changed between the requests, and is asked for again.
+#[test]
+fn rows_out_of_the_order_asked_for_are_refused() {
+    let history = seven_transactions();
+    history.ledger.lock().expect("the ledger").descending = true;
+    let error = history
+        .client()
+        .transactions(&[WATCHED_A], 0, 5)
+        .expect_err("rows latest first");
+    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
+
+    let mut config = history.stub.config();
+    config.page_size = 1;
+    let error = KoiosClient::new(config)
+        .expect("a client")
+        .transactions(&[WATCHED_A], 0, 5)
+        .expect_err("rows latest first");
+    assert!(matches!(error, ChainError::Unavailable(_)), "{error}");
 }
 
 /// An instance that gives the same rows on every page would be asked for

@@ -137,10 +137,11 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 /// [`KoiosConfig::backoff`].
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
-/// The most rows of a list of transactions beside its range that are read:
-/// those at the height the range is above, which the instance lists as
-/// well, and those above its last height, which an instance that does not
-/// apply the filter lists. One block holds far fewer transactions.
+/// The most rows of a list of transactions at or below the height a range
+/// is above that are read: the instance lists those at that height as
+/// well. One block holds far fewer transactions. The rows above the
+/// range's last height, which an instance that does not apply the filter
+/// lists, end the reading at the first of them.
 const MAX_ROWS_BESIDE_RANGE: usize = 10_000;
 
 /// The fewest bytes an output kept takes in its transaction: the 29 bytes
@@ -602,14 +603,19 @@ impl KoiosClient {
     ///
     /// The rows are asked for in ascending order of height, so that a
     /// block added while the pages are read moves no row to another page.
-    /// A page is asked for until one comes back empty: a full page is not
-    /// taken for the sign that more follow, since an instance may give
-    /// fewer rows than were asked for.
+    /// A page is asked for until one comes back empty, or has a row above
+    /// `upto`: a full page is not taken for the sign that more follow,
+    /// since an instance may give fewer rows than were asked for, and an
+    /// instance that does not apply the filter is read up to the first row
+    /// above the range and not to its tip. Rows out of that order within
+    /// one answer are malformed; a lower height on the next page is a
+    /// chain that changed between the two requests.
     ///
     /// More than [`KoiosConfig::max_range_txs`] transactions in the range
-    /// is [`ChainError::RangeTooLarge`]. The rows beside the range do not
-    /// count against that bound and are bounded on their own, so that an
-    /// instance cannot keep the reader asking for pages.
+    /// is [`ChainError::RangeTooLarge`]. The rows at the height the range is
+    /// above do not count against that bound and are bounded on their own,
+    /// and so are the rows read, so that an instance cannot keep the reader
+    /// asking for pages.
     fn touching(
         &self,
         watched: &BTreeSet<Hash28>,
@@ -625,6 +631,8 @@ impl KoiosClient {
         let mut listed = BTreeMap::new();
         let mut offset = 0_usize;
         let mut beside = 0_usize;
+        // The height of the last row read.
+        let mut last = 0_u64;
         loop {
             let query = [
                 ("order", "block_height.asc,tx_hash.asc".to_owned()),
@@ -641,14 +649,31 @@ impl KoiosClient {
                 return Err(malformed(ENDPOINT, "more rows than were asked for"));
             }
             offset = offset.saturating_add(rows.len());
+            let mut first = true;
             for row in rows {
                 let height = row.block_height.0;
-                if height <= after || height > upto {
+                if height < last {
+                    // Within one answer the instance did not keep the
+                    // order; from one page to the next its chain can have
+                    // changed between the two requests.
+                    return Err(if first {
+                        changed()
+                    } else {
+                        malformed(ENDPOINT, "rows out of the order asked for")
+                    });
+                }
+                first = false;
+                last = height;
+                if height > upto {
+                    // Every row after it is above the range as well.
+                    return Ok(listed);
+                }
+                if height <= after {
                     beside = beside.saturating_add(1);
                     if beside > MAX_ROWS_BESIDE_RANGE {
                         return Err(malformed(
                             ENDPOINT,
-                            "more rows beside the range than a block holds",
+                            "more rows at the edge of the range than a block holds",
                         ));
                     }
                     continue;
