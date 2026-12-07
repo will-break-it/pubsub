@@ -148,7 +148,7 @@ mod tests {
     use crate::recovery::STORED_OVERHEAD_BYTES;
     use crate::topic::TopicId;
 
-    /// The topic of the vectors of appendix D 2.7: the bytes 00 to 1f.
+    /// The topic of the chain vectors of the design: the bytes 00 to 1f.
     fn topic() -> TopicId {
         let mut id = [0_u8; 32];
         for (byte, value) in id.iter_mut().zip(0_u8..) {
@@ -198,7 +198,7 @@ mod tests {
         (hash, signed)
     }
 
-    /// The four-message chain of appendix D 2.7 and its fork.
+    /// The four-message chain of the design's vectors and its fork.
     struct Vectors {
         m0: (MessageHash, SignedMessage),
         m1: (MessageHash, SignedMessage),
