@@ -188,6 +188,51 @@ the enum there. They are log fields: no test reads them.
   tests of WP06 that wrote the profile into a state on mock keys are built
   on the fixture, and `into_cip` is the only code that writes the field.
 
+### The shell's constructor, as built
+
+`Node::from_parts(NodeParts)` arrived with the shell (WP18) and is the
+second construction site of a CIP-profile state, after the fixture
+`cip_state`: it calls `NodeState::new` and then `into_cip`, before any
+event reaches the state. `Node::new` keeps its signature and behaviour; the
+two share a private `Node::start`, which spawns the event loop and the
+producer that reads the network. A node built from parts follows no
+registry stream. What hands it its epochs, the slot ticker and the follower
+loop, is attached by the caller with `spawn_producer`. `NodeParts` has the
+fields that exist: the profile, the identity, the network, the signer, the
+verifier, the strategy set, the fan-out strategy, the epoch settings, the
+recovery settings and the notification sink.
+
+The two items listed above as not checked by `into_cip` are checked by
+this constructor, before it registers on the network:
+
+- **The signer's key is the identity**: `NodeError::IdentityMismatch`, as
+  in `Node::new`.
+- **The signer signs with that key**: the constructor asks for one
+  signature, over a link message of the node to itself that no other node
+  accepts and that it never sends, and verifies it with the crate's
+  Ed25519 verifier. A mock signer, or a signer that answers with one key
+  and signs with another, is `NodeError::SignerNotEd25519`.
+- **The verifier verifies Ed25519 signatures**: it must take the signature
+  of the first test vector of RFC 8032 and refuse the same signature over
+  other bytes. The prototype's verifier, and one that takes or refuses
+  everything, is `NodeError::VerifierNotEd25519`. This does not prove a
+  verifier sound: a caller hands in the crate's own or one that wraps it.
+
+So the mixture named in the context, the link handshake over signatures
+anyone can forge, is no longer excluded only by what the caller hands in:
+a node cannot be built that way. A state can still be, by code inside the
+crate that calls `into_cip` itself, which is the fixture and this
+constructor.
+
+The constructor also refuses epoch settings whose `max_hold_epochs` is
+above the number of epoch lengths the chain reader goes on following an
+ended epoch (`NodeError::HoldBeyondReader`; `deviations.md`, W17-9 and
+W18-4). The lint allowances on `CipParts`, `into_cip` and
+`NodeState::epoch_status` are gone: each has a caller outside the tests.
+`Node::epoch_status` and `Node::epoch_context` give a node's caller the
+two accessors of the state it has most use for. The record of what was
+decided and shown to fail is `deviations.md`, W18-1 to W18-9.
+
 ## Consequences
 
 - The experiments and the prototype tests cannot be affected by a part of

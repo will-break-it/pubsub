@@ -341,7 +341,9 @@ byte of the design was changed. The differences from what the two list:
 - **The tests are unit tests in the files they test**, as in the earlier
   packages of the feature.
 - **`slot_ticker` is not built.** The plan gives it to WP18, with the
-  shell.
+  shell. It was built there, beside the clocks: it reads the wall clock
+  once in each period and tells the slot the clock is in when that is
+  later than the last one told (`deviations.md`, W18-1).
 
 For later packages:
 

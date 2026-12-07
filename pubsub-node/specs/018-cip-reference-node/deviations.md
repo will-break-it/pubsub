@@ -2813,6 +2813,272 @@ follower logs nothing; what it found is in its outputs.
   when the horizon has no parameters. Each fails at least one of the
   three new tests.
 
+## WP18 — Shell: `Node::from_parts`, slot ticker, follower loop; first end-to-end test
+
+Starting commit `c975e70`. `src/node.rs` is refactored so that `Node::new`
+and the new `Node::from_parts` share `Node::start`; `Node::new` keeps its
+signature and its behaviour, the tests of the prototype shell pass
+unchanged, the experiments do not use `Node`, and the pin digests are
+unedited. One dependency changed: tokio's `test-util` feature, for the
+tests only (W18-8). The package has no decision record of its own; what it
+decides is recorded here and summarised in ADR 0062 ("The shell's
+constructor, as built").
+
+The three signatures of the design (DESIGN 6.4, 11.6, 11.7) are built as
+written. What the design leaves open about them was decided (W18-1 to
+W18-3), the constructor checks more than the design asks (W18-4), and the
+node has two getters the design does not list for it (W18-5).
+
+### W18-1 — the slot ticker: what a period is, and which slots are told
+
+- **Design** (11.6): "Pushes `Event::SlotTick` once per slot, never more
+  often than every `min_period` (100 ms by default; 20 ms on a devnet)."
+- **Built**: the ticker reads the wall clock once in each `min_period` and
+  pushes the slot the clock is in when that slot is later than the last
+  one it pushed. It pushes the slot it starts in at once.
+- **Why a reading in each period, and not a wait until the next slot**: a
+  wall clock need not move as the runtime's timers do. A devnet's may
+  follow its chain log and a test's is set by hand, so a time to the next
+  slot worked out from one reading is wrong for both. A slot is told at
+  most one period after it began.
+- **Which slots**: each slot once at most, and only a slot after the last
+  one told. A slot shorter than the period, or a clock that jumps, is told
+  as the one slot the clock is in then: the slots between are not told.
+  The engine takes the greatest slot it was told (`handle_slot_tick`), so
+  it needs no tick for a slot that was passed over; the note from WP14
+  ("a `SlotTick` for each slot") holds in that sense. A clock that is set
+  back tells nothing until it is past the last slot told.
+- **The period**: a period below one millisecond, zero included, is read
+  as one millisecond (`epoch::SHORTEST_TICK_PERIOD`); a ticker with no
+  wait would never yield. The default is a constant,
+  `epoch::DEFAULT_TICK_PERIOD` (100 ms), which the caller passes: the
+  signature has no default of its own. Which period a devnet uses is the
+  configuration's (WP25).
+
+### W18-2 — the follower loop: when it polls, what it pushes, how it ends
+
+- **Design** (11.7): "`follower_loop` runs `step` on the blocking pool
+  every poll interval and maps `Inputs`, `Tip`, `Status` to the three
+  events and `Addresses`, `SnapshotKeys` to the book."
+- **When**: the first poll is made at once; the next begins one poll
+  interval after the last one ended, so two polls never run together and
+  the time between two starts is the interval and the time a poll took.
+  Each poll is told the slot the wall clock is in, read just before it. An
+  interval below one millisecond is read as one millisecond
+  (`chain::follower::SHORTEST_POLL_INTERVAL`).
+- **What**: every output of every poll, in the poll's order (the note
+  from WP17). A status that holds over many polls is pushed at each of
+  them; the loop compares nothing, and the state takes a status it holds
+  as that one. The documentation of `Event::ChainStatus` said "pushed
+  when that changes"; it now says what is built.
+- **A poll that panics**: the follower and its source are moved into the
+  blocking task and are lost with it. The loop logs it, pushes
+  `ChainStatus::Unavailable` once, with the reason
+  `chain::follower::READER_STOPPED`, and ends. The node then holds its
+  epoch for as long as its settings say and stops, as with any reader
+  that is away. The design does not say; the alternatives were to end
+  without a word, which leaves a status that says `Healthy` for ever, or
+  to bring the node down, which is the runtime's to decide (WP28). A poll
+  that is cancelled is the runtime going, and nothing is pushed.
+- **The log**: the follower logs nothing (W17-12), so the loop tells the
+  operator: a trouble when it begins and not at each poll, the end of all
+  trouble, and each epoch whose inputs were read. The texts name no
+  requirement. A source's own text for `Unavailable` may change from poll
+  to poll for the same trouble and is not compared.
+- **`ChainError::RangeTooLarge`** still reaches the node as `Unavailable`
+  through the follower; WP38 changes that, and this package leaves it.
+
+### W18-3 — the chain module names the node's events in one function
+
+DESIGN 3.1 and 11.7 say "the chain module does not depend on `Event`", and
+DESIGN 11.7, the file list of 3.1 and the plan put
+`follower_loop(queue: EventQueue, ..)` in `src/chain/follower.rs`. Both
+cannot hold. The signature and the place were followed: `follower_loop`
+and the private `hand_over` it calls are the only code under `src/chain/`
+that names `Event` or `EventQueue`; `FollowerCore`, its outputs and
+everything else of the module do not, which is what the sentence protects
+(the follower is tested without a node or a runtime).
+
+### W18-4 — what `Node::from_parts` refuses beyond what the design asks
+
+DESIGN 6.4 gives the constructor one sentence ("Spawns the event loop and
+the mailbox producer only"). It is built so, and it checks its parts
+first. Every check comes before the node registers on the network, so a
+refusal leaves no registration and no task; each refusal has a test that
+registers the identity afterwards.
+
+- **The signer's key is the identity** (`NodeError::IdentityMismatch`), as
+  in `Node::new`. ADR 0062 left the question to this constructor.
+- **`max_hold_epochs` is at most `chain::follower::EPOCHS_KEPT_BEHIND`**
+  (4), otherwise `NodeError::HoldBeyondReader` with both numbers. The
+  follower narrows an ended epoch for four epoch lengths; a node that
+  holds one longer would not refuse a publisher revoked late in the hold.
+  W17-9 left the choice between refusing and raising the constant to this
+  package. Refusing was chosen: the constant bounds what the follower
+  keeps, and no deployment is known to need a longer hold. The default is
+  1.
+- **The signer signs with the identity key**
+  (`NodeError::SignerNotEd25519`). `into_cip` checks that the identity is
+  a valid Ed25519 key and cannot see the signer (ADR 0062, "Not checked";
+  `analysis.md`, F39 and F40). The constructor asks the signer for one
+  signature and verifies it with `Ed25519Verifier` under the identity
+  key. What is signed is a link message of the node to itself in its own
+  deployment (`Terminated`, a topic of zeroes, epoch 0), under the link
+  handshake's domain tag: no other node accepts it, since a link message
+  is signed for one recipient, and the node never sends it. No new domain
+  tag was added: `cip/tags.rs` holds the set to the design's.
+- **The verifier verifies Ed25519 signatures**
+  (`NodeError::VerifierNotEd25519`). Two questions: it takes the
+  signature of the first test vector of RFC 8032 (section 7.1), and
+  refuses the same signature over other bytes. That rules out the
+  prototype's verifier and one that takes or refuses everything. It does
+  not prove a verifier sound, and the documentation says so. The design's
+  `verifier` field was kept, and not replaced by the crate's own
+  verifier, so that a caller can wrap it (to count, to cache); a wrapping
+  verifier has a test.
+- The order is: identity, hold, what `into_cip` refuses
+  (`NodeError::Profile`), signer, verifier, then the registration
+  (`NodeError::Network`).
+
+`NodeError` gained the three variants. Their messages name no requirement.
+
+### W18-5 — two getters on `Node`
+
+`Node::epoch_status()` is appendix B 2.12's accessor, given to the node
+here: the end-to-end tests wait on it, and the status view (WP26) reads
+it. `Node::epoch_context()` is not in the design's list for `Node`. It
+returns the epoch the node is in with its randomness, which
+`EpochStatus` does not carry, and is what "the next epoch has a different
+η" is asserted on. A node of the prototype profile reports the idle phase
+and the epoch of its nonce, as its state does. With `epoch_status` read
+outside the tests, the lint expectation WP14 left on
+`NodeState::epoch_status` is gone, as are the two allowances on `CipParts`
+and `into_cip`.
+
+### W18-6 — `NodeParts` has the fields that exist
+
+As DESIGN 6.4 says of this package: `profile`, `self_id`, `network`,
+`signer`, `verifier`, `strategies`, `fanout_strategy`, `epoch`, `recovery`
+and `notifications`. `restored`, `persistence` and `local_signers` come
+with WP26 and WP35. `from_parts` takes the parts apart by name, so a field
+added later does not compile until the constructor uses it. The
+documentation of `recovery` says that `DeliveryRecord::Both`, the default,
+keeps every accepted message for as long as the node runs (W09-12), which
+the in-process tests want and the runtime must not keep (WP28).
+
+### W18-7 — the end-to-end tests: two clocks, moved by hand
+
+- **Plan**: "tokio time paused, a manual clock, waits on getters".
+- **Built** (`tests/common/cip.rs`): the wall clock is a `ManualClock`
+  every node and the chain read, moved a slot at a time; the runtime's
+  clock is paused. After each move the harness lets one second of runtime
+  time pass (`World::settle`), in which every ticker reads the clock and
+  every follower polls several times. On the current-thread runtime a
+  paused clock does not advance while a blocking task is outstanding, so
+  a wait ends only when every poll under way has ended and every task is
+  idle: the tests do not depend on the machine's speed and none waits in
+  real time (the eight take about three seconds together in an
+  unoptimised build). A wait on a getter (`World::until`) moves the
+  wall clock by a slot between two looks and is bounded in slots.
+- **The chain**: the devnet chain in a temporary directory, each node
+  with a handle of its own on the same log and one more for the test,
+  which submits; or one `MemoryChain` behind a lock that every node's
+  source shares, on which the harness pushes a block in each slot, since
+  that chain makes none when asked. Two of the plan's tests run on both.
+- **The deployment**: slots of a second, epochs of 20 slots from slot 20,
+  the deterministic beacon with a lead of 2 slots and a cutoff margin of
+  3, a confirmation depth of 0, `prepare_ahead` 1, a pick count and an
+  admission budget of 3. With five or six nodes the small-topic rule
+  makes the topology the complete graph, which is what "the full mesh"
+  is asserted as: every node holds an active link with every other, in
+  both directions, and nothing else.
+- **"Re-forms the links"** is shown by a node that leaves without a word
+  in epoch 0: the others keep their link with it to the epoch's last
+  slot, and in epoch 1 hold a request to it that is not answered and no
+  link, while the four that run form their mesh again. Without it the
+  mesh of epoch 1 would look like the mesh of epoch 0 carried over.
+- **"Revokes a publisher"**: the topic lists two node keys; the owner
+  takes one off after the cutoff of epoch 0 and before that of epoch 1.
+  From the next slots the revoked key's message is accepted by no node,
+  its own among them, while the other key's goes through; the same holds
+  in epoch 1, whose snapshot has the changed policy.
+
+### W18-8 — files changed beyond the plan's list
+
+The plan lists `src/node.rs`, `src/epoch/clock.rs`,
+`src/chain/follower.rs`, `tests/common/cip.rs` and
+`tests/cip_in_process.rs`. Also changed:
+
+- `Cargo.toml`: a dev-dependency on tokio with `test-util`, for the paused
+  clock the plan asks the tests to use. `Cargo.lock` did not change: the
+  feature adds no crate.
+- `src/error.rs`: the three variants of W18-4.
+- `src/state.rs`: the three lint allowances of W18-5 removed, nothing
+  else.
+- `src/event.rs`: the documentation of `Event::ChainStatus` (W18-2).
+- `src/epoch/mod.rs`, `src/chain/mod.rs`, `src/lib.rs`: the names and the
+  documentation. Public: `epoch::slot_ticker`, `epoch::DEFAULT_TICK_PERIOD`,
+  `epoch::SHORTEST_TICK_PERIOD`, `chain::follower_loop`,
+  `chain::follower::SHORTEST_POLL_INTERVAL`,
+  `chain::follower::READER_STOPPED`, and at the crate root `NodeParts`.
+- `src/chain/follower/tests.rs` and `src/chain/follower/tests/driven.rs`:
+  the loop's tests, in a file of their own beside the follower's.
+- `src/state/tests/mod.rs`: a comment that said no constructor exists.
+- `tests/common/mod.rs`: the module `cip`.
+
+### W18-9 — tests first, tests beyond the plan's list, and what was shown to fail
+
+- **First.** Each part's tests were written before its body was kept and
+  run against a body that answers nothing. The ticker (a ticker that
+  pushes nothing): of 12 tests 11 failed; the one that passed,
+  `the_default_period_is_a_tenth_of_a_second`, reads a constant. The loop
+  (a loop that returns at once): of 10 tests 10 failed. The constructor
+  (no check, a state left in the prototype profile, both questions
+  answered "no"): of 14 unit tests 12 failed; the two that passed are the
+  prototype node's and the registration the network itself refuses. The
+  end-to-end tests against the same constructor: 8 of 8 failed. The body
+  of `from_parts` existed when its tests were written and was put aside
+  for that run; the ticker's and the loop's did not.
+- **The plan's list, and the test for each** (`tests/cip_in_process.rs`):
+  `five_nodes_reach_the_full_mesh_in_epoch_0_from_a_devnet_chain` and
+  `.._from_a_chain_in_memory`;
+  `a_message_published_at_one_node_reaches_all_with_the_same_hash_over_a_devnet_chain`
+  and `.._over_a_chain_in_memory` (the hash is also computed in the test
+  from the message's fields with `cip::message::preimage` and SHA-256,
+  and the signature verified under the publisher's key);
+  `the_next_epoch_has_other_randomness_and_forms_the_links_again`;
+  `a_policy_change_at_the_tip_revokes_a_publisher`;
+  `a_node_registered_after_the_cutoff_takes_part_from_the_next_epoch`.
+  The existing `Node::new` tests are untouched and pass.
+- **Beyond the list**:
+  `a_message_that_is_not_signed_as_the_cip_says_reaches_nobody`; the
+  ticker's tests (`src/epoch/clock.rs`: at once, once per slot, within a
+  period, a jump, slots shorter than the period, a clock set back, one
+  reading per period, the period given, the shortest period, and the
+  property `the_slots_told_are_the_new_greatest_readings`); the loop's
+  (`src/chain/follower/tests/driven.rs`: the events in the poll's order
+  against a follower polled by hand, the book and not the queue, the poll
+  times, the interval, the shortest interval, the wall slot told, a
+  source that does not answer, a status at every poll, a poll that
+  panics); and the constructor's (`src/node.rs`, `from_parts`: in no
+  epoch and fed by the network alone, nothing taken from the registry
+  events, two nodes that enter the epoch they are handed and link, one
+  test for each refusal of W18-4, the two questions on their own, and a
+  node of the prototype profile).
+- **Shown to fail.** Single changes, each run against the tests and the
+  file restored after: the loop dropping `Tip` fails the revocation test;
+  dropping `Status` fails both mesh tests; keeping `Addresses` from the
+  book fails the late-registration test; dropping `SnapshotKeys` fails
+  two of the loop's unit tests (no end-to-end test tells the two parts of
+  the book apart: every key of a snapshot in them is also on the chain at
+  the horizon); the constructor registering before its checks fails the
+  seven refusal tests; the hold limit off by one fails its test; the
+  verifier asked one question fails two. Two changes to the tests'
+  set-up: without the policy change the revocation test fails, and with
+  the registration two slots before the cutoff the late-registration
+  test fails. The loop's and the ticker's tests were run 30 times and the
+  end-to-end tests 10 times without a failure.
+
 ## WP37 — Indexer-backed reader
 
 Starting commit `289288d`. New code only, behind the `indexer` feature,

@@ -576,7 +576,11 @@ differences from what `DESIGN.md` lists, for WP14:
   message.
 - The shell must send a tick for each slot and the inputs of each epoch
   before its first slot. Inputs that arrive late are installed when they
-  arrive; an epoch whose inputs never arrive is skipped.
+  arrive; an epoch whose inputs never arrive is skipped. The slot
+  ticker (WP18) tells every slot when its period is shorter than a slot.
+  A slot the wall clock passes over between two readings is not told,
+  and the engine acts on the greatest slot it was told
+  (`deviations.md`, W18-1).
 
 ### Tests
 

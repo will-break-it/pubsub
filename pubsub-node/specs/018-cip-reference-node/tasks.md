@@ -1651,27 +1651,54 @@ when `prepare_ahead` is at least 1 and nothing when it is 0 (W17-7).
 view (`unread()`, `node_outputs()`). The follower logs nothing: what an
 operator is told of a status is the shell's to log.
 
-- [ ] T067 [US4] Tests first (tokio time paused, a manual clock, waits on
+- [x] T067 [US4] Tests first (tokio time paused, a manual clock, waits on
       getters), failing for the right reason before T068: five nodes reach the
       full mesh in epoch 0; a CIP-signed message published at one node reaches
       all with the same hash; the next epoch has a different η and re-forms
       the links; a policy change at the tip revokes a publisher; a node
       registered after the cutoff participates from the next epoch; the
-      existing `Node::new` tests are untouched.
-- [ ] T068 [US4] Implement. Scope: DESIGN 6.4 (`NodeParts`, `from_parts`,
+      existing `Node::new` tests are untouched. Each part was run against
+      bodies that answer nothing before its body was kept: of the ticker's
+      12 tests 11 failed, of the loop's 10 all, of the constructor's 14
+      unit tests 12, and of the 8 end-to-end tests all (`deviations.md`,
+      W18-9).
+- [x] T068 [US4] Implement. Scope: DESIGN 6.4 (`NodeParts`, `from_parts`,
       shared `Node::start`), 11.6 (`slot_ticker`), 11.7 (`follower_loop`). The
       first end-to-end slice: CIP-profile nodes in one process over the
       in-memory network and one shared chain, with real keys and CIP bytes.
       Files: `src/node.rs`, `src/epoch/clock.rs`, `src/chain/follower.rs`,
-      `tests/common/cip.rs`, `tests/cip_in_process.rs`.
-- [ ] T069 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `tests/common/cip.rs`, `tests/cip_in_process.rs`. Also changed
+      (W18-8): `Cargo.toml` (tokio's `test-util` for the tests),
+      `src/error.rs` (three refusals of the constructor), `src/state.rs`
+      (three lint allowances gone), `src/event.rs`, `src/lib.rs`,
+      `src/epoch/mod.rs` and `src/chain/mod.rs` (names and documentation),
+      `src/chain/follower/tests/driven.rs` (the loop's tests),
+      `src/state/tests/mod.rs` (a comment), `tests/common/mod.rs` (the
+      module).
+- [x] T069 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: `node.rs` is refactored to
       share `Node::start`. The experiments do not use `Node`, so the pin
       cannot be affected; the existing node tests guard the prototype shell.
       Record any correction to the design in this package's ADR, or in
-      `deviations.md` if it has none; `git status` clean.
+      `deviations.md` if it has none; `git status` clean. Recorded in
+      `deviations.md`, W18-1 to W18-9, and summarised in ADR 0062 ("The
+      shell's constructor, as built"). 1819 tests pass (1775 before the
+      package).
+
+**Note**: what the package built beyond the three signatures of the
+design (`deviations.md`, W18-1 to W18-7). The ticker reads the wall clock
+once in each period and tells the slot the clock is in when it is later
+than the last one told, so a slot the clock jumps over is not told; the
+engine takes the greatest slot it was told. The loop pushes every status
+of every poll and, itself, logs a trouble when it begins and when it
+ends. `Node::from_parts` refuses, before it registers on the network, a
+signer whose signatures are not Ed25519 signatures of the identity key
+(`NodeError::SignerNotEd25519`), a verifier that does not verify them
+(`VerifierNotEd25519`) and a `max_hold_epochs` above
+`chain::follower::EPOCHS_KEPT_BEHIND` (`HoldBeyondReader`). `Node` has two
+getters for the CIP profile, `epoch_status` and `epoch_context`.
 
 ---
 
@@ -1852,6 +1879,15 @@ appendix C let through claims the smaller key of the pair, not the larger.
 **Note**: `src/network/in_memory.rs` does not exist yet: the in-memory network
 is split out of `src/network/mod.rs` here (`analysis.md`, I3).
 
+**Note (from WP18)**: `Node::from_parts` registers on the network of its
+parts after every check has passed, and the tests of each refusal register
+the identity afterwards to show that nothing was left behind
+(`src/node.rs`, `from_parts::refused`). The handle of the in-memory network
+does not give its registration back when it is dropped; those tests use a
+network of their own for each refusal. The harness of the in-process tests
+is `tests/common/cip.rs` (`World`): it builds its nodes over
+`InMemoryNetwork` and is where a second network kind would be chosen.
+
 - [ ] T078 [US5] Tests first, failing for the right reason before T079: the
       in-memory network's existing tests pass unchanged; `InboundWindow`:
       `admit` waits at capacity, `release_one` once per frame, no underflow
@@ -2003,6 +2039,21 @@ read the book stays as last written (`deviations.md`, W17-10).
 
 **Story**: US6 · **Depends on**: WP18, WP24 · **Size**: M · **ADR**: 0060
 
+**Note (from WP18)**: three settings have bounds the configuration can
+refuse before a node is built. `Node::from_parts` refuses a
+`max_hold_epochs` above 4 (`chain::follower::EPOCHS_KEPT_BEHIND`,
+`NodeError::HoldBeyondReader`). With a `prepare_ahead` of 4 or more the
+follower can give a state more epochs than it keeps prepared (four,
+`MAX_PREPARED` in `src/state/epoch.rs`: with 4, when the inputs of the
+running epoch and of the four after it come before the first slot is
+told), and the state then lets go of the one that starts first; nothing
+refuses that yet. The slot ticker and the
+follower loop read a period and a poll interval below one millisecond as
+one millisecond (`epoch::SHORTEST_TICK_PERIOD`,
+`chain::follower::SHORTEST_POLL_INTERVAL`); the ticker's default is
+`epoch::DEFAULT_TICK_PERIOD`, 100 ms (`deviations.md`, W18-1, W18-2,
+W18-4).
+
 **Note (from WP37)**: "plain HTTP only to loopback" is
 `chain::koios::check_base_url`, which exists with the `indexer` feature and
 answers `KoiosConfigError` (`Scheme`, `NotLoopback`, `Form`). It is stricter
@@ -2058,6 +2109,17 @@ unconditional (ADR 0054, difference 38).
 (`dead_code` outside the tests) that names the status view as its reader.
 The expectation fails the build once the view reads the function, and goes
 then.
+
+**Note (from WP18)**: the expectation is gone: `Node::epoch_status` reads
+the function, and `Node::epoch_context` gives the epoch the node is in
+with its randomness (`deviations.md`, W18-5). Within the events of one
+poll a reader of `epoch_status().chain` can see `Healthy` and, an event
+later, the trouble the same poll found for an epoch: the follower gives
+the status of the horizon before the statuses of the epochs, and the loop
+pushes them as given. A status view that samples between the two shows a
+reader that is well for an instant. The loop ends when a poll panics, and
+says so once with `ChainStatus::Unavailable` whose reason is
+`chain::follower::READER_STOPPED` (W18-2).
 
 **Note (from WP09)**: a publication the store does not record is delivered
 to the node's application and sent on no link (`deviations.md`, W09-9).
@@ -2144,6 +2206,21 @@ log has `publication_not_sent` for it today.
 
 **Story**: US6 · **Depends on**: WP24, WP27 · **Size**: M · **ADR**: none
 (0060)
+
+**Note (from WP18)**: the runtime attaches two producers to the node it
+builds with `Node::from_parts`, as `tests/common/cip.rs` does
+(`World::start_node`): `epoch::slot_ticker(queue, clock, wall, period)` and
+`chain::follower_loop(queue, core, source, clock, wall, book)`, with the
+`SlotClock` made from the source's `clock_anchor`. The node takes no part
+until both run. The follower loop logs what an operator is told of the
+reading, under the target `pubsub_node::chain`: a trouble when it begins
+(`chain_source_unavailable`, `chain_history_changed`, `epoch_unreadable`,
+`epoch_schedule_inconsistent`, `epoch_snapshot_diverged`), the end of all
+trouble (`chain_reader_well`), each epoch read (`epoch_prepared`) and a
+reader that ended (`chain_reader_stopped`); the runtime adds no log of its
+own for a status. `NodeParts.recovery` defaults
+to `DeliveryRecord::Both`, under which a node keeps every accepted message
+for as long as it runs; the runtime sets `NotificationsOnly`.
 
 **Note**: appendix B has the node check
 `min_notice ≥ max_cutoff_lead(beacon, cutoff_margin)` at start (R-B3), over

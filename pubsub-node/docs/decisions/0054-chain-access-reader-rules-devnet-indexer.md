@@ -235,7 +235,9 @@ W17-12, has the reasons, and W17-13 the tests.
   that change it and only when it changes (W17-9).
 
 `follower_loop`, which maps these outputs to events and to the address
-book, is WP18's.
+book, is WP18's. It was built there: it polls on the blocking pool, pushes
+every status of every poll, and is the one function of the chain module
+that names the node's events (`deviations.md`, W18-2 and W18-3).
 
 ### The snapshot
 
