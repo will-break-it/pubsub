@@ -2167,9 +2167,9 @@ outside the checkout, since deleted.
   pinned that shape. Checked: confirmed. **Resolution** (`387082e`): the
   narrowings last given for an epoch are kept while the chain is read
   again; when the epoch is given again with others, a `Tip` with the
-  narrowings of every epoch followed comes after the inputs in the same
-  poll, also when a later epoch ends the poll with a source that does
-  not answer. Six tests and the property
+  narrowings of every epoch followed that has been looked at again since
+  the rollback comes after the inputs in the same poll, also when a later
+  epoch ends the poll with a source that does not answer. Six tests and the property
   `a_node_in_an_epoch_holds_the_narrowings_of_the_chain_as_it_is`, in
   which a node that takes inputs once and narrowings from `Tip` ends with
   what a follower reading the chain for the first time gives; the test

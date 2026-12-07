@@ -2453,10 +2453,13 @@ entry below says otherwise. Four things it leaves open were decided
     epoch drops them with the inputs (DESIGN 9.2: an index at or below
     its current one) and takes narrowings from a `Tip` only (9.6). So the
     narrowings last given are kept while the chain is read again, and
-    when the epoch is given again with other narrowings, a `Tip` with the
-    narrowings of every epoch followed comes after the inputs, in the
-    same poll, also when a later epoch ends the poll with a source that
-    does not answer. Without it a revocation that only the replacing
+    when the epoch is given again with other narrowings, a `Tip` comes
+    after the inputs, in the same poll, also when a later epoch ends the
+    poll with a source that does not answer. It names every epoch
+    followed that has been looked at again since the rollback; one not
+    yet looked at again is left out, as what narrows it on the chain as
+    it is has not been read, and the core keeps the narrowings it holds
+    for an epoch a `Tip` does not name (DESIGN 9.6). Without it a revocation that only the replacing
     chain confirms after the cutoff was not applied by a node that ran
     through the rollback, for the rest of the epoch, and a narrowing that
     chain does not hold stayed. Held by
