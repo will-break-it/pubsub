@@ -3,6 +3,8 @@
 // per-binary `dead_code` warnings here at the module level.
 #![allow(dead_code)]
 
+pub mod cip;
+
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Once};
