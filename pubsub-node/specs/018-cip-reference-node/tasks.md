@@ -2342,9 +2342,22 @@ difference 18).
       run and its digests are not edited. EXP: behind a feature that is off by
       default. Record any correction to the design in this package's ADR, or
       in `deviations.md` if it has none; `git status` clean.
+- [ ] T133a [US8] Confirm the reader against a Koios instance, the first
+      step of T131 and the "verified" of T132, which could not be done
+      (`deviations.md`, W37-1). It gates the first use on a testnet, and
+      WP38's wiring is not accepted before it: confirm each row of the
+      table in ADR 0054 against an instance of the network's current
+      version, with the column "Not confirmed by anything read" emptied or
+      corrected; record the fixtures under `tests/fixtures/koios/` again
+      from it; confirm that `tx_cbor` answers the transaction's bytes for
+      every transaction from height 0, so that its body hashes to its
+      identifier; confirm that the ledger reads an input of indefinite
+      length and go through every refusal of the transaction decoder
+      against the ledger's decoder (ADR 0054, difference 43). Amend ADR
+      0054 with the outcome.
 
 **Note**: as built (ADR 0054, "The indexer reader, as built", differences
-23 to 38; `deviations.md`, WP37). **The first step could not be done**: the
+23 to 43; `deviations.md`, WP37). **The first step could not be done**: the
 Koios documentation is served by the Koios instances, which this machine
 cannot reach. The reader is built against the design's table as corrected
 from three second-hand sources, and every endpoint and field is marked
@@ -2374,15 +2387,32 @@ keeps: the network magic, the system start, the slot length, the length of
 a ledger epoch, the security parameter and the active slot coefficient as
 an exact fraction (`Fraction::numerator`, `denominator`), so that
 `ceil(4·k / f)` is integer arithmetic. The client refuses an instance of
-another network magic itself, at its first question. It does not read the
-tip's `epoch_no` and `epoch_slot`, which appendix B 2.8 compares with the
-descriptor: reading them is this package's, with the comparison.
+another network magic itself, at its first question. The tip's `epoch_no`
+and `epoch_slot`, which appendix B 2.8 compares with the descriptor, are in
+`chain::koios::KoiosTip`, which `KoiosClient::ledger_tip()` answers; the
+comparison is this package's.
 `KoiosClient` is `Clone`, and a clone shares the genesis: one can be the
 chain source and another the nonce source. `CrossChecked` compares the full
 `transactions` result of two instances; the reader gives a transaction's
 inputs and signers in the order of its body and its outputs by index, so
 two instances that hold the same chain answer the same value. Every
-endpoint the reader uses is unverified (ADR 0054).
+endpoint the reader uses is unverified (ADR 0054), and T133a, the check
+against an instance, comes before this package's wiring is accepted.
+
+**Note (from the review of WP37)**: the follower asks for its ranges in
+windows of heights. DESIGN 11.7 step 2 fetches everything from the last
+height to the target in one range, from height 0 at the first poll and
+after a deep rollback; the indexer reader answers a range with more than
+`max_range_txs` transactions, or more than `max_range_bytes` held, with
+`ChainError::RangeTooLarge { after, upto }` (ADR 0054, difference 39),
+which the follower now maps to `Unavailable` and asks again unchanged,
+for good. The follower halves a window on that answer; a window of one
+block is within the reader's default bounds. The reader assumes one
+consistent instance per client (difference 41): the cross-check of two
+instances is where an instance that lags behind a balanced address shows,
+and the confirmation depth is to exceed the greatest lag of such an
+address. `block_at(0)` is the chain before any block on every source
+(difference 40).
 
 **Note**: `BeaconError::DescriptorMismatch` is declared and nothing produces
 it yet: comparing the beacon descriptor with the network's genesis is this
@@ -2535,7 +2565,7 @@ of `design/PLAN.md`:
 | WP34 | US7 | WP33 | T121–T123 |
 | WP35 | US7 | WP28, WP33 | T124–T126 |
 | WP36 | US7 | WP30, WP34, WP35 | T127–T129 |
-| WP37 | US8 | WP13 | T130–T133 |
+| WP37 | US8 | WP13 | T130–T133, T133a (open) |
 | WP38 | US8 | WP17, WP28, WP37 | T134–T137 |
 | WP39 | US9 | WP36, WP38 | T138–T140 |
 

@@ -2204,7 +2204,8 @@ profile or the experiments run was touched, and the pin digests are
 unedited. One dependency was added, `ureq`, optional and enabled by the
 feature alone. The package amends ADR 0054, and what was built against the
 design is recorded there: the section "The indexer reader, as built" and
-differences 23 to 38. What follows is what belongs to the package and not
+differences 23 to 38, and from the review of the package differences 39
+to 43. What follows is what belongs to the package and not
 to the reader.
 
 ### W37-1 — the endpoints and fields were not verified
@@ -2225,7 +2226,9 @@ to the reader.
   `tests/fixtures/koios/README.md`. The fixtures are written by hand from
   the published shapes, not recorded. Every test runs against a stub
   that answers what the table says. The first run against an instance
-  has to confirm each line and record the fixtures again.
+  has to confirm each line and record the fixtures again: that is task
+  T133a, open, which gates the first use on a testnet and comes before
+  WP38's wiring is accepted.
 
 ### W37-2 — the tests were not written first
 
