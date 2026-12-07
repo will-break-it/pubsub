@@ -778,6 +778,16 @@ fn verifies_ed25519(verifier: &dyn Verifier) -> bool {
 /// of such a report is whatever the offending message named, and a name is
 /// text of the peer's choosing that must not reach the log.
 ///
+/// Such a violation is also told to the network
+/// ([`NetworkSender::report_violation`]), which ends the peer's session if
+/// it holds one. The peer told is the one the report names, which is the
+/// identity the network delivered the offending message under and never an
+/// identity the message carries: a peer cannot have another reported by
+/// forwarding or forging a message in its name. A link severed over a
+/// published message is not told: the peer may have forwarded in good
+/// faith a message it could not have known to be forged, and giving up the
+/// link is all the node does about it.
+///
 /// `Notify` hands its notification to `notifications`, the node's sink.
 /// The effects of a batch are executed one after the other, so the sink
 /// receives a delivery before the forwards of the same message are sent.
@@ -808,6 +818,7 @@ async fn execute_effect(
                 cause,
                 "link handshake violation",
             );
+            sender.report_violation(&peer);
         }
         Effect::Misbehaved {
             peer,
@@ -969,11 +980,12 @@ mod tests {
     use crate::epoch::EpochIndex;
     use crate::event::{Event, EventQueue};
     use crate::message::{Message, MessagePayload, PlainMessage, PublisherId, SignedMessage};
+    use crate::network::probe::ProbeNetwork;
     use crate::network::{InMemoryNetwork, Inbound, Network, RoutingFrame};
     use crate::peer::PeerId;
     use crate::received::Origin;
     use crate::recovery::{AppNotification, Delivery, DeliverySource, NotificationSink, StreamKey};
-    use crate::state::Effect;
+    use crate::state::{DropCause, Effect};
     use crate::topic::TopicId;
 
     /// A sink that keeps what it is handed, in order.
@@ -1106,6 +1118,80 @@ mod tests {
         };
         assert_eq!(frame.from, peer(1));
         assert_eq!(frame.message, Message::Dissemination(message(1)));
+    }
+
+    // ---- what the executor tells the network -----------------------------------
+
+    /// A report of `peer` with the tag of `cause`, as the link handshake
+    /// or the message path emits it.
+    fn report(peer_byte: u8, cause: DropCause) -> Effect {
+        Effect::Misbehaved {
+            peer: peer(peer_byte),
+            topic: TopicId::from_id([0x77; 32]),
+            kind: LinkKind::Relay,
+            cause: cause.log_tag(),
+        }
+    }
+
+    // A peer that delivered a link message of another emitter, or one
+    // whose signature does not verify for this node, is reported to the
+    // network, once for each report, by the identity that delivered it. A
+    // link severed for a message with a bad signature is not: the message
+    // may be one the peer forwarded in good faith. Nor is anything else
+    // the executor does.
+    #[tokio::test]
+    async fn the_executor_reports_a_handshake_violation_to_the_network_and_nothing_else() {
+        let (_network, probe) = ProbeNetwork::new(None);
+        let sender = probe.sender();
+        let sink = Collected::default();
+        let batch = [
+            (report(2, DropCause::EmitterNotSender), vec![2]),
+            (report(3, DropCause::InvalidLinkSignature), vec![2, 3]),
+            (report(2, DropCause::InvalidLinkSignature), vec![2, 3, 2]),
+            // A severed link, and causes that are no violation.
+            (report(4, DropCause::InvalidSignature), vec![2, 3, 2]),
+            (report(5, DropCause::EpochMismatch), vec![2, 3, 2]),
+            (report(6, DropCause::SelfEmitter), vec![2, 3, 2]),
+            (Effect::Notify(delivered(1)), vec![2, 3, 2]),
+            (
+                Effect::Send {
+                    to: peer(7),
+                    message: Message::Dissemination(message(1)),
+                },
+                vec![2, 3, 2],
+            ),
+        ];
+        for (effect, reported) in batch {
+            execute_effect(&sender, &peer(1), &sink, effect).await;
+            let reported: Vec<PeerId> = reported.into_iter().map(peer).collect();
+            assert_eq!(probe.reported(), reported);
+        }
+        // The one send was sent, and a report sends nothing.
+        assert_eq!(
+            probe.sent(),
+            [(peer(7), Message::Dissemination(message(1)))]
+        );
+    }
+
+    // The in-memory network takes a report and does nothing with it: the
+    // peer still receives what the node sends it.
+    #[tokio::test]
+    async fn the_in_memory_network_does_nothing_with_a_report() {
+        let network = InMemoryNetwork::new();
+        let node = network.register(peer(1)).await.expect("registers");
+        let mut other = network.register(peer(2)).await.expect("registers");
+        let mut mailbox = other.take_receiver();
+        let sender = node.sender();
+
+        let violation = report(2, DropCause::EmitterNotSender);
+        execute_effect(&sender, node.id(), &DiscardNotifications, violation).await;
+        assert!(mailbox.try_recv().is_err(), "a report sends nothing");
+        let send = Effect::Send {
+            to: peer(2),
+            message: Message::Dissemination(message(1)),
+        };
+        execute_effect(&sender, node.id(), &DiscardNotifications, send).await;
+        assert!(matches!(mailbox.try_recv(), Ok(Inbound::Frame(frame)) if frame.from == peer(1)));
     }
 
     // ---- the network mailbox producer ------------------------------------------
@@ -2190,6 +2276,89 @@ mod tests {
             settle().await;
             assert_eq!(link_sends(&probe, sent), [(identity(3), accepted(topic()))]);
             assert_eq!(linked(&node), BTreeSet::from([identity(2), identity(3)]));
+        }
+
+        /// The identities of the numbered nodes, in the order given.
+        fn identities(numbers: &[u8]) -> Vec<PeerId> {
+            numbers.iter().map(|n| identity(*n)).collect()
+        }
+
+        // A peer that breaks the link handshake is reported to the
+        // network, by the identity the network delivered the message
+        // under: one that forwards another node's message, and one whose
+        // signature was not made for this node. The node's links are not
+        // touched by it.
+        #[tokio::test(start_paused = true)]
+        async fn a_peer_that_breaks_the_link_handshake_is_reported_to_the_network() {
+            let (node, probe) = linked_with_two().await;
+
+            // Node 3's own valid request, delivered by node 2.
+            probe.deliver(identity(2), link(3, request)).await;
+            settle().await;
+            assert_eq!(probe.reported(), identities(&[2]));
+
+            // A request of node 3 signed for another recipient.
+            let plain = PlainLink {
+                emitter: identity(3),
+                action: request(topic()),
+                epoch: EpochIndex::ZERO,
+            };
+            let elsewhere = plain
+                .signed_bytes(&deployment(), &identity(9))
+                .expect("a message with a CIP form");
+            let signature = signer(3).sign(&elsewhere);
+            let misdirected = Message::Link(LinkMessage { plain, signature });
+            probe.deliver(identity(3), misdirected).await;
+            settle().await;
+            assert_eq!(probe.reported(), identities(&[2, 3]));
+            assert_eq!(linked(&node), BTreeSet::from([identity(2), identity(3)]));
+        }
+
+        // What is not a violation of the handshake is not reported: a
+        // valid message, a message of another epoch, which an honest peer
+        // sends while the two nodes are in different epochs, and a
+        // published message whose signature does not verify, for which
+        // the link is given up and the peer left its session.
+        #[tokio::test(start_paused = true)]
+        async fn a_peer_is_not_reported_for_what_is_no_violation_of_the_handshake() {
+            let (node, probe) = linked_with_two().await;
+
+            probe.deliver(identity(2), link(2, request)).await;
+            let plain = PlainLink {
+                emitter: identity(2),
+                action: request(topic()),
+                epoch: EpochIndex::new(4),
+            };
+            let preimage = plain
+                .signed_bytes(&deployment(), &identity(1))
+                .expect("a message with a CIP form");
+            let signature = signer(2).sign(&preimage);
+            let later = Message::Link(LinkMessage { plain, signature });
+            probe.deliver(identity(2), later).await;
+            settle().await;
+            assert!(probe.reported().is_empty());
+            assert_eq!(linked(&node), BTreeSet::from([identity(2), identity(3)]));
+
+            // A message of node 2's on the topic, under a signature that
+            // is not one: node 2's link is given up for it.
+            let plain = PlainMessage {
+                topic: topic(),
+                publisher_id: PublisherId::new(signer(2).public_key()),
+                parent_hash: None,
+                sequence: 1,
+                timestamp: Timestamp::from_millis(7),
+                payload: MessagePayload::Opaque(Arc::from(b"unsigned".as_slice())),
+            };
+            let forged = SignedMessage {
+                plain,
+                signature: Signature::new(vec![0x5a; 64]),
+            };
+            probe
+                .deliver(identity(2), Message::Dissemination(forged))
+                .await;
+            settle().await;
+            assert_eq!(linked(&node), BTreeSet::from([identity(3)]));
+            assert!(probe.reported().is_empty());
         }
     }
 }

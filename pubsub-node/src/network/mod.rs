@@ -103,6 +103,10 @@ pub trait Network: Send + Sync + 'static {
 }
 
 /// The sending half of a [`NetworkHandle`], one variant for each network.
+///
+/// Beside sending, it is how the node tells its network what the network
+/// cannot know by itself: that a peer broke the rules of the link
+/// handshake ([`report_violation`](Self::report_violation)).
 #[derive(Clone)]
 pub(crate) enum NetworkSender {
     /// The in-process network.
@@ -128,6 +132,21 @@ impl NetworkSender {
                 sender.sent(to, message);
                 Ok(())
             }
+        }
+    }
+
+    /// Tell the network that `peer` delivered a link message it had no
+    /// right to deliver: one that names another emitter, or one whose
+    /// signature does not verify for this node. A network that holds
+    /// sessions ends the peer's session and refuses the peer for a while.
+    ///
+    /// The in-memory network does nothing with it: it has no session to
+    /// end, and its peers are the nodes of one process.
+    pub(crate) fn report_violation(&self, peer: &PeerId) {
+        match self {
+            Self::InMemory(sender) => sender.report_violation(peer),
+            #[cfg(test)]
+            Self::Probe(sender) => sender.reported(peer),
         }
     }
 }

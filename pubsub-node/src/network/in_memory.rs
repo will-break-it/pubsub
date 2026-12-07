@@ -55,6 +55,14 @@ impl InMemorySender {
         }
         Ok(())
     }
+
+    /// The node says that `peer` broke the rules of the link handshake.
+    /// Nothing is done about it here: there is no session to end, and the
+    /// peers of this network are the nodes of one process.
+    // The sender is taken as every network's is; this one has nothing to
+    // look up in it.
+    #[allow(clippy::unused_self)]
+    pub(super) fn report_violation(&self, _peer: &PeerId) {}
 }
 
 /// In-process, in-memory [`Network`] implementation.

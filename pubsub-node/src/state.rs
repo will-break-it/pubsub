@@ -741,8 +741,8 @@ pub(crate) enum Effect {
     /// link message that carries another emitter than itself, or whose
     /// signature does not verify for this node. Nothing is severed, and
     /// there may be no link with the peer at all. The executor logs it
-    /// (`link_violation`, warn); a transport maps it to closing the peer's
-    /// session.
+    /// (`link_violation`, warn) and tells the network, which ends the
+    /// peer's session if it holds one.
     ///
     /// A future blacklist consumes this variant without reshaping the
     /// transition's output.
