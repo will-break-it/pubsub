@@ -383,6 +383,15 @@ differences from what `DESIGN.md` lists, for WP14:
   and with no epoch length to hold it stops at the end slot. Tests:
   `stopped_after_max_hold_epochs` (a jump past the limit, a hold of
   none).
+- **An epoch installed after its end is under rule 2 at once.** DESIGN
+  9.3 returns from rule 1 with the install's effects, so inputs that
+  arrive after their epoch's end slot left the node `Running` with a full
+  dial pass until the next tick, under the `Stop` policy too and past the
+  hold. After the install the engine applies rule 2: within the hold the
+  node is in `Overrun` and its dial pass is sent; under `Stop`, or past
+  the hold, it stops in the same transition and sends nothing. Test:
+  `inputs_of_an_epoch_that_has_ended_are_held_or_stopped_at_once`; the
+  interleaving property's model applies rule 2 after an install as well.
 - **A bound the slots cannot express is never reached.** The bound is
   computed with checked arithmetic over values that came from the chain;
   where `max_hold_epochs × length` or the sum with the end slot does not

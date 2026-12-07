@@ -1642,7 +1642,9 @@ the note on WP15). In short:
 - **W15-1** — the hold of an ended epoch is bounded from the end slot in
   every phase, not only in `Overrun` (DESIGN 9.3): a running node whose
   clock jumps past the bound stops at once, and `max_hold_epochs = 0`
-  stops it at the end slot.
+  stops it at the end slot. An epoch installed after its end slot is
+  under the same rule in the transition that installs it: held, or
+  stopped with its dial pass not sent (added after the review of WP15).
 - **W15-2** — a bound the slots cannot express is never reached (checked
   arithmetic over values from the chain), so the node holds without end.
 - **W15-3** — inputs sent again for a prepared epoch replace the

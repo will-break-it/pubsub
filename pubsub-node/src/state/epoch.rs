@@ -427,7 +427,9 @@ fn refuse_inputs(state: &NodeState, inputs: &EpochInputs) -> Option<InputsRefusa
 ///    prepared epoch before it is let go: a node that was held up enters
 ///    the epoch the clock says, not each one it missed. This holds in
 ///    every phase, so a stopped node resumes with the next epoch it can
-///    install.
+///    install. An epoch whose end slot has come already is then under
+///    rule 2 at once: the node holds it, or stops and its dial pass is
+///    not sent.
 /// 2. Otherwise, if the node is in an epoch whose end slot has come, it
 ///    cannot go on in it as before ([`overrun_or_stop`]): it keeps the
 ///    epoch's topology for a bounded time, or stops.
@@ -459,7 +461,14 @@ fn advance(state: &mut NodeState) -> Vec<Effect> {
                     installed = %index,
                 );
             }
-            return install_epoch(state, *inputs);
+            let effects = install_epoch(state, *inputs);
+            // An epoch installed after its end is under rule 2 at once:
+            // stopped, it asks nobody for a link.
+            overrun_or_stop(state);
+            if matches!(state.epoch_state.phase, EpochPhase::Stopped { .. }) {
+                return Vec::new();
+            }
+            return effects;
         }
     }
     overrun_or_stop(state);

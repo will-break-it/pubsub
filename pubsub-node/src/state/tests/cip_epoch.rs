@@ -923,10 +923,9 @@ impl Engine {
             self.current = Some(epoch);
             self.phase = EpochPhase::Running;
             self.prepared.retain(|(kept, _, _)| *kept > epoch.0);
-            return;
         }
-        // Nothing to install: an epoch that ended is held for one epoch
-        // length, and then the node stops.
+        // An epoch that ended, the one just installed among them, is held
+        // for one epoch length, and then the node stops.
         if let (Some((_, start, end)), EpochPhase::Running | EpochPhase::Overrun { .. }) =
             (self.current, self.phase)
         {
@@ -1656,6 +1655,53 @@ fn a_stopped_node_dials_nobody_and_answers_no_link_message() {
     );
     assert_eq!(refused, Err(AcceptRefusal::NotParticipating));
     assert!(effects.is_empty());
+}
+
+// Inputs that arrive after their epoch has ended are installed, and the
+// rule for an ended epoch applies to them at once: under the `Stop`
+// policy, or past the end of the hold, the node stops in the same
+// transition and asks nobody for a link; within the hold it is in
+// `Overrun` and makes its first dial pass.
+#[test]
+fn inputs_of_an_epoch_that_has_ended_are_held_or_stopped_at_once() {
+    // Epoch 2 covers the slots 200 to 299.
+    for (config, at, expected) in [
+        (
+            stopping(),
+            3 * END + 50,
+            EpochPhase::Stopped { since: Slot(350) },
+        ),
+        (
+            holding(1),
+            3 * END + 50,
+            EpochPhase::Overrun { since: Slot(300) },
+        ),
+        (
+            holding(1),
+            4 * END + 50,
+            EpochPhase::Stopped { since: Slot(450) },
+        ),
+    ] {
+        let what = format!("{config:?} at {at}");
+        let mut state = linked_under(config);
+        apply(&mut state, tick(at));
+        assert!(
+            matches!(phase_of(&state), EpochPhase::Stopped { .. }),
+            "{what}: fixture"
+        );
+
+        let effects = apply(&mut state, prepared(cip_inputs(2, topic_snapshot(3))));
+        assert_eq!(index_of(&state), Some(2), "{what}");
+        assert_eq!(phase_of(&state), expected, "{what}");
+        if matches!(expected, EpochPhase::Stopped { .. }) {
+            assert!(effects.is_empty(), "{what}");
+            assert!(holds_no_link(&state), "{what}");
+            assert_eq!(state.epoch_context(), None, "{what}");
+        } else {
+            assert_eq!(dialled(&state, &effects), ids(1..=3), "{what}");
+            assert_eq!(state.epoch_context().map(|c| c.index.get()), Some(2));
+        }
+    }
 }
 
 /// The two statuses with which the chain reader says that the epoch
