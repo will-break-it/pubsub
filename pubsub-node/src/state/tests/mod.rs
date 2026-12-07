@@ -112,8 +112,9 @@ fn node_state(self_id: &str, subscriptions: HashSet<TopicId>) -> NodeState {
 
 // ---- CIP-profile fixtures --------------------------------------------------
 //
-// Until the node has a constructor for the CIP profile, a state in that
-// profile is built here and nowhere else. Its nodes are numbered and hold
+// A state in the CIP profile is built here as the node's constructor for
+// that profile builds it (`Node::from_parts`): `NodeState::new` and then
+// `into_cip`, before any event. Its nodes are numbered and hold
 // real Ed25519 keys; its topics are 32-byte identifiers. Such a state takes
 // its membership, its topics and its epoch from the snapshots of the epochs
 // it installs: a test hands it an epoch's inputs as the chain reader would

@@ -4,11 +4,15 @@ use std::sync::{Arc, Mutex};
 
 use tokio::task::JoinHandle;
 
+use crate::chain::follower::EPOCHS_KEPT_BEHIND;
 use crate::connection_state::LinkState;
-use crate::crypto::{Signer, Verifier};
+use crate::crypto::ed25519::Ed25519Verifier;
+use crate::crypto::{PublicKey, Signature, Signer, Verifier};
+use crate::epoch::{EpochContext, EpochIndex};
 use crate::error::NodeError;
 use crate::event::{Event, EventQueue};
-use crate::message::{Message, SignedMessage};
+use crate::message::{ConnectionAction, Message, PlainLink, SignedMessage};
+use crate::profile::CipProfile;
 use crate::strategies::config::NodeStrategies;
 use crate::strategies::fanout::FanoutStrategy;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -16,17 +20,20 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::network::{Network, NetworkHandle, NetworkSender, RoutingFrame};
 use crate::peer::PeerId;
 use crate::received::ReceivedDelivery;
-use crate::recovery::{AppNotification, NotificationSink};
-use crate::state::{apply, Effect, NodeState};
+use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig};
+use crate::state::{apply, CipParts, Effect, EpochConfig, EpochStatus, NodeState};
 use crate::subscription_registry::{MembershipEvent, SubscriptionRegistry};
 use crate::topic::TopicId;
 use crate::topic_registry::{TopicRegistry, TopicRegistryEvent};
 
 /// A network participant.
 ///
-/// Constructed via [`Node::new`], which registers the node on a
+/// Constructed via [`Node::new`] in the prototype profile, or via
+/// [`Node::from_parts`] in the CIP profile. Either registers the node on a
 /// [`Network`], spawns its event loop and the network producer, and returns
-/// once the node is ready to send and observe messages. Inbound messages and
+/// once the node is ready to send and observe messages. What follows
+/// describes a node of the prototype profile; [`Node::from_parts`] says
+/// what differs for one of the CIP profile. Inbound messages and
 /// any other inputs flow through a single event queue drained by one loop (see
 /// [`Event`]); additional producers can be attached via
 /// [`spawn_producer`](Node::spawn_producer). The event loop and every producer
@@ -143,24 +150,15 @@ impl Node {
             return Err(NodeError::IdentityMismatch(self_id));
         }
 
-        let mut handle = network.register(self_id).await?;
+        // Registration precedes the spawns so nothing leaks on the error
+        // path (FR-016).
+        let handle = network.register(self_id).await?;
         let node_id = handle.id().clone();
-        let rx = handle.take_receiver();
-        // The effect executor needs the network send half and the node's own
-        // id inside the loop task (to stamp outbound frames as `from`).
-        let sender = handle.sender();
-        let loop_self_id = node_id.clone();
-        // What the node tells its application goes to a sink, in the order
-        // the transition emitted it. A node built here is in the prototype
-        // profile, which tells nothing: its sink takes a notification and
-        // keeps none.
-        let notifications: Arc<dyn NotificationSink> = Arc::new(DiscardNotifications);
 
         // The node starts with an empty subscription set and derives it — and
         // its candidate sets — by folding the subscription-registry `watch` stream (ADR
-        // 0013/0014). Registration precedes the spawns so nothing leaks on the
-        // error path (FR-016).
-        let state: Arc<Mutex<NodeState>> = Arc::new(Mutex::new(NodeState::new(
+        // 0013/0014).
+        let state = NodeState::new(
             node_id.clone(),
             BTreeSet::new(),
             genesis,
@@ -168,7 +166,154 @@ impl Node {
             signer,
             strategies,
             fanout_strategy,
-        )));
+        );
+        // What the node tells its application goes to a sink, in the order
+        // the transition emitted it. A node built here is in the prototype
+        // profile, which tells nothing: its sink takes a notification and
+        // keeps none.
+        let mut node = Self::start(handle, state, Arc::new(DiscardNotifications));
+
+        // The second node-owned producer, a named async fn handed to
+        // `spawn_producer` and aborted on drop like the network mailbox:
+        // the registry indexer. The indexer is a *single* reader that follows both
+        // registry watches — the one chain follower a realistic deployment runs
+        // (ADR 0020, 2026-06-18). Owning both registry `Arc`s, it keeps the
+        // watches live for the node's lifetime.
+        //
+        // Cold-start ordering is intrinsic to the single reader (ADR 0020): it
+        // folds the topic snapshot before the membership snapshot, so a
+        // membership topic is evaluated against an already-warm registered set
+        // (strict drop is correct with no cross-stream ordering primitive). Once
+        // both snapshots are folded it pushes one `Synced` — the single
+        // readiness signal that transitions the node to `Synced` and dials.
+        node.spawn_producer(move |queue| {
+            registry_indexer_loop(queue, subscription_registry, topic_registry, node_id)
+        });
+
+        // Autonomous establishment is **event-driven**, not timer-driven: the
+        // indexer pushes `Synced` once both registry snapshots are folded, so the
+        // node dials when its membership view has converged. No wall-clock setup
+        // timer is armed (ADR 0020 supersedes 0018's timer).
+        Ok(node)
+    }
+
+    /// Construct a node of the CIP profile from `parts`: the reference
+    /// implementation's node, which speaks the CIP's bytes with Ed25519
+    /// keys, takes its topics, its members and its epochs from the chain,
+    /// and keeps a message store.
+    ///
+    /// The node registers on the network of the parts and spawns its event
+    /// loop and the network producer, and nothing else. In particular it
+    /// reads no registry: a node built here ignores the registry streams
+    /// [`Node::new`] follows. It is in no epoch, subscribes to nothing and
+    /// holds no link until it installs its first epoch, and what feeds it
+    /// its epochs is attached by the caller, with
+    /// [`spawn_producer`](Self::spawn_producer):
+    ///
+    /// - [`slot_ticker`](crate::epoch::slot_ticker), which tells it the
+    ///   slot, and
+    /// - [`follower_loop`](crate::chain::follower_loop), which reads the
+    ///   chain and hands it the inputs of each epoch, what the chain has
+    ///   confirmed since, and how the reading goes.
+    ///
+    /// Until both run the node takes no part. From then on
+    /// [`epoch_status`](Self::epoch_status) says where it stands.
+    ///
+    /// # Errors
+    ///
+    /// Everything is checked before the node registers on the network, so
+    /// a refusal leaves nothing behind: no registration and no task.
+    ///
+    /// - [`NodeError::IdentityMismatch`]: the signer's key is not the
+    ///   node's identity.
+    /// - [`NodeError::HoldBeyondReader`]: the epoch settings keep an ended
+    ///   epoch for more epoch lengths than the chain reader goes on
+    ///   following one, so a publisher revoked late in such a hold would
+    ///   not be refused.
+    /// - [`NodeError::Profile`]: the strategies, the identity or the
+    ///   recovery settings are not ones the CIP profile takes (the relay
+    ///   links are not symmetric, there are publisher links, the identity
+    ///   is not a valid Ed25519 key, a recovery setting is out of bounds).
+    /// - [`NodeError::SignerNotEd25519`]: the signer's signature does not
+    ///   verify as an Ed25519 signature of the node's identity key.
+    /// - [`NodeError::VerifierNotEd25519`]: the verifier does not verify
+    ///   Ed25519 signatures: it refuses a valid one or takes one over
+    ///   other bytes.
+    /// - [`NodeError::Network`]: the registration on the network failed.
+    pub async fn from_parts<N: Network>(parts: NodeParts<N>) -> Result<Self, NodeError> {
+        let NodeParts {
+            profile,
+            self_id,
+            network,
+            signer,
+            verifier,
+            strategies,
+            fanout_strategy,
+            epoch,
+            recovery,
+            notifications,
+        } = parts;
+
+        // As in `new`: a signer of another key would make every message the
+        // node emits one its peers drop.
+        if *self_id.as_public_key() != signer.public_key() {
+            return Err(NodeError::IdentityMismatch(self_id));
+        }
+        if epoch.max_hold_epochs > EPOCHS_KEPT_BEHIND {
+            return Err(NodeError::HoldBeyondReader {
+                max_hold_epochs: epoch.max_hold_epochs,
+                limit: EPOCHS_KEPT_BEHIND,
+            });
+        }
+        // The state is built in the prototype configuration and put in the
+        // CIP profile at once, before any event reaches it: the one way
+        // there is.
+        let state = NodeState::new(
+            self_id.clone(),
+            BTreeSet::new(),
+            0,
+            Arc::clone(&verifier),
+            Arc::clone(&signer),
+            strategies,
+            fanout_strategy,
+        )
+        .into_cip(CipParts {
+            profile,
+            epoch,
+            recovery,
+        })?;
+        // The state has checked that the identity is an Ed25519 key. That
+        // the signer signs with it, and that the verifier verifies such
+        // signatures, is checked here: with any other pair the node would
+        // speak the CIP's messages over signatures that prove nothing.
+        if !signs_ed25519(signer.as_ref(), &self_id, &profile) {
+            return Err(NodeError::SignerNotEd25519);
+        }
+        if !verifies_ed25519(verifier.as_ref()) {
+            return Err(NodeError::VerifierNotEd25519);
+        }
+
+        let handle = network.register(self_id).await?;
+        Ok(Self::start(handle, state, notifications))
+    }
+
+    /// Start a node over `state`, registered as `handle`: spawn the event
+    /// loop, which hands what the node tells its application to
+    /// `notifications`, and the producer that reads the network. Shared by
+    /// the two constructors; a constructor attaches what else feeds its
+    /// node.
+    fn start(
+        mut handle: NetworkHandle,
+        state: NodeState,
+        notifications: Arc<dyn NotificationSink>,
+    ) -> Self {
+        let rx = handle.take_receiver();
+        // The effect executor needs the network send half and the node's own
+        // id inside the loop task (to stamp outbound frames as `from`).
+        let sender = handle.sender();
+        let loop_self_id = handle.id().clone();
+
+        let state: Arc<Mutex<NodeState>> = Arc::new(Mutex::new(state));
         let state_for_task = Arc::clone(&state);
 
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
@@ -211,30 +356,10 @@ impl Node {
             event_loop,
             producers: Vec::new(),
         };
-
-        // Two node-owned producers, both named async fns handed to
-        // `spawn_producer` and aborted on drop: the network mailbox and the
-        // registry indexer. The indexer is a *single* reader that follows both
-        // registry watches — the one chain follower a realistic deployment runs
-        // (ADR 0020, 2026-06-18). Owning both registry `Arc`s, it keeps the
-        // watches live for the node's lifetime.
-        //
-        // Cold-start ordering is intrinsic to the single reader (ADR 0020): it
-        // folds the topic snapshot before the membership snapshot, so a
-        // membership topic is evaluated against an already-warm registered set
-        // (strict drop is correct with no cross-stream ordering primitive). Once
-        // both snapshots are folded it pushes one `Synced` — the single
-        // readiness signal that transitions the node to `Synced` and dials.
+        // The first node-owned producer, a named async fn handed to
+        // `spawn_producer` and aborted on drop: the network mailbox.
         node.spawn_producer(move |queue| network_mailbox_loop(queue, rx));
-        node.spawn_producer(move |queue| {
-            registry_indexer_loop(queue, subscription_registry, topic_registry, node_id)
-        });
-
-        // Autonomous establishment is **event-driven**, not timer-driven: the
-        // indexer pushes `Synced` once both registry snapshots are folded, so the
-        // node dials when its membership view has converged. No wall-clock setup
-        // timer is armed (ADR 0020 supersedes 0018's timer).
-        Ok(node)
+        node
     }
 
     /// Return a cloneable handle for pushing [`Event`]s onto this node's event
@@ -367,6 +492,38 @@ impl Node {
             .is_synced()
     }
 
+    /// What a node of the CIP profile reports of its epoch: where it
+    /// stands (in no epoch yet, in one, keeping one that ended, stopped),
+    /// the index, the slots and the snapshot digest of the epoch it
+    /// installed last, the last slot its clock told it, and how its chain
+    /// reader is doing. Two nodes in the same epoch report the same digest.
+    ///
+    /// A node of the prototype profile reports that it is idle and in no
+    /// epoch: its epoch is a nonce, not an installed one.
+    #[must_use]
+    pub fn epoch_status(&self) -> EpochStatus {
+        self.state
+            .lock()
+            .expect("epoch_status: state mutex poisoned")
+            .epoch_status()
+    }
+
+    /// The dissemination epoch the node is in, with its randomness, if it
+    /// is in one.
+    ///
+    /// A node of the CIP profile is in an epoch from its first install,
+    /// while that epoch runs or its topology is kept; before that, and
+    /// while it is stopped, it is in none. A node of the prototype profile
+    /// is always in the epoch of its epoch nonce, at index zero.
+    #[must_use]
+    pub fn epoch_context(&self) -> Option<EpochContext> {
+        self.state
+            .lock()
+            .expect("epoch_context: state mutex poisoned")
+            .epoch_context()
+            .copied()
+    }
+
     /// Whether `topic` is **registered** (a legitimate topic) in the node's
     /// folded view of the topic registry. The topic-governance counterpart to
     /// [`subscriptions`](Self::subscriptions): a topic the node is a member of
@@ -473,6 +630,107 @@ impl Drop for Node {
             producer.abort();
         }
     }
+}
+
+/// What a node of the CIP profile is built from ([`Node::from_parts`]).
+///
+/// The parts are checked together when the node is built, and a set that
+/// does not make a node of the CIP profile is refused: there is no node
+/// that speaks the CIP's bytes with some of them missing or of the
+/// prototype's kind.
+pub struct NodeParts<N: Network> {
+    /// What the profile is bound to: the deployment.
+    pub profile: CipProfile,
+    /// The node's identity: a valid Ed25519 public key.
+    pub self_id: PeerId,
+    /// The network the node registers on.
+    pub network: Arc<N>,
+    /// The node's signing identity: the Ed25519 signer of the key
+    /// `self_id` is ([`Ed25519Signer`](crate::Ed25519Signer)).
+    pub signer: Arc<dyn Signer>,
+    /// What checks every signature the node receives: a verifier of
+    /// Ed25519 signatures ([`Ed25519Verifier`](crate::Ed25519Verifier)).
+    pub verifier: Arc<dyn Verifier>,
+    /// The link strategies: symmetric relay links and no publisher links,
+    /// with an acceptance that counts admissions as it grants them
+    /// ([`NodeStrategies::cip`]).
+    pub strategies: NodeStrategies,
+    /// The fan-out policy consulted when a message is accepted.
+    pub fanout_strategy: Arc<dyn FanoutStrategy>,
+    /// The settings of the epoch engine. `max_hold_epochs` is at most
+    /// [`EPOCHS_KEPT_BEHIND`]: the chain reader goes on telling what the
+    /// chain revokes for that many epochs behind the wall clock's.
+    pub epoch: EpochConfig,
+    /// The settings of recovery: the bounds of the message store among
+    /// them.
+    ///
+    /// Under [`DeliveryRecord::Both`](crate::DeliveryRecord::Both), the
+    /// default, the node also keeps every message it accepts in the list
+    /// [`Node::received_messages`] returns, for as long as it runs. Nothing
+    /// bounds that list, and the bounds of the store do not reach it. That
+    /// is for tests and tools that read the list. A node on a network sets
+    /// [`DeliveryRecord::NotificationsOnly`](crate::DeliveryRecord::NotificationsOnly)
+    /// and reads what it accepts from `notifications`.
+    pub recovery: RecoveryConfig,
+    /// Where the node tells its application what it accepted and what
+    /// became of its streams. Called from the node's event loop, in the
+    /// order the node decided.
+    pub notifications: Arc<dyn NotificationSink>,
+}
+
+/// Whether `signer` signs with the Ed25519 key `self_id` is.
+///
+/// It is asked for one signature, which is verified as the CIP profile
+/// verifies every signature and then dropped. What it signs is a link
+/// message of this node to itself, in its own deployment: bytes under the
+/// link handshake's own domain tag that no other node accepts, since a
+/// link message is signed for one recipient, and that this node never
+/// sends.
+fn signs_ed25519(signer: &dyn Signer, self_id: &PeerId, profile: &CipProfile) -> bool {
+    let probe = PlainLink {
+        emitter: self_id.clone(),
+        action: ConnectionAction::Terminated {
+            topic: TopicId::from_id([0; TopicId::ID_LEN]),
+        },
+        epoch: EpochIndex::ZERO,
+    };
+    probe
+        .signed_bytes(&profile.deployment, self_id)
+        .is_some_and(|bytes| {
+            Ed25519Verifier
+                .verify(self_id.as_public_key(), &bytes, &signer.sign(&bytes))
+                .is_ok()
+        })
+}
+
+/// The public key of the first test vector of RFC 8032, section 7.1.
+const RFC8032_KEY: [u8; 32] = [
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+];
+
+/// The signature of that key over the empty message, from the same
+/// vector.
+const RFC8032_SIGNATURE: [u8; 64] = [
+    0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a,
+    0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55,
+    0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b,
+    0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+];
+
+/// Whether `verifier` verifies Ed25519 signatures, as far as two
+/// questions show: it takes the signature of a published test vector, and
+/// refuses the same signature over other bytes.
+///
+/// That rules out the verifier of the prototype profile, whose signatures
+/// anyone can make, and one that takes every signature. It does not prove
+/// a verifier sound: the caller hands in the crate's own or one that
+/// wraps it.
+fn verifies_ed25519(verifier: &dyn Verifier) -> bool {
+    let key = PublicKey::new(RFC8032_KEY.to_vec());
+    let signature = Signature::new(RFC8032_SIGNATURE.to_vec());
+    verifier.verify(&key, b"", &signature).is_ok()
+        && verifier.verify(&key, b"other bytes", &signature).is_err()
 }
 
 /// Execute one [`Effect`] the transition returned, outside the state lock.
@@ -804,5 +1062,604 @@ mod tests {
         let frame = mailbox.try_recv().expect("the send that followed arrived");
         assert_eq!(frame.from, peer(1));
         assert_eq!(frame.message, Message::Dissemination(message(1)));
+    }
+
+    // ---- a node of the CIP profile, built from its parts -----------------------
+
+    mod from_parts {
+        use std::collections::BTreeSet;
+        use std::str::FromStr;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::{signs_ed25519, verifies_ed25519, Node, NodeParts};
+        use super::Collected;
+        use crate::chain::follower::EPOCHS_KEPT_BEHIND;
+        use crate::chain::Slot;
+        use crate::connection_state::LinkState;
+        use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
+        use crate::crypto::mock::{MockCryptoScheme, TestVerifier};
+        use crate::crypto::{PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError};
+        use crate::epoch::{
+            EpochIndex, EpochInputs, EpochRandomness, EpochSchedule, Narrowings, NodeRecord,
+            RegistrySnapshot, TopicRecord,
+        };
+        use crate::error::{NetworkError, NodeError};
+        use crate::event::Event;
+        use crate::message::{MessagePayload, PlainMessage, PublisherId, SignedMessage};
+        use crate::network::{InMemoryNetwork, Network};
+        use crate::peer::PeerId;
+        use crate::profile::{CipProfile, DeploymentId, Profile, ProfileError};
+        use crate::received::Origin;
+        use crate::recovery::{AppNotification, RecoveryConfig};
+        use crate::state::{EpochConfig, EpochPhase};
+        use crate::strategies::acceptance::UnifiedAcceptance;
+        use crate::strategies::config::{CipStrategyParams, NodeStrategies};
+        use crate::strategies::connection::Selection;
+        use crate::strategies::fanout::{ForwardToAll, ForwardToRelays};
+        use crate::subscription_registry::{InMemorySubscriptionRegistry, MembershipEvent};
+        use crate::topic::TopicId;
+        use crate::topic_registry::{InMemoryTopicRegistry, PublicationPolicy, TopicRegistryEvent};
+
+        /// How many slots an epoch of these tests has.
+        const EPOCH_SLOTS: u64 = 100;
+
+        fn deployment() -> DeploymentId {
+            DeploymentId::from_script_hash([0xd7; DeploymentId::LEN])
+        }
+
+        fn profile() -> CipProfile {
+            CipProfile {
+                deployment: deployment(),
+            }
+        }
+
+        /// The Ed25519 key of the numbered node.
+        fn signer(n: u8) -> Ed25519Signer {
+            Ed25519Signer::from_seed(&[n; 32])
+        }
+
+        fn identity(n: u8) -> PeerId {
+            PeerId::new(signer(n).public_key())
+        }
+
+        fn topic() -> TopicId {
+            TopicId::from_id([0x70; TopicId::ID_LEN])
+        }
+
+        /// The strategy set of the CIP profile for the numbered node.
+        fn strategies(n: u8) -> NodeStrategies {
+            NodeStrategies::cip(CipStrategyParams {
+                self_id: identity(n),
+                pick_count: 3,
+                admission_budget: 3,
+                selection_secret: signer(n).selection_secret(),
+            })
+            .expect("a pick count of 3")
+        }
+
+        /// Parts that make a node of the CIP profile for the numbered node.
+        /// A test changes one of them and reads what the constructor says.
+        fn parts(n: u8, network: &Arc<InMemoryNetwork>) -> NodeParts<InMemoryNetwork> {
+            NodeParts {
+                profile: profile(),
+                self_id: identity(n),
+                network: Arc::clone(network),
+                signer: Arc::new(signer(n)),
+                verifier: Arc::new(Ed25519Verifier),
+                strategies: strategies(n),
+                fanout_strategy: Arc::new(ForwardToAll),
+                epoch: EpochConfig::default(),
+                recovery: RecoveryConfig::default(),
+                notifications: Arc::new(Collected::default()),
+            }
+        }
+
+        /// Node 1's parts with `change` made to them are refused, and the
+        /// refusal is returned.
+        async fn refused(change: impl FnOnce(&mut NodeParts<InMemoryNetwork>)) -> NodeError {
+            let network = Arc::new(InMemoryNetwork::new());
+            let mut parts = parts(1, &network);
+            change(&mut parts);
+            let self_id = parts.self_id.clone();
+            let error = Node::from_parts(parts)
+                .await
+                .err()
+                .expect("the parts are refused");
+            // A refusal leaves nothing on the network: the identity is
+            // still free.
+            network
+                .register(self_id)
+                .await
+                .expect("a refusal registers nothing");
+            error
+        }
+
+        /// The randomness these tests give the epoch `index`.
+        fn eta(index: u64) -> EpochRandomness {
+            let mut bytes = [0xe7; 32];
+            bytes[..8].copy_from_slice(&index.to_be_bytes());
+            EpochRandomness::from_bytes(&bytes).expect("32 bytes")
+        }
+
+        /// The inputs of epoch `index`, in which the numbered nodes are
+        /// active on the one open topic.
+        fn inputs(index: u64, nodes: &[u8]) -> EpochInputs {
+            let mut snapshot = RegistrySnapshot {
+                deployment: deployment(),
+                cutoff: Slot(0),
+                schedule: EpochSchedule::new(EpochIndex::ZERO, Slot(0), EPOCH_SLOTS, None)
+                    .expect("epochs of some slots"),
+                nodes: nodes
+                    .iter()
+                    .map(|n| {
+                        let record = NodeRecord {
+                            active: true,
+                            topics: BTreeSet::from([topic()]),
+                        };
+                        (signer(*n).public_key(), record)
+                    })
+                    .collect(),
+                topics: [(
+                    topic(),
+                    TopicRecord {
+                        policy: PublicationPolicy::Open,
+                        retention: 1,
+                        ends_at: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                digest: [0; 32],
+            };
+            snapshot.digest = crate::chain::snapshot_digest(&snapshot).expect("a CIP snapshot");
+            EpochInputs {
+                index: EpochIndex::new(index),
+                start_slot: Slot(index * EPOCH_SLOTS),
+                end_slot: Slot((index + 1) * EPOCH_SLOTS),
+                eta: eta(index),
+                snapshot: Arc::new(snapshot),
+                narrowings: Arc::new(Narrowings::new()),
+            }
+        }
+
+        /// Lets every event that is queued, and what follows from it, be
+        /// applied. The runtime's clock is paused, so the wait ends as soon
+        /// as every task is idle.
+        async fn settle() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        /// The peers `node` holds an active link with on the topic, in
+        /// both directions.
+        fn linked(node: &Node) -> BTreeSet<PeerId> {
+            let up: BTreeSet<PeerId> = node
+                .upstream_relays()
+                .into_iter()
+                .filter(|(_, _, state)| *state == LinkState::Active)
+                .map(|(peer, _, _)| peer)
+                .collect();
+            let down: BTreeSet<PeerId> = node
+                .downstream_relays()
+                .into_iter()
+                .map(|(peer, _)| peer)
+                .collect();
+            up.intersection(&down).cloned().collect()
+        }
+
+        /// What a sink was told it delivered: each message with its hash
+        /// and where it came from.
+        fn deliveries(sink: &Collected) -> Vec<(SignedMessage, super::MessageHash, Origin)> {
+            sink.0
+                .lock()
+                .expect("not poisoned")
+                .iter()
+                .filter_map(|notification| match notification {
+                    AppNotification::Delivered(delivery) => Some((
+                        delivery.message.clone(),
+                        delivery.hash.clone(),
+                        delivery.origin.clone(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        // A node built from its parts is in the CIP profile and in no
+        // epoch: it subscribes to nothing, holds no link and is not ready.
+        // Only the producer that reads the network feeds it.
+        #[tokio::test(start_paused = true)]
+        async fn a_node_from_parts_is_in_no_epoch_and_is_fed_by_the_network_alone() {
+            let network = Arc::new(InMemoryNetwork::new());
+            let node = Node::from_parts(parts(1, &network)).await.expect("a node");
+            settle().await;
+
+            assert_eq!(*node.id(), identity(1));
+            let status = node.epoch_status();
+            assert_eq!(status.phase, EpochPhase::Idle);
+            assert_eq!(status.index, None);
+            assert_eq!(status.chain, None);
+            assert_eq!(node.epoch_context(), None);
+            assert!(node.subscriptions().is_empty());
+            assert!(node.upstream_relays().is_empty());
+            assert!(node.downstream_relays().is_empty());
+            assert!(!node.is_synced());
+            assert_eq!(node.producers.len(), 1);
+            // It is registered on the network of its parts.
+            let twice = network.register(identity(1)).await;
+            assert!(matches!(
+                twice,
+                Err(NetworkError::DuplicateRegistration(id)) if id == identity(1)
+            ));
+        }
+
+        // What the registry streams of the prototype would say changes
+        // nothing for such a node: it follows none, and it takes no topic,
+        // no member and no readiness from their events.
+        #[tokio::test(start_paused = true)]
+        async fn a_node_from_parts_takes_nothing_from_the_registry_events() {
+            let network = Arc::new(InMemoryNetwork::new());
+            let node = Node::from_parts(parts(1, &network)).await.expect("a node");
+            let queue = node.events();
+            queue.push(Event::TopicRegistryUpdate(TopicRegistryEvent::Registered {
+                topic: topic(),
+                publishers: BTreeSet::new(),
+            }));
+            for n in [1, 2] {
+                queue.push(Event::MembershipUpdate(MembershipEvent::Joined {
+                    node: identity(n),
+                    topics: BTreeSet::from([topic()]),
+                }));
+            }
+            queue.push(Event::Synced);
+            settle().await;
+
+            assert!(!node.is_synced());
+            assert!(!node.is_registered(&topic()));
+            assert!(node.subscriptions().is_empty());
+            assert!(node.candidates(&topic()).is_empty());
+            assert!(node.upstream_relays().is_empty());
+            assert_eq!(node.epoch_status().phase, EpochPhase::Idle);
+        }
+
+        // The node takes its epoch from the two events its producers push:
+        // the slot and the epoch's inputs. Two nodes handed the same
+        // inputs enter the epoch, link, and one's publication reaches the
+        // other's application with the hash the profile gives it.
+        #[tokio::test(start_paused = true)]
+        async fn nodes_from_parts_enter_the_epoch_they_are_handed_and_link() {
+            let network = Arc::new(InMemoryNetwork::new());
+            let mut nodes = Vec::new();
+            let mut sinks = Vec::new();
+            for n in [1, 2] {
+                let sink = Arc::new(Collected::default());
+                let mut parts = parts(n, &network);
+                parts.notifications = sink.clone();
+                nodes.push(Node::from_parts(parts).await.expect("a node"));
+                sinks.push(sink);
+            }
+
+            // The inputs alone install nothing: the epoch's first slot has
+            // not been told.
+            for node in &nodes {
+                node.events()
+                    .push(Event::EpochInputs(Box::new(inputs(3, &[1, 2]))));
+            }
+            settle().await;
+            for node in &nodes {
+                assert_eq!(node.epoch_status().phase, EpochPhase::Idle);
+                assert!(node.subscriptions().is_empty());
+            }
+
+            for node in &nodes {
+                node.events().push(Event::SlotTick {
+                    slot: Slot(3 * EPOCH_SLOTS),
+                });
+            }
+            settle().await;
+            for (node, other) in [(&nodes[0], 2), (&nodes[1], 1)] {
+                let status = node.epoch_status();
+                assert_eq!(status.phase, EpochPhase::Running);
+                assert_eq!(status.index, Some(EpochIndex::new(3)));
+                assert_eq!(status.start_slot, Some(Slot(300)));
+                assert_eq!(status.end_slot, Some(Slot(400)));
+                assert_eq!(
+                    status.snapshot_digest,
+                    Some(inputs(3, &[1, 2]).snapshot.digest)
+                );
+                assert_eq!(status.now, Slot(300));
+                let epoch = node.epoch_context().expect("in epoch 3");
+                assert_eq!(epoch.index, EpochIndex::new(3));
+                assert_eq!(epoch.randomness, eta(3));
+                assert_eq!(node.subscriptions(), vec![topic()]);
+                assert!(node.is_synced());
+                assert_eq!(linked(node), BTreeSet::from([identity(other)]));
+            }
+
+            // A message signed by node 1's key under the CIP's encodings.
+            let plain = PlainMessage {
+                topic: topic(),
+                publisher_id: PublisherId::new(signer(1).public_key()),
+                parent_hash: None,
+                sequence: 1,
+                timestamp: Timestamp::from_millis(7),
+                payload: MessagePayload::Opaque(Arc::from(b"from parts".as_slice())),
+            };
+            let profile = Profile::Cip(profile());
+            let hash = profile.message_hash(&plain).expect("a CIP message");
+            let message = profile.sign_message(&signer(1), plain).expect("signed");
+            nodes[0].publish(message.clone());
+            settle().await;
+
+            assert_eq!(
+                deliveries(&sinks[0]),
+                vec![(message.clone(), hash.clone(), Origin::Local)],
+            );
+            assert_eq!(
+                deliveries(&sinks[1]),
+                vec![(message, hash, Origin::Peer(identity(1)))],
+            );
+        }
+
+        // ---- what the constructor refuses --------------------------------------
+
+        /// A signer that answers with a key and with signatures that are
+        /// each another signer's.
+        struct Mixed {
+            key: PublicKey,
+            signs: Arc<dyn Signer>,
+        }
+
+        impl Signer for Mixed {
+            fn public_key(&self) -> PublicKey {
+                self.key.clone()
+            }
+
+            fn sign(&self, msg: &[u8]) -> Signature {
+                self.signs.sign(msg)
+            }
+        }
+
+        /// The mock signer of the prototype profile under an alias.
+        fn mock_signer(alias: &str) -> Arc<dyn Signer> {
+            let scheme = MockCryptoScheme::with_seed([0; 32]);
+            Arc::new(scheme.signer(scheme.keypair_from_alias(alias).private))
+        }
+
+        #[tokio::test]
+        async fn a_signer_of_another_key_is_refused() {
+            let error = refused(|parts| parts.signer = Arc::new(signer(2))).await;
+            assert!(matches!(error, NodeError::IdentityMismatch(id) if id == identity(1)));
+        }
+
+        #[tokio::test]
+        async fn strategies_the_cip_profile_does_not_take_are_refused() {
+            // Relay links that are not symmetric: the prototype's shape.
+            let directional = refused(|parts| {
+                parts.strategies = NodeStrategies::relay_only(
+                    Arc::new(Selection::new(identity(1), [0; 32])),
+                    Arc::new(UnifiedAcceptance::new(identity(1))),
+                );
+            })
+            .await;
+            assert!(matches!(
+                directional,
+                NodeError::Profile(ProfileError::RequiresSymmetricLinks)
+            ));
+
+            // Publisher links.
+            let publishers = refused(|parts| {
+                parts.strategies.publisher_connection =
+                    Some(Arc::new(Selection::new(identity(1), [0; 32])));
+            })
+            .await;
+            assert!(matches!(
+                publishers,
+                NodeError::Profile(ProfileError::PublisherLinksUnsupported)
+            ));
+        }
+
+        #[tokio::test]
+        async fn an_identity_that_is_not_an_ed25519_key_is_refused() {
+            // The prototype's identity and its signer: coherent with each
+            // other, and no Ed25519 key.
+            let alias = PeerId::from_str("node-a").expect("an alias");
+            assert_eq!(mock_signer("node-a").public_key(), *alias.as_public_key());
+            let error = refused(|parts| {
+                parts.self_id = alias;
+                parts.signer = mock_signer("node-a");
+            })
+            .await;
+            assert!(matches!(
+                error,
+                NodeError::Profile(ProfileError::IdentityNotEd25519)
+            ));
+        }
+
+        #[tokio::test]
+        async fn recovery_settings_out_of_bounds_are_refused() {
+            let error = refused(|parts| {
+                parts.recovery = RecoveryConfig {
+                    default_retention_epochs: 0,
+                    ..RecoveryConfig::default()
+                };
+            })
+            .await;
+            assert!(matches!(
+                error,
+                NodeError::Profile(ProfileError::Recovery(_))
+            ));
+        }
+
+        // The node keeps an ended epoch for at most as many epoch lengths
+        // as the chain reader goes on following it. A longer hold is
+        // refused, the longest the reader covers is taken.
+        #[tokio::test]
+        async fn a_hold_longer_than_the_reader_follows_an_ended_epoch_is_refused() {
+            for beyond in [EPOCHS_KEPT_BEHIND + 1, u64::MAX] {
+                let error = refused(|parts| parts.epoch.max_hold_epochs = beyond).await;
+                assert!(matches!(
+                    error,
+                    NodeError::HoldBeyondReader { max_hold_epochs, limit }
+                        if max_hold_epochs == beyond && limit == EPOCHS_KEPT_BEHIND
+                ));
+                // The message says both numbers and cites nothing.
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "max_hold_epochs is {beyond}; the chain reader follows an ended epoch \
+                         for {EPOCHS_KEPT_BEHIND} epoch lengths at most"
+                    ),
+                );
+            }
+
+            for within in [0, 1, EPOCHS_KEPT_BEHIND] {
+                let network = Arc::new(InMemoryNetwork::new());
+                let mut parts = parts(1, &network);
+                parts.epoch.max_hold_epochs = within;
+                assert!(Node::from_parts(parts).await.is_ok(), "{within}");
+            }
+        }
+
+        // The identity is an Ed25519 key and the signer answers with it,
+        // and what the signer signs does not verify under that key: the
+        // signatures are another key's, or the prototype's.
+        #[tokio::test]
+        async fn a_signer_whose_signatures_are_not_the_identity_s_is_refused() {
+            let others: [Arc<dyn Signer>; 2] = [Arc::new(signer(2)), mock_signer("node-a")];
+            for signs in others {
+                let error = refused(|parts| {
+                    parts.signer = Arc::new(Mixed {
+                        key: signer(1).public_key(),
+                        signs,
+                    });
+                })
+                .await;
+                assert!(matches!(error, NodeError::SignerNotEd25519));
+            }
+        }
+
+        /// A verifier that answers the same to every question.
+        struct Always(bool);
+
+        impl Verifier for Always {
+            fn verify(&self, _: &PublicKey, _: &[u8], _: &Signature) -> Result<(), VerifyError> {
+                if self.0 {
+                    Ok(())
+                } else {
+                    Err(VerifyError::Invalid)
+                }
+            }
+        }
+
+        /// A verifier that asks the crate's Ed25519 verifier.
+        struct Wrapping;
+
+        impl Verifier for Wrapping {
+            fn verify(
+                &self,
+                key: &PublicKey,
+                msg: &[u8],
+                sig: &Signature,
+            ) -> Result<(), VerifyError> {
+                Ed25519Verifier.verify(key, msg, sig)
+            }
+        }
+
+        #[tokio::test]
+        async fn a_verifier_that_does_not_verify_ed25519_signatures_is_refused() {
+            let verifiers: [Arc<dyn Verifier>; 3] = [
+                // The prototype's, whose signatures anyone can make.
+                Arc::new(TestVerifier),
+                // One that takes every signature, and one that takes none.
+                Arc::new(Always(true)),
+                Arc::new(Always(false)),
+            ];
+            for verifier in verifiers {
+                let error = refused(|parts| parts.verifier = verifier).await;
+                assert!(matches!(error, NodeError::VerifierNotEd25519));
+            }
+
+            // A verifier of the caller's that verifies as the crate's does
+            // is taken.
+            let network = Arc::new(InMemoryNetwork::new());
+            let mut parts = parts(1, &network);
+            parts.verifier = Arc::new(Wrapping);
+            assert!(Node::from_parts(parts).await.is_ok());
+        }
+
+        #[tokio::test]
+        async fn an_identity_already_on_the_network_is_refused() {
+            let network = Arc::new(InMemoryNetwork::new());
+            let _first = Node::from_parts(parts(1, &network)).await.expect("a node");
+            let second = Node::from_parts(parts(1, &network)).await;
+            assert!(matches!(
+                second.err(),
+                Some(NodeError::Network(NetworkError::DuplicateRegistration(id)))
+                    if id == identity(1)
+            ));
+        }
+
+        // The two questions the constructor asks, each on its own.
+        #[test]
+        fn the_signer_s_question_is_answered_by_an_ed25519_signature_of_the_identity() {
+            assert!(signs_ed25519(&signer(1), &identity(1), &profile()));
+            // Another key's signature, under the right identity.
+            assert!(!signs_ed25519(&signer(2), &identity(1), &profile()));
+            // The prototype's signer, whose identity has no link message
+            // of the CIP's form at all.
+            let alias = PeerId::from_str("node-a").expect("an alias");
+            assert!(!signs_ed25519(
+                mock_signer("node-a").as_ref(),
+                &alias,
+                &profile()
+            ));
+        }
+
+        #[test]
+        fn the_verifier_s_questions_are_a_published_vector_and_the_same_over_other_bytes() {
+            assert!(verifies_ed25519(&Ed25519Verifier));
+            assert!(verifies_ed25519(&Wrapping));
+            assert!(!verifies_ed25519(&TestVerifier));
+            assert!(!verifies_ed25519(&Always(true)));
+            assert!(!verifies_ed25519(&Always(false)));
+        }
+
+        // ---- the prototype's constructor ---------------------------------------
+
+        // A node built by `Node::new` is in the prototype profile as
+        // before: it reports no epoch engine at work, and it is always in
+        // the epoch of its nonce.
+        #[tokio::test]
+        async fn a_node_of_the_prototype_profile_reports_no_epoch_engine() {
+            let id = PeerId::from_str("node-a").expect("an alias");
+            let node = Node::new(
+                id.clone(),
+                7,
+                Arc::new(InMemoryNetwork::new()),
+                mock_signer("node-a"),
+                Arc::new(TestVerifier),
+                Arc::new(InMemorySubscriptionRegistry::new()),
+                Arc::new(InMemoryTopicRegistry::new()),
+                NodeStrategies::relay_only(
+                    Arc::new(Selection::new(id.clone(), [0; 32])),
+                    Arc::new(UnifiedAcceptance::new(id)),
+                ),
+                Arc::new(ForwardToRelays),
+            )
+            .await
+            .expect("a node of the prototype profile");
+
+            let status = node.epoch_status();
+            assert_eq!(status.phase, EpochPhase::Idle);
+            assert_eq!(status.index, None);
+            assert_eq!(status.chain, None);
+            assert_eq!(
+                node.epoch_context(),
+                Some(crate::epoch::EpochContext::prototype(7)),
+            );
+            // The network producer and the one that follows the registries.
+            assert_eq!(node.producers.len(), 2);
+        }
     }
 }

@@ -77,8 +77,36 @@ pub enum NodeError {
     #[error("node identity {0} does not match its signing key")]
     IdentityMismatch(PeerId),
 
-    /// The node cannot be put in the CIP profile: its strategies or its
-    /// identity are not what that profile requires.
+    /// The node cannot be put in the CIP profile: its strategies, its
+    /// identity or its recovery settings are not what that profile
+    /// requires.
     #[error(transparent)]
     Profile(#[from] ProfileError),
+
+    /// The signer handed to a node of the CIP profile does not sign as
+    /// that profile's identities do: its signature does not verify as an
+    /// Ed25519 signature of the node's identity key. Every message the
+    /// node signed would be dropped by its peers.
+    #[error("the node's signer does not produce Ed25519 signatures of the node's identity key")]
+    SignerNotEd25519,
+
+    /// The verifier handed to a node of the CIP profile does not verify
+    /// Ed25519 signatures: it refuses a valid one, or takes one over other
+    /// bytes than were signed. The node would accept messages nobody
+    /// signed, or none at all.
+    #[error("the node's verifier does not verify Ed25519 signatures")]
+    VerifierNotEd25519,
+
+    /// The epoch settings keep the topology of an ended epoch for longer
+    /// than the chain reader goes on following that epoch. A publisher the
+    /// chain revokes late in such a hold would not be refused.
+    #[error(
+        "max_hold_epochs is {max_hold_epochs}; the chain reader follows an ended epoch for {limit} epoch lengths at most"
+    )]
+    HoldBeyondReader {
+        /// The setting that was refused.
+        max_hold_epochs: u64,
+        /// The greatest value that is taken.
+        limit: u64,
+    },
 }

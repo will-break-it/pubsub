@@ -4,6 +4,11 @@
 //! The crate exposes:
 //!
 //! - [`Node`] — a network participant that originates and observes messages.
+//!   [`Node::new`] builds a node of the prototype profile, which follows two
+//!   registry streams. [`Node::from_parts`] builds a node of the CIP profile
+//!   from its [`NodeParts`]: the reference implementation's node, which is
+//!   handed its epochs by two producers the caller attaches,
+//!   [`epoch::slot_ticker`] and [`chain::follower_loop`].
 //! - [`Network`], [`InMemoryNetwork`], [`NetworkHandle`] — the routing layer
 //!   that connects nodes within a single process.
 //! - [`PeerId`] — the identity type for addressing peers: an alias-derived
@@ -69,8 +74,9 @@
 //!   chain of a Cardano network read over HTTP from a Koios indexer. Over
 //!   those, the follower ([`chain::FollowerCore`]): polled, it reads the
 //!   confirmed part of a chain and gives the inputs of each epoch, the
-//!   narrowings and the endpoints of the registered nodes; and the address
-//!   book ([`chain::AddressBook`]), where the transport asks what was read.
+//!   narrowings and the endpoints of the registered nodes; the loop that
+//!   polls it for a node ([`chain::follower_loop`]); and the address book
+//!   ([`chain::AddressBook`]), where the transport asks what was read.
 //! - [`PeerDirectory`] — the two questions the transport has about a peer
 //!   before it spends anything on it: where the registry says the peer can
 //!   be reached, and whether it is registered at all.
@@ -82,7 +88,8 @@
 //!   epoch covers and where its registration cutoff lies, the two sources of
 //!   epoch randomness (a deterministic one for a devnet, the ledger epoch
 //!   nonce for a Cardano network) with the derivation of the randomness,
-//!   the wall clock with the slot a time falls in, and the values the chain
+//!   the wall clock with the slot a time falls in, the ticker that tells a
+//!   node each slot ([`epoch::slot_ticker`]), and the values the chain
 //!   reader hands to the node's state: the registry snapshot an epoch is
 //!   derived from, the inputs of one epoch, and what the chain has confirmed
 //!   since.
@@ -109,7 +116,8 @@
 //!   the CIP profile: its settings, where a node stands with respect to its
 //!   epochs, and what it reports of the epoch it installed. The engine is
 //!   fed by [`Event::SlotTick`] and [`Event::EpochInputs`], and by the
-//!   chain reader's [`Event::TipView`] and [`Event::ChainStatus`].
+//!   chain reader's [`Event::TipView`] and [`Event::ChainStatus`]. A node
+//!   reports it through [`Node::epoch_status`] and [`Node::epoch_context`].
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
 
@@ -150,7 +158,7 @@ pub use message::{
     PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,
 };
 pub use network::{InMemoryNetwork, Network, NetworkHandle, PeerDirectory};
-pub use node::Node;
+pub use node::{Node, NodeParts};
 pub use peer::{PeerId, PeerIdError};
 pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};
 pub use received::{Origin, ReceivedDelivery};

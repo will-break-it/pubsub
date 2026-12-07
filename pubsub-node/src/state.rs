@@ -240,8 +240,6 @@ impl Standing {
 /// What a state needs, beyond what [`NodeState::new`] takes, to be in the
 /// CIP profile. It grows with the parts the CIP profile gains; a state can
 /// never be put in that profile without all of them.
-// Built by the tests only until the node's CIP constructor exists.
-#[allow(dead_code)]
 pub(crate) struct CipParts {
     /// What the profile is bound to: the deployment.
     pub(crate) profile: CipProfile,
@@ -329,8 +327,6 @@ impl NodeState {
     /// only what an install wrote. No peer is told of a dropped link: a
     /// caller builds the state and enters the profile before it applies an
     /// event.
-    // Called by the tests only until the node's CIP constructor exists.
-    #[allow(dead_code)]
     // The parts are the state's to keep: those to come are not `Copy`.
     #[allow(clippy::needless_pass_by_value)]
     pub(crate) fn into_cip(mut self, parts: CipParts) -> Result<Self, ProfileError> {
@@ -385,13 +381,6 @@ impl NodeState {
     /// told, for how many slots it has kept an ended epoch, and what the
     /// chain reader last said of itself. A node of the prototype profile reports the idle phase
     /// and no epoch: its epoch is a nonce, not an installed one.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the node's status view, which does not exist yet; the tests read it until then"
-        )
-    )]
     pub(crate) fn epoch_status(&self) -> EpochStatus {
         self.epoch_state.status()
     }
