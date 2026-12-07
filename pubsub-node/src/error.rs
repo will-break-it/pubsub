@@ -62,6 +62,16 @@ pub enum NetworkError {
     /// the limit.
     #[error("message has no wire encoding: {0}")]
     NotEncodable(WireError),
+
+    /// The network has shut down: it sends and delivers nothing more.
+    #[error("the network has shut down")]
+    Closed,
+
+    /// The identity a node registers under is not the key its network
+    /// signs its sessions with. Every session the network opened would
+    /// prove another identity than the node's.
+    #[error("node identity {0} does not match the transport's signing key")]
+    IdentityMismatch(PeerId),
 }
 
 /// Failure modes from [`Node`](crate::Node) construction and sends.

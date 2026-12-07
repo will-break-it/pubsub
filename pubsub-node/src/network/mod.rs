@@ -1,14 +1,25 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+//! The seam between a node and the network that carries its messages.
+//!
+//! A node registers on a [`Network`] and is given a [`NetworkHandle`]: its
+//! identity there, a sender, and the receiving end of its mailbox. What a
+//! network puts in the mailbox is an [`Inbound`]: a message with the
+//! identity of the peer that delivered it, or the word that the session
+//! with a peer ended. The node's mailbox producer turns each into an event
+//! of its queue.
+//!
+//! There is one kind of sender for each network ([`NetworkSender`]): an
+//! enum and not a boxed trait, so that every sender's future is `Send` by
+//! inspection.
 
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::RwLock;
+use std::future::Future;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::error::NetworkError;
 use crate::message::Message;
 use crate::peer::PeerId;
 
 mod directory;
+mod in_memory;
 #[cfg_attr(
     not(test),
     expect(
@@ -19,6 +30,7 @@ mod directory;
 mod tcp;
 
 pub use directory::PeerDirectory;
+pub use in_memory::InMemoryNetwork;
 
 /// Network-layer routing wrapper: carries a [`Message`] from a sender's
 /// [`PeerId`] to a receiver's mailbox.
@@ -26,9 +38,34 @@ pub use directory::PeerDirectory;
 /// Renamed from the 001-era `Envelope` per ADR 0010, freeing the term
 /// "envelope" for the whole signed message at the protocol layer. This type's
 /// fields, behaviour, and routing role are unchanged from `Envelope`.
+///
+/// `from` is the identity the network vouches for: the in-memory network
+/// stamps it with the identity of the handle that sent the message, and a
+/// network of sessions with the identity the session authenticated. It is
+/// never read from the message.
 pub(crate) struct RoutingFrame {
     pub from: PeerId,
     pub message: Message,
+}
+
+/// What a network delivers to a node's mailbox.
+pub(crate) enum Inbound {
+    /// A message, with the identity of the peer that delivered it.
+    Frame(RoutingFrame),
+    /// The session with this peer ended and no other session with it took
+    /// its place. Said by a network that holds sessions; the in-memory
+    /// network has none and never says it.
+    ///
+    /// It is the network's own word, never something a message carries: a
+    /// peer can end its own session and no other peer's.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "said by a network that holds sessions, which the TCP network is the first to do"
+        )
+    )]
+    PeerDisconnected(PeerId),
 }
 
 /// Network abstraction for routing messages between participants.
@@ -39,60 +76,40 @@ pub(crate) struct RoutingFrame {
 ///
 /// The trait carries `Send + Sync + 'static` because nodes hold the network
 /// behind an `Arc` and pass it to spawned tasks.
-// FUTURE: when a second `Network` impl arrives (e.g. a real TCP-based
-// transport), revisit the `async fn` trait shape. Today the v1 lint
-// `async_fn_in_trait` is allowed because there is exactly one implementor
-// (`InMemoryNetwork`) whose returned future is `Send` by inference. With
-// multiple implementors — or any impl whose body holds a non-`Send` local
-// across `.await` — we should switch to a `Send`-bounded return shape, e.g.
-// `-> impl Future<Output = ...> + Send` (RPITIT) or the `async-trait` /
-// `trait_variant` crates. Tracked under research.md "Open follow-ups".
-#[allow(async_fn_in_trait)]
 pub trait Network: Send + Sync + 'static {
     /// Register a peer under `id` and return its [`NetworkHandle`].
     ///
     /// Safe to call concurrently from multiple async tasks. Returns
     /// [`NetworkError::DuplicateRegistration`] if `id` is already registered
     /// on this network instance.
-    async fn register(&self, id: PeerId) -> Result<NetworkHandle, NetworkError>;
+    ///
+    /// The future is `Send` for every implementation, so that a node can
+    /// be built on a spawned task whatever network it is built over.
+    fn register(
+        &self,
+        id: PeerId,
+    ) -> impl Future<Output = Result<NetworkHandle, NetworkError>> + Send;
 }
 
-type PeerSenders = Arc<RwLock<HashMap<PeerId, UnboundedSender<RoutingFrame>>>>;
-
+/// The sending half of a [`NetworkHandle`], one variant for each network.
 #[derive(Clone)]
-pub(crate) struct NetworkSender {
-    registry: PeerSenders,
+pub(crate) enum NetworkSender {
+    /// The in-process network.
+    InMemory(in_memory::InMemorySender),
 }
 
 impl NetworkSender {
+    /// Hand `message` to the network for delivery to `to`, as sent by
+    /// `from`. Never waits on a peer.
     pub(crate) async fn send(
         &self,
         from: &PeerId,
         to: &PeerId,
         message: Message,
     ) -> Result<(), NetworkError> {
-        let guard = self.registry.read().await;
-        if let Some(tx) = guard.get(to) {
-            let frame = RoutingFrame {
-                from: from.clone(),
-                message,
-            };
-            if tx.send(frame).is_ok() {
-                tracing::debug!(
-                    target: "pubsub_node::network",
-                    from = %from,
-                    to = %to,
-                    "send.accepted",
-                );
-            }
-        } else {
-            tracing::warn!(
-                target: "pubsub_node::network",
-                peer_id = %to,
-                "send dropped: unregistered peer id",
-            );
+        match self {
+            Self::InMemory(sender) => sender.send(from, to, message).await,
         }
-        Ok(())
     }
 }
 
@@ -109,10 +126,20 @@ impl NetworkSender {
 pub struct NetworkHandle {
     self_id: PeerId,
     tx: NetworkSender,
-    rx: Option<UnboundedReceiver<RoutingFrame>>,
+    rx: Option<UnboundedReceiver<Inbound>>,
 }
 
 impl NetworkHandle {
+    /// The handle of the node `self_id` on a network that sends with `tx`
+    /// and delivers into the mailbox `rx` reads.
+    fn new(self_id: PeerId, tx: NetworkSender, rx: UnboundedReceiver<Inbound>) -> Self {
+        Self {
+            self_id,
+            tx,
+            rx: Some(rx),
+        }
+    }
+
     /// Return the peer's identifier (the id this handle was issued for).
     #[must_use]
     pub fn id(&self) -> &PeerId {
@@ -130,7 +157,7 @@ impl NetworkHandle {
         self.tx.send(&self.self_id, to, message).await
     }
 
-    pub(crate) fn take_receiver(&mut self) -> UnboundedReceiver<RoutingFrame> {
+    pub(crate) fn take_receiver(&mut self) -> UnboundedReceiver<Inbound> {
         self.rx
             .take()
             .expect("NetworkHandle::take_receiver called more than once")
@@ -144,74 +171,25 @@ impl NetworkHandle {
     }
 }
 
-/// In-process, in-memory [`Network`] implementation.
-///
-/// Routes messages through an `Arc`-shared registry of per-peer mailboxes;
-/// suitable for tests and single-process demonstrations. There is no
-/// transport, no persistence, and no cross-process delivery — two processes
-/// that each construct their own `InMemoryNetwork` cannot exchange messages.
-///
-/// Share a single instance among multiple nodes via `Arc`:
-///
-/// ```no_run
-/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-/// # use std::sync::Arc;
-/// # use pubsub_node::{ForwardToRelays, InMemoryNetwork, InMemorySubscriptionRegistry, InMemoryTopicRegistry, MockCryptoScheme, Node, NodeStrategies, PeerId, Selection, Signer, TestVerifier, UnifiedAcceptance, Verifier};
-/// # let self_id: PeerId = "node-a".parse()?;
-/// let network = Arc::new(InMemoryNetwork::new());
-/// let scheme = MockCryptoScheme::with_seed([0u8; 32]);
-/// let signer: Arc<dyn Signer> = Arc::new(scheme.signer(scheme.keypair_from_alias("node-a").private));
-/// let verifier: Arc<dyn Verifier> = Arc::new(TestVerifier);
-/// let registry = Arc::new(InMemorySubscriptionRegistry::new());
-/// let topic_registry = Arc::new(InMemoryTopicRegistry::new());
-/// let strategies = NodeStrategies::relay_only(
-///     Arc::new(Selection::new(self_id.clone(), [0u8; 32])),
-///     Arc::new(UnifiedAcceptance::new(self_id.clone())),
-/// );
-/// let fanout = Arc::new(ForwardToRelays);
-/// let genesis = 0; // the initial epoch nonce for the verifiable edge predicate
-/// let node = Node::new(self_id, genesis, network.clone(), signer, verifier, registry, topic_registry, strategies, fanout).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub struct InMemoryNetwork {
-    registry: PeerSenders,
-}
+#[cfg(test)]
+mod tests {
+    use super::Network;
+    use crate::node::{Node, NodeParts};
+    use crate::peer::PeerId;
 
-impl InMemoryNetwork {
-    /// Construct a fresh in-memory network with no registered peers.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            registry: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-}
+    fn is_send<T: Send>(_: T) {}
 
-impl Default for InMemoryNetwork {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Network for InMemoryNetwork {
-    async fn register(&self, id: PeerId) -> Result<NetworkHandle, NetworkError> {
-        let (tx, rx) = unbounded_channel::<RoutingFrame>();
-        let mut guard = self.registry.write().await;
-        if guard.contains_key(&id) {
-            return Err(NetworkError::DuplicateRegistration(id));
-        }
-        guard.insert(id.clone(), tx);
-        drop(guard);
-
-        // FUTURE: swap to bounded mpsc::channel when a real transport
-        // introduces backpressure (research.md §7, ADR slot v2+).
-        Ok(NetworkHandle {
-            self_id: id,
-            tx: NetworkSender {
-                registry: Arc::clone(&self.registry),
-            },
-            rx: Some(rx),
-        })
+    // What the trait promises of a network that is not named: its
+    // registration can be awaited on a spawned task, and so can the
+    // construction of a node over it. Neither compiles for a trait whose
+    // method does not say that its future is `Send`.
+    #[expect(dead_code, reason = "never called: the check is that it compiles")]
+    fn a_registration_and_a_node_built_over_any_network_are_send<N: Network>(
+        network: &N,
+        id: PeerId,
+        parts: NodeParts<N>,
+    ) {
+        is_send(network.register(id));
+        is_send(Node::from_parts(parts));
     }
 }

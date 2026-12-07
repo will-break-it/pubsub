@@ -16,7 +16,7 @@ use crate::strategies::config::NodeStrategies;
 use crate::strategies::fanout::FanoutStrategy;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::network::{Network, NetworkHandle, NetworkSender, RoutingFrame};
+use crate::network::{Inbound, Network, NetworkHandle, NetworkSender};
 use crate::peer::PeerId;
 use crate::received::ReceivedDelivery;
 use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig};
@@ -820,19 +820,27 @@ impl NotificationSink for DiscardNotifications {
     fn notify(&self, _notification: AppNotification) {}
 }
 
-/// The network mailbox producer: forwards each inbound frame from the
-/// network receiver onto the node's event queue.
+/// The network mailbox producer: puts on the node's event queue, in the
+/// order the network delivered it, each thing the network delivers.
+///
+/// A frame becomes [`Event::MessageReceived`] with the identity the
+/// network vouches for. The end of a peer's session becomes
+/// [`Event::PeerDisconnected`]; it is the network's own word, and the
+/// peer it names is the one whose session the network held.
 ///
 /// The node's first producer, registered through
 /// [`spawn_producer`](Node::spawn_producer) at construction; future
 /// producers (a registry reader, per-connection receive loops) follow the
 /// same named-async-fn shape.
-async fn network_mailbox_loop(queue: EventQueue, mut rx: UnboundedReceiver<RoutingFrame>) {
-    while let Some(frame) = rx.recv().await {
-        queue.push(Event::MessageReceived {
-            from: frame.from,
-            message: frame.message,
-        });
+async fn network_mailbox_loop(queue: EventQueue, mut rx: UnboundedReceiver<Inbound>) {
+    while let Some(inbound) = rx.recv().await {
+        match inbound {
+            Inbound::Frame(frame) => queue.push(Event::MessageReceived {
+                from: frame.from,
+                message: frame.message,
+            }),
+            Inbound::PeerDisconnected(peer) => queue.push(Event::PeerDisconnected { peer }),
+        }
     }
 }
 
@@ -937,12 +945,15 @@ async fn registry_indexer_loop<R: SubscriptionRegistry, T: TopicRegistry>(
 mod tests {
     use std::sync::Mutex;
 
-    use super::{execute_effect, DiscardNotifications};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::{execute_effect, network_mailbox_loop, DiscardNotifications};
     use crate::connection_state::LinkKind;
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
+    use crate::event::{Event, EventQueue};
     use crate::message::{Message, MessagePayload, PlainMessage, PublisherId, SignedMessage};
-    use crate::network::{InMemoryNetwork, Network};
+    use crate::network::{InMemoryNetwork, Inbound, Network, RoutingFrame};
     use crate::peer::PeerId;
     use crate::received::Origin;
     use crate::recovery::{AppNotification, Delivery, DeliverySource, NotificationSink, StreamKey};
@@ -1074,9 +1085,69 @@ mod tests {
             },
         )
         .await;
-        let frame = mailbox.try_recv().expect("the send that followed arrived");
+        let Ok(Inbound::Frame(frame)) = mailbox.try_recv() else {
+            panic!("the send that followed arrived");
+        };
         assert_eq!(frame.from, peer(1));
         assert_eq!(frame.message, Message::Dissemination(message(1)));
+    }
+
+    // ---- the network mailbox producer ------------------------------------------
+
+    // The producer turns what the network delivers into the node's events,
+    // one for one and in the network's order: a frame into a received
+    // message from the peer the network names, the end of a session into a
+    // disconnection of the peer the network names. It ends when the
+    // network's end of the mailbox is gone.
+    #[tokio::test]
+    async fn the_mailbox_producer_turns_frames_and_session_ends_into_events_in_order() {
+        let (network, mailbox) = unbounded_channel::<Inbound>();
+        let (queue, mut events) = unbounded_channel::<Event>();
+        let frame = |from: u8, sequence: u64| {
+            Inbound::Frame(RoutingFrame {
+                from: peer(from),
+                message: Message::Dissemination(message(sequence)),
+            })
+        };
+        let delivered = [
+            frame(2, 1),
+            Inbound::PeerDisconnected(peer(2)),
+            frame(3, 2),
+            Inbound::PeerDisconnected(peer(9)),
+            Inbound::PeerDisconnected(peer(3)),
+            frame(2, 3),
+        ];
+        for inbound in delivered {
+            network.send(inbound).expect("the mailbox is open");
+        }
+        drop(network);
+        network_mailbox_loop(EventQueue::new(queue), mailbox).await;
+
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            told.push(match event {
+                Event::MessageReceived { from, message } => {
+                    let Message::Dissemination(signed) = message else {
+                        panic!("another message than the one delivered");
+                    };
+                    format!("message {} from {from}", signed.plain.sequence)
+                }
+                Event::PeerDisconnected { peer } => format!("session of {peer} ended"),
+                other => panic!("an event the network gave no cause for: {other:?}"),
+            });
+        }
+        let (two, three, nine) = (peer(2), peer(3), peer(9));
+        assert_eq!(
+            told,
+            [
+                format!("message 1 from {two}"),
+                format!("session of {two} ended"),
+                format!("message 2 from {three}"),
+                format!("session of {nine} ended"),
+                format!("session of {three} ended"),
+                format!("message 3 from {two}"),
+            ]
+        );
     }
 
     // ---- a node of the CIP profile, built from its parts -----------------------
