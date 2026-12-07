@@ -20,7 +20,7 @@
 //!
 //! | Use | Request | Fields read |
 //! | --- | --- | --- |
-//! | tip | `GET /tip` | `hash`, `abs_slot`, `block_time`, `block_height` (`block_no` before version 1.3.2) |
+//! | tip | `GET /tip` | `hash`, `epoch_no`, `abs_slot`, `epoch_slot`, `block_time`, `block_height` (`block_no` before version 1.3.2) |
 //! | block at a height | `GET /blocks?block_height=eq.{h}&select=hash,abs_slot,block_height&limit=1` | `hash`, `abs_slot`, `block_height` |
 //! | network | `GET /genesis` | `networkmagic`, `systemstart`, `slotlength`, `epochlength`, `securityparam`, `activeslotcoeff` |
 //! | transactions at a credential | `POST /credential_txs?order=block_height.asc,tx_hash.asc&block_height=lte.{upto}&offset={n}&limit={page}`, body `_payment_credentials`, `_after_block_height` | `tx_hash`, `block_height` |
@@ -52,14 +52,32 @@
 //! [`KoiosConfig::max_body_bytes`] and not beyond, whatever length it
 //! states; its JSON is read into types with the fields above and nothing
 //! else is kept; every hash is of its length, every number fits its type.
-//! A transaction's CBOR is at most [`MAX_TX_CBOR_LEN`] bytes. An inline
-//! datum longer than [`MAX_DATUM_LEN`] is given as no datum, so that the
-//! output is read as nothing by every node alike: the registry reader
-//! decodes a datum into up to about 128 bytes for each of its bytes. A
-//! range holds at most [`KoiosConfig::max_range_txs`] transactions.
-//! Anything else that is not as the table says is
-//! [`ChainError::Malformed`]; no answer, or an answer with an error status,
-//! is [`ChainError::Unavailable`].
+//! A transaction's CBOR is at most [`MAX_TX_CBOR_LEN`] bytes, and so are
+//! the datums and token names kept of one transaction, which are in its
+//! own bytes. An inline datum longer than [`MAX_DATUM_LEN`] is given as no
+//! datum, so that the output is read as nothing by every node alike: the
+//! registry reader decodes a datum into up to about 128 bytes for each of
+//! its bytes. Of a transaction's bytes every encoding the ledger reads is
+//! read, and only what it cannot read is refused, since a transaction the
+//! ledger applied and this reader refused would stop every reader at its
+//! block.
+//!
+//! A range is answered with at most [`KoiosConfig::max_range_txs`]
+//! transactions, which hold at most [`KoiosConfig::max_range_bytes`] in
+//! memory; over either it is [`ChainError::RangeTooLarge`], and the caller
+//! asks for it in narrower parts. Anything else that is not as the table
+//! says is [`ChainError::Malformed`]; no answer, or an answer with an error
+//! status, is [`ChainError::Unavailable`].
+//!
+//! # One instance
+//!
+//! The tip and the list of transactions are separate requests, and
+//! nothing in the answers ties the list to an instance that has the last
+//! block of the range. The reader assumes that a client reads one
+//! consistent instance. Behind an address that balances requests over
+//! several instances, one that lags can answer the list without the
+//! blocks it does not have yet; such an address is safe only with a
+//! confirmation depth above the greatest lag its balancer allows.
 //!
 //! The indexer is trusted for the content of confirmed history. It can
 //! show a node a history that is not the chain's; it cannot forge a
@@ -107,6 +125,17 @@ const MAX_REASON_LEN: usize = 160;
 const MAX_PAGE_SIZE: usize = 100_000;
 const MAX_TX_BATCH: usize = 10_000;
 const MAX_ATTEMPTS: u32 = 16;
+const MAX_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The longest wait between two attempts at a request, and the greatest
+/// [`KoiosConfig::backoff`].
+const MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// The most rows of a list of transactions beside its range that are read:
+/// those at the height the range is above, which the instance lists as
+/// well, and those above its last height, which an instance that does not
+/// apply the filter lists. One block holds far fewer transactions.
+const MAX_ROWS_BESIDE_RANGE: usize = 10_000;
 
 type Blake2b256 = Blake2b<U32>;
 
@@ -123,7 +152,7 @@ pub struct KoiosConfig {
     /// The network magic the instance has to state.
     pub network_magic: u32,
     /// How long one request may take, from connecting to the last byte of
-    /// the answer.
+    /// the answer. At most five minutes.
     pub timeout: Duration,
     /// How many rows are asked for at a time where an answer comes in
     /// pages.
@@ -134,15 +163,19 @@ pub struct KoiosConfig {
     /// The most bytes of an answer that are read. A longer answer is
     /// malformed.
     pub max_body_bytes: u64,
-    /// The most transactions one range of blocks may hold. A range with
-    /// more is malformed.
+    /// The most transactions one range of blocks is answered with. A range
+    /// with more is [`ChainError::RangeTooLarge`].
     pub max_range_txs: usize,
+    /// The most bytes the transactions of one range make the reader hold,
+    /// counted as they are held in memory. A range over it is
+    /// [`ChainError::RangeTooLarge`].
+    pub max_range_bytes: u64,
     /// How many times a request is made before the source is unavailable:
     /// once, and again after no answer, an answer cut short, or a status
     /// that says to try later.
     pub attempts: u32,
-    /// How long is waited before the second attempt. The wait doubles with
-    /// every further one.
+    /// How long is waited before the second attempt, at most 30 seconds.
+    /// The wait doubles with every further one, up to 30 seconds.
     pub backoff: Duration,
 }
 
@@ -150,8 +183,8 @@ impl KoiosConfig {
     /// A configuration for the instance at `base_url` on the network with
     /// `network_magic`, with no token and the default limits: 20 seconds
     /// for a request, 1000 rows in a page, 50 transactions in a request,
-    /// 32 MiB in an answer, 100,000 transactions in a range, five attempts
-    /// half a second apart at first.
+    /// 32 MiB in an answer, 100,000 transactions and 256 MiB in a range,
+    /// five attempts half a second apart at first.
     #[must_use]
     pub fn new(base_url: impl Into<String>, network_magic: u32) -> Self {
         Self {
@@ -163,6 +196,7 @@ impl KoiosConfig {
             tx_batch: 50,
             max_body_bytes: 32 * 1024 * 1024,
             max_range_txs: 100_000,
+            max_range_bytes: 256 * 1024 * 1024,
             attempts: 5,
             backoff: Duration::from_millis(500),
         }
@@ -181,6 +215,7 @@ impl fmt::Debug for KoiosConfig {
             .field("tx_batch", &self.tx_batch)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_range_txs", &self.max_range_txs)
+            .field("max_range_bytes", &self.max_range_bytes)
             .field("attempts", &self.attempts)
             .field("backoff", &self.backoff)
             .finish()
@@ -412,6 +447,7 @@ struct Limits {
     tx_batch: usize,
     max_body_bytes: u64,
     max_range_txs: usize,
+    max_range_bytes: usize,
     attempts: u32,
     backoff: Duration,
 }
@@ -449,7 +485,8 @@ impl KoiosClient {
     /// instance that cannot be reached is found out by the first question.
     ///
     /// The address is held to [`check_base_url`], the token to what a
-    /// header can carry, and every limit to being above zero.
+    /// header can carry, and every limit to being above zero and within
+    /// its greatest value.
     pub fn new(config: KoiosConfig) -> Result<Self, KoiosConfigError> {
         let KoiosConfig {
             base_url,
@@ -460,6 +497,7 @@ impl KoiosClient {
             tx_batch,
             max_body_bytes,
             max_range_txs,
+            max_range_bytes,
             attempts,
             backoff,
         } = config;
@@ -476,7 +514,7 @@ impl KoiosClient {
             }
         };
         let within = |name, ok: bool| ok.then_some(()).ok_or(KoiosConfigError::Limit(name));
-        within("timeout", !timeout.is_zero())?;
+        within("timeout", !timeout.is_zero() && timeout <= MAX_TIMEOUT)?;
         within("page_size", (1..=MAX_PAGE_SIZE).contains(&page_size))?;
         within("tx_batch", (1..=MAX_TX_BATCH).contains(&tx_batch))?;
         within(
@@ -484,7 +522,12 @@ impl KoiosClient {
             max_body_bytes > 0 && usize::try_from(max_body_bytes).is_ok(),
         )?;
         within("max_range_txs", max_range_txs > 0)?;
+        let max_range_bytes = usize::try_from(max_range_bytes)
+            .ok()
+            .filter(|bytes| *bytes > 0)
+            .ok_or(KoiosConfigError::Limit("max_range_bytes"))?;
         within("attempts", (1..=MAX_ATTEMPTS).contains(&attempts))?;
+        within("backoff", backoff <= MAX_WAIT)?;
 
         let agent = ureq::AgentBuilder::new()
             .timeout(timeout)
@@ -503,6 +546,7 @@ impl KoiosClient {
                 tx_batch,
                 max_body_bytes,
                 max_range_txs,
+                max_range_bytes,
                 attempts,
                 backoff,
             },
@@ -530,8 +574,9 @@ impl KoiosClient {
         Ok(*self.genesis.get_or_init(|| genesis))
     }
 
-    /// The tip, with the time its slot began.
-    fn read_tip(&self) -> Result<Tip, ChainError> {
+    /// The tip, with the time its slot began and where it stands in its
+    /// ledger epoch, for a beacon descriptor to be compared with.
+    pub fn ledger_tip(&self) -> Result<KoiosTip, ChainError> {
         self.genesis()?;
         let body = self.fetch("GET", "/tip", &[], None)?;
         parse_tip(&body)
@@ -546,6 +591,11 @@ impl KoiosClient {
     /// A page is asked for until one comes back empty: a full page is not
     /// taken for the sign that more follow, since an instance may give
     /// fewer rows than were asked for.
+    ///
+    /// More than [`KoiosConfig::max_range_txs`] transactions in the range
+    /// is [`ChainError::RangeTooLarge`]. The rows beside the range do not
+    /// count against that bound and are bounded on their own, so that an
+    /// instance cannot keep the reader asking for pages.
     fn touching(
         &self,
         watched: &BTreeSet<Hash28>,
@@ -560,6 +610,7 @@ impl KoiosClient {
         });
         let mut listed = BTreeMap::new();
         let mut offset = 0_usize;
+        let mut beside = 0_usize;
         loop {
             let query = [
                 ("order", "block_height.asc,tx_hash.asc".to_owned()),
@@ -576,15 +627,16 @@ impl KoiosClient {
                 return Err(malformed(ENDPOINT, "more rows than were asked for"));
             }
             offset = offset.saturating_add(rows.len());
-            if offset > self.limits.max_range_txs {
-                return Err(malformed(
-                    ENDPOINT,
-                    "more transactions than one range may hold",
-                ));
-            }
             for row in rows {
                 let height = row.block_height.0;
                 if height <= after || height > upto {
+                    beside = beside.saturating_add(1);
+                    if beside > MAX_ROWS_BESIDE_RANGE {
+                        return Err(malformed(
+                            ENDPOINT,
+                            "more rows beside the range than a block holds",
+                        ));
+                    }
                     continue;
                 }
                 if listed
@@ -593,6 +645,21 @@ impl KoiosClient {
                 {
                     return Err(changed());
                 }
+                if listed.len() > self.limits.max_range_txs {
+                    return Err(ChainError::RangeTooLarge { after, upto });
+                }
+            }
+            // The same rows on every page would be asked for without end.
+            if offset
+                > self
+                    .limits
+                    .max_range_txs
+                    .saturating_add(MAX_ROWS_BESIDE_RANGE)
+            {
+                return Err(malformed(
+                    ENDPOINT,
+                    "more rows than the range and its edges hold",
+                ));
             }
         }
     }
@@ -719,7 +786,7 @@ impl KoiosClient {
                 Err(Failed::TooLong) => return Ok(None),
                 Err(Failed::TryAgain(_)) if attempt < self.limits.attempts => {
                     std::thread::sleep(wait);
-                    wait = wait.saturating_mul(2);
+                    wait = next_wait(wait);
                     attempt += 1;
                 }
                 Err(Failed::TryAgain(error) | Failed::Final(error)) => return Err(error),
@@ -819,7 +886,7 @@ impl ChainSource for KoiosClient {
     /// needs no table of the eras before it.
     fn clock_anchor(&mut self) -> Result<ClockAnchor, ChainError> {
         let genesis = self.genesis()?;
-        let tip = self.read_tip()?;
+        let tip = self.ledger_tip()?;
         Ok(ClockAnchor {
             slot: tip.block.slot,
             unix_ms: tip.unix_ms,
@@ -828,14 +895,22 @@ impl ChainSource for KoiosClient {
     }
 
     fn tip(&mut self) -> Result<BlockRef, ChainError> {
-        Ok(self.read_tip()?.block)
+        Ok(self.ledger_tip()?.block)
     }
 
-    /// A height the instance has no block at is unavailable: it may have
-    /// one later.
+    /// Height 0 is the chain before any block, as on every other source,
+    /// and is not asked for. A height the instance has no block at is
+    /// unavailable: it may have one later.
     fn block_at(&mut self, height: u64) -> Result<BlockRef, ChainError> {
         const ENDPOINT: &str = "/blocks";
         self.genesis()?;
+        if height == 0 {
+            return Ok(BlockRef {
+                height: 0,
+                slot: Slot(0),
+                hash: [0; 32],
+            });
+        }
         let query = [
             ("block_height", format!("eq.{height}")),
             ("select", "hash,abs_slot,block_height".to_owned()),
@@ -857,13 +932,19 @@ impl ChainSource for KoiosClient {
     /// An `upto` above the instance's tip is refused, as on every other
     /// source: the answer would otherwise read as if the chain had those
     /// blocks and nothing was in them.
+    ///
+    /// A range with more than [`KoiosConfig::max_range_txs`] transactions,
+    /// or whose transactions would make the reader hold more than
+    /// [`KoiosConfig::max_range_bytes`], is [`ChainError::RangeTooLarge`],
+    /// and no further batch is asked for once it is over. With the default
+    /// limits a range of one block never is.
     fn transactions(
         &mut self,
         watched: &[Hash28],
         after: u64,
         upto: u64,
     ) -> Result<Vec<ChainTx>, ChainError> {
-        let tip = self.read_tip()?;
+        let tip = self.ledger_tip()?;
         if upto > tip.block.height {
             return Err(no_block(upto));
         }
@@ -874,8 +955,14 @@ impl ChainSource for KoiosClient {
         let listed = self.touching(&watched, after, upto)?;
         let hashes: Vec<Hash32> = listed.keys().copied().collect();
         let mut found = Vec::new();
+        let mut held = 0_usize;
         for batch in hashes.chunks(self.limits.tx_batch) {
-            found.extend(self.content(batch, &listed, &watched)?);
+            let txs = self.content(batch, &listed, &watched)?;
+            held = txs.iter().map(held_bytes).fold(held, usize::saturating_add);
+            if held > self.limits.max_range_bytes {
+                return Err(ChainError::RangeTooLarge { after, upto });
+            }
+            found.extend(txs);
         }
         found.sort_by_key(|tx| tx.position);
         let ordered = found
@@ -912,6 +999,35 @@ impl LedgerNonceSource for KoiosClient {
     }
 }
 
+/// The wait before the attempt after one that was preceded by `wait`.
+fn next_wait(wait: Duration) -> Duration {
+    wait.saturating_mul(2).min(MAX_WAIT)
+}
+
+/// About how many bytes the reader holds for `tx`: the value itself and
+/// what its lists hold, each item at its size in memory.
+fn held_bytes(tx: &ChainTx) -> usize {
+    let output = |output: &TxOutput| {
+        let tokens = output
+            .tokens
+            .iter()
+            .map(|token| size_of::<Token>().saturating_add(token.name.len()))
+            .fold(0, usize::saturating_add);
+        size_of::<TxOutput>()
+            .saturating_add(output.inline_datum.as_ref().map_or(0, Vec::len))
+            .saturating_add(tokens)
+    };
+    let outputs = tx.outputs.iter().map(output).fold(0, usize::saturating_add);
+    size_of::<ChainTx>()
+        .saturating_add(tx.inputs.len().saturating_mul(size_of::<OutputRef>()))
+        .saturating_add(
+            tx.required_signers
+                .len()
+                .saturating_mul(size_of::<Hash28>()),
+        )
+        .saturating_add(outputs)
+}
+
 fn no_block(height: u64) -> ChainError {
     ChainError::Unavailable(format!("the indexer has no block at height {height}"))
 }
@@ -941,14 +1057,20 @@ fn single<T: DeserializeOwned>(endpoint: &str, answer: &[u8]) -> Result<T, Chain
     }
 }
 
-/// The tip, with the time its slot began.
+/// The tip as a Koios instance states it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Tip {
-    block: BlockRef,
-    unix_ms: u64,
+pub struct KoiosTip {
+    /// The last block.
+    pub block: BlockRef,
+    /// When the block's slot began, in milliseconds since the Unix epoch.
+    pub unix_ms: u64,
+    /// The ledger epoch the block is in.
+    pub ledger_epoch: u64,
+    /// The block's slot, counted from the first slot of its ledger epoch.
+    pub slot_in_ledger_epoch: u64,
 }
 
-fn parse_tip(answer: &[u8]) -> Result<Tip, ChainError> {
+fn parse_tip(answer: &[u8]) -> Result<KoiosTip, ChainError> {
     const ENDPOINT: &str = "/tip";
     let row: TipRow = single(ENDPOINT, answer)?;
     let height = row
@@ -960,13 +1082,15 @@ fn parse_tip(answer: &[u8]) -> Result<Tip, ChainError> {
         .0
         .checked_mul(1000)
         .ok_or_else(|| malformed(ENDPOINT, "a block time out of range"))?;
-    Ok(Tip {
+    Ok(KoiosTip {
         block: BlockRef {
             height: height.0,
             slot: Slot(row.abs_slot.0),
             hash: row.hash.0,
         },
         unix_ms,
+        ledger_epoch: row.epoch_no.0,
+        slot_in_ledger_epoch: row.epoch_slot.0,
     })
 }
 
@@ -1108,7 +1232,9 @@ where
 #[derive(Deserialize)]
 struct TipRow {
     hash: Hex<32>,
+    epoch_no: Num,
     abs_slot: Num,
+    epoch_slot: Num,
     block_time: Num,
     /// The height, under the name it has from version 1.3.2.
     #[serde(default)]
@@ -1284,6 +1410,9 @@ fn watched_outputs(
     const ENDPOINT: &str = "/tx_info";
     let bad = |what| malformed(ENDPOINT, what);
     let mut outputs = Vec::new();
+    // The datums and token names kept, which are in the transaction's own
+    // bytes and so are at most as long as a transaction can be.
+    let mut kept = 0_usize;
     for row in rows {
         let Some(payment) = row.payment_addr.cred.map(|cred| cred.0) else {
             continue;
@@ -1312,6 +1441,14 @@ fn watched_outputs(
                     .map_err(|_| bad("an inline datum that is not hexadecimal"))?,
             ),
         };
+        kept = tokens
+            .iter()
+            .map(|token| token.name.len())
+            .chain(inline_datum.as_ref().map(Vec::len))
+            .fold(kept, usize::saturating_add);
+        if kept > MAX_TX_CBOR_LEN {
+            return Err(bad("outputs longer than a transaction can be"));
+        }
         outputs.push(TxOutput {
             index: u32::try_from(row.tx_index.0)
                 .map_err(|_| bad("an output index out of range"))?,
@@ -1498,10 +1635,11 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        assemble, check_base_url, decode_tx, digits_u64, parse_genesis, parse_rows, parse_tip,
-        slot_length_ms, Blake2b256, BlockRow, EpochParamsRow, Fraction, Hex, KoiosClient,
-        KoiosConfig, KoiosConfigError, Num, TipRow, TxCborRow, TxInfoRow, TxParts, TxRefRow,
-        MAX_ATTEMPTS, MAX_DATUM_LEN, MAX_PAGE_SIZE, MAX_TX_BATCH, MAX_TX_CBOR_LEN,
+        assemble, check_base_url, decode_tx, digits_u64, next_wait, parse_genesis, parse_rows,
+        parse_tip, slot_length_ms, Blake2b256, BlockRow, EpochParamsRow, Fraction, Hex,
+        KoiosClient, KoiosConfig, KoiosConfigError, Num, TipRow, TxCborRow, TxInfoRow, TxParts,
+        TxRefRow, MAX_ATTEMPTS, MAX_DATUM_LEN, MAX_PAGE_SIZE, MAX_TIMEOUT, MAX_TX_BATCH,
+        MAX_TX_CBOR_LEN, MAX_WAIT,
     };
     use crate::chain::{devnet, ChainError, Hash28, Hash32, OutputRef};
     use blake2::Digest;
@@ -1782,6 +1920,25 @@ mod tests {
         assert!(!format!("{client:?}").contains("a-secret-token"));
     }
 
+    /// The wait before each further attempt doubles, up to its greatest
+    /// value, so that all the waits of one request add up to at most that
+    /// value once for each attempt.
+    #[test]
+    fn the_wait_doubles_up_to_its_greatest_value() {
+        let second = Duration::from_secs(1);
+        assert_eq!(next_wait(second), Duration::from_secs(2));
+        assert_eq!(next_wait(Duration::ZERO), Duration::ZERO);
+        assert_eq!(next_wait(Duration::from_secs(20)), MAX_WAIT);
+        assert_eq!(next_wait(MAX_WAIT), MAX_WAIT);
+        let mut wait = Duration::from_millis(500);
+        let mut total = Duration::ZERO;
+        for _ in 1..MAX_ATTEMPTS {
+            total += wait;
+            wait = next_wait(wait);
+        }
+        assert!(total <= MAX_WAIT * MAX_ATTEMPTS, "{total:?}");
+    }
+
     #[test]
     fn the_defaults_are_those_stated() {
         let config = KoiosConfig::new("https://indexer.example", 2);
@@ -1790,6 +1947,7 @@ mod tests {
         assert_eq!(config.tx_batch, 50);
         assert_eq!(config.max_body_bytes, 32 * 1024 * 1024);
         assert_eq!(config.max_range_txs, 100_000);
+        assert_eq!(config.max_range_bytes, 256 * 1024 * 1024);
         assert_eq!(config.attempts, 5);
         assert_eq!(config.backoff, Duration::from_millis(500));
         assert_eq!(config.bearer_token, None);
@@ -1803,7 +1961,13 @@ mod tests {
     #[test]
     fn a_limit_is_held_to_its_maximum() {
         type Set = fn(&mut KoiosConfig, bool);
-        let cases: [(&str, Set); 3] = [
+        let cases: [(&str, Set); 5] = [
+            ("timeout", |config, over| {
+                config.timeout = MAX_TIMEOUT + Duration::from_nanos(u64::from(over));
+            }),
+            ("backoff", |config, over| {
+                config.backoff = MAX_WAIT + Duration::from_nanos(u64::from(over));
+            }),
             ("page_size", |config, over| {
                 config.page_size = MAX_PAGE_SIZE + usize::from(over);
             }),

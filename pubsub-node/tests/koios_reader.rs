@@ -27,7 +27,7 @@ use blake2::{Blake2b, Digest};
 use minicbor::data::Tag;
 use minicbor::Encoder;
 use proptest::prelude::*;
-use pubsub_node::chain::koios::{check_base_url, MAX_DATUM_LEN};
+use pubsub_node::chain::koios::{check_base_url, KoiosTip, MAX_DATUM_LEN, MAX_TX_CBOR_LEN};
 use pubsub_node::chain::{
     build_snapshot, encode_node, encode_parameters, encode_topic, Authority, BeaconSource,
     BlockRef, ChainError, ChainSource, ChainTx, CipRules, ClockAnchor, Credential, DatumPolicy,
@@ -495,6 +495,56 @@ fn a_height_without_a_block_is_unavailable() {
     assert!(matches!(error, ChainError::Unavailable(_)), "{error}");
 }
 
+/// Height 0 is the chain before any block, as on every other source: it
+/// is not asked for.
+#[test]
+fn the_chain_before_any_block_is_at_height_zero() {
+    let stub = Stub::serve(from_fixtures);
+    assert_eq!(
+        stub.client().block_at(0).expect("height 0"),
+        BlockRef {
+            height: 0,
+            slot: Slot(0),
+            hash: [0; 32],
+        }
+    );
+    assert!(stub.asked_for("/blocks").is_empty());
+}
+
+/// The tip states the ledger epoch it is in and its slot in it, under
+/// either name of its height.
+#[test]
+fn the_tip_states_its_ledger_epoch() {
+    for file in ["tip.json", "tip_before_1_3_2.json"] {
+        let stub = Stub::serve(fixtures_but("/tip", Reply::ok(recorded(file))));
+        assert_eq!(
+            stub.client().ledger_tip().expect("a tip"),
+            KoiosTip {
+                block: recorded_tip(),
+                unix_ms: 1_736_726_599_000,
+                ledger_epoch: 811,
+                slot_in_ledger_epoch: 199,
+            },
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_tip_without_its_ledger_epoch_is_malformed() {
+    for field in ["epoch_no", "epoch_slot"] {
+        let tip = edited("tip.json", 0, |row| {
+            row.as_object_mut().expect("a row").remove(field);
+        });
+        let stub = Stub::serve(fixtures_but("/tip", tip));
+        let error = stub.client().tip().expect_err("no ledger epoch");
+        assert!(
+            matches!(error, ChainError::Malformed(_)),
+            "{field}: {error}"
+        );
+    }
+}
+
 #[test]
 fn the_genesis_is_read() {
     let stub = Stub::serve(from_fixtures);
@@ -791,6 +841,35 @@ fn an_inline_datum_over_the_limit_is_given_as_no_datum() {
     let read = read_recorded(&stub).expect("the transactions");
     assert_eq!(read[0].outputs[0].inline_datum, None);
     assert_eq!(read[0].outputs[0].lovelace, 5_000_000, "the output stays");
+}
+
+/// The datums and token names kept of one transaction are at most the
+/// greatest length of a transaction: its outputs are in its own bytes.
+#[test]
+fn what_is_kept_of_one_transaction_is_bounded_by_its_greatest_length() {
+    let outputs_of = |count: usize| {
+        edited("tx_info.json", 0, move |row| {
+            let first = row["outputs"][0].clone();
+            let outputs: Vec<Value> = (0..count)
+                .map(|index| {
+                    let mut output = first.clone();
+                    output["tx_index"] = json!(index);
+                    output["inline_datum"]["bytes"] = json!("00".repeat(MAX_DATUM_LEN));
+                    output
+                })
+                .collect();
+            row["outputs"] = Value::Array(outputs);
+        })
+    };
+    let within = MAX_TX_CBOR_LEN / (MAX_DATUM_LEN + 32);
+    let stub = Stub::serve(fixtures_but("/tx_info", outputs_of(within)));
+    let read = read_recorded(&stub).expect("the transactions");
+    assert_eq!(read[0].outputs.len(), within);
+
+    let over = MAX_TX_CBOR_LEN / MAX_DATUM_LEN + 1;
+    let stub = Stub::serve(fixtures_but("/tx_info", outputs_of(over)));
+    let error = read_recorded(&stub).expect_err("more than a transaction holds");
+    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
 }
 
 /// A token's name is at most 32 bytes, the ledger's limit, or no name.
@@ -1472,12 +1551,13 @@ fn a_token_that_a_header_cannot_carry_is_refused() {
 #[test]
 fn a_limit_of_zero_is_refused() {
     type Set = fn(&mut KoiosConfig);
-    let cases: [(&str, Set); 6] = [
+    let cases: [(&str, Set); 7] = [
         ("timeout", |config| config.timeout = Duration::ZERO),
         ("page_size", |config| config.page_size = 0),
         ("tx_batch", |config| config.tx_batch = 0),
         ("max_body_bytes", |config| config.max_body_bytes = 0),
         ("max_range_txs", |config| config.max_range_txs = 0),
+        ("max_range_bytes", |config| config.max_range_bytes = 0),
         ("attempts", |config| config.attempts = 0),
     ];
     for (name, set) in cases {
@@ -2124,8 +2204,10 @@ fn a_batch_whose_answer_is_over_the_limit_is_asked_for_in_halves() {
     assert!(matches!(error, ChainError::Malformed(_)), "{error}");
 }
 
+/// A range with more transactions than one answer may hold is too large,
+/// with the range named, so that the caller can ask for it in parts.
 #[test]
-fn a_range_with_more_transactions_than_allowed_is_malformed() {
+fn a_range_with_more_transactions_than_allowed_is_too_large() {
     let history = seven_transactions();
     let mut config = history.stub.config();
     config.max_range_txs = 6;
@@ -2133,11 +2215,110 @@ fn a_range_with_more_transactions_than_allowed_is_malformed() {
     let error = client
         .transactions(&[WATCHED_A], 0, 5)
         .expect_err("seven transactions");
-    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
+    assert!(
+        matches!(error, ChainError::RangeTooLarge { after: 0, upto: 5 }),
+        "{error}"
+    );
+    // In two parts, each is within the bound.
+    let mut parts = client.transactions(&[WATCHED_A], 0, 3).expect("three");
+    parts.extend(client.transactions(&[WATCHED_A], 3, 5).expect("four"));
+    assert_eq!(parts.len(), 7);
 
     let mut config = history.stub.config();
     config.max_range_txs = 7;
     let mut client = KoiosClient::new(config).expect("a client");
+    assert_eq!(
+        client
+            .transactions(&[WATCHED_A], 0, 5)
+            .expect("seven")
+            .len(),
+        7
+    );
+}
+
+/// Only the transactions of the range count against its bound: not those
+/// at its first height, which the instance lists as well, nor those above
+/// its last, which an instance that does not apply the filter lists.
+#[test]
+fn only_the_transactions_of_the_range_count_against_its_bound() {
+    let mut history = seven_transactions();
+    for unfiltered in [false, true] {
+        history.ledger.lock().expect("the ledger").unfiltered = unfiltered;
+        let mut config = history.stub.config();
+        config.max_range_txs = 1;
+        let mut client = KoiosClient::new(config).expect("a client");
+        for (after, upto) in [(4, 5), (1, 2)] {
+            let read = client
+                .transactions(&[WATCHED_A], after, upto)
+                .expect("one transaction");
+            assert_eq!(
+                read,
+                history
+                    .memory
+                    .transactions(&[WATCHED_A], after, upto)
+                    .expect("the chain in memory"),
+                "above {after} up to {upto}, unfiltered: {unfiltered}"
+            );
+            assert_eq!(read.len(), 1);
+        }
+        let error = client
+            .transactions(&[WATCHED_A], 0, 1)
+            .expect_err("two transactions");
+        assert!(
+            matches!(error, ChainError::RangeTooLarge { after: 0, upto: 1 }),
+            "{error}"
+        );
+    }
+}
+
+/// An instance that gives the same rows on every page would be asked for
+/// pages for ever. The rows read are bounded, those beside the range
+/// included.
+#[test]
+fn an_instance_that_gives_the_same_page_for_ever_is_malformed() {
+    let rows: Value = serde_json::from_slice(&recorded("credential_txs.json")).expect("JSON");
+    let row = rows[0].clone();
+    let page = Value::Array(vec![row; 1000]);
+    let stub = Stub::serve(fixtures_but("/credential_txs", Reply::json(&page)));
+    let mut config = stub.config();
+    config.max_range_txs = 10;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let error = client
+        .transactions(&both_registries(), 3_000_000, 3_000_010)
+        .expect_err("pages without end");
+    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
+    assert!(stub.asked_for("/credential_txs").len() <= 12);
+}
+
+/// What one range makes the reader hold is bounded in bytes as well, over
+/// all its batches together, and no batch is asked for once it is over.
+#[test]
+fn a_range_over_its_bytes_is_too_large() {
+    let history = seven_transactions();
+    let mut config = history.stub.config();
+    config.tx_batch = 1;
+    config.max_range_bytes = 1000;
+    let mut client = KoiosClient::new(config).expect("a client");
+    // One transaction of one input and one output is a few hundred bytes.
+    assert_eq!(
+        client
+            .transactions(&[WATCHED_A], 4, 5)
+            .expect("one transaction")
+            .len(),
+        1
+    );
+    let asked_before = history.stub.asked_for("/tx_info").len();
+    let error = client
+        .transactions(&[WATCHED_A], 0, 5)
+        .expect_err("seven transactions");
+    assert!(
+        matches!(error, ChainError::RangeTooLarge { after: 0, upto: 5 }),
+        "{error}"
+    );
+    let asked = history.stub.asked_for("/tx_info").len() - asked_before;
+    assert!(asked < 7, "{asked} batches asked for");
+
+    let mut client = history.client();
     assert_eq!(
         client
             .transactions(&[WATCHED_A], 0, 5)
@@ -2177,7 +2358,7 @@ fn the_tip_and_the_blocks_are_those_of_the_chain_in_memory() {
         client.tip().expect("a tip"),
         history.memory.tip().expect("a tip")
     );
-    for height in 1..=5 {
+    for height in 0..=5 {
         assert_eq!(
             client.block_at(height).expect("a block"),
             history.memory.block_at(height).expect("a block")

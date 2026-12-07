@@ -51,7 +51,7 @@ pub use index::{
     ViewError,
 };
 #[cfg(feature = "indexer")]
-pub use koios::{KoiosClient, KoiosConfig, KoiosConfigError, KoiosGenesis};
+pub use koios::{KoiosClient, KoiosConfig, KoiosConfigError, KoiosGenesis, KoiosTip};
 pub use memory::{MemoryChain, MemoryOutput, MemoryTx};
 pub use plutus_data::{CborFault, PlutusData};
 pub use snapshot::{
