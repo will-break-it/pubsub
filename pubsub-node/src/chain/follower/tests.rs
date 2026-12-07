@@ -3448,21 +3448,91 @@ proptest! {
 }
 
 #[test]
-fn after_a_rollback_to_a_chain_with_no_deployment_no_epoch_is_looked_at_again() {
+fn after_a_rollback_to_a_chain_with_no_deployment_an_epoch_given_is_measured_where_it_was_read() {
     let (mut world, _) = given_epoch_three();
 
-    // The chain that takes the place has no deployment. The parameters
-    // read from the chain before are not those of this one: there is no
-    // schedule, nothing is said of epoch 3, and the status names the
-    // epoch after it.
+    // The chain that takes the place has no deployment. A node may be in
+    // epoch 3, which the chain as it is does not hold: the epoch is read
+    // again at the cutoff its snapshot was read at, and has diverged.
     world.source.chain().rollback_to(0);
     world.block(901, Vec::new());
     let b2 = world.block(987, Vec::new());
     assert_eq!(
         world.poll(),
-        vec![rolled_back(2), healthy(b2), unreadable(4)]
+        vec![rolled_back(2), healthy(b2), unreadable(3), diverged(3)]
+    );
+    // For as long as it is so.
+    assert_eq!(world.poll(), vec![healthy(b2), unreadable(3), diverged(3)]);
+
+    // Once the wall clock has left epoch 3 it is let go, with its keys.
+    // The parameters read from the chain before are not those of this
+    // one: no cutoff is computed for epoch 4, no block is asked for at
+    // it, and the status names the epoch after the last given.
+    world.source.asked();
+    assert_eq!(
+        world.poll_at(1150),
+        vec![
+            healthy(b2),
+            diverged(3),
+            unreadable(4),
+            Seen::Keys(BTreeSet::new()),
+        ],
+    );
+    let asked = world.source.asked();
+    assert!(
+        !asked
+            .iter()
+            .any(|asked| matches!(asked, Asked::BlockAfter(_))),
+        "{asked:?}"
+    );
+    // The epoch named stays the one after the last given, though no
+    // epoch is followed any more.
+    assert_eq!(world.poll(), vec![healthy(b2), unreadable(4)]);
+}
+
+#[test]
+fn an_epoch_given_before_that_reads_as_it_did_is_given_again_though_the_horizon_cannot_be_read() {
+    let (mut world, given) = given_epoch_three();
+
+    // In the chain that takes the place of the one read, the parameter
+    // output is spent after the cutoff of epoch 3. The registries at the
+    // cutoff are what they were: the epoch is given again, and the status
+    // names the epoch after it.
+    world.source.chain().rollback_to(1);
+    let b2 = world.block(987, vec![tx(0xd5).spends(0xd0, 0)]);
+    assert_eq!(
+        world.poll(),
+        vec![rolled_back(2), healthy(b2), given, unreadable(4)]
     );
     assert_eq!(world.poll(), vec![healthy(b2), unreadable(4)]);
+}
+
+#[test]
+fn after_a_rollback_to_a_chain_with_no_deployment_the_running_epoch_has_diverged_first() {
+    // Epoch 3 is given and the wall clock is in it; epoch 4 is given too.
+    let (mut world, _) = given_epoch_three();
+    world.block(1086, Vec::new());
+    assert_eq!(epochs_given(&world.poll_at(1060)), vec![4]);
+
+    // The chain that takes the place has no deployment. The pass ends at
+    // the first epoch that has diverged, as at any epoch that cannot be
+    // prepared.
+    world.source.chain().rollback_to(0);
+    world.block(900, Vec::new());
+    world.block(986, Vec::new());
+    let b3 = world.block(1087, Vec::new());
+    assert_eq!(
+        world.poll(),
+        vec![rolled_back(3), healthy(b3), unreadable(3), diverged(3)]
+    );
+
+    // Once the wall clock is in epoch 4, epoch 3 is let go and epoch 4
+    // has diverged. The keys stay: epoch 4 holds them still.
+    assert_eq!(
+        world.poll_at(1150),
+        vec![healthy(b3), diverged(3), unreadable(4), diverged(4)]
+    );
+    assert_eq!(world.poll(), vec![healthy(b3), unreadable(4), diverged(4)]);
 }
 
 #[test]

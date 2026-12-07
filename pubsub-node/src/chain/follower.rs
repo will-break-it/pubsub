@@ -54,7 +54,8 @@
 //!   from. The same when the parameters cannot be read at the horizon, so
 //!   that no cutoff can be computed: the status then names the epoch after
 //!   the last one given, or epoch 0 if none was, since there is no
-//!   schedule to name another by.
+//!   schedule to name another by. It is given after the epochs given
+//!   before a rollback were looked at again (below).
 //! - [`ScheduleInconsistent`](ChainStatus::ScheduleInconsistent): the
 //!   parameters at the cutoff place the epoch at another cutoff than those
 //!   at the horizon; or the schedule gives the epoch no cutoff, no start
@@ -115,8 +116,12 @@
 //! where it was given, and the epoch is `ScheduleInconsistent` and has
 //! diverged.
 //!
-//! While the parameters cannot be read at the horizon, no epoch is looked
-//! at again: there is no schedule to find its cutoff by.
+//! While the parameters cannot be read at the horizon, there is no
+//! schedule and no window of epochs. Each epoch given before is looked at
+//! again all the same, at the cutoff its snapshot was read at, in its
+//! order; the wall clock has left it once it is past the end the epoch was
+//! given with. A node may be in such an epoch, and the chain as it is may
+//! not hold it any more. No epoch that was not given is looked at.
 //!
 //! # What is held, and for how long
 //!
@@ -246,6 +251,9 @@ pub struct FollowerCore {
     pending: VecDeque<Ingested>,
     /// The epochs whose inputs were given.
     epochs: BTreeMap<EpochIndex, Followed>,
+    /// The greatest epoch whose inputs were ever given. It stays when that
+    /// epoch is let go.
+    last_given: Option<EpochIndex>,
     /// The addresses as last given.
     addresses: BTreeMap<PublicKey, Vec<Endpoint>>,
     /// The snapshot keys as last given.
@@ -297,8 +305,9 @@ struct Followed {
 
 /// What a poll needs of the horizon to prepare epochs.
 struct Pass {
-    parameters: ParametersDatum,
-    schedule: EpochSchedule,
+    /// The parameters at the horizon and their schedule, if they can be
+    /// read.
+    placing: Option<(ParametersDatum, EpochSchedule)>,
     horizon: BlockRef,
     wall_slot: Slot,
 }
@@ -406,6 +415,7 @@ impl FollowerCore {
             cursor: Cursor::new(&config, &rules),
             pending: VecDeque::new(),
             epochs: BTreeMap::new(),
+            last_given: None,
             addresses: BTreeMap::new(),
             snapshot_keys: Arc::default(),
             config,
@@ -647,53 +657,53 @@ impl FollowerCore {
         horizon: BlockRef,
         out: &mut Vec<FollowerOutput>,
     ) -> Result<(), Interrupted> {
-        let read = self.parameters.as_ref().ok().and_then(|parameters| {
+        let placing = self.parameters.as_ref().ok().and_then(|parameters| {
             let schedule = EpochSchedule::from_parameters(parameters).ok()?;
             Some((parameters.clone(), schedule))
         });
-        let Some((parameters, schedule)) = read else {
-            // No parameters, no schedule: no cutoff can be computed, and
-            // the epoch that cannot be prepared has no number of its own.
-            let epoch = self
-                .epochs
-                .keys()
-                .next_back()
-                .map_or(EpochIndex::ZERO, |last| {
-                    last.checked_next().unwrap_or(*last)
-                });
-            out.push(FollowerOutput::Status(ChainStatus::ParameterUnreadable {
-                epoch,
-            }));
-            return Ok(());
-        };
-        let window = window(&schedule, wall_slot, self.config.prepare_ahead);
-        // The epochs given before a rollback that the wall clock has left:
-        // nothing is prepared for them, and they are looked at again.
-        let left: Vec<EpochIndex> = self
+        let window = placing
+            .as_ref()
+            .and_then(|(_, schedule)| window(schedule, wall_slot, self.config.prepare_ahead));
+        // The epochs given before a rollback that are looked at again
+        // before those of the window, each with whether the wall clock has
+        // left it: nothing is prepared for one it has left. With a
+        // schedule at the horizon these are the epochs before the window.
+        // With none there is no window, and each epoch given before is
+        // looked at where its snapshot was read; the wall clock has left
+        // it once it is past the end the epoch was given with.
+        let again: Vec<(EpochIndex, bool)> = self
             .epochs
             .iter()
-            .filter(|(epoch, followed)| {
-                followed.live.is_none() && window.is_none_or(|(first, _)| **epoch < first)
+            .filter(|(_, followed)| followed.live.is_none())
+            .filter_map(|(epoch, followed)| {
+                if placing.is_some() {
+                    window
+                        .is_none_or(|(first, _)| *epoch < first)
+                        .then_some((*epoch, true))
+                } else {
+                    let left = followed
+                        .snapshot
+                        .schedule
+                        .end_slot(*epoch)
+                        .is_ok_and(|end| end <= wall_slot);
+                    Some((*epoch, left))
+                }
             })
-            .map(|(epoch, _)| *epoch)
             .collect();
         let ahead = window
             .into_iter()
             .flat_map(|(first, last)| first.get()..=last.get())
-            .map(EpochIndex::new);
+            .map(|epoch| (EpochIndex::new(epoch), false));
+        let unplaced = placing.is_none();
         let pass = Pass {
-            parameters,
-            schedule,
+            placing,
             horizon,
             wall_slot,
         };
-        let epochs = left
-            .into_iter()
-            .map(|epoch| (epoch, true))
-            .chain(ahead.map(|epoch| (epoch, false)));
         let mut let_go = false;
         let mut ended = Ok(());
-        for (epoch, left) in epochs {
+        let mut refused = false;
+        for (epoch, left) in again.into_iter().chain(ahead) {
             let status = match self.look_at(source, &pass, epoch, out) {
                 Ok(Looked::Done) => continue,
                 Ok(Looked::Waiting) => break,
@@ -719,7 +729,19 @@ impl FollowerCore {
                 // now: it holds nothing the epoch is derived from.
                 out.push(diverged);
             }
+            refused = true;
             break;
+        }
+        if unplaced && ended.is_ok() && !refused {
+            // No parameters, no schedule: no cutoff can be computed for an
+            // epoch not given before, and the epoch that cannot be
+            // prepared has no number of its own.
+            let epoch = self
+                .last_given
+                .map_or(EpochIndex::ZERO, |last| last.checked_next().unwrap_or(last));
+            out.push(FollowerOutput::Status(ChainStatus::ParameterUnreadable {
+                epoch,
+            }));
         }
         if let_go {
             // An epoch that was let go may have taken keys with it. The
@@ -759,26 +781,33 @@ impl FollowerCore {
             }
         }
 
-        let parameters = &pass.parameters;
-        let placed = cutoff_slot(
-            &pass.schedule,
-            &parameters.beacon,
-            parameters.cutoff_margin,
-            epoch,
-        );
+        let placed = pass.placing.as_ref().map(|(parameters, schedule)| {
+            cutoff_slot(
+                schedule,
+                &parameters.beacon,
+                parameters.cutoff_margin,
+                epoch,
+            )
+        });
         let cutoff = match (placed, read_at) {
-            (Ok(cutoff), _) => cutoff,
+            (Some(Ok(cutoff)), _) => cutoff,
             // The schedule at the horizon is anchored at a later epoch
-            // and says nothing of this one, which was given before. That
-            // is no change to what the epoch was derived from. The
-            // registries are read where its snapshot was read, and have
-            // to place the epoch there as they did.
-            (Err(ScheduleError::BeforeAnchor(_)), Some(read_at)) => read_at,
+            // and says nothing of this one, which was given before; or
+            // there are no parameters at the horizon to say anything of
+            // it. Neither is a change to what the epoch was derived from.
+            // The registries are read where its snapshot was read, and
+            // have to place the epoch there as they did.
+            (Some(Err(ScheduleError::BeforeAnchor(_))) | None, Some(read_at)) => read_at,
             // A schedule that has a start for the epoch and no cutoff does
             // not place it: not at all, and so not where it was read if it
             // was given before.
-            (Err(_), _) => {
+            (Some(Err(_)), _) => {
                 return Ok(Looked::Refused(ChainStatus::ScheduleInconsistent { epoch }));
+            }
+            // With no parameters at the horizon only epochs given before
+            // are looked at; this is for completeness.
+            (None, None) => {
+                return Ok(Looked::Refused(ChainStatus::ParameterUnreadable { epoch }));
             }
         };
         if pass.horizon.slot <= cutoff {
@@ -934,6 +963,7 @@ impl FollowerCore {
             live: Some(accumulator),
         };
         self.epochs.insert(epoch, followed);
+        self.last_given = self.last_given.max(Some(epoch));
 
         let kept = usize::try_from(
             self.config
