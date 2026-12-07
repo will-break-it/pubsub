@@ -2435,7 +2435,7 @@ in the library.
       range (W32-5); a full page of heads is partial only if a publisher is
       left (W32-6). Files beyond the plan's list: W32-7. No dependency,
       `Cargo.lock` unchanged.
-- [ ] T116 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T116 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: one `Message` variant, dropped
@@ -2446,12 +2446,32 @@ in the library.
       test (12), and the six pin tests with their recorded digests. A
       prototype state drops the variant as `recovery_disabled` and sends
       nothing (`a_node_in_the_prototype_profile_drops_the_exchange`).
+      After the review (`analysis.md`, addendum 27; `deviations.md`,
+      W32-9): all three pass at each of its commits; 1845 tests in the
+      library (1831), 21 in the allocation test (20), and the six pin
+      tests with their recorded digests.
 
 ---
 
 ## WP33 — Catch-up and the publisher cursor
 
 **Story**: US7 · **Depends on**: WP26, WP32 · **Size**: M · **ADR**: 0059
+
+**Note (from the review of WP32)**: what a responder sends differs from
+appendix D 2.9 and 3.5 in three places the requester has to follow
+(`deviations.md`, W32-1, W32-5, W32-6). A partial page of heads names
+the last publisher the responder looked at, which is at or above the
+last publisher of the page and not always equal to it, and the page may
+hold no head at all: check C6 is "`next` is at or above the last
+group's publisher and above the request's `after`". A responder looks at
+256 streams for one request, so a topic of which it holds many streams
+it does not serve takes a page for every 256; `catchup_max_pages` has
+to allow for that. A peer is told `Busy` once in a tick: of two requests
+at one peer that the peer's allowance does not cover, one is answered
+`Busy` and the other is not answered, so a `Busy` from a peer says of
+every request pending at that peer what it says of its own. Checks C1
+and V1 (an empty or busy response carries no message) are the codec's
+now and cannot fail for a response that came over a session.
 
 - [ ] T117 [US7] Tests first (through `apply`, several states exchanging
       effects), failing for the right reason before T118: a round starts at

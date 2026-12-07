@@ -3277,7 +3277,9 @@ ADR 0055, section "The four bodies of the recovery exchange (WP32)", as
 that record asked. This section has the rest: what was built where the
 design documents differ from one another, are silent, or could not be
 built as written. Serving budgets are the subject of ADR 0059, which a
-later package writes; W32-3 to W32-6 are what it has to take up.
+later package writes; W32-3 to W32-6 are what it has to take up. The
+review of the package changed four of the entries below, and W32-9 says
+which and why.
 
 ### W32-1 — the bodies under the one codec
 
@@ -3312,6 +3314,26 @@ later package writes; W32-3 to W32-6 are what it has to take up.
   `2 * MAX_HEAD_PUBLISHERS`. A message's size in a response is computed
   from its fields and not by encoding it; a property holds the two
   equal.
+- **An empty or busy response carries no message** (from the review).
+  Appendix D 3.5 and 3.6 have this as the requester's first structural
+  check (C1 and V1), after the response was read. It is built into the
+  codec:
+  the reader refuses such a response at the head of the first list that
+  announces a message, after the list's own limit and before a message
+  is looked for, as `BadValue` for the status, and `validate` refuses
+  the same. So a peer cannot have a node read a quarter of a megabyte
+  behind the status that means "ask again", and the requester's C1 and
+  V1 cannot fail for a response that came over a session. A partial
+  response without a message is a response (W32-6).
+- **`validate` refuses for what the reader refuses for** (from the
+  review). The rules of a list are stated once and applied in one
+  order by both: the number of messages; the status; for each message
+  the length of its encoding, the bytes of the response so far, and
+  then its payload. Before, `validate` looked at the payload first and
+  the two named different limits for a response that broke two.
+  `to_wire` converts the messages of a response before it holds the
+  body to its rules, so there a payload over the limit is refused for
+  the payload whatever else the response breaks.
 
 ### W32-2 — one commit dropped the exchange everywhere
 
@@ -3377,8 +3399,20 @@ Appendix D 3.7, with these differences:
   structurally invalid responses, the struck set is the requester's
   (WP33, WP34), and over a session the decoder refuses such a request
   before the core sees it.
-- **A peer told `Busy` once in a tick** is not answered again in it; the
-  request is dropped as `serve_budget_exhausted`.
+- **A peer told `Busy` once in a tick** is not told again in it,
+  whichever allowance the `Busy` is for: one that does not cover a
+  request, or one that covers the request and not the first message of
+  its answer (W32-6). In the first case the further request is dropped
+  uncharged, as before. In the second it was looked up and stays
+  charged, and what would be a second `Busy` is not sent. Both are
+  dropped as `serve_budget_exhausted`. A request the allowance covers
+  is answered in the same tick. As first built, a `Busy` for an answer
+  was sent every time; the review found that against R12, "at most one
+  `Busy` per peer per tick". **For WP33**: a requester with two requests
+  at one peer may see one `Busy` and nothing for the other.
+- **The order is fixed and pinned** (from the review): the epoch, the
+  subscription, the link, the range. A request that fails more than one
+  is dropped for the first.
 - **A response** is dropped as `unsolicited_response`: the node sends no
   request before WP33, so none can answer one. The messages inside are
   not looked at.
@@ -3398,16 +3432,42 @@ Built as appendix D 2.9 states them, step for step, and:
   (`recovery::wire::embedded_size`).
 - **The allowance is capped inside** at `MAX_RESPONSE_BYTES`, so that
   the functions hold to the limit whatever they are handed.
-- **A full page is partial only if a publisher is left.** The appendix
-  stops "after `MAX_HEAD_PUBLISHERS` publishers" and calls a page that
-  stopped early partial. A page of 64 publishers after which no
-  acceptable publisher remains is `Complete`: the requester is not sent
-  for an empty page.
+- **A catch-up request has the node look at 256 streams at most** (from
+  the review; `MAX_HEAD_STREAMS_EXAMINED`, four times
+  `MAX_HEAD_PUBLISHERS`, the node's own limit and no part of the
+  exchange). The appendix passes over a stream that is not acceptable
+  without counting it, so one request, which costs its sender 512 bytes
+  of allowance, could have the node walk every stream of the topic, up
+  to `max_streams_per_topic` (65,536): a node keeps the bodies of a
+  publisher that lost its standing until they expire. The allowance in
+  bytes did not bound the work a linked peer could draw. Now a page
+  ends after 256 streams, included or passed over.
+- **`next` is the last publisher the page dealt with**, included or
+  passed over, and not the last it included as in the appendix. A page
+  that ended before the streams did is `Partial` whatever it holds:
+  fewer publishers than a page may, or none. The next request begins
+  behind everything this one looked at. **For WP33 and ADR 0059**: the
+  requester's check C6 ("`next` equals the last group's publisher")
+  has to be "`next` is at or above the last group's publisher and
+  above the request's `after`", and a partial page without a head is a
+  page. A round over a topic with many streams the peer does not serve
+  takes a page for every 256 of them; `catchup_max_pages` (256) covers
+  `max_streams_per_topic` at its default and no more.
+- **A full page is partial only if a publisher is left**, where that is
+  found within the 256 streams. The appendix stops "after
+  `MAX_HEAD_PUBLISHERS` publishers" and calls a page that stopped early
+  partial. A page of 64 publishers after which the topic has no stream
+  the node serves is `Complete`: the requester is not sent for an empty
+  page. If the node has looked at 256 streams and not reached the end,
+  the page is `Partial` and the next one may be `Empty`.
 - **`Busy` from the store is charged.** A request whose first message
   the allowance does not cover was looked up and costs
   `REQUEST_COST_BYTES`; the next one finds less, and soon the budget
   answers. `ResponseStatus::Busy` said "nothing was looked up"; it now
-  says the response carries nothing.
+  says the response carries nothing. A page of heads is `Busy` when the
+  first publisher the node would serve does not fit, whatever it passed
+  over before. Such a `Busy` is sent once per peer and tick like the
+  budget's (W32-5).
 - **A reversed range is `Empty`** and a range longer than 64 is answered
   with at most 64 messages: the functions do not rely on the caller's
   check.
@@ -3462,6 +3522,61 @@ file; `tasks.md`. No dependency, `Cargo.lock` unchanged.
   through `apply`, 9 more in `src/wire/convert.rs`, 8 more in
   `tests/wire_allocation.rs` (20); 1831 in the library with all
   features (1713 before the package).
+
+### W32-9 — what the review found
+
+Eight findings (`analysis.md`, addendum 27, F157 to F164), all
+confirmed and all resolved. Four changed what a node does; the entries
+above have them where they belong.
+
+- **Changed**: a catch-up request looks at 256 streams at most, and
+  `next` is the last publisher dealt with (W32-6, F163); an empty or
+  busy response carries no message (W32-1, F164); a `Busy` for an
+  answer is sent once per peer and tick (W32-5, F162); `validate`
+  names the limit the reader names (W32-1, F159).
+- **Tests that could not fail**, each rule as it was and now with a
+  test: a peer's class is that of the topic it asks about (W32-4,
+  F157: every fixture selected on one topic); the order of the checks
+  of a request (W32-5, F158: every refused request failed one check);
+  a stream of a publisher the snapshot does not permit, of which the
+  node holds bodies, is not served (F161: the tests had a publisher
+  revoked at the tip, and a key of which nothing was held, which is
+  answered `Empty` whatever the rule; that test is removed); the
+  payload rule of `validate` (F159: the property drew four short
+  messages at most).
+- **Single changes**, twenty-nine, each made in the checkout, run
+  against the tests named and taken back; every one fails at least one
+  test. Six to `src/state/recovery.rs` against `cip_serving` and
+  `recovery::serve`, each failing exactly the new test for it: the
+  class read for any topic; the link before the subscription; the
+  range before the link; the subscription before the epoch; the four
+  checks reversed; a stream served unless revoked at the tip. Nine to
+  `src/recovery/wire.rs` against the tests of the codec: no payload
+  rule in `validate` (2 tests fail); no length rule (2); the payload
+  first (2); the bytes of the response before the length (1); no
+  status rule (3); the status rule in the reader alone (4); in
+  `validate` alone (5); after the messages were read (2); an empty
+  response that may carry messages (3). Eight to `serve_heads`: no
+  bound (3); one stream more (3); one fewer (3); a stream passed over
+  not named (4); a page that looked far enough busy (2); or complete
+  (3); a busy page that names what it passed over (1); a full page
+  that looks no further (2). Six to the rule of one `Busy`: a `Busy`
+  for an answer always sent (2); never sent (2); not remembered (9);
+  not remembered for a request (3); every answer told once (16); an
+  answer's bytes not charged (6). The message of the commit names the
+  last "a `Busy` that is not sent not charged", which it was not: that
+  a `Busy` that is not sent stays charged is asserted by the test of
+  the rule, level by level, and no single change was run for it. The
+  changes the review itself had found to pass every test are among
+  them and now fail: the class for any topic, the reorderings of the
+  checks, a stream served unless revoked at the tip, and the payload
+  rule deleted from `validate`. A list of changes is a sample and not
+  a proof.
+- **Counts**: 40 tests in `src/recovery/wire.rs` (36), 55 in
+  `src/recovery/serve.rs` (50), 23 in `src/state/tests/cip_serving.rs`
+  (20), 2 more in `src/wire/convert.rs`, 1 more in
+  `tests/wire_allocation.rs` (21); 1845 in the library with all
+  features (1831).
 
 ## WP37 — Indexer-backed reader
 

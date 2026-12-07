@@ -2699,3 +2699,108 @@ declared one (2).
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1716 tests pass in the library (1713 before), and the
 six of the pin with their recorded digests.
+
+## Addendum 27 — 2026-12-07 (WP32 review findings F157–F164)
+
+Numbered in the lane that built WP32, like addenda 25 and 26.
+
+The review of WP32 (`45c19a6` to `dac936a`) made thirteen findings,
+which are eight: three name the unticked task, two the class of a peer,
+two the order of the checks, and two the payload rule of `validate`.
+Each was checked against the code, DESIGN 14.5 to 14.8, appendix D 2.7,
+2.9, 3.5 to 3.7 and R12, and the CIP ("Dissemination, recovery and
+retention": request and response formats, pagination and resource
+limits are left to the activation requirements). All eight are
+confirmed and all are resolved. Four change what a node does: F159,
+F162, F163 and F164. The package has no ADR of its own; the bodies are
+under ADR 0055, which is amended, and the rest is in `deviations.md`,
+WP32, where W32-9 has the tests and the single changes.
+
+- **F157 (MINOR; a peer's class per topic is not pinned)** — W32-4 has a
+  peer selected on one topic and admitted on another draw on the half
+  of the topic it asks about. Checked: confirmed. Every fixture wrote
+  `selected` for the one topic, and a class read for any topic passed
+  every test. **Resolution**: a test,
+  `a_peers_class_is_that_of_the_topic_it_asks_about`, through `apply`
+  with two subscribed topics and two peers, each selected on one and
+  admitted on the other; it also has a peer that used up the admitted
+  half through one topic served on the other.
+- **F158 (MINOR; the order of a request's checks is not pinned)** — the
+  module and W32-5 state the order; each refused request of the tests
+  failed one check. Checked: confirmed, the four checks reversed
+  passed every test. **Resolution**: a test,
+  `a_request_that_fails_two_checks_is_dropped_for_the_first`, with a
+  request for each pair of checks and one that fails all four.
+- **F159 (MINOR; `validate` and the reader name different limits, and
+  the payload rule of `validate` has no test)** — a response with a
+  payload a byte over and both integers at their widest was `payload`
+  to `validate` and `message` to the reader; behind three of the
+  longest it was `payload` and `embedded messages`. The property that
+  holds the two together drew four short messages at most, and
+  deleting the payload rule passed every test. Checked: confirmed,
+  both. **Resolution**: the rules of a list are stated once and
+  applied in the reader's order by both (W32-1; ADR 0055). A second
+  property draws responses around their limits, and
+  `a_message_beyond_a_limit_is_refused_alike_by_validate_and_the_decoder`
+  pins which limit is named where two are broken. The documentation of
+  `to_wire` said a response beyond a limit is refused with the reader's
+  error; `to_wire` converts the messages first, so a payload over the
+  limit is refused for the payload, and it now says that, with a test.
+- **F160 (MINOR; T116 not ticked)** — confirmed. Ticked, with the
+  counts after the review.
+- **F161 (MAJOR; "a stream whose publisher is not authorised is
+  answered `Empty`" is tested for a publisher revoked at the tip
+  only)** — a node holds the bodies of a publisher the next epoch's
+  snapshot leaves out (`cip_recovery`), and a rule that served every
+  stream not revoked at the tip passed every test; the test of a key
+  that never published held nothing of it and passed whatever the
+  rule. Checked: confirmed. The code was right; nothing held it.
+  **Resolution**: a test,
+  `a_stream_of_a_publisher_the_snapshot_does_not_permit_is_answered_empty`,
+  which installs the next epoch from a snapshot without the publisher
+  and asserts that the bodies stay, the range is `Empty`, the heads
+  leave the publisher out, the request is charged, another publisher
+  is served, and a snapshot that permits the publisher again has it
+  served. The vacuous test is removed.
+- **F162 (MINOR; two `Busy` answers to one peer in one tick)** — a
+  `Busy` for an answer the allowance does not cover was sent every
+  time, and a test pinned two in a tick; R12 and the package's own
+  texts say once per peer and tick without exception. Checked:
+  confirmed. Appendix D 2.9 and 3.7 have the same gap: `busy_sent_at`
+  is written by `admit` alone. **Resolution**: the rule holds for
+  both. `ServeBudget::tell_busy` is the one record; what would be a
+  second `Busy` in a tick is not sent, its request stays charged, and
+  it is dropped as `serve_budget_exhausted` (W32-5). The test that
+  pinned two is rewritten, and a second has a `Busy` for an answer
+  followed by a request the allowance does not cover. What it means
+  for a requester with two requests at one peer is noted at WP33.
+- **F163 (MAJOR; a catch-up request costs 512 bytes of allowance and
+  can have the node walk every stream of the topic)** — `serve_heads`
+  passed over streams the node does not serve without counting them,
+  and looked on after a full page; a node keeps such bodies until they
+  expire and holds up to 65,536 streams a topic. Checked: confirmed.
+  Before the change one request over a store of 602 streams, 600 of
+  them not served, asked about all 602; appendix D 2.9 has the same
+  walk. The review's timings were not repeated. **Resolution**: a page ends after
+  `MAX_HEAD_STREAMS_EXAMINED` streams, 256, included or passed over,
+  and a partial page names the last publisher it dealt with (W32-6).
+  Four tests, one with a predicate that counts what it is asked. The
+  requester's check C6 and its limit on pages have to follow; noted at
+  WP33 and for ADR 0059.
+- **F164 (MINOR; an empty or busy response may carry messages)** — the
+  reader and `validate` held a status against `next` only, so
+  `[id, busy, 128 messages, null]` reached the core. Checked:
+  confirmed. The design has the rule as the requester's check C1 and
+  V1. **Resolution**: the reader refuses such a response at the head
+  of the list, before a message is looked for, and `validate` refuses
+  the same (W32-1; ADR 0055). Tests in the module, in the conversion
+  and in the allocation test, which shows that it costs nothing.
+
+Twenty-nine single changes were made in the checkout, the tests named
+in W32-9 run against each, and the files put back; every one fails at
+least one test.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1845 tests pass in the library (1831 before), 21 in
+the allocation test (20), and the six of the pin with their recorded
+digests.

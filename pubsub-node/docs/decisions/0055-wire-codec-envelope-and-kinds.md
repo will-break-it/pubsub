@@ -521,8 +521,9 @@ message's own encoding, the CIP's array of seven, and nothing else.
   <array of at most 64>   conflicts
 ```
 
-The status is 0 complete, 1 partial, 2 empty, 3 busy. None of the four is
-signed: a request is attributed to the authenticated session it arrives
+The status is 0 complete, 1 partial, 2 empty, 3 busy. A response whose
+status is empty or busy carries no message: its lists are empty. None of
+the four is signed: a request is attributed to the authenticated session it arrives
 on, and what a response carries is authenticated by the publishers'
 signatures on the messages inside it. Requests and responses each have a
 class of frames of their own (`FrameClass::RecoveryRequest`,
@@ -540,12 +541,35 @@ limit is below `wire::MAX_MESSAGE_LEN`.
 **The decoder holds a body to all of it**, the rules the CDDL states in
 comments among them: a status above 3, a `next` beside another status than
 partial or none beside a partial one, a range that is reversed or longer
-than 64, a list beyond its limit, an embedded message longer than the
-longest and messages beyond 262,144 bytes together are refused, each with
-the name of its field. A body that was built and not read is held to the
-same rules by its `validate`, which `to_wire` and `from_wire` call, and a
-property holds that the two refuse the same bodies. So a body that no
-honest node writes does not reach the core from a session.
+than 64, a list beyond its limit, a message behind a status that is empty
+or busy, an embedded message longer than the longest and messages beyond
+262,144 bytes together are refused, each with the name of its field. A
+body that was built and not read is held to the same rules by its
+`validate`, which `to_wire` and `from_wire` call. So a body that no honest
+node writes does not reach the core from a session.
+
+The rules of a list are stated once (`MessageList` in
+`src/recovery/wire.rs`) and applied in one order by the reader and by
+`validate`: the number of messages against the list's limit; no message
+behind a status that carries none; then for each message the length of
+its encoding against the longest, the bytes of the response so far
+against 262,144, and what the CIP's decoder requires of the message, of
+which a message that was built can break one rule, the length of its
+payload. A body that breaks more than one rule is refused for the same
+one by both, and two properties hold that: one over bodies of any
+content, one over responses around their limits.
+
+The review of WP32 changed two things here (`deviations.md`, W32-1 and
+W32-9). A status that is empty or busy was held against `next` only, so
+a peer could put as many messages behind "ask again" as a response may
+hold, to be read at every retry; the design has the rule as the
+requester's first structural check (appendix D 3.5 and 3.6, C1 and V1),
+and it is now
+the reader's, at the head of the list and before a message is looked
+for. And `validate` looked at a payload before the length of the
+message and the bytes of the response, so the two named different
+limits for a response that broke two; a property that drew four short
+messages at most could not see it.
 
 **What a peer's bytes can make the decoder do.** A request has no list
 and costs what a link message costs: one request of its body's length
@@ -553,7 +577,9 @@ when it is accepted, for the comparison, and nothing when it cannot be
 read. For a response:
 
 - A list is counted against its limit at its head, before anything else
-  is looked at. One that announces more costs nothing.
+  is looked at. One that announces more costs nothing, and neither does
+  one that announces a message behind a status that is empty or busy,
+  whether or not the messages follow.
 - A list within its limit is given room for the messages the bytes behind
   its head can hold and not for the number it announces: the lesser of the
   announced count and the remaining bytes divided by 174, the shortest
