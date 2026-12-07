@@ -14,20 +14,20 @@
 //! - `store`: the message store. Bodies by hash; per stream and sequence
 //!   number at most two contents; expiry by epoch; byte bounds per stream and
 //!   per topic.
+//! - `tracker`: what a node knows of each stream beyond the bodies it
+//!   holds. Which positions it accepted, which are missing, which it gave
+//!   up; the contents accepted at a few positions whose bodies are gone;
+//!   the stream's acceptance allowance.
+//! - `chain`: the parent-hash checks between a message and its
+//!   neighbours in the store.
 //! - `Recovery`: what a node in the CIP profile holds of all this, its
-//!   settings and its store. The acceptance point that reads and writes it
-//!   is part of the node's state transitions.
+//!   settings, its store, its tracks and the last tick it was told. The
+//!   acceptance point that reads and writes it is part of the node's
+//!   state transitions.
 //!
 //! The constants below are part of the recovery exchange: both ends respect
 //! them, so they are not configuration.
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the acceptance point checks the edges of every message it accepts"
-    )
-)]
 mod chain;
 pub mod config;
 #[cfg_attr(
@@ -38,20 +38,15 @@ pub mod config;
     )
 )]
 mod store;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the acceptance point and the epoch engine drive the tracks"
-    )
-)]
 mod tracker;
 pub mod types;
 
 use crate::cip::message::MAX_ENCODED_LEN;
 
+pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
-pub(crate) use store::{MessageStore, SlotVerdict};
+pub(crate) use store::{accounted_size, MessageStore};
+pub(crate) use tracker::{Contents, SlotClass, StreamTrack, TrackEvent, TrackLimits, Tracks};
 pub use types::{
     AppNotification, ChainCheck, Delivery, DeliverySource, EquivocationEvidence, GapEntry,
     NotificationSink, RecoveryStatus, SeqRange, StreamKey, Tick, UnrecoverableReason,
@@ -96,14 +91,19 @@ pub const ACCEPT_BUCKET_CAPACITY: u64 = 1_048_576;
 /// of the largest payload.
 pub const ACCEPT_BUCKET_REFILL: u64 = 65_792;
 
-/// The recovery state of a node: its settings and the message store they
-/// bound. A node in the CIP profile has one; a node in the prototype
-/// profile has none and keeps its set of message hashes.
+/// The recovery state of a node: its settings, the message store they
+/// bound, and what it tracks of each stream. A node in the CIP profile has
+/// one; a node in the prototype profile has none and keeps its set of
+/// message hashes.
 pub(crate) struct Recovery {
     /// The settings, as validated when the node entered the CIP profile.
     pub(crate) config: RecoveryConfig,
     /// The messages the node has accepted and still holds.
     pub(crate) store: MessageStore,
+    /// The streams the node tracks, by topic and publisher.
+    pub(crate) tracks: Tracks,
+    /// The latest tick the slot clock told the node. It never goes back.
+    pub(crate) now: Tick,
 }
 
 impl Recovery {
@@ -111,7 +111,12 @@ impl Recovery {
     /// bounded as `config` says.
     pub(crate) fn new(config: RecoveryConfig) -> Self {
         let store = MessageStore::new(config.store_max_bytes, config.stream_max_bytes);
-        Self { config, store }
+        Self {
+            config,
+            store,
+            tracks: Tracks::default(),
+            now: 0,
+        }
     }
 }
 

@@ -411,13 +411,6 @@ impl NodeState {
     /// chain confirmed since the epoch's cutoff does not permit it, as the
     /// chain reader's narrowings for the epoch say. It stays revoked for
     /// the rest of the epoch.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the message path holds the topic's entry already; the callers that hold none arrive with local publication and recovery"
-        )
-    )]
     pub(crate) fn publisher_standing(&self, topic: &TopicId, key: &PublicKey) -> Standing {
         self.registered_topics
             .get(topic)
@@ -1442,17 +1435,15 @@ fn authenticate(state: &NodeState, signed: &SignedMessage) -> Result<MessageHash
 /// strategy-selected downstream (split-horizon `exclude`).
 ///
 /// **CIP profile.** The message goes to the acceptance point
-/// ([`recovery::accept`]), which decides over the message store: a content
-/// it holds is a duplicate, a third content for one topic, publisher and
-/// sequence number is refused, and anything else is stored and the
-/// application told. A refused message is neither recorded nor forwarded.
-/// An accepted one is forwarded after its notifications if the store
-/// records it, and delivered without being forwarded if it does not: a
-/// message the node would not know again is one it must not send on. The
-/// operator's log says so each time ([`log_not_forwarded`]). Until a
-/// stream's accepted positions are tracked this makes forwarding depend on
-/// what the store can keep, in both directions; the module of the
-/// acceptance point lists what follows.
+/// ([`recovery::accept`]), which decides over the message store and the
+/// stream's track: a content the node accepted before is a duplicate, a
+/// third content for one topic, publisher and sequence number is refused,
+/// so is a message for a position that is settled, one the stream's
+/// allowance does not cover and the first of a stream there is no room to
+/// track. A refused message is neither recorded nor forwarded. An accepted
+/// one is forwarded after its notifications, whatever the store could
+/// keep of it: the track knows its position, so the copy that comes back
+/// is refused.
 ///
 /// Both the publish and receive paths route through here, so they decide
 /// identically.
@@ -1471,15 +1462,9 @@ fn record_and_fanout(
         let mut effects = Vec::new();
         let accepted = recovery::accept(state, &signed, hash, origin.clone(), source, &mut effects);
         return match accepted {
-            Ok(recovery::Accepted::Delivered { recorded, .. }) => {
-                // A message the store does not record would be new again
-                // when a copy came back, and forwarded again: it stops here.
-                if recorded {
-                    let forwards = fanout(state, &signed.plain.topic, &signed, &origin, exclude);
-                    effects.extend(forwards);
-                } else {
-                    log_not_forwarded(state, &signed, &origin);
-                }
+            Ok(recovery::Accepted::Delivered { .. }) => {
+                let forwards = fanout(state, &signed.plain.topic, &signed, &origin, exclude);
+                effects.extend(forwards);
                 (Ok(()), effects)
             }
             Err(refusal) => {
@@ -1518,35 +1503,6 @@ fn record_and_fanout(
         message: Message::Dissemination(signed),
     });
     (Ok(()), effects)
-}
-
-/// Tell the operator that an accepted message was delivered to the
-/// application and sent on no link, the message store having kept no record
-/// of it. For a publication of the node's own this is a warning: nobody
-/// else received it. For a peer's delivery it is routine under a full
-/// store.
-fn log_not_forwarded(state: &NodeState, signed: &SignedMessage, origin: &Origin) {
-    match origin {
-        Origin::Local => tracing::warn!(
-            target: "pubsub_node::node",
-            event = "publication_not_sent",
-            cause = "not_stored",
-            self_id = %state.self_id,
-            topic = %signed.plain.topic,
-            publisher_id = %signed.plain.publisher_id,
-            sequence = signed.plain.sequence,
-        ),
-        Origin::Peer(from) => tracing::info!(
-            target: "pubsub_node::node",
-            event = "message_not_forwarded",
-            cause = "not_stored",
-            self_id = %state.self_id,
-            from = %from,
-            topic = %signed.plain.topic,
-            publisher_id = %signed.plain.publisher_id,
-            sequence = signed.plain.sequence,
-        ),
-    }
 }
 
 /// Transition for a locally-originated publish (`Event::Publish`).

@@ -698,7 +698,7 @@ impl MessageStore {
 
 /// What a message counts for in the store: its payload length plus
 /// [`STORED_OVERHEAD_BYTES`].
-fn accounted_size(message: &SignedMessage) -> u64 {
+pub(crate) fn accounted_size(message: &SignedMessage) -> u64 {
     let payload = message.plain.payload.opaque_bytes().len();
     u64::try_from(payload)
         .unwrap_or(u64::MAX)
