@@ -221,6 +221,25 @@ Decided here; built by WP31 on the store above.
   recorded and is recovered later as a gap. The record of conflicting pairs
   is pruned with the bodies and capped per stream.
 
+As built by WP31 (`specs/018-cip-reference-node/deviations.md`, W31-1 to
+W31-9), with three differences from the bullets above:
+
+- The record of conflicting pairs also holds a first content alone where
+  the store did not record it, so that its next copy is known for what it
+  is and a different content for a second. A second content whose first
+  the store's slot does not record is kept in that record and not in the
+  store.
+- A stream stops being tracked, to make room under
+  `max_streams_per_topic`, only if it held no body and missed nothing at
+  the last epoch install and nothing was accepted on it since. A track
+  removed at any other moment would take with it the node's knowledge of
+  messages whose copies are still in flight.
+- A second content is recognised while the node knows the first: by the
+  store's slot, or by that record. For a position whose first content the
+  store recorded and a byte bound took later, and beyond sixteen positions
+  of a stream, the node knows only that the position is accepted and
+  refuses every further content for it.
+
 ### What the application is told
 
 `AppNotification` (`#[non_exhaustive]`): `Delivered`, `GapDetected`,
@@ -444,6 +463,13 @@ this one (ADR 0060).
   tracker has accepted whether or not the store records it, and refuses
   the copy that returns. W09-9 of `deviations.md` states these as its
   limits 4 and 5, and limit 3, with their tests.
+- **With the tracker (WP31)** the three bullets above describe a form
+  that is gone. A message is forwarded whenever it is accepted, and it is
+  accepted once: the track knows the position whatever the store kept. The
+  five limits of W09-9 are closed, and the tests that asserted them assert
+  the opposite. What remains bounded is stated under "Stream tracking,
+  gaps and the second content" above and in W31-3 and W31-4 of
+  `deviations.md`.
 - **The store's caller names the subscribed topics** at every epoch
   install, after `evict_expired`. A caller that never does gets shares that
   only ever shrink as topics appear, which is safe and wasteful.

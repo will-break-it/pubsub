@@ -36,12 +36,15 @@ pub enum DropCause {
     /// The node already accepted two different contents for the message's
     /// topic, publisher and sequence number.
     SequenceConflict,
-    /// The message's position was settled long ago: accepted, or given up
-    /// and forgotten.
+    /// The message's position is settled: the node accepted a content
+    /// there that it no longer knows by its hash, or gave the position up
+    /// so long ago that it has forgotten it.
     Settled,
-    /// The topic has as many streams as the node tracks.
+    /// The message is the first of its stream, and its topic has as many
+    /// streams as the node tracks, none of which may go.
     StreamLimit,
-    /// The publisher has used up its acceptance allowance for now.
+    /// The acceptance allowance of the publisher's stream does not cover
+    /// the message now.
     RateLimited,
     /// A link message reached a node in the prototype profile, which does
     /// not speak the link vocabulary.

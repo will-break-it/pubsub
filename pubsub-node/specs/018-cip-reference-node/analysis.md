@@ -2437,3 +2437,44 @@ outside the checkout, since deleted.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1498 tests pass in the library, and the six of the pin
 with their recorded digests.
+
+## Addendum 24 — 2026-12-07 (WP31: what became of F74, F75, F81, F82 and F84)
+
+Not a review: the stream tracker was built, and five findings above were
+left open for it. Their limits are gone from the code, and the tests that
+asserted them assert the opposite (`deviations.md`, W09-9 as it now
+stands, and W31-1 to W31-4).
+
+- **F74, F81** — a message the store does not record, or has let go of,
+  is accepted once. The track knows its position whatever the store kept,
+  so a copy that arrives again is refused, at the node it was replayed to,
+  in the epoch its body left in and in every later one in which the node
+  tracks the stream. **Closed.**
+- **F75** — the ceiling of two contents outlasts the bodies of a slot
+  whichever byte bound took them: the track remembers the pair. **Closed**
+  for the sixteen highest positions of a stream that have such a record.
+  Beyond them, and for a first content the store recorded and a byte
+  bound took later, the node refuses every further content for the
+  position: no third content is accepted there, and no second either
+  (W31-4, cases 1 and 2). That is short of the design's table (14.2) and
+  within the CIP's "MUST NOT forward more than two".
+- **F82** — forwarding does not depend on what the store can keep. A new
+  message its topic's share evicts on arrival is forwarded once by every
+  node, a node's own publication among them, whichever publisher key is
+  the lowest. **Closed.**
+- **F84** — the events `publication_not_sent` and `message_not_forwarded`
+  are removed: no message is accepted and not forwarded.
+- **New, stated by the package** (W31-2, W31-4 case 3): a stream stops
+  being tracked only at an install, or to make room when it was idle at
+  the last install and since. A message of such a stream whose body no
+  store kept is the first of a new stream when it arrives later: refused
+  while the topic has no room, accepted once when it has. It crosses a
+  mesh once and stops
+  (`a_message_of_a_stream_that_made_room_does_not_circulate`). The
+  design's rule (appendix D 3.2), which removes a track
+  at any moment, was not built: it reopens the loop of F74 for messages
+  in flight.
+
+Gates after the package: formatting clean; clippy clean with all targets
+and all features; 1695 tests pass in the library (1588 before), and the
+six of the pin with their recorded digests.
