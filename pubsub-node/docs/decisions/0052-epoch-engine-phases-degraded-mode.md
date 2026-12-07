@@ -409,10 +409,20 @@ differences from what `DESIGN.md` lists, for WP14:
   a list; the design does not say what a repeated index means.
 - **`SnapshotDiverged` stops a node that is in its epoch.** Said of the
   current epoch while the node is stopped already, it changes nothing,
-  and the node reports the slot it first stopped at. Said of a prepared
-  epoch, or of none the node knows, it is stored and changes nothing
-  else: the reader sends the rebuilt inputs, which replace the prepared
-  ones.
+  and the node reports the slot it first stopped at. Said of an epoch the
+  node does not know, it is stored and changes nothing else. Said of a
+  prepared epoch, it lets that epoch go, with its narrowings: DESIGN 11.7
+  step 4.5 sends `SnapshotDiverged` *instead of* the rebuilt inputs, so
+  nothing would replace the prepared ones, and rule 1 of `advance` would
+  install a snapshot the reader has said is not the confirmed one. DESIGN
+  9.5 names only the current epoch; its reason ("confirmed history changed
+  under an epoch the node is running") holds as much once the prepared
+  epoch would be the running one. The node is not stopped: it finishes its
+  own epoch and at its end holds it or stops as if nothing had been
+  prepared. Inputs sent for the epoch after the status are kept as any.
+  Test: `snapshot_diverged_for_a_prepared_epoch_lets_it_go`, which tells
+  the status in the middle of the epoch and one slot before its end, and
+  to a stopped node.
 - **Only the statuses that can stop a node run `advance`.** A
   `ParameterUnreadable` or `ScheduleInconsistent` that arrives while the
   node holds an ended epoch stops it at once; the other statuses are

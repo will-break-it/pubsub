@@ -1651,7 +1651,11 @@ the note on WP15). In short:
   epoch that is neither current nor prepared are not kept; of two maps
   for one epoch in a view the later is kept.
 - **W15-4** — `SnapshotDiverged` stops a node that is in its epoch; for a
-  stopped node, a prepared epoch or an unknown one it is stored only.
+  prepared epoch it lets that epoch go with its narrowings (the reader
+  sends the status instead of rebuilt inputs, DESIGN 11.7 step 4.5), and
+  the node holds or stops at its end as if nothing had been prepared; for
+  an unknown epoch, or the current one of a stopped node, it is stored
+  only (corrected after the review of WP15).
   Only `ParameterUnreadable` and `ScheduleInconsistent` run `advance`.
 - **W15-5** — `recovery::on_authorisation_changed` (DESIGN 9.6) is not
   called: it does not exist yet, and comes with the package that builds

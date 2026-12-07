@@ -704,6 +704,12 @@ pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effe
 /// - The snapshot of the epoch the node is in has changed: the history the
 ///   node's topology was derived from is not the confirmed one, and the
 ///   node stops at once.
+/// - The snapshot of a prepared epoch has changed: its inputs were built
+///   from history that is not the confirmed one, and the reader sends no
+///   rebuilt inputs after the status. They are let go, with the epoch's
+///   narrowings, and the node goes on in its own epoch: at its end it holds
+///   it or stops as if nothing had been prepared. Inputs the reader sends
+///   for the epoch later are kept as any.
 /// - Anything else changes nothing: while no next epoch can be prepared
 ///   the node holds its epoch past the end, for a bounded time.
 pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) -> Vec<Effect> {
@@ -714,10 +720,19 @@ pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) ->
             advance(state)
         }
         ChainStatus::SnapshotDiverged { epoch } => {
-            let engine = &state.epoch_state;
+            let engine = &mut state.epoch_state;
             let current = engine.current.as_ref().map(|current| current.index);
             if engine.in_epoch() && current == Some(*epoch) {
                 stop(state, "snapshot_diverged");
+            } else if engine.prepared.remove(epoch).is_some() {
+                engine.narrowings.remove(epoch);
+                tracing::warn!(
+                    target: "pubsub_node::node",
+                    event = "epoch_inputs_dropped",
+                    cause = "snapshot_diverged",
+                    self_id = %state.self_id,
+                    epoch = %epoch,
+                );
             }
             Vec::new()
         }

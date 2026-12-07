@@ -1316,8 +1316,8 @@ records the engine writes now (`epoch_prepared`, `epoch_inputs_dropped`,
       is bounded from the end slot in every phase; a bound the slots cannot
       express is never reached; inputs sent again replace the narrowings
       held for the epoch, the install puts in force those held, a view's
-      narrowings for an unknown epoch are not kept; `SnapshotDiverged` is
-      acted on by a node in its epoch only; only the two statuses that can
+      narrowings for an unknown epoch are not kept; `SnapshotDiverged` stops
+      a node in its epoch and lets a prepared epoch it names go; only the two statuses that can
       stop a node run `advance`; `recovery::on_authorisation_changed` is not
       called, since it does not exist. Files beyond the plan's list:
       `src/lib.rs` (a line of documentation), `src/state/tests/mod.rs` (the
@@ -1437,8 +1437,9 @@ epoch replace the narrowings held for it, a view's among them, so rebuilt
 inputs carry the narrowings as of their build. `ParameterUnreadable` or
 `ScheduleInconsistent` naming an epoch later than the node's stops it at
 the end of its epoch, whatever the policy; `SnapshotDiverged` stops it at
-once when it names the epoch the node is in, and is only reported
-otherwise; the other three statuses are only reported (ADR 0052, "Where
+once when it names the epoch the node is in, lets a prepared epoch it
+names go (the follower sends no rebuilt inputs after it, so WP17 need not
+send any), and is only reported otherwise; the other three statuses are only reported (ADR 0052, "Where
 the design documents differ, for WP15").
 
 **Note (from WP13)**: `RegistryIndex::apply` returns `Result<Applied,

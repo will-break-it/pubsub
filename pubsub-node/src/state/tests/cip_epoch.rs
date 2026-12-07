@@ -1746,8 +1746,8 @@ fn parameter_unreadable_and_schedule_inconsistent_stop_the_node_at_the_end_of_it
 
 // When the reader says that the snapshot of the epoch the node is in has
 // changed, the node stops at once, in the middle of the epoch or while it
-// holds an ended one. Said of another epoch, the status is stored and
-// changes nothing else.
+// holds an ended one. Said of an epoch the node neither is in nor
+// prepared, the status is stored and changes nothing else.
 #[test]
 fn snapshot_diverged_for_the_current_epoch_stops_the_node_at_once() {
     let diverged = |epoch: u64| ChainStatus::SnapshotDiverged {
@@ -1769,20 +1769,82 @@ fn snapshot_diverged_for_the_current_epoch_stops_the_node_at_once() {
     assert!(apply(&mut state, chain(diverged(0))).is_empty());
     is_stopped_at(&state, END + 7, "told again");
 
-    for epoch in [1, 7] {
-        let mut state = linked_under(EpochConfig::default());
-        apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
-        apply(&mut state, tick(40));
-        let before = snapshot(&state);
-        assert!(apply(&mut state, chain(diverged(epoch))).is_empty());
-        assert_eq!(snapshot(&state), before.with_chain(diverged(epoch)));
-    }
+    // An epoch the node does not know: the prepared one is installed in
+    // its turn.
+    let mut state = linked_under(EpochConfig::default());
+    apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+    apply(&mut state, tick(40));
+    let before = snapshot(&state);
+    assert!(apply(&mut state, chain(diverged(7))).is_empty());
+    assert_eq!(snapshot(&state), before.with_chain(diverged(7)));
+    apply(&mut state, tick(END));
+    assert_eq!(index_of(&state), Some(1));
+    assert_eq!(phase_of(&state), EpochPhase::Running);
 
     // A node in no epoch has no snapshot that could have changed.
     let mut state = idle();
     let before = snapshot(&state);
     assert!(apply(&mut state, chain(diverged(0))).is_empty());
     assert_eq!(snapshot(&state), before.with_chain(diverged(0)));
+}
+
+// When the reader says that the snapshot of a prepared epoch has changed,
+// the prepared inputs were built from history that is no longer the
+// confirmed one, and the reader sends no rebuilt inputs after the status.
+// They are let go: the node is not stopped, finishes its epoch and, at its
+// end slot, holds it or stops as if nothing had been prepared. Inputs the
+// reader sends for the epoch afterwards are kept and installed as any.
+#[test]
+fn snapshot_diverged_for_a_prepared_epoch_lets_it_go() {
+    let diverged = |epoch: u64| ChainStatus::SnapshotDiverged {
+        epoch: EpochIndex::new(epoch),
+    };
+    for (told_at, config, expected) in [
+        (40, holding(1), EpochPhase::Overrun { since: Slot(END) }),
+        (
+            END - 1,
+            holding(1),
+            EpochPhase::Overrun { since: Slot(END) },
+        ),
+        (40, stopping(), EpochPhase::Stopped { since: Slot(END) }),
+    ] {
+        let what = format!("told at {told_at} under {config:?}");
+        let mut state = linked_under(config);
+        apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+        apply(&mut state, prepared(cip_inputs(2, topic_snapshot(3))));
+        apply(&mut state, tick(told_at));
+        let before = snapshot(&state);
+        assert!(apply(&mut state, chain(diverged(1))).is_empty(), "{what}");
+        assert_eq!(snapshot(&state), before.with_chain(diverged(1)), "{what}");
+        assert_eq!(narrowed_epochs(&state), [0, 2], "{what}");
+
+        apply(&mut state, tick(END));
+        assert_eq!(index_of(&state), Some(0), "{what}");
+        assert_eq!(phase_of(&state), expected, "{what}");
+
+        // Epoch 2, of which nothing was said, is installed in its turn.
+        apply(&mut state, tick(2 * END));
+        assert_eq!(index_of(&state), Some(2), "{what}");
+        assert_eq!(phase_of(&state), EpochPhase::Running, "{what}");
+    }
+
+    // Inputs for the epoch that arrive after the status are kept.
+    let mut state = linked_under(holding(1));
+    apply(&mut state, prepared(cip_inputs(1, topic_snapshot(3))));
+    apply(&mut state, tick(40));
+    apply(&mut state, chain(diverged(1)));
+    apply(&mut state, prepared(cip_inputs(1, topic_snapshot(2))));
+    let effects = apply(&mut state, tick(END));
+    assert_eq!(index_of(&state), Some(1));
+    assert_eq!(dialled(&state, &effects), ids(1..=2));
+
+    // A stopped node lets the prepared epoch go as well.
+    let mut state = linked_under(stopping());
+    apply(&mut state, tick(END));
+    apply(&mut state, prepared(cip_inputs(2, topic_snapshot(3))));
+    apply(&mut state, chain(diverged(2)));
+    apply(&mut state, tick(2 * END));
+    is_stopped_at(&state, END, "stopped");
 }
 
 // The statuses that say how the reader is doing and nothing about an
