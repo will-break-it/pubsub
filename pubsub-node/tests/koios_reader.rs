@@ -707,15 +707,21 @@ fn the_transactions_are_asked_for_as_the_interface_takes_them() {
 
     let mut hashes = [TX_A, TX_B, TX_C];
     hashes.sort_unstable();
+    // Nothing of a transaction's inputs is read from this answer, so
+    // they are not asked for, and of the row only what is read is.
     let info = stub.asked_for("/tx_info");
     assert_eq!(info.len(), 1);
     assert_eq!(
         info[0].json(),
         json!({
-            "_tx_hashes": hashes, "_inputs": true, "_metadata": false, "_assets": true,
+            "_tx_hashes": hashes, "_inputs": false, "_metadata": false, "_assets": true,
             "_withdrawals": false, "_certs": false, "_scripts": true, "_bytecode": false,
             "_governance": false,
         })
+    );
+    assert_eq!(
+        info[0].param("select"),
+        Some("tx_hash,block_height,absolute_slot,tx_block_index,outputs")
     );
     let raw = stub.asked_for("/tx_cbor");
     assert_eq!(raw.len(), 1);
@@ -2055,6 +2061,67 @@ fn a_range_is_above_its_first_height_and_up_to_its_last() {
             );
         }
     }
+}
+
+/// The answer for a batch of transactions can be over the limit where the
+/// answer for each of them is not: how long a row is is not the reader's
+/// to bound. The batch is then asked for again in halves, down to one
+/// transaction.
+#[test]
+fn a_batch_whose_answer_is_over_the_limit_is_asked_for_in_halves() {
+    let mut history = seven_transactions();
+    let expected = history
+        .memory
+        .transactions(&[WATCHED_A], 0, 5)
+        .expect("the chain in memory");
+    // What the stub answers for all seven, and the longest it answers
+    // for one of them.
+    let (all, longest) = {
+        let ledger = history.ledger.lock().expect("the ledger");
+        let hashes: BTreeSet<Hash32> = expected.iter().map(|tx| tx.tx_hash).collect();
+        let length = |rows: Vec<Value>| serde_json::to_vec(&rows).expect("JSON").len();
+        let all = length(ledger.tx_info(&hashes)).max(length(ledger.tx_cbor(&hashes)));
+        let longest = hashes
+            .iter()
+            .map(|hash| {
+                let one = BTreeSet::from([*hash]);
+                length(ledger.tx_info(&one)).max(length(ledger.tx_cbor(&one)))
+            })
+            .max()
+            .expect("seven");
+        (all, longest)
+    };
+    assert!(2 * longest < all, "two fit where seven do not");
+
+    let mut config = history.stub.config();
+    config.page_size = 2;
+    config.tx_batch = 7;
+    config.max_body_bytes = 2 * longest as u64;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let read = client
+        .transactions(&[WATCHED_A], 0, 5)
+        .expect("in smaller batches");
+    assert_eq!(read, expected);
+    let asked: Vec<usize> = history
+        .stub
+        .asked_for("/tx_info")
+        .iter()
+        .map(|request| asked_hashes(request).len())
+        .collect();
+    assert_eq!(asked[..2], [7, 3], "the batch, then its first half");
+    assert!(asked.len() > 3 && asked.iter().all(|batch| *batch >= 1));
+
+    // One transaction whose answer is over the limit is not asked for
+    // in parts: there are none.
+    let mut config = history.stub.config();
+    config.page_size = 2;
+    config.tx_batch = 7;
+    config.max_body_bytes = longest as u64 - 1;
+    let mut client = KoiosClient::new(config).expect("a client");
+    let error = client
+        .transactions(&[WATCHED_A], 0, 5)
+        .expect_err("one answer too long");
+    assert!(matches!(error, ChainError::Malformed(_)), "{error}");
 }
 
 #[test]

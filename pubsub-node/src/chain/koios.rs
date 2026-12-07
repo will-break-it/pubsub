@@ -24,7 +24,7 @@
 //! | block at a height | `GET /blocks?block_height=eq.{h}&select=hash,abs_slot,block_height&limit=1` | `hash`, `abs_slot`, `block_height` |
 //! | network | `GET /genesis` | `networkmagic`, `systemstart`, `slotlength`, `epochlength`, `securityparam`, `activeslotcoeff` |
 //! | transactions at a credential | `POST /credential_txs?order=block_height.asc,tx_hash.asc&block_height=lte.{upto}&offset={n}&limit={page}`, body `_payment_credentials`, `_after_block_height` | `tx_hash`, `block_height` |
-//! | outputs and position | `POST /tx_info`, body `_tx_hashes`, `_inputs`, `_assets`, `_scripts` true, the other flags false | `tx_hash`, `block_height`, `absolute_slot`, `tx_block_index`, `outputs[]`: `payment_addr.cred`, `tx_index`, `value`, `inline_datum.bytes`, `asset_list[]`: `policy_id`, `asset_name`, `quantity` |
+//! | outputs and position | `POST /tx_info?select=tx_hash,block_height,absolute_slot,tx_block_index,outputs`, body `_tx_hashes`, `_assets`, `_scripts` true, the other flags false | `tx_hash`, `block_height`, `absolute_slot`, `tx_block_index`, `outputs[]`: `payment_addr.cred`, `tx_index`, `value`, `inline_datum.bytes`, `asset_list[]`: `policy_id`, `asset_name`, `quantity` |
 //! | inputs, required signers, validity | `POST /tx_cbor`, body `_tx_hashes` | `tx_hash`, `cbor` |
 //! | ledger epoch nonce | `GET /epoch_params?_epoch_no={E}` | `epoch_no`, `nonce` |
 //!
@@ -599,20 +599,66 @@ impl KoiosClient {
 
     /// The transactions of `batch` that were applied in full, each reduced
     /// to what the reader needs.
+    ///
+    /// How long the answer for a batch is is not the reader's to bound: a
+    /// row describes its transaction at a length the instance chooses. A
+    /// batch whose answer is over the limit is therefore asked for again
+    /// in two halves, down to one transaction, and only an answer for one
+    /// transaction that is over the limit is malformed.
     fn content(
         &self,
         batch: &[Hash32],
         listed: &BTreeMap<Hash32, u64>,
         watched: &BTreeSet<Hash28>,
     ) -> Result<Vec<ChainTx>, ChainError> {
+        let mut found = Vec::new();
+        // The batches still to ask for, the next one last.
+        let mut waiting = vec![batch];
+        while let Some(batch) = waiting.pop() {
+            match self.content_of(batch, listed, watched)? {
+                Content::Read(txs) => found.extend(txs),
+                Content::TooLong(endpoint) => {
+                    if batch.len() < 2 {
+                        return Err(self.too_long(endpoint));
+                    }
+                    let (first, second) = batch.split_at(batch.len() / 2);
+                    waiting.push(second);
+                    waiting.push(first);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The transactions of `batch`, unless one of the two answers that
+    /// hold them is over the limit.
+    ///
+    /// Nothing of a transaction's inputs is read from `tx_info`, so they
+    /// are not asked for, and of a row only the fields that are read are
+    /// selected. An instance describes each input, reference input and
+    /// collateral input with the output it spends, datum included, so a
+    /// row with them is as long as outputs made by other transactions
+    /// make it.
+    fn content_of(
+        &self,
+        batch: &[Hash32],
+        listed: &BTreeMap<Hash32, u64>,
+        watched: &BTreeSet<Hash28>,
+    ) -> Result<Content, ChainError> {
+        const INFO: &str = "/tx_info";
+        const RAW: &str = "/tx_cbor";
         let hashes: Vec<String> = batch.iter().map(hex::encode).collect();
-        let info = self.fetch(
+        let selected = [(
+            "select",
+            "tx_hash,block_height,absolute_slot,tx_block_index,outputs".to_owned(),
+        )];
+        let Some(info) = self.fetch_within(
             "POST",
-            "/tx_info",
-            &[],
+            INFO,
+            &selected,
             Some(&json!({
                 "_tx_hashes": hashes,
-                "_inputs": true,
+                "_inputs": false,
                 "_metadata": false,
                 "_assets": true,
                 "_withdrawals": false,
@@ -621,18 +667,20 @@ impl KoiosClient {
                 "_bytecode": false,
                 "_governance": false,
             })),
-        )?;
-        let raw = self.fetch(
-            "POST",
-            "/tx_cbor",
-            &[],
-            Some(&json!({ "_tx_hashes": hashes })),
-        )?;
-        assemble(batch, listed, watched, &info, &raw)
+        )?
+        else {
+            return Ok(Content::TooLong(INFO));
+        };
+        let Some(raw) =
+            self.fetch_within("POST", RAW, &[], Some(&json!({ "_tx_hashes": hashes })))?
+        else {
+            return Ok(Content::TooLong(RAW));
+        };
+        assemble(batch, listed, watched, &info, &raw).map(Content::Read)
     }
 
-    /// The body of the answer to one request, made up to the configured
-    /// number of times.
+    /// The body of the answer to one request. An answer over the limit is
+    /// malformed.
     fn fetch(
         &self,
         method: &str,
@@ -640,11 +688,35 @@ impl KoiosClient {
         query: &[(&str, String)],
         body: Option<&serde_json::Value>,
     ) -> Result<Vec<u8>, ChainError> {
+        self.fetch_within(method, endpoint, query, body)?
+            .ok_or_else(|| self.too_long(endpoint))
+    }
+
+    fn too_long(&self, endpoint: &str) -> ChainError {
+        malformed(
+            endpoint,
+            &format!(
+                "an answer of more than {} bytes",
+                self.limits.max_body_bytes
+            ),
+        )
+    }
+
+    /// The body of the answer to one request, made up to the configured
+    /// number of times, or `None` if the answer is over the limit.
+    fn fetch_within(
+        &self,
+        method: &str,
+        endpoint: &'static str,
+        query: &[(&str, String)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<Option<Vec<u8>>, ChainError> {
         let mut wait = self.limits.backoff;
         let mut attempt = 1;
         loop {
             match self.fetch_once(method, endpoint, query, body) {
-                Ok(answer) => return Ok(answer),
+                Ok(answer) => return Ok(Some(answer)),
+                Err(Failed::TooLong) => return Ok(None),
                 Err(Failed::TryAgain(_)) if attempt < self.limits.attempts => {
                     std::thread::sleep(wait);
                     wait = wait.saturating_mul(2);
@@ -715,18 +787,24 @@ impl KoiosClient {
         if u64::try_from(answer.len()).is_ok_and(|length| length <= limit) {
             Ok(answer)
         } else {
-            Err(Failed::Final(malformed(
-                endpoint,
-                &format!("an answer of more than {limit} bytes"),
-            )))
+            Err(Failed::TooLong)
         }
     }
 }
 
-/// How a request failed: in a way that may pass, or for good.
+/// How a request failed: in a way that may pass, for good, or with an
+/// answer over the limit, which is not asked for again as it was.
 enum Failed {
     TryAgain(ChainError),
     Final(ChainError),
+    TooLong,
+}
+
+/// The answers for a batch of transactions.
+enum Content {
+    Read(Vec<ChainTx>),
+    /// The answer of this endpoint is over the limit.
+    TooLong(&'static str),
 }
 
 impl ChainSource for KoiosClient {
