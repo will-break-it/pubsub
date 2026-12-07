@@ -8,6 +8,7 @@ use crate::error::NetworkError;
 use crate::message::Message;
 use crate::peer::PeerId;
 
+mod directory;
 #[cfg_attr(
     not(test),
     expect(
@@ -16,6 +17,8 @@ use crate::peer::PeerId;
     )
 )]
 mod tcp;
+
+pub use directory::PeerDirectory;
 
 /// Network-layer routing wrapper: carries a [`Message`] from a sender's
 /// [`PeerId`] to a receiver's mailbox.

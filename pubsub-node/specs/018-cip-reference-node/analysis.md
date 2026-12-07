@@ -2279,3 +2279,161 @@ Gates after the changes, at each of the round's commits: formatting clean;
 clippy clean with all targets and all features; 1437 tests pass in the
 library (1436 before: one removed, two added), and the six of the pin
 with their recorded digests.
+
+## Addendum 23 — 2026-12-07 (WP17 review findings F131–F140)
+
+WP17 was built beside WP14 and WP15, in another lane, and its review
+numbered these findings F123 to F132 and this addendum 22: the commits of
+that lane use those numbers. They are F131 to F140 and addendum 23 since
+the merge of the lanes, each finding eight higher and each addendum one,
+so that a number names one finding.
+
+The review of WP17 made eleven findings, which are ten: one was reported
+twice. Each was checked against the code, DESIGN 9.2, 9.5, 9.6 and 11.7,
+appendix B 2.9 and the CIP. Nine are confirmed and resolved; of one
+(F140) a part is resolved and a part deferred; one (F136) is resolved by
+the record, since the branch is not rewritten. Three change what the
+follower gives: F131, F138 and F139. The follower is driven by no node
+yet (`follower_loop` is WP18's), so no node behaved differently for them.
+The package has no ADR of its own; the record is `deviations.md`, W17-1,
+W17-7 to W17-9 and W17-13, summarised in ADR 0054 ("The follower").
+
+Single changes were made to `src/chain/follower.rs` one at a time, the
+module's tests run against each and the file restored from a copy kept
+outside the checkout, since deleted.
+
+- **F131 (MAJOR, reported twice; narrowings that never reached a node in
+  the epoch)** — after a deep rollback an epoch given before was given
+  again with the narrowings of the chain as it is, inside the `Inputs`
+  only. The core drops `Inputs` whose index is at or below its current
+  epoch (DESIGN 9.2) and takes narrowings from a `Tip` only (9.6), and
+  the follower had dropped the narrowings last given with everything else
+  read, so it saw no change and gave no `Tip`, in that poll or later. A
+  revocation that only the replacing chain confirms after the cutoff was
+  then not applied by a node that ran through the rollback, against the
+  CIP's rule that a confirmed revocation makes every recipient refuse new
+  messages from the key (topic registry, step 2); a narrowing the new
+  chain does not hold stayed and dropped honest publishers. The test
+  `after_a_rollback_the_narrowings_are_those_of_the_chain_as_it_is`
+  pinned that shape. Checked: confirmed. **Resolution** (`387082e`): the
+  narrowings last given for an epoch are kept while the chain is read
+  again; when the epoch is given again with others, a `Tip` with the
+  narrowings of every epoch followed that has been looked at again since
+  the rollback comes after the inputs in the same poll, also when a later
+  epoch ends the poll with a source that does not answer. Six tests and the property
+  `a_node_in_an_epoch_holds_the_narrowings_of_the_chain_as_it_is`, in
+  which a node that takes inputs once and narrowings from `Tip` ends with
+  what a follower reading the chain for the first time gives; the test
+  that pinned the old shape now expects the `Tip`. Six of these failed
+  before the change. W17-8.
+- **F132 (MAJOR; the decision of W17-1 held by a tautology)** — the one
+  test of W17-1 called the private function that names the status and
+  compared its answer with the constant it returns. With the call site
+  changed to let the epoch wait in silence every test passed; no chain a
+  test can write reaches it. Checked: confirmed. **Resolution**
+  (`6718a46`): `FollowerCore` holds the function it makes a snapshot with
+  as a private value, set to `build_snapshot` by `new`, and two tests
+  through `step` replace it with one that answers either `SnapshotError`:
+  the status at two polls, no keys or inputs, the next epoch not looked
+  at though its cutoff is final, the epochs given once a snapshot is
+  made; and an epoch given before a rollback that has the status and
+  `SnapshotDiverged` at every poll. The test of the private function is
+  removed. Of the beacon's errors, the one of a beacon's schedule now has
+  a test through `step` (F133's commit); `DescriptorMismatch` and
+  `MarginBelowFloor` are produced by nothing yet (WP38), and their
+  mapping stays held by the table test only. W17-1, W17-7.
+- **F133 (MAJOR; the slot the beacon is asked at)** — `beacon.eta(e,
+  end)` in place of `start` passed every test: the test of the
+  randomness used epochs whose slots all lie in one ledger epoch. Under
+  that change an epoch that ends on a ledger epoch boundary takes the
+  next ledger epoch's nonce, another topology than every other node's.
+  Checked: confirmed. **Resolution** (`67ddd63`):
+  `the_randomness_is_that_of_the_slot_the_epoch_starts_at`, the
+  reviewer's geometry: epoch 12 from slot 2900 to 3000 is given with the
+  nonce of ledger epoch 12, which is asked for, and that of 13 is not.
+  W17-7.
+- **F134 (MINOR; the nonces kept)** — that the ledger beacon keeps the
+  nonces it read, across polls and a deep rollback (ADR 0053; W17-8),
+  had no test: a beacon built again at every call passed. Checked:
+  confirmed. **Resolution** (`67ddd63`):
+  `the_beacon_keeps_the_nonces_it_has_read_also_when_the_chain_is_read_again`.
+- **F135 (MINOR; three rules of the deep rollback)** — that the
+  parameters read before a rollback are not used after it, that the poll
+  goes on to the window after an epoch is let go, and the half of the
+  "passed over" rule that applies after a rollback each had no test.
+  Checked: confirmed. **Resolution** (`67ddd63`): a test of each. The
+  first expected that no epoch given is looked at again on a chain with
+  no deployment, which F138 then changed; its successor,
+  `after_a_rollback_to_a_chain_with_no_deployment_an_epoch_given_is_measured_where_it_was_read`,
+  holds the rule as well: with the parameters kept, a block is asked for
+  at a cutoff of the replaced chain and the status for the horizon is not
+  given, and the test fails.
+- **F136 (MINOR; a code change in a commit typed as tests)** — `463a91c`,
+  "test(chain): …", removed the exemption of a horizon at height 0 from
+  the comparison of hashes, so that such a follower asks `block_at(0)` at
+  every poll. Checked: confirmed. **Resolution**: the branch is not
+  rewritten (no rebase or amend in this lane). W17-13 names the commit
+  and the change.
+- **F137 (MINOR, docs)** — ADR 0054 cited "W17-1 to W17-12" in its status
+  line and in "The follower", while the record runs to W17-13 and the
+  tests are in W17-13. **Resolution**: the status line cites W17-1 to
+  W17-13 and this addendum; "The follower" says that W17-1 to W17-12 have
+  the reasons and W17-13 the tests.
+- **F138 (MINOR; no epoch looked at again while the horizon has no
+  parameters)** — after a rollback to a chain whose parameters cannot be
+  read at the horizon, the follower gave `ParameterUnreadable` for the
+  epoch after the last given and looked at no epoch again, so
+  `SnapshotDiverged` was never said for the running epoch, against
+  DESIGN section 17 ("stop if the running epoch diverged"). W17-8 said
+  the node stops at the end of its epoch; it also installed and ran an
+  epoch prepared from the replaced chain. Checked: confirmed. This
+  finding and F135's first test ask for different outputs of one case;
+  both are met by reading an epoch given before at the cutoff of its
+  snapshot, which needs no schedule from the horizon, while the
+  parameters of the replaced chain stay unused. **Resolution**
+  (`06daa8c`): with no parameters at the horizon each epoch given before
+  is looked at in its order at that cutoff; the wall clock has left it
+  once it is past the end it was given with, and such an epoch that
+  cannot be read is let go as when there is a schedule; no other epoch
+  is looked at; the status for the horizon follows unless an epoch ended
+  the pass with its own, and names the epoch after the greatest ever
+  given, which stays when that epoch is let go. Three tests, each failing
+  before; six single changes each fail one (W17-13). What remains is the
+  core's: a prepared epoch that has diverged and has no inputs to take
+  its place stays prepared, since the core acts on `SnapshotDiverged`
+  for its current epoch only (9.5) and installs a prepared epoch also
+  when stopped (9.3); the node enters it and stops at the next poll.
+  Recorded under W17-8 "Left open" and in the note for WP38.
+- **F139 (MINOR; a divergence said of an epoch that had not diverged)** —
+  after a promotion of an announced change (rule P5) the schedule at the
+  horizon is anchored at a later epoch and has no start for the epochs
+  before. After a deep rollback that left such an epoch's snapshot and
+  randomness unchanged, the follower called it `ScheduleInconsistent`,
+  said it had diverged and let it go; a node still in it would stop at
+  once. Checked: confirmed. **Resolution** (`2e13038`, narrowed by
+  `c8b7d7b`): an epoch given before for which the schedule at the
+  horizon answers `BeforeAnchor` is read at the cutoff of its snapshot,
+  where the parameters have to place it as they did. Any other schedule
+  error is a schedule that places the epoch elsewhere and stays a
+  divergence. Three tests; the first two failed before `2e13038`, the
+  third before `c8b7d7b`. W17-8.
+- **F140 (MINOR; work proportional to the registry on polls that change
+  nothing)** — found by reading. Two parts. (a) The union of every
+  snapshot's node keys was made at every poll with readable parameters.
+  Checked: confirmed. **Resolution** (`c9a9930`): it is made where the
+  epochs followed change, when one is given or let go; one test for the
+  poll a source ends after an epoch is let go. W17-9. (b) A range that
+  brings any transaction at a watched credential copies the index, takes
+  a view (a copy of every winning datum) and parses every node key to
+  compare the addresses. Checked: confirmed, at most once per poll that
+  reads transactions, not per transaction. **Deferred**: to skip it, the
+  index would have to report which ranges created or spent a node or
+  parameter output (`Applied`, WP13's type), or keep a parsed key beside
+  each entry. The copy of the index per range is the cost W17-3 states;
+  whether either is worth its change is a question of measurement on the
+  registry of a public network, which WP37, the indexer reader, is the
+  first to read.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1498 tests pass in the library, and the six of the pin
+with their recorded digests.

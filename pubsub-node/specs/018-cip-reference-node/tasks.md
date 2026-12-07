@@ -1512,7 +1512,7 @@ was opened with reads a slot after the one asked for, and under the lock
 only if no other process appended such a block meanwhile (W16-6); with a
 clock that follows the log it never appends.
 
-- [ ] T064 [US4] Tests first (MemoryChain and ManualClock; no timers), failing
+- [x] T064 [US4] Tests first (MemoryChain and ManualClock; no timers), failing
       for the right reason before T065: inputs are emitted only when the
       horizon has passed the cutoff and η is ready; `ensure_block_after` is
       called once the wall clock is past the cutoff; confirmation depth is
@@ -1523,16 +1523,47 @@ clock that follows the log it never appends.
       content re-emits inputs with the same digest, with changed content emits
       `SnapshotDiverged`; `Unavailable` withdraws nothing;
       `AddressBook::is_registered` is the union of horizon and snapshot keys.
-- [ ] T065 [US4] Implement. Scope: DESIGN 11.7 (`FollowerCore::step`,
+      Written before the bodies and run against bodies that answer nothing:
+      of 66 tests 65 failed (`deviations.md`, W17-13).
+- [x] T065 [US4] Implement. Scope: DESIGN 11.7 (`FollowerCore::step`,
       `AddressBook`, `PeerDirectory`); App B 2.9. Files:
       `src/chain/{follower,address_book}.rs`, `src/network/directory.rs`,
-      `src/network/mod.rs`.
-- [ ] T066 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `src/network/mod.rs`. Also changed: `src/chain/mod.rs` and
+      `src/lib.rs` (the modules, their names, documentation), and
+      `src/chain/follower/tests.rs`, the follower's tests in a file of
+      their own. `src/network.rs` was moved to `src/network/mod.rs`
+      unchanged first, in a commit of its own. `follower_loop` is not
+      built: it needs `Event` and is WP18's (W17-12).
+- [x] T066 [US4] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new modules only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Recorded in `deviations.md`, W17-1 to
+      W17-13, and summarised in ADR 0054 ("The follower").
+
+**Note**: what the design left to this package, as built (`deviations.md`,
+W17-1 to W17-4). Registries that make no snapshot at a final cutoff
+(`SnapshotError`, either kind) make the epoch `ParameterUnreadable`. A
+topic a transaction leaves with no entry is observed as
+`PublicationPolicy::Restricted` with an empty list. The follower puts no
+bound on the node outputs an index holds. A range is applied to a copy of
+the index and fetched a second time when the copy watches other
+credentials than were asked for; a second answer that does not settle it
+is refused. Transactions out of the chain's order (`OutOfOrder`), outside
+the blocks asked for or in slots that go back are a source that did not
+answer: `Unavailable`, nothing applied (W17-5).
+
+**Note**: after the review of this package (`analysis.md`, Addendum 23, F131
+to F140): an epoch given again after a deep rollback with other narrowings
+than were last given for it has them in a `Tip` after the inputs, in the
+same poll; an epoch the schedule at the horizon has no start for, and every
+epoch given before while the parameters cannot be read at the horizon, is
+read at the cutoff of its snapshot; the snapshot keys are made where the
+epochs followed change. The follower has 82 tests (63 at the review). The
+review's finding on commit `463a91c`, which removed the exemption of a
+horizon at height 0 under a `test(chain)` subject, is recorded in W17-13;
+the branch is not rewritten (W17-8, W17-9, W17-13).
 
 ---
 
@@ -1590,6 +1621,35 @@ documentation of `NodeParts` says so where it takes the recovery settings,
 and the runtime sets `NotificationsOnly` (WP28). Until WP31 a linked peer
 can also have one message delivered any number of times (W09-9, limit 1),
 each an entry in that list.
+
+**Note (from WP17)**: `FollowerCore::step(source, wall_slot)` returns the
+outputs of one poll in the order in which they are to be acted on, and
+`follower_loop` keeps that order: `SnapshotKeys` comes before the `Inputs`
+whose snapshot changes the keys, so the book knows a snapshot's keys by the
+time the core can act on the snapshot; after a deep rollback
+`Status(SnapshotDiverged)` for an epoch comes before the `Inputs` that
+replace what was given for it, and a `Tip` comes after `Inputs` given again
+with other narrowings, since the core drops those inputs for its current
+epoch (`deviations.md`, W17-8, W17-9). `Addresses`
+and `SnapshotKeys` are given only when they change, and both go to
+`AddressBook` (`replace_horizon`, `set_snapshot_keys`); a new book holds
+nothing. A status that names an epoch is given at every poll for as long
+as it holds, so the loop sends the same `ChainStatus` event again and
+again and the core has to take that as one. A source error ends the poll
+with `Status(Unavailable)` and takes nothing back. The nonce source is
+handed to `FollowerCore::new`, not to `step`, and `poll_interval` is the
+loop's to read: the follower does not. `step` asks the source and returns;
+it is the blocking call the loop puts on the blocking pool. The follower
+follows the epochs it gave up to a count of `prepare_ahead + 1 +
+chain::follower::EPOCHS_KEPT_BEHIND` (4), which is what `Tip` and the
+snapshot keys cover: a deployment whose `max_hold_epochs` is above 4 holds
+an epoch longer than the follower narrows it, and this package, which has
+both numbers, is where that is refused or the constant raised (W17-9).
+Before the schedule's first epoch starts the follower prepares that epoch
+when `prepare_ahead` is at least 1 and nothing when it is 0 (W17-7).
+`FollowerCore::registries()` is the index at the horizon, for a status
+view (`unread()`, `node_outputs()`). The follower logs nothing: what an
+operator is told of a status is the shell's to log.
 
 - [ ] T067 [US4] Tests first (tokio time paused, a manual clock, waits on
       getters), failing for the right reason before T068: five nodes reach the
@@ -1835,6 +1895,20 @@ therefore applied to every socket address after resolution, of a literal and
 of a name alike, never to the kind of host the datum gave; an address it
 refuses is a failed attempt for that identity (backoff), not a reason to
 resolve again.
+
+**Note (from WP17)**: the transport asks `network::PeerDirectory`
+(`src/network/directory.rs`), which `chain::AddressBook` implements.
+`endpoints(peer)` is the entry's list at the confirmed horizon in the
+datum's order, and empty both for a peer with no entry there and for one
+whose entry lists none. `is_registered(peer)` is true for a key at the
+horizon or in a snapshot of an epoch the follower follows: active and
+withdrawing entries alike, since a withdrawing node still serves its
+epochs. It is a guard on what a stranger can make the transport do and not
+the membership check of a link. A key in a snapshot alone has no endpoint:
+it can be accepted and not dialled. Both answers copy two pointers under a
+read lock and wait on nothing else. Before the first poll of the follower
+the book holds nothing and nobody is registered; while the chain cannot be
+read the book stays as last written (`deviations.md`, W17-10).
 
 - [ ] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
@@ -2504,6 +2578,23 @@ transaction's `tx_index` is the ledger's index of it in its block; the
 index asks only that positions increase along the chain (ADR 0054,
 difference 18).
 
+**Note (from WP17)**: the follower holds a source to the chain's order and
+refuses an answer that breaks it, as a source that did not answer
+(`deviations.md`, W17-5): `block_at(h)` answers a block of height `h`; the
+slot of a later block is not below that of an earlier one;
+`transactions(watched, after, upto)` answers only transactions of blocks
+above `after` up to `upto`, in the chain's order, each with the slot of
+its block. The follower asks for `block_at(upto)` before the range, so a
+reader that pages has to answer for the chain up to that block and not
+for a tip that moved meanwhile. It also asks `block_at` of its horizon at
+every poll, to see whether that block is still on the chain; a height
+above the tip is `Unavailable`, and a tip below the horizon is taken as a
+deep rollback (W17-8). The first poll asks for the range from height 0 to
+the horizon in one call, and again after every deep rollback: how the
+reader bounds what it holds for one such answer is this package's (W17-3,
+"Left open"). The same range is asked for twice when it names the
+registries (W17-4), with one and then three credentials.
+
 - [ ] T130 [US8] Tests first (feature `indexer`; a stub HTTP server on a
       loopback port serving fixtures), failing for the right reason before
       T131: tip, block at a height, genesis to `ClockAnchor`; transactions
@@ -2559,6 +2650,32 @@ ledger-nonce beacon on that geometry takes a margin of at least 25,920, a
 schedule whose anchor epoch starts in a ledger epoch whose first slot is
 at least `stabilisation_window + cutoff_margin` (ADR 0053, "Vectors";
 `analysis.md`, F69).
+
+**Note (from WP17)**: the deep rollback of DESIGN 11.7 is built
+(`deviations.md`, W17-8), and this package hardens it and does not start
+it. As built: a rollback is noticed by the hash of the block at the
+horizon, by a tip below the horizon, and by the source's
+`ChainError::DeepRollback`; the chain is read again from height 0; every
+epoch given before is looked at again once its cutoff is final, also those
+the wall clock has left; the same `(digest, eta)` gives the `Inputs` again,
+another gives `Status(SnapshotDiverged)` and then the `Inputs` as they are
+now; an epoch that cannot be prepared any more has its status and
+`SnapshotDiverged` at every poll, or, if the wall clock has left it,
+`SnapshotDiverged` once. An epoch the schedule at the horizon has no start
+for (it lies before the anchor), or that is looked at while the parameters
+cannot be read at the horizon, is read at the cutoff of its snapshot. An
+epoch given again with other narrowings than were last given has them in
+a `Tip` after the inputs. Left open there: an epoch given before that lies
+after the window is not looked at until the window reaches it; a prepared
+epoch that has diverged with no inputs to replace it stays prepared in the
+core, which acts on `SnapshotDiverged` for its current epoch only, so the
+node enters it and then stops (the core is WP15's); and the follower
+believes the one source it has. The beacon
+is built again only when the parameters at a cutoff name another
+descriptor, so the ledger beacon keeps the nonces it has read across a
+rollback (ADR 0053). `without_randomness` in `src/chain/follower.rs` maps
+`DescriptorMismatch` and `MarginBelowFloor` to `ParameterUnreadable` for
+the epoch; nothing produces either yet.
 
 - [ ] T134 [US8] Tests first, failing for the right reason before T135:
       `CrossChecked` passes agreement and turns a differing block hash or
