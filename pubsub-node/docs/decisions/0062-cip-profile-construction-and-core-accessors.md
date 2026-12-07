@@ -207,6 +207,14 @@ this constructor, before it registers on the network:
 
 - **The signer's key is the identity**: `NodeError::IdentityMismatch`, as
   in `Node::new`.
+- **The strategies were built for the identity**
+  (`NodeError::StrategyIdentityMismatch`; from the review of WP18). The
+  selection and the acceptance each hold an identity of their own and gate
+  an edge with it, not with the node's. Both strategy traits gained
+  `built_for()`, `None` by default, which the crate's two policies answer;
+  a set whose selection or acceptance answers another identity is
+  refused. `into_cip` does not ask: a state built inside the crate hands
+  in what it means.
 - **The signer signs with that key**: the constructor asks for one
   signature, over a link message of the node to itself that no other node
   accepts and that it never sends, and verifies it with the crate's

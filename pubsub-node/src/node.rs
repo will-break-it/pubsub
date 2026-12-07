@@ -225,6 +225,8 @@ impl Node {
     ///
     /// - [`NodeError::IdentityMismatch`]: the signer's key is not the
     ///   node's identity.
+    /// - [`NodeError::StrategyIdentityMismatch`]: the selection or the
+    ///   acceptance was built for another identity than the node's.
     /// - [`NodeError::Profile`]: the strategies, the identity or the
     ///   recovery settings are not ones the CIP profile takes (the relay
     ///   links are not symmetric, there are publisher links, the identity
@@ -253,6 +255,21 @@ impl Node {
         // node emits one its peers drop.
         if *self_id.as_public_key() != signer.public_key() {
             return Err(NodeError::IdentityMismatch(self_id));
+        }
+        // The selection and the acceptance each hold the identity they
+        // were built for, and gate an edge and draw the picks with it.
+        // Built for another node's, they would ask for links and admit
+        // them by that node's gate, which no peer's check of this node's
+        // key agrees with.
+        let of_another = [
+            strategies.relay_connection.built_for(),
+            strategies.relay_acceptance.built_for(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|built_for| *built_for != self_id);
+        if of_another {
+            return Err(NodeError::StrategyIdentityMismatch(self_id));
         }
         // The state is built in the prototype configuration and put in the
         // CIP profile at once, before any event reaches it: the one way
@@ -642,8 +659,8 @@ pub struct NodeParts<N: Network> {
     /// wraps it.
     pub verifier: Arc<dyn Verifier>,
     /// The link strategies: symmetric relay links and no publisher links,
-    /// with an acceptance that counts admissions as it grants them
-    /// ([`NodeStrategies::cip`]).
+    /// with an acceptance that counts admissions as it grants them, built
+    /// for `self_id` ([`NodeStrategies::cip`]).
     pub strategies: NodeStrategies,
     /// The fan-out policy consulted when a message is accepted.
     pub fanout_strategy: Arc<dyn FanoutStrategy>,
@@ -1576,6 +1593,32 @@ mod tests {
             assert!(matches!(error, NodeError::IdentityMismatch(id) if id == identity(1)));
         }
 
+        // The selection and the acceptance each hold the identity they
+        // were built for, and gate and draw with it. A set built for
+        // another node, or with either half of another node's, is refused.
+        #[tokio::test]
+        async fn strategies_built_for_another_identity_are_refused() {
+            let changes: [fn(&mut NodeParts<InMemoryNetwork>); 3] = [
+                |parts| parts.strategies = strategies(2),
+                |parts| parts.strategies.relay_connection = strategies(2).relay_connection,
+                |parts| parts.strategies.relay_acceptance = strategies(2).relay_acceptance,
+            ];
+            for change in changes {
+                let error = refused(change).await;
+                assert!(
+                    matches!(&error, NodeError::StrategyIdentityMismatch(id) if *id == identity(1)),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "the link strategies of node {} were built for another identity",
+                        identity(1)
+                    ),
+                );
+            }
+        }
+
         #[tokio::test]
         async fn strategies_the_cip_profile_does_not_take_are_refused() {
             // Relay links that are not symmetric: the prototype's shape.
@@ -1605,11 +1648,18 @@ mod tests {
 
         #[tokio::test]
         async fn an_identity_that_is_not_an_ed25519_key_is_refused() {
-            // The prototype's identity and its signer: coherent with each
-            // other, and no Ed25519 key.
+            // The prototype's identity, its signer and strategies built
+            // for it: coherent with each other, and no Ed25519 key.
             let alias = PeerId::from_str("node-a").expect("an alias");
             assert_eq!(mock_signer("node-a").public_key(), *alias.as_public_key());
             let error = refused(|parts| {
+                parts.strategies = NodeStrategies::cip(CipStrategyParams {
+                    self_id: alias.clone(),
+                    pick_count: 3,
+                    admission_budget: 3,
+                    selection_secret: [0; 32],
+                })
+                .expect("a pick count of 3");
                 parts.self_id = alias;
                 parts.signer = mock_signer("node-a");
             })

@@ -77,6 +77,13 @@ pub enum NodeError {
     #[error("node identity {0} does not match its signing key")]
     IdentityMismatch(PeerId),
 
+    /// A link strategy handed to a node of the CIP profile was built for
+    /// another identity than the node's. It would gate the links the node
+    /// asks for and admits by that other identity, and the node's peers,
+    /// which check the node's own key, would refuse what it asks for.
+    #[error("the link strategies of node {0} were built for another identity")]
+    StrategyIdentityMismatch(PeerId),
+
     /// The node cannot be put in the CIP profile: its strategies, its
     /// identity or its recovery settings are not what that profile
     /// requires.

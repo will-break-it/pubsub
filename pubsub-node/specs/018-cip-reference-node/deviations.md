@@ -2911,6 +2911,15 @@ registers the identity afterwards.
 
 - **The signer's key is the identity** (`NodeError::IdentityMismatch`), as
   in `Node::new`. ADR 0062 left the question to this constructor.
+- **The strategies were built for the identity**
+  (`NodeError::StrategyIdentityMismatch`). The selection and the
+  acceptance each hold the identity they were built for
+  (`CipStrategyParams::self_id`) and gate an edge and draw the picks with
+  it, not with the node's. Both strategy traits have an accessor,
+  `built_for()`, `None` by default; `Selection` and `UnifiedAcceptance`
+  answer it, and a set whose selection or acceptance answers another
+  identity than `self_id` is refused. A selection secret of another node
+  cannot be seen and is not checked. From the review (W18-10).
 - **No value of `max_hold_epochs` is refused.** W17-9 left this package
   the choice between refusing a hold above
   `chain::follower::EPOCHS_KEPT_BEHIND` (4) and raising the constant, on
@@ -2939,11 +2948,12 @@ registers the identity afterwards.
   `verifier` field was kept, and not replaced by the crate's own
   verifier, so that a caller can wrap it (to count, to cache); a wrapping
   verifier has a test.
-- The order is: identity, what `into_cip` refuses
-  (`NodeError::Profile`), signer, verifier, then the registration
-  (`NodeError::Network`).
+- The order is: the signer's key, the strategies' identity, what
+  `into_cip` refuses (`NodeError::Profile`), signer, verifier, then the
+  registration (`NodeError::Network`).
 
-`NodeError` gained the two variants. Their messages name no requirement.
+`NodeError` gained the three variants. Their messages name no
+requirement.
 
 ### W18-5 — two getters on `Node`
 
@@ -3027,6 +3037,10 @@ The plan lists `src/node.rs`, `src/epoch/clock.rs`,
 - `src/chain/follower/tests.rs` and `src/chain/follower/tests/driven.rs`:
   the loop's tests, in a file of their own beside the follower's.
 - `src/state/tests/mod.rs`: a comment that said no constructor exists.
+- `src/strategies/connection/mod.rs`, `src/strategies/acceptance/mod.rs`
+  and the two policies beside them: the accessor `built_for()` of W18-4,
+  from the review. It changes nothing for a node of the prototype
+  profile, which does not ask.
 - `tests/common/mod.rs`: the module `cip`.
 
 ### W18-9 — tests first, tests beyond the plan's list, and what was shown to fail
@@ -3105,6 +3119,15 @@ The plan lists `src/node.rs`, `src/epoch/clock.rs`,
   randomness of the next cannot be read, and a revocation in a view of
   the tip) and the long and the endless hold in
   `the_node_acts_on_the_epoch_settings_of_its_parts`.
+- **Strategies built for another identity are refused**
+  (`NodeError::StrategyIdentityMismatch`, W18-4). The constructor took a
+  set built with another node's identity: in a topic large enough for
+  the gate to apply, such a node admits requests that fail its own gate,
+  refuses ones that pass it, and asks peers whose check of its key
+  fails. In the small topic of the end-to-end tests there is no gate and
+  nothing showed. Test:
+  `strategies_built_for_another_identity_are_refused` (the whole set,
+  the selection alone, the acceptance alone).
 - **The verifier and the epoch settings of the parts reach the state.**
   No test showed it: with the crate's verifier or the default settings in
   their place every test passed. Tests:

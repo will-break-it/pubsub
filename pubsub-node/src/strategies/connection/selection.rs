@@ -259,6 +259,10 @@ impl Selection {
 }
 
 impl ConnectionStrategy for Selection {
+    fn built_for(&self) -> Option<&PeerId> {
+        Some(&self.self_id)
+    }
+
     fn expected_links(&self, view: &NodeView<'_>) -> BTreeSet<(PeerId, TopicId)> {
         let mut expected = BTreeSet::new();
         for topic in view.subscriptions {

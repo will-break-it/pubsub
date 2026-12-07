@@ -86,6 +86,18 @@ pub trait ConnectionAcceptanceStrategy: Send + Sync {
     fn counts_admissions_as_granted(&self) -> bool {
         false
     }
+
+    /// The identity the policy was built for, if it holds one of its own
+    /// and verifies the gate of a requested edge with it.
+    ///
+    /// A node of the CIP profile is not built with a policy that answers
+    /// another identity than the node's
+    /// ([`Node::from_parts`](crate::Node::from_parts)). `None` unless a
+    /// policy says otherwise: such a policy reads the node's identity
+    /// from the view alone, or none.
+    fn built_for(&self) -> Option<&PeerId> {
+        None
+    }
 }
 
 /// Whether a verified `Request` from `emitter` on `topic` is membership-valid:

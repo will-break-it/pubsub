@@ -153,6 +153,10 @@ impl UnifiedAcceptance {
 }
 
 impl ConnectionAcceptanceStrategy for UnifiedAcceptance {
+    fn built_for(&self) -> Option<&PeerId> {
+        Some(&self.self_id)
+    }
+
     fn admit(&self, emitter: &PeerId, topic: &TopicId, view: &NodeView<'_>) -> Admission {
         // Membership, then the idempotent already-held re-Accept — the
         // shared prelude every refusing policy runs first (see

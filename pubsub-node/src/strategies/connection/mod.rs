@@ -46,4 +46,16 @@ pub trait ConnectionStrategy: Send + Sync {
     /// time), and `view.epoch` (the randomness context for the edge
     /// predicate and the pick draw).
     fn expected_links(&self, view: &NodeView<'_>) -> BTreeSet<(PeerId, TopicId)>;
+
+    /// The identity the policy was built for, if it holds one of its own
+    /// and gates an edge or draws its picks with it.
+    ///
+    /// A node of the CIP profile is not built with a policy that answers
+    /// another identity than the node's
+    /// ([`Node::from_parts`](crate::Node::from_parts)). `None` unless a
+    /// policy says otherwise: such a policy reads the node's identity
+    /// from the view alone, or none.
+    fn built_for(&self) -> Option<&PeerId> {
+        None
+    }
 }

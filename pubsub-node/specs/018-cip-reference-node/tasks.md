@@ -1695,8 +1695,9 @@ engine takes the greatest slot it was told. The loop pushes every status
 of every poll and, itself, logs a trouble when it begins and when it
 ends. `Node::from_parts` refuses, before it registers on the network, a
 signer whose signatures are not Ed25519 signatures of the identity key
-(`NodeError::SignerNotEd25519`) and a verifier that does not verify them
-(`VerifierNotEd25519`). It takes every `max_hold_epochs`: the follower
+(`NodeError::SignerNotEd25519`), a verifier that does not verify them
+(`VerifierNotEd25519`) and link strategies built for another identity
+than the node's (`StrategyIdentityMismatch`). It takes every `max_hold_epochs`: the follower
 follows the last epoch it gave for as long as it gives no later one, so
 the bound the note from WP17 asks about is not needed (`deviations.md`,
 W18-10). `Node` has two
