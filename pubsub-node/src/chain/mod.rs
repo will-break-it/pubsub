@@ -27,7 +27,8 @@
 //! - [`follower`]: what turns a source into the inputs of epochs, poll by
 //!   poll: the confirmed horizon, the registries at each registration
 //!   cutoff, the narrowings, the endpoints, and what is said when the
-//!   chain cannot be read or its confirmed history changes.
+//!   chain cannot be read or its confirmed history changes. And the loop
+//!   that polls it for a node and hands the node what each poll gave.
 //! - [`address_book`]: what the follower last read about who is registered
 //!   and where each node can be reached, held where the transport can ask.
 //!
@@ -35,7 +36,8 @@
 //! [`devnet`] reads and writes the files of a devnet's chain, and `koios`
 //! asks an indexer. The rest is values and functions over them; the
 //! follower asks its questions of whatever source it is handed and keeps
-//! no time of its own.
+//! no time of its own. One function knows the node's event queue and
+//! waits: [`follower_loop`], which a node runs as one of its producers.
 
 pub mod address_book;
 pub mod datum;
@@ -57,7 +59,7 @@ pub use datum::{
     NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
 };
 pub use devnet::{devnet_tx_hash, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability};
-pub use follower::{FollowerConfig, FollowerCore, FollowerOutput};
+pub use follower::{follower_loop, FollowerConfig, FollowerCore, FollowerOutput};
 pub use index::{
     Applied, CipRules, DeploymentConfig, OutOfOrder, RegistryIndex, RegistryRules, RegistryView,
     ViewError,

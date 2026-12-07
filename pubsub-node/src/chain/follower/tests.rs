@@ -3666,3 +3666,5 @@ fn a_follower_goes_to_another_thread() {
         .expect("the poll ends");
     assert_eq!(epochs_given(&seen(&outputs)), vec![3]);
 }
+
+mod driven;

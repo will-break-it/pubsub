@@ -8,6 +8,13 @@
 //! It knows nothing of the node's state and waits on nothing: whoever
 //! holds it decides when to poll and where the answers go.
 //!
+//! For a node that is [`follower_loop`]: it polls at the follower's poll
+//! interval, pushes the inputs, the views of the tip and the statuses
+//! onto the node's event queue, and writes the addresses and the snapshot
+//! keys into the [`AddressBook`]. It is the one part of this module that
+//! waits, that knows the node's events, and that tells the operator's log
+//! how the reading goes.
+//!
 //! # One poll
 //!
 //! 1. **The horizon.** The follower reads only blocks that lie the
@@ -149,6 +156,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use super::address_book::AddressBook;
 use super::datum::{BeaconSource, Endpoint, ParametersDatum};
 use super::index::{
     Applied, DeploymentConfig, RegistryIndex, RegistryRules, RegistryView, ViewError,
@@ -161,8 +169,9 @@ use crate::crypto::PublicKey;
 use crate::epoch::{
     beacon_for, cutoff_slot, Beacon, BeaconError, BeaconValue, ChainStatus, EpochIndex,
     EpochInputs, EpochRandomness, EpochSchedule, LedgerNonceSource, Narrowings, RegistrySnapshot,
-    ScheduleError, TipView,
+    ScheduleError, SlotClock, TipView, WallClock,
 };
+use crate::event::{Event, EventQueue};
 use crate::profile::DeploymentId;
 use crate::topic::TopicId;
 use crate::topic_registry::PublicationPolicy;
@@ -187,8 +196,8 @@ pub struct FollowerConfig {
     /// How many blocks below the source's tip a block has to lie to be
     /// read. 0 on a devnet, whose chain never replaces a block.
     pub confirmation_depth: u64,
-    /// How long whoever drives the follower waits between two polls. The
-    /// follower itself does not read it.
+    /// How long whoever drives the follower waits between two polls:
+    /// [`follower_loop`] reads it, the follower itself does not.
     pub poll_interval: Duration,
     /// How many epochs after the one the wall clock is in are prepared.
     pub prepare_ahead: u64,
@@ -1119,6 +1128,219 @@ fn without_randomness(epoch: EpochIndex, error: &BeaconError) -> Result<ChainSta
         | BeaconError::DescriptorMismatch(_)
         | BeaconError::NonceSourceMissing
         | BeaconError::MarginBelowFloor { .. } => Ok(ChainStatus::ParameterUnreadable { epoch }),
+    }
+}
+
+/// The shortest wait between two polls of [`follower_loop`]. A shorter
+/// [`FollowerConfig::poll_interval`] is read as this one: a loop with no
+/// wait would ask its source without end.
+pub const SHORTEST_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// What the loop says of a reader that ended: the reason of the
+/// [`ChainStatus::Unavailable`] it pushes then.
+pub const READER_STOPPED: &str = "the chain reader stopped";
+
+/// Drives `core` for a node: polls `source` every
+/// [`FollowerConfig::poll_interval`] and acts on what each poll gave, in
+/// the poll's order.
+///
+/// - The inputs of an epoch, a view of the tip and a status are pushed
+///   onto `queue`, as [`Event::EpochInputs`], [`Event::TipView`] and
+///   [`Event::ChainStatus`].
+/// - The addresses and the snapshot keys are written into `book`.
+///
+/// A poll is told the slot `wall` is in by `clock`, read just before it.
+/// The poll itself ([`FollowerCore::step`]) may wait on a file or on the
+/// network, so it runs where blocking is allowed and the loop waits for
+/// it; the next poll begins one interval after the last one ended.
+///
+/// Nothing is left out and nothing is said twice that the follower said
+/// once: a status that holds over many polls is pushed at every one of
+/// them, and a node takes a status it holds already as that one.
+///
+/// The future completes only if a poll panics. The follower and its
+/// source are lost then; the loop pushes
+/// [`ChainStatus::Unavailable`] with the reason [`READER_STOPPED`], once,
+/// and ends, so that the node holds its epoch and then stops as it does
+/// with any reader that is away. Otherwise the loop is a producer of a
+/// node ([`Node::spawn_producer`](crate::Node::spawn_producer)), which
+/// ends it when the node goes.
+pub async fn follower_loop(
+    queue: EventQueue,
+    core: FollowerCore,
+    source: Box<dyn ChainSource>,
+    clock: SlotClock,
+    wall: Arc<dyn WallClock>,
+    book: AddressBook,
+) {
+    let interval = core.config.poll_interval.max(SHORTEST_POLL_INTERVAL);
+    let mut reader = (core, source);
+    let mut told = Told::default();
+    loop {
+        let wall_slot = clock.slot_at(wall.now_unix_ms());
+        let (mut core, mut source) = reader;
+        let poll = tokio::task::spawn_blocking(move || {
+            let outputs = core.step(source.as_mut(), wall_slot);
+            (core, source, outputs)
+        });
+        let outputs = match poll.await {
+            Ok((core, source, outputs)) => {
+                reader = (core, source);
+                outputs
+            }
+            Err(error) => {
+                // The follower and its source went with the poll. A poll
+                // that was cancelled is the runtime going, and there is
+                // nobody to tell.
+                if error.is_panic() {
+                    tracing::error!(
+                        target: "pubsub_node::chain",
+                        event = "chain_reader_stopped",
+                        "the chain reader stopped: a poll of the chain did not end; \
+                         the node gets no further epoch",
+                    );
+                    queue.push(Event::ChainStatus(ChainStatus::Unavailable {
+                        reason: READER_STOPPED.to_owned(),
+                    }));
+                }
+                return;
+            }
+        };
+        told.log(&outputs);
+        hand_over(outputs, &book, |event| queue.push(event));
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Acts on what one poll gave, in the order given: an output for the
+/// node goes to `push`, one for the transport into `book`.
+///
+/// The order is the follower's, and matters: the keys of a snapshot are
+/// in the book before the inputs that bring the snapshot are pushed.
+fn hand_over(outputs: Vec<FollowerOutput>, book: &AddressBook, mut push: impl FnMut(Event)) {
+    for output in outputs {
+        match output {
+            FollowerOutput::Inputs(inputs) => push(Event::EpochInputs(inputs)),
+            FollowerOutput::Tip(view) => push(Event::TipView(view)),
+            FollowerOutput::Status(status) => push(Event::ChainStatus(status)),
+            FollowerOutput::Addresses(addresses) => book.replace_horizon(addresses),
+            FollowerOutput::SnapshotKeys(keys) => book.set_snapshot_keys(keys),
+        }
+    }
+}
+
+/// Something a poll said that an operator is told of: a status other
+/// than that the reader follows the chain, without the text a source
+/// gave, which may differ from poll to poll for one and the same trouble.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Trouble {
+    Unavailable,
+    DeepRollback,
+    ParameterUnreadable(EpochIndex),
+    ScheduleInconsistent(EpochIndex),
+    SnapshotDiverged(EpochIndex),
+}
+
+impl Trouble {
+    /// The trouble `status` states, if it states one.
+    fn of(status: &ChainStatus) -> Option<Self> {
+        match *status {
+            ChainStatus::Healthy { .. } => None,
+            ChainStatus::Unavailable { .. } => Some(Self::Unavailable),
+            ChainStatus::DeepRollback { .. } => Some(Self::DeepRollback),
+            ChainStatus::ParameterUnreadable { epoch } => Some(Self::ParameterUnreadable(epoch)),
+            ChainStatus::ScheduleInconsistent { epoch } => Some(Self::ScheduleInconsistent(epoch)),
+            ChainStatus::SnapshotDiverged { epoch } => Some(Self::SnapshotDiverged(epoch)),
+        }
+    }
+}
+
+/// What the operator's log was last told of the reading. The follower
+/// says the same status at every poll for as long as it holds; the log
+/// is told when it begins and when the reading is well again.
+#[derive(Default)]
+struct Told {
+    /// The troubles of the last poll.
+    troubles: Vec<Trouble>,
+}
+
+impl Told {
+    /// Logs what `outputs`, the outputs of one poll, say that the last
+    /// poll did not: each trouble that is new, the end of all trouble,
+    /// and each epoch whose inputs are given.
+    fn log(&mut self, outputs: &[FollowerOutput]) {
+        let mut troubles = Vec::new();
+        for output in outputs {
+            match output {
+                FollowerOutput::Status(status) => {
+                    let Some(trouble) = Trouble::of(status) else {
+                        continue;
+                    };
+                    if !self.troubles.contains(&trouble) && !troubles.contains(&trouble) {
+                        log_trouble(status);
+                    }
+                    troubles.push(trouble);
+                }
+                FollowerOutput::Inputs(inputs) => tracing::info!(
+                    target: "pubsub_node::chain",
+                    event = "epoch_prepared",
+                    epoch = %inputs.index,
+                    start_slot = inputs.start_slot.0,
+                    end_slot = inputs.end_slot.0,
+                    nodes = inputs.snapshot.nodes.len(),
+                    topics = inputs.snapshot.topics.len(),
+                    "the inputs of an epoch were read from the chain",
+                ),
+                FollowerOutput::Tip(_)
+                | FollowerOutput::Addresses(_)
+                | FollowerOutput::SnapshotKeys(_) => {}
+            }
+        }
+        if troubles.is_empty() && !self.troubles.is_empty() {
+            tracing::info!(
+                target: "pubsub_node::chain",
+                event = "chain_reader_well",
+                "the chain reader follows the chain again",
+            );
+        }
+        self.troubles = troubles;
+    }
+}
+
+/// The operator's log record of a status that states a trouble.
+fn log_trouble(status: &ChainStatus) {
+    match status {
+        ChainStatus::Healthy { .. } => {}
+        ChainStatus::Unavailable { reason } => tracing::warn!(
+            target: "pubsub_node::chain",
+            event = "chain_source_unavailable",
+            reason = %reason,
+            "the chain source does not answer; what was read stands and the source is asked again",
+        ),
+        ChainStatus::DeepRollback { height } => tracing::warn!(
+            target: "pubsub_node::chain",
+            event = "chain_history_changed",
+            height,
+            "confirmed history changed; the chain is read again from its start",
+        ),
+        ChainStatus::ParameterUnreadable { epoch } => tracing::warn!(
+            target: "pubsub_node::chain",
+            event = "epoch_unreadable",
+            epoch = %epoch,
+            "the parameters of an epoch cannot be read from the chain; the epoch is not prepared",
+        ),
+        ChainStatus::ScheduleInconsistent { epoch } => tracing::warn!(
+            target: "pubsub_node::chain",
+            event = "epoch_schedule_inconsistent",
+            epoch = %epoch,
+            "the chain places an epoch at two different slots; the epoch is not prepared",
+        ),
+        ChainStatus::SnapshotDiverged { epoch } => tracing::warn!(
+            target: "pubsub_node::chain",
+            event = "epoch_snapshot_diverged",
+            epoch = %epoch,
+            "the registries an epoch was derived from are not the ones the chain confirms now",
+        ),
     }
 }
 

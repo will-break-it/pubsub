@@ -100,7 +100,9 @@ pub enum Event {
     /// and refuses from then on a publisher they revoke; a node of the
     /// prototype profile ignores the event.
     TipView(Box<TipView>),
-    /// How the chain reader is doing, pushed when that changes. A node of
+    /// How the chain reader is doing, pushed for every status a poll of
+    /// the chain gives: a status that holds over many polls arrives at
+    /// each of them, and is taken as the one status. A node of
     /// the CIP profile reports it, and stops at the end of its epoch when
     /// the next epoch's parameters cannot be read, or at once when the
     /// snapshot of the epoch it is in turns out to have changed; a node of
