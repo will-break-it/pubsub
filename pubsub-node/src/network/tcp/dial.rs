@@ -348,6 +348,34 @@ async fn reach<F: Fabric>(
     None
 }
 
+/// A dial that is under way. Dropped without a session, it tells the table
+/// that the dial failed, however the dial came to stop: no endpoint
+/// answered, the budget was spent, the transport's tasks are being ended,
+/// or something the dial called panicked. The table has a peer down as
+/// being dialled until it is told otherwise, and starts no second dial
+/// for it meanwhile, so a dial that ended without a word would leave the
+/// peer out of reach for as long as the node runs.
+struct UnderWay {
+    shared: Arc<Shared>,
+    peer: PeerId,
+    reached: bool,
+}
+
+impl UnderWay {
+    /// The dial has its session: the table is told by the session.
+    fn reached(mut self) {
+        self.reached = true;
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        if !self.reached {
+            self.shared.dial_failed(&self.peer);
+        }
+    }
+}
+
 /// The dial to `peer`, from the lookup of its endpoints to the end of the
 /// session it opens.
 ///
@@ -356,14 +384,19 @@ async fn reach<F: Fabric>(
 /// one they are dropped, and the next message the node sends the peer
 /// starts another dial.
 pub(super) async fn dial<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>, peer: PeerId) {
+    let under_way = UnderWay {
+        shared: Arc::clone(&shared),
+        peer: peer.clone(),
+        reached: false,
+    };
     let reached = timeout(
         shared.limits.dial_budget,
         reach(&shared, fabric.as_ref(), &peer),
     )
     .await;
-    match reached {
-        Ok(Some((stream, keys))) => run_session(shared, peer, true, stream, keys).await,
-        Ok(None) | Err(_) => shared.dial_failed(&peer),
+    if let Ok(Some((stream, keys))) = reached {
+        under_way.reached();
+        run_session(shared, peer, true, stream, keys).await;
     }
 }
 

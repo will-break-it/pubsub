@@ -150,6 +150,10 @@ pub struct TransportStats {
     pub sessions_established: u64,
     /// Sessions that ended, for whatever reason.
     pub sessions_closed: u64,
+    /// Times the listener failed to accept a connection: for a reason of
+    /// its own (no file descriptor left), after which it pauses, or
+    /// because one connection was gone before it could be handed over.
+    pub accepts_failed: u64,
     /// Accepted connections whose handshake did not complete: no Hello in
     /// time, a Hello this node does not answer, an initiator that is not
     /// registered, no Finish in time, or a Finish that does not verify.
@@ -195,6 +199,7 @@ pub struct TransportStats {
 pub(crate) struct Counters {
     pub(crate) sessions_established: Count,
     pub(crate) sessions_closed: Count,
+    pub(crate) accepts_failed: Count,
     pub(crate) handshakes_failed_inbound: Count,
     pub(crate) handshakes_refused_inbound: Count,
     pub(crate) handshakes_failed_outbound: Count,
@@ -217,6 +222,7 @@ impl Counters {
         TransportStats {
             sessions_established: self.sessions_established.get(),
             sessions_closed: self.sessions_closed.get(),
+            accepts_failed: self.accepts_failed.get(),
             handshakes_failed_inbound: self.handshakes_failed_inbound.get(),
             handshakes_refused_inbound: self.handshakes_refused_inbound.get(),
             handshakes_failed_outbound: self.handshakes_failed_outbound.get(),
@@ -387,11 +393,13 @@ mod tests {
         counters.dropped_outbound_session_ended.add_many(15);
         counters.dropped_self.add_many(16);
         counters.dropped_self.add();
+        counters.accepts_failed.add_many(18);
         assert_eq!(
             counters.snapshot(),
             TransportStats {
                 sessions_established: 1,
                 sessions_closed: 2,
+                accepts_failed: 18,
                 handshakes_failed_inbound: 3,
                 handshakes_refused_inbound: 4,
                 handshakes_failed_outbound: 5,

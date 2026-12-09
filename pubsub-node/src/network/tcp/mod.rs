@@ -45,6 +45,7 @@ pub(crate) mod session;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -69,10 +70,32 @@ use crate::peer::PeerId;
 use crate::profile::DeploymentId;
 use crate::wire::{self, convert, WireError};
 
-/// How long the listener's loop waits after the fabric failed to accept,
-/// before it asks again: a failure that persists (no file descriptor left)
-/// must not turn the loop into one that spins.
+/// How long the listener's loop waits before it asks again, after the
+/// fabric failed to accept for a reason of the listener's own: a failure
+/// that persists (no file descriptor left) must not turn the loop into one
+/// that spins.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether a failed accept is the failure of one connection, which was
+/// gone or broken before it could be handed over, and not of the listener.
+///
+/// Whoever opens connections can cause these on some systems, so the
+/// listener does not pause for them: the next connection in line is one
+/// somebody else may be waiting on. Every error that is not known to be of
+/// this kind is taken as the listener's own.
+fn concerns_one_connection(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+    )
+}
 
 /// The settings of a [`TcpNetwork`].
 #[derive(Clone, Debug)]
@@ -560,14 +583,38 @@ impl Shared {
 /// none, and a task of its own that runs its handshake and, if that
 /// completes, its session.
 ///
+/// An accept that fails is counted. When the failure is the listener's
+/// own the loop pauses before it asks again; when it is one connection's,
+/// it asks again at once.
+///
 /// A connection that has not completed its handshake holds one place, one
 /// task and one array of 129 bytes, for at most the time a handshake is
 /// given.
 async fn accept_connections<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>) {
     loop {
-        let Ok((mut stream, from)) = fabric.accept().await else {
-            tokio::time::sleep(ACCEPT_PAUSE).await;
-            continue;
+        let (mut stream, from) = match fabric.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                shared.stats.accepts_failed.add();
+                if concerns_one_connection(&error) {
+                    // At debug: whoever can open a connection can cause
+                    // this as often as it likes.
+                    tracing::debug!(
+                        target: "pubsub_node::network::tcp",
+                        %error,
+                        "accept.connection_failed",
+                    );
+                } else {
+                    // At most ten of these a second: the pause is here.
+                    tracing::warn!(
+                        target: "pubsub_node::network::tcp",
+                        %error,
+                        "accept.failed",
+                    );
+                    tokio::time::sleep(ACCEPT_PAUSE).await;
+                }
+                continue;
+            }
         };
         let accepted = Instant::now();
         let Ok(place) = Arc::clone(&shared.pending).try_acquire_owned() else {

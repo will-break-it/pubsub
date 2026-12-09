@@ -102,7 +102,9 @@ mod duplex {
     /// How many bytes one direction of a pipe holds before a writer waits.
     pub(crate) const PIPE_BYTES: usize = 64 * 1024;
 
-    type Incoming = (DuplexStream, SocketAddr);
+    /// What a listener's `accept` gives next: a connection, or the error
+    /// a test had it fail with.
+    type Incoming = io::Result<(DuplexStream, SocketAddr)>;
 
     /// The network the fabrics of a test share: who listens where, which
     /// addresses answer nothing, and every connection that was asked for.
@@ -135,6 +137,15 @@ mod duplex {
             self.silent.lock().expect("not poisoned").insert(addr);
         }
 
+        /// Has the next `accept` of the fabric that listens on `addr`
+        /// fail with `error`, ahead of the connections opened after this
+        /// call.
+        pub(crate) fn fail_accept(&self, addr: SocketAddr, error: io::Error) {
+            let listeners = self.listeners.lock().expect("not poisoned");
+            let listener = listeners.get(&addr).expect("something listens there");
+            listener.send(Err(error)).expect("the listener is there");
+        }
+
         /// Every address a connection was asked to, in the order asked.
         pub(crate) fn connects(&self) -> Vec<SocketAddr> {
             self.connects.lock().expect("not poisoned").clone()
@@ -160,7 +171,7 @@ mod duplex {
             let listener = listener.ok_or_else(refused)?;
             let (near, far) = tokio::io::duplex(PIPE_BYTES);
             // A listener that was dropped accepts nothing more.
-            listener.send((far, from)).map_err(|_| refused())?;
+            listener.send(Ok((far, from))).map_err(|_| refused())?;
             Ok(near)
         }
     }
@@ -182,7 +193,7 @@ mod duplex {
         async fn accept(&self) -> io::Result<(DuplexStream, SocketAddr)> {
             let mut incoming = self.incoming.lock().await;
             match incoming.recv().await {
-                Some(accepted) => Ok(accepted),
+                Some(accepted) => accepted,
                 // The listener's entry was replaced: nothing more comes.
                 None => pending().await,
             }
@@ -276,6 +287,22 @@ mod tests {
             net.connects(),
             [addr("10.0.0.2:4000"), nobody, addr("10.0.0.2:4000")]
         );
+    }
+
+    // An accept a test had fail fails once, with that error, and the
+    // connection opened after it is accepted next.
+    #[tokio::test]
+    async fn the_duplex_fabric_fails_an_accept_when_told_to() {
+        let net = Arc::new(DuplexNet::default());
+        let a = net.listen(addr("10.0.0.1:4000"));
+        let b = net.listen(addr("10.0.0.2:4000"));
+        net.fail_accept(b.local_addr(), std::io::ErrorKind::ConnectionAborted.into());
+        let _opened = a.connect(b.local_addr()).await.expect("connects");
+
+        let failed = b.accept().await.expect_err("told to fail");
+        assert_eq!(failed.kind(), std::io::ErrorKind::ConnectionAborted);
+        let (_accepted, from) = b.accept().await.expect("the connection after it");
+        assert_eq!(from, a.local_addr());
     }
 
     // A silent address neither opens nor refuses.

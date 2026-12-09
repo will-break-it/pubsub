@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -193,6 +194,8 @@ async fn settle() {
 #[derive(Default)]
 struct Registry {
     nodes: Mutex<BTreeMap<PeerId, Vec<Endpoint>>>,
+    /// Whether the next question for a peer's endpoints panics.
+    fails_next: AtomicBool,
 }
 
 impl Registry {
@@ -200,10 +203,20 @@ impl Registry {
         let mut nodes = self.nodes.lock().expect("not poisoned");
         nodes.insert(identity(n), endpoints);
     }
+
+    /// Has the next question for a peer's endpoints panic, as a directory
+    /// with a fault in it would.
+    fn fail_next(&self) {
+        self.fails_next.store(true, Ordering::SeqCst);
+    }
 }
 
 impl PeerDirectory for Registry {
     fn endpoints(&self, peer: &PeerId) -> Vec<Endpoint> {
+        assert!(
+            !self.fails_next.swap(false, Ordering::SeqCst),
+            "the directory of the test was told to fail"
+        );
         let nodes = self.nodes.lock().expect("not poisoned");
         nodes.get(peer).cloned().unwrap_or_default()
     }
@@ -334,6 +347,15 @@ impl World {
             names: Arc::new(Names::default()),
             started: Mutex::default(),
         }
+    }
+
+    /// How many peers the numbered node, which was started, holds
+    /// anything for: a session, or frames that wait for a dial.
+    fn held_by(&self, n: u8) -> usize {
+        let started = self.started.lock().expect("not poisoned");
+        let shared = started.get(&n).expect("started");
+        let held = shared.table().len();
+        held
     }
 
     /// How many sessions the numbered node has had, if it was started.
@@ -1257,6 +1279,52 @@ async fn the_handshakes_under_way_are_bounded() {
     assert_eq!(a.connected(), [identity(2)], "a session holds no place");
 }
 
+// An accept that fails because one connection was gone before it could be
+// handed over costs the connections behind it nothing: the listener asks
+// again at once. One that fails for a reason of the listener's own, as
+// when no descriptor is left, is followed by a pause of a tenth of a
+// second, and then the listener accepts again. Both are counted.
+#[tokio::test(start_paused = true)]
+async fn the_listener_pauses_after_a_failure_of_its_own_and_of_no_single_connection() {
+    let world = World::new();
+    let a = world.start(1);
+    world.registry.set(2, Vec::new());
+    let of_one_connection = [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionRefused,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NetworkUnreachable,
+        io::ErrorKind::NetworkDown,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::Interrupted,
+    ];
+
+    let started = Instant::now();
+    for kind in of_one_connection {
+        world.net.fail_accept(addr(1), kind.into());
+    }
+    let _first = world.session_as(2, 1).await;
+    assert_eq!(started.elapsed(), Duration::ZERO, "no pause");
+    assert_eq!(a.stats().accepts_failed, 8);
+
+    // Twice in a row: a pause after each.
+    let of_the_listener = [io::ErrorKind::OutOfMemory, io::ErrorKind::Other];
+    for kind in of_the_listener {
+        world.net.fail_accept(addr(1), kind.into());
+    }
+    let mut stream = world.open_to(1).await;
+    let (_, hello) = hello(2, 1);
+    stream.write_all(&hello).await.expect("written");
+    let mut reply = [0; REPLY_LEN];
+    within(stream.read_exact(&mut reply))
+        .await
+        .expect("accepted after the pauses");
+    assert_eq!(started.elapsed(), Duration::from_millis(200));
+    assert_eq!(a.stats().accepts_failed, 10);
+    assert_eq!(a.stats().handshakes_failed_inbound, 0);
+}
+
 // --- The dialling side --------------------------------------------------
 
 // Endpoints are tried in order and the first success wins: an address
@@ -1492,6 +1560,29 @@ async fn a_peer_with_no_endpoint_is_a_peer_that_does_not_answer() {
 
     // Once the peer is there, the next message reaches it.
     let mut b = world.start(2);
+    let request = link_message(1, 2);
+    a.send(&b.id, &request).await;
+    assert_eq!(b.next().await, (a.id.clone(), request));
+}
+
+// A dial that ends by a panic, in something the transport was handed (the
+// directory, here), is a dial that failed: the frames that waited are
+// dropped and counted, nothing is left of it, and the next message for the
+// peer starts a dial. It does not leave the peer one that is being
+// dialled for ever.
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_panics_is_a_dial_that_failed() {
+    let world = World::new();
+    let a = world.start(1);
+    let mut b = world.start(2);
+
+    world.registry.fail_next();
+    a.send(&b.id, &link_message(1, 2)).await;
+    until("the dial is over", || a.stats().dials_failed == 1).await;
+    assert_eq!(a.stats().dropped_outbound_dial_failed, 1);
+    assert_eq!(world.held_by(1), 0);
+    assert!(world.net.connects().is_empty());
+
     let request = link_message(1, 2);
     a.send(&b.id, &request).await;
     assert_eq!(b.next().await, (a.id.clone(), request));
