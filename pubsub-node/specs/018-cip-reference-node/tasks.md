@@ -2200,6 +2200,17 @@ of this package should have that row.
 
 **Story**: US6 · **Depends on**: WP18, WP24 · **Size**: M · **ADR**: 0060
 
+**Note (from WP26)**: `NodeParts` has two more fields (`deviations.md`,
+W26-5 and W26-7). `population` is a `PopulationRange`, made with
+`PopulationRange::new(min, max)`, which answers `None` when the lower end
+is above the upper: the deployment profile's `population_min` and
+`population_max` go there, and the status says of each topic whether its
+population is in the range; nothing else reads it. `local_signers` are
+the signers of the publisher keys the node publishes under besides its
+identity; `Node::from_parts` refuses one that does not produce Ed25519
+signatures of the key it names (`NodeError::LocalSignerNotEd25519`), so
+a key file that does not match is found at start.
+
 **Note (from WP18)**: two settings have bounds the configuration can
 refuse before a node is built, and `max_hold_epochs` has none: every
 value is taken by `Node::from_parts` and by the engine (`deviations.md`,
@@ -2303,7 +2314,7 @@ when the node's own stream would be one more than the topic tracks and no
 tracked stream may go (`deviations.md`, W31-2). The stream's acceptance
 allowance does not apply to a publication.
 
-- [ ] T095 [US6] Tests first (through `apply`), failing for the right reason
+- [x] T095 [US6] Tests first (through `apply`), failing for the right reason
       before T096: each rejection in its order, with no state change;
       sequences 0 then 1 with the parent linked; a publisher key from
       `local_signers`; `NoLocalKey`; a 65,537-byte payload; not participating
@@ -2317,20 +2328,42 @@ allowance does not apply to a publication.
       restated after WP31: a local publication at the cursor's sequence
       number that the store does not record answers `Accepted` with
       `forwarded_to` the number of links the node has on the topic.
-- [ ] T096 [US6] Implement. Scope: DESIGN 6.2 (`PublishLocal`,
+      Done, with one difference in the order: the tests were written beside
+      and after the code, and each was then shown to fail by a single change
+      to the code, 33 in all (`deviations.md`, W26-11). 31 tests in
+      `src/state/tests/cip_publish.rs`, one of them a property (a request is
+      answered once, last, and a refusal changes nothing), 13 in
+      `src/state/tests/cip_status.rs`, and 11 of the shell in `src/node.rs`,
+      where `watch_status` is. A prototype state answers `UnsupportedProfile`.
+- [x] T096 [US6] Implement. Scope: DESIGN 6.2 (`PublishLocal`,
       `PublishSigned`), 6.3 (`PublishOutcome`), 8.4, 15.5 (`CoreStatus`,
       `watch_status`), `CipParts.local_signers`; App E 2.4, 2.7.
       `next_publication` in its first form: a known cursor, else the stream's
       head plus one, else sequence 0 (the catch-up gate arrives in WP33).
       Files: `src/event.rs`, `src/state.rs`, `src/state/{publish,status}.rs`,
       `src/recovery/mod.rs`, `src/node.rs`, `src/experiments/driver.rs`.
-- [ ] T097 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Done. Where the build differs from the design is in `deviations.md`,
+      W26-1 to W26-10: a publication has an allowance of its own (W26-1, for
+      the owner to confirm); the answer is read off the message path's
+      outcome (W26-2); `publish_signed` begins with the profile, the epoch
+      and the payload bound (W26-3); the cursor's first form and what it
+      cannot do yet (W26-4); the local signers and their probe (W26-5); the
+      status as typed values (W26-6); the population range as a part of the
+      construction (W26-7); the requests and the watcher in the shell, with
+      `Node::stopped()` left to WP35 (W26-8); the files beyond this list
+      (W26-10).
+- [x] T097 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: two `apply` arms and one
       `Effect` variant with a no-op driver arm. Record any correction to the
       design in this package's ADR, or in `deviations.md` if it has none; `git
-      status` clean.
+      status` clean. Done: the three gates pass; 1,980 tests in the library
+      where 1,924 were, the other test binaries as they were, the six pin
+      tests with their recorded digests. The driver's arm is one with
+      `Effect::Notify` (W26-9). The corrections are in `deviations.md`,
+      section WP26, and ADR 0062 says what the shell's constructor takes
+      now.
 
 ---
 
@@ -2338,6 +2371,28 @@ allowance does not apply to a publication.
 
 **Story**: US6 · **Depends on**: WP25, WP26 · **Size**: M · **ADR**: none
 (0060)
+
+**Note (from WP26)**: what the interface is built on (`deviations.md`,
+section WP26). `Node::publish_local` and `Node::publish_signed` queue the
+request when they are called and return a future of the answer;
+`PublishRejection::code` is the stable name of a refusal, and
+`rate_limited` is reachable: a stream has a publication allowance of
+1,048,576 bytes refilled by 65,792 a tick, and a request beyond it is
+answered `Rejected(Check(RateLimited))` and can be made again later
+(W26-1). `NodeStopped` is the answer of a node whose loop has ended.
+`Node::status` gives a `CoreStatus` of typed values with no serde, and
+the conversion to the interface's strings is this package's; it has no
+`horizon_height` (the height is in `chain` when the reader is healthy),
+`retention` is an `Option`, and `recovery` is `RecoveryStatus`, whose
+`outstanding_requests` and `struck_peers` are 0 until WP34 (W26-6).
+While a receiver of `Node::watch_status` exists the loop computes a
+status after every event, which for a topic with a narrowing at the tip
+asks once for every key the policy names (every registered node, for an
+open topic): hold one receiver for the interface and not one for each
+connection, and drop it when nobody reads, or read `Node::status` on a
+timer (W26-8). A publication appears to the application through the
+notification sink as any delivery does, with the local origin; the
+answer to the request comes after it in the same batch of effects.
 
 - [ ] T098 [US6] Tests first (one process, in-memory network, memory chain),
       failing for the right reason before T099: golden request and response
@@ -2714,6 +2769,25 @@ in the library.
 
 **Story**: US7 · **Depends on**: WP26, WP32 · **Size**: M · **ADR**: 0059
 
+**Note (from WP26)**: the cursor exists in its first form
+(`Recovery::cursors`, `next_publication`, `note_publication` in
+`src/recovery/mod.rs`; `deviations.md`, W26-4). It is kept for the
+streams of the keys the node signs with, moves when the acceptance point
+accepts a publication made at the node under such a key, by either
+request, and holds the hash beside the sequence number. Three things are
+left to this package. The gate: a node that restarts and publishes
+before it has asked its peers begins a stream again at sequence 0;
+`CatchUpPending` is answered today only for a tracked stream whose head
+message the node no longer knows by its hash. The cursor wins over the
+head: when a peer brings a message under the node's own key at the
+sequence number after the cursor, the node's next publication is
+numbered there too and is accepted as the second content of the
+position, where it should be blocked or continue from what the catch-up
+decides. And a stream the node has a cursor for is one whose head the
+catch-up may learn to be further on than the cursor; `note_publication`
+moves the cursor forward only for publications, so the catch-up needs
+its own way to set it.
+
 **Note (from the review of WP32)**: what a responder sends differs from
 appendix D 2.9 and 3.5 in three places the requester has to follow
 (`deviations.md`, W32-1, W32-5, W32-6). A partial page of heads names
@@ -2817,6 +2891,16 @@ its allowance meanwhile.
 
 **Story**: US7 · **Depends on**: WP28, WP33 · **Size**: M · **ADR**: none
 (0059)
+
+**Note (from WP26)**: the publisher cursor is in memory only, and no
+`Persist` effect precedes the sends of a publication (`deviations.md`,
+W26-4): the acceptance point calls `Recovery::note_publication`, which
+is where the write-ahead write of the cursor belongs, before the
+delivery and the sends in the effect order. `Node::stopped()` and
+`NodeParts::persistence` (App E 2.4) are not built (W26-8): nothing ends
+the loop by itself yet. When a failed write does, the guard the loop
+task holds already answers every waiting request to publish with
+`NodeStopped` and refuses later ones without queueing them.
 
 **Note (from WP16)**: `Durability` is defined in `src/chain/devnet.rs` and
 public as `pubsub_node::chain::Durability` (`deviations.md`, W16-8). This

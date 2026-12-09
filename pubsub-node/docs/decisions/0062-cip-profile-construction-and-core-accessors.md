@@ -200,7 +200,8 @@ registry stream. What hands it its epochs, the slot ticker and the follower
 loop, is attached by the caller with `spawn_producer`. `NodeParts` has the
 fields that exist: the profile, the identity, the network, the signer, the
 verifier, the strategy set, the fan-out strategy, the epoch settings, the
-recovery settings and the notification sink.
+recovery settings and the notification sink; WP26 added two, which are
+at the end of this section.
 
 The two items listed above as not checked by `into_cip` are checked by
 this constructor, before it registers on the network:
@@ -246,6 +247,36 @@ allowances on `CipParts`, `into_cip` and
 `Node::epoch_status` and `Node::epoch_context` give a node's caller the
 two accessors of the state it has most use for. The record of what was
 decided and shown to fail is `deviations.md`, W18-1 to W18-9.
+
+With the local publish path (WP26) `NodeParts` and `CipParts` have two
+more parts, and the constructor one more check:
+
+- **`population`**, a `PopulationRange`: the topic populations the
+  deployment's profile was computed for, both ends included. The state
+  keeps it for its status, which says of each topic whether its
+  population is in the range; no protocol decision reads it.
+  `PopulationRange::ANY` is the range of a node that was given none.
+- **`local_signers`**: the signers of the publisher keys a node publishes
+  under besides its identity. `into_cip` keys them by their public key,
+  drops one whose key is the identity (the identity signer serves it),
+  keeps the first of two for one key, and refuses a key that is not a
+  valid Ed25519 key (`ProfileError::LocalKeyNotEd25519`).
+- **Each local signer signs with the key it names**: the constructor asks
+  each for the signature it asks the identity signer for, and verifies it
+  against that signer's key; a signer that fails is
+  `NodeError::LocalSignerNotEd25519`, with the key. A publication under
+  such a key would be signed and then refused on the message path, at the
+  first request and not at start.
+
+The node's caller has four more accessors, for both profiles:
+`Node::publish_local` and `Node::publish_signed`, which queue a request
+when they are called and return a future of the state's answer (a
+prototype state answers `UnsupportedProfile`, and a node whose loop has
+ended `NodeStopped`); `Node::status`, the state's `CoreStatus`; and
+`Node::watch_status`, a receiver of it that the loop refreshes after each
+event while a receiver exists and that changes only when the status does.
+What was decided there, and how it differs from the design, is
+`deviations.md`, W26-1 to W26-11.
 
 ## Consequences
 

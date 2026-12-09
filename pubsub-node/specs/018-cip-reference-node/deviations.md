@@ -4526,3 +4526,369 @@ under `tests/` changed.
   the package that adds the call, with the file it is added in.
 - **Counts.** 36 tests of the package where there were 34: two added,
   one replaced, one extended. 1,862 pass where 1,860 did.
+
+## WP26 — Local publish path and status
+
+Starting commit `778a5d8`. The package has no decision record of its own
+(ADRs 0060 and 0062 cover the parts it touches; 0062 has a paragraph on
+what the shell's constructor takes now); what it decides is recorded
+here. The state gains two events, one effect, the publisher cursor and
+the status view; the shell gains the two requests to publish and the two
+readings of the status. `Node::new`, `NodeState::new` and the
+experiments keep their behaviour: a prototype state answers the two new
+events with one refusal and does nothing else, the driver ignores the new
+effect, nothing under `tests/` changed but the fixture that builds a
+`NodeParts`, and the six pin tests pass with their recorded digests. No
+dependency changed.
+
+### W26-1 — a publication has an allowance of its own (for the owner to confirm)
+
+- **Design** (14.1): "Local publications are exempt" from the stream's
+  acceptance allowance. The note under this package in `tasks.md` (from
+  WP09, as WP31 rewrote it) says the same, and WP31 built it so.
+- **The instruction for the package**: "A local publication is trusted
+  input from the operator, but its size and rate limits still apply."
+- **Built**: both hold. Every stream has two allowances of the same
+  shape, each `ACCEPT_BUCKET_CAPACITY` (1,048,576 bytes) refilled by
+  `ACCEPT_BUCKET_REFILL` (65,792 bytes) a tick: the acceptance allowance,
+  which what peers bring is held to, and a publication allowance, which
+  what the node's own application publishes is held to
+  (`StreamTrack::published` in `src/recovery/tracker.rs`). Neither takes
+  from the other: a peer that replays or recovers a stream leaves the
+  node free to publish on it, which is what the design's exemption is
+  for, and a publisher's own application cannot have the node send more
+  on a stream than its peers will accept of it. A publication the
+  allowance does not cover is answered
+  `Rejected(Check(DropCause::RateLimited))`, whose name is
+  `rate_limited`, changes nothing and keeps its sequence number for the
+  next request.
+- **Why this and not the design's text**: a node that publishes faster
+  than the acceptance rate has every peer drop the excess as
+  `RateLimited` and report a gap, which each then recovers at the
+  permitted rate: the publisher loads every peer's recovery and gains
+  nothing. One maximum-size message a slot, after a burst of a megabyte,
+  is the rate the network carries. DESIGN 15.4 adds the error code
+  `rate_limited` to the local interface, and with the exemption no
+  request to publish could have been answered with it.
+- **What it applies to**: every message that reaches the acceptance
+  point from the node's own application: `PublishLocal`, `PublishSigned`
+  whoever the publisher is, and `Event::Publish` of the CIP profile. The
+  prototype profile has no acceptance point and is not touched.
+- **A test of WP31 is replaced.**
+  `the_nodes_own_publications_are_exempt_from_the_allowance` pinned the
+  exemption. In its place: `publications_have_an_allowance_apart_from_the_acceptance_allowance`
+  and `a_publication_of_another_publishers_message_is_held_to_the_same_allowance`
+  (`cip_recovery.rs`), and three in `cip_publish.rs`.
+- **To decide**: whether the publication allowance should be this one,
+  another size, or none (the design's text). Returning to the exemption
+  is one branch of the allowance check in `src/state/recovery.rs`; the
+  second bucket then goes too.
+
+### W26-2 — the answer is read off the message path's outcome
+
+- **Design** (8.4 step 10; App E 2.4): `Accepted` when the batch holds a
+  `Notify(Delivered)` for the hash, else `SequenceConflict`.
+  `publish_signed` first repeats the checks and the signature
+  verification and asks the store for the hash, and then calls
+  `handle_publish`.
+- **Built**: both requests call `publish_message`, the function
+  `Event::Publish` calls, which since WP09 returns what became of the
+  message (`Result<(), DropCause>`). `Ok` is `Accepted`;
+  `Err(Duplicate)` is `Duplicate` with the sequence number and the hash;
+  any other cause is `Rejected` with it. A cause that has an answer of
+  its own is never wrapped: `NotParticipating`, `InvalidSignature` and
+  `SequenceConflict` become the variants of those names, every other
+  cause is `Check(cause)` (`From<DropCause> for PublishRejection`).
+- **Why**: the delivery notification is not a sound witness. A
+  publication the store does not record is accepted, forwarded and
+  delivered (W31-1), but a message can also be delivered and the answer
+  be wrong the other way: the design's rule answers `SequenceConflict`
+  for every refusal of the acceptance point, among them the stream limit,
+  a chain conflict and the allowance. The outcome says which. A signed
+  message is also verified once, on the message path, and not twice; the
+  test `a_local_publication_is_verified_once_on_the_message_path` counts
+  the questions the verifier is asked.
+- **`forwarded_to`** counts the `Send` effects of the batch whose message
+  is the publication, as designed. It is the number of links of the
+  topic, whatever the store kept (the F83 case:
+  `a_local_publication_the_store_does_not_record_is_answered_with_its_links`).
+- **`Duplicate` is the message path's**: a message the node accepted
+  before, from a peer or from its application. The design asks the
+  store; the acceptance point remembers hashes the store no longer
+  holds, and its answer is the one a peer's delivery gets.
+
+### W26-3 — the order of the refusals, and where `publish_signed` begins
+
+- **Design**: `publish_local` asks profile, epoch, payload, key, the
+  checks of 8.1, the cursor, in that order. `publish_signed` begins with
+  the checks of 8.1.
+- **Built**: `publish_local` as designed. `publish_signed` first asks
+  the same three questions (`admit`): a prototype state answers
+  `UnsupportedProfile`, a node in no epoch `NotParticipating`, a payload
+  above `MAX_PAYLOAD_LEN` `PayloadTooLarge`; then the message path
+  decides.
+- **Why**: without the first, a prototype state would publish the
+  message as `Event::Publish` does and DESIGN 6.2 says it answers one
+  refusal. The second is what the message path would answer anyway. The
+  third is the size limit of the instruction, asked before the codec
+  refuses the message for the same reason under a name that says less.
+- **A locally signed message that cannot be encoded** is
+  `Check(MalformedForProfile)`, not the appendix's `Check("unsignable")`:
+  `Check` carries a `DropCause` (DESIGN 8.4), and that is the cause the
+  codec has for it. It cannot occur after the earlier steps.
+- **No state changes on a refusal**, for either request: the property
+  `a_request_to_publish_is_answered_once_and_a_refusal_changes_nothing`
+  compares a fingerprint of the state before and after, and holds that
+  the answer is the last effect and the only one of its kind.
+
+### W26-4 — the publisher cursor, in its first form
+
+- **Built**: `Recovery::cursors`, one `PublisherCursor { sequence, hash }`
+  for each stream the node has published on in this process. It moves at
+  the acceptance point, when a message from the node's application is
+  accepted on a stream of a key the node signs with (the identity key or
+  a local signer's), and it never moves back. `next_publication` reads
+  and changes nothing: a sequence number is taken when the publication is
+  accepted, so a refused request leaves the number for the next.
+- **The hash is in the cursor** because the store may not hold the
+  message (W31-1), and the next publication has to name it.
+- **A signed publication under one of the node's keys moves the
+  cursor.** An application that signs for itself and one that lets the
+  node sign can share a stream without the node numbering over what the
+  other published
+  (`a_signed_publication_under_the_nodes_key_moves_its_stream_on`). A
+  delivery from a peer does not move it: the head does, which
+  `next_publication` reads when there is no cursor.
+- **Without a cursor**: after the head, if the node knows exactly one
+  message there; `OwnEquivocation` if it knows two; `CatchUpPending` if
+  it tracks the stream and no longer knows the head's message by its
+  hash; sequence 0 for a stream it knows nothing of. `SequenceExhausted`
+  after `u64::MAX`, checked.
+- **`CatchUpPending` is reachable already**, in that one case. The gate
+  proper (a node that has not yet asked its peers what they hold of its
+  stream) is WP33's, as the plan says. Until then a node that restarts
+  and publishes before a peer has brought it its own stream begins again
+  at 0, and its peers hold a second content there. That is the gap WP33
+  and WP35 close; the first form cannot.
+- **The cursor wins over the head.** If a peer brings a message under
+  the node's own key at the sequence number after the cursor (another
+  process signing with the same key), the node's next publication is
+  numbered there as well and is accepted as the second content of that
+  position; a third is `SequenceConflict`. Blocking instead needs the
+  rule for which of the two the node continues from, which is the
+  catch-up's. The note at WP33 in `tasks.md` says so.
+- **No `Persist` effect** precedes the sends: `Effect::Persist` and the
+  cursor file are WP35's.
+
+### W26-5 — the keys a node signs with
+
+- **Design** (App E 2.4): a builder `with_local_signers` on the state.
+- **Built**: `CipParts::local_signers` (the plan's wording), taken by
+  `into_cip`, which keys them by their public key. A signer whose key is
+  the node's identity is dropped (the identity signer serves that key);
+  of two for one key the first is kept; a key that is not an Ed25519 key
+  is refused with `ProfileError::LocalKeyNotEd25519`, as the identity
+  is.
+- **The shell probes each local signer** as it probes the identity
+  signer (ADR 0062): one signature over a link message the node never
+  sends, verified against the key the signer names. A signer that names
+  an Ed25519 key and signs with another, or with the mock, is
+  `NodeError::LocalSignerNotEd25519(key)`. Without the probe every
+  publication under that key would be signed, refused on the message
+  path as `InvalidSignature`, and the operator told at the first request
+  and not at start.
+- **The streams of these keys are the node's own** to the acceptance
+  point: tracked beyond the topic's stream limit, as the identity key's
+  were (W31-2 left the local signers to this package), and never the
+  stream that makes room for another.
+- **Each key stands under the policy by itself**: a node whose identity
+  may publish on a restricted topic and whose publisher key is not
+  listed is refused for the one and not the other
+  (`each_key_a_node_signs_with_is_held_to_the_policy_by_itself`).
+
+### W26-6 — the status: typed values, and what differs from appendix E 2.7
+
+- **Design** (15.5): `CoreStatus` is "a plain struct of typed values
+  without serde"; the control layer turns it into the appendix's
+  strings. The appendix's struct is of strings with serde.
+- **Built**: DESIGN's. The fields are the crate's types: `PeerId`,
+  `EpochPhase`, `Slot`, `EpochIndex`, `EpochRandomness`, `ChainStatus`,
+  `LinkState`, `PublicKey`, `PolicyKind`, and the recovery state's own
+  `RecoveryStatus`.
+- **No `horizon_height`**: `chain` is the `ChainStatus` as the reader
+  gave it, and `Healthy` carries the height.
+- **`retention` is an `Option`**: a topic of the prototype profile
+  states none.
+- **`recovery` is `RecoveryStatus`**, the struct the recovery state
+  already has, with the appendix's five counters and `struck_peers`,
+  and not a second struct of the same fields.
+  `outstanding_requests` and `struck_peers` are 0 until the requester
+  (WP34) counts them; the streams, the declared gaps and the store's two
+  counters are read.
+- **`epoch` is the epoch installed last**, also in the phase `Stopped`:
+  a node that has stopped says which epoch it was in, and its phase says
+  that it takes no part. The appendix's comment ("None while idle") is
+  kept for the idle phase.
+- **`registered`** is, in the CIP profile, whether the node's own entry
+  is active in the snapshot of the installed epoch
+  (`EpochState::is_active_in_snapshot`). The appendix's formula
+  (`!subscriptions.is_empty() || own key ∈ node_keys`) is true for a
+  node whose entry is withdrawing, which the field's own comment says it
+  is not. In the prototype profile, which has no snapshot: whether the
+  node is a member of a topic.
+- **`admissions_granted`** is `|admitted[T]|` in the CIP profile (DESIGN
+  15.5) and the sum of the prototype's admitted counts of the topic in
+  the prototype profile.
+- **`revoked`** names keys only for a topic that has a narrowing at the
+  tip: the listed keys of a restricted topic, the registered nodes of an
+  open one, each asked through `standing_under`, so the status and the
+  message check cannot disagree. Sixteen are named
+  (`MAX_REVOKED_SHOWN`), in ascending order, and `revoked_total` counts
+  all.
+- **A link held in both maps is one link**, established if either entry
+  is, as the appendix says. The first form of the merge was right; no
+  test held it until a single change that let the pending entry win
+  passed them all, and
+  `a_link_held_in_two_entries_is_established_if_either_is` was added.
+- **A prototype state has a status**: identity, the idle phase, its
+  topics and links, no epoch and no recovery counters. `Node::status`
+  is the same function for both profiles.
+
+### W26-7 — the population range
+
+- **Design** (15.5): per topic `population_in_range`. The range is the
+  deployment profile's `population_min` and `population_max`, which the
+  configuration (WP25) reads; no part of the state's construction named
+  it.
+- **Built**: `PopulationRange`, both ends included, constructed only
+  with the lower end at or below the upper; `PopulationRange::ANY` is the
+  range of a node that was given none. It is a field of `CipParts` and
+  of `NodeParts`, and the state keeps it for the status alone: no
+  protocol decision reads it. The note at WP25 in `tasks.md` says where
+  the two settings go.
+
+### W26-8 — the shell: the two requests and the two readings
+
+- **The request is made when the method is called**, not when its
+  future is first polled: the id is allocated, the waiter registered and
+  the event queued before `publish_local` returns. Two requests made in
+  an order are numbered in that order whichever future is awaited first
+  (`requests_to_publish_are_taken_in_the_order_they_are_made`). The
+  timestamp is read then too.
+- **A node whose loop has ended answers `NodeStopped`**, at once and for
+  requests already waiting. The appendix has the waiter's sender dropped;
+  the map of waiters outlives the loop (the node holds it), so the loop
+  task holds a guard that, when the task ends by any path, marks the map
+  stopped and drops every waiter, and a request made after that is
+  answered without being queued
+  (`a_request_the_loop_no_longer_takes_is_answered_that_the_node_stopped`).
+- **Request ids are the shell's.** `Event::PublishLocal` put on the
+  queue directly (`Node::events`) carries the caller's id; if no waiter
+  has it, the answer is dropped. An application uses the methods.
+- **`watch_status`** refreshes the value under the state's lock before
+  it subscribes, so a watcher starts from the status of its moment and
+  not from the one the last watcher left
+  (`a_later_watcher_starts_from_the_status_of_its_moment`). After each
+  `apply`, while a receiver exists, the loop computes the status under
+  the lock and replaces the value only if it differs
+  (`send_if_modified`), so a watcher is woken by a change it can see and
+  by nothing else.
+- **The cost while watched**: one status for every event. Per topic that
+  is the links, and, for a topic that has a narrowing, one question for
+  each key the policy names (the registered nodes of an open topic). A
+  node nobody watches pays nothing. The note at WP27 says so: the
+  interface that holds a watcher open for every connection decides
+  whether that is acceptable or the status is computed on a timer.
+- **`Node::stopped()` is not built.** Nothing stops the loop by itself
+  until a write-ahead write can fail, which is WP35's; a future that
+  never resolves would be a stub. The note at WP35 names it.
+- **`NodeParts::persistence` is not added**, for the same reason; the
+  parts added are `population` and `local_signers`.
+
+### W26-9 — smaller differences
+
+- **`Event::PublishLocal` carries the timestamp** (DESIGN 6.2), read by
+  the shell, so the transition stays a function of its inputs.
+- **The driver's arm is shared.** DESIGN 6.3 has the experiments driver
+  gain an arm that does nothing; the lint against identical arms has it
+  written as one arm with `Effect::Notify`, with the reason beside it.
+- **The lint expectation on `epoch_status`** that the note from WP14
+  names was already gone (WP18). The store's expectation of dead code
+  now names its four readers; nothing was silenced.
+- **The names of the test files** are `cip_publish.rs` and
+  `cip_status.rs`, beside the other tests of the CIP profile's state.
+- **The first commit's message names the refusal of a prototype state
+  `NotCipProfile`.** Its name is `UnsupportedProfile`, as designed; the
+  message is wrong and the history is not rewritten.
+
+### W26-10 — files changed beyond the plan's list
+
+The plan lists `src/event.rs`, `src/state.rs`,
+`src/state/{publish,status}.rs`, `src/recovery/mod.rs`, `src/node.rs` and
+`src/experiments/driver.rs`. Also changed:
+
+- `src/state/recovery.rs` and `src/recovery/tracker.rs`: the acceptance
+  point notes a publication and holds it to its allowance; the track has
+  the second bucket and the readers the cursor and the status need.
+- `src/state/epoch.rs`: `is_active_in_snapshot`.
+- `src/state/drop_cause.rs`, `src/profile.rs`, `src/error.rs`: what
+  `RateLimited` says of a publication,
+  `ProfileError::LocalKeyNotEd25519`,
+  `NodeError::LocalSignerNotEd25519`.
+- `src/lib.rs`: the public names (`CoreStatus` and its parts,
+  `PopulationRange`, `PublishOutcome`, `PublishRejection`,
+  `PublishBlocked`, `MAX_REVOKED_SHOWN`).
+- `src/state/tests/{mod,cip_message,cip_epoch,cip_link,cip_recovery,connection}.rs`
+  and `tests/common/cip.rs`: the new fields of `CipParts` and
+  `NodeParts`, the new effect in the fixtures that name every effect,
+  and fixtures shared with the new tests.
+- `docs/decisions/0062-cip-profile-construction-and-core-accessors.md`:
+  what the shell's constructor takes and checks now.
+
+### W26-11 — tests, and what was shown to fail
+
+- **Not written first.** The tests of this package were written beside
+  and after the code they hold, not before it (as W37-2 records for its
+  package). What stands in for the order is below: every behaviour the
+  plan lists has a test, and each test was shown to fail by a change to
+  the code.
+- **Added**: 31 in `src/state/tests/cip_publish.rs` (one a property), 13
+  in `src/state/tests/cip_status.rs`, 11 in `src/node.rs`, and two in
+  `cip_recovery.rs` in place of one. 1,980 tests pass in the library
+  where 1,924 did.
+- **Every item of T095 has its test**: each refusal in its order with no
+  state change (the property, and one test for each refusal); sequences 0
+  and 1 with the parent named; a publisher key from the local signers;
+  `NoLocalKey`; 65,537 bytes refused and 65,536 published; not taking
+  part when idle and when stopped; `publish_signed` duplicate, bad
+  signature and third content; the answer last; `forwarded_to` equal to
+  the sends; a prototype state; the status of a known state with its
+  links, members, bucket count, admissions, revoked keys capped at 16
+  and the range; a watcher woken only by a change; and the F83 case.
+- **Shown to fail.** 33 single changes, each made in the checkout, run
+  against the tests and undone; each fails at least one test. The
+  requests (13): the payload not asked; the key asked after the topic;
+  `forwarded_to` zero; the answer first; the cursor ignored; the
+  cursor not moved; the cursor moved by a peer's delivery; a refusal's
+  cause not given its own variant; `publish_signed` without the three
+  questions; the epoch not asked; the profile not asked; a duplicate
+  answered as a refusal; the publication exempt again. The allowance and
+  the keys (5): a publication charged to the acceptance allowance; the
+  local signers' streams not the node's own; the identity signer kept
+  among the local ones; a local key not checked; the local signers not
+  handed to the state. The status (9): the bucket count of one member
+  fewer; seventeen keys named; the pending entry of a link winning; the
+  admissions counted as links; `registered` read off the subscriptions;
+  the range without its lower end; `revoked_total` counting the keys
+  named; the epoch shown only while running; an open topic naming no
+  revoked key. The shell (6): a watcher woken by every event; the loop
+  not refreshing; `watch_status` not refreshing; the waiters not closed
+  when the loop ends; the answer not handed to its waiter; a local
+  signer not probed.
+- **One change passed every test at first** (the pending entry of a
+  link winning, W26-6); the test that holds it was added and the change
+  then failed.
+- **One change hung a test** instead of failing it: with the answer not
+  handed over, a test awaited it for ever on a paused clock. The tests
+  of the shell now await every answer through a helper with a limit, so
+  the same change fails.
