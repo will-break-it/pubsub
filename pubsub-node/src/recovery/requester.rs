@@ -34,23 +34,37 @@
 //! that walk has reached the highest key it is begun again from the
 //! lowest, and ends where it began. Once a round was answered, a walk
 //! begins at the lowest key. A peer is asked for at most
-//! `catchup_max_pages` pages beyond its first.
+//! `catchup_max_pages` pages that follow a page which said that there
+//! is more; the request that begins the walk again at the lowest key is
+//! not one of them.
 //!
 //! **What a peer's answer is.** A peer has *answered* when its walk
 //! reached its end. A peer whose pages ran out before that has not: what
 //! it sent was taken, and it is counted as asked and no more. Neither has
-//! a peer whose request timed out, whose session ended, or that sent a
-//! response the node refuses.
+//! a peer whose request timed out, whose session or link ended, or that
+//! sent a response the node refuses.
+//!
+//! **Heard.** A peer has been *heard* when its pages have passed every
+//! key the node signs with: it has shown the node what it holds of the
+//! node's own streams, whatever else its walk has to bring. For a node
+//! that signs with its identity key alone that is the peer's first page.
+//! A peer that answered has been heard.
 //!
 //! **Busy.** A peer that answers `Busy` has not refused and is not
 //! replaced. The same request is sent to it again after the time a
-//! serving allowance needs to regain more than the cost of one request
-//! ([`AskLimits::of`]). A peer is
+//! serving allowance needs to regain more than the cost of one request,
+//! and one tick more ([`AskLimits::of`]). A peer is
 //! told `Busy` once in a tick, so of several requests the node has
 //! pending at it one is answered `Busy` and the others are not answered:
 //! a `Busy` is read as said of every request pending at that peer, and
 //! each is sent again. A peer that answers `Busy` more than
-//! [`BUSY_RETRIES`] times in one round has failed in it.
+//! [`BUSY_RETRIES`] times in a row, without a page in between, has
+//! failed in the round. A peer that serves a long walk from an allowance
+//! it has used up says `Busy` between its pages for as long as the walk
+//! lasts, and is not given up for it. A peer that was given up as busy
+//! before it sent a page is not counted among the peers the round asked,
+//! in what the application is told and against `catchup_peers_max`; the
+//! round does not turn to it again.
 //!
 //! **The end.** A round ends when no request of it is pending or waiting
 //! and either enough peers answered, or nobody is left to ask. A round
@@ -58,20 +72,34 @@
 //! `request_timeout_ticks` have passed since it began: the links of an
 //! epoch take a moment to form.
 //!
+//! # What a round is good for
+//!
+//! A round has *sufficed* when `catchup_peers` peers answered it, or when
+//! a peer answered it, every peer it turned to was heard, and it is to
+//! ask nobody else. A round can suffice before it ends: a peer that was
+//! heard and whose walk goes on does not hold it. A round in which fewer
+//! than `catchup_peers` peers answered beside a peer that was never heard
+//! has not sufficed, however it ends: the peer that was not heard may be
+//! the one that holds the head of a stream of the node, and peers can be
+//! kept from answering by others.
+//!
 //! # The next round
 //!
-//! A round that a peer answered is followed, `catchup_refresh_ticks`
-//! later, by a round that asks one peer (never, if that setting is zero).
-//! A round nobody answered is followed, `retry_ticks` later, by a round
-//! that asks `catchup_peers` again. Either begins only once the node
-//! holds a link on the topic with a peer it may ask.
+//! A round that sufficed is followed, `catchup_refresh_ticks` after its
+//! end, by a round that asks one peer (never, if that setting is zero).
+//! A round that did not is followed, `retry_ticks` after its end, by a
+//! round that asks `catchup_peers` again. Either begins only once the
+//! node holds a link on the topic with a peer it may ask. A round that
+//! ended without having turned to any peer, the node holding no link, is
+//! not waited out: the next begins at the first tick a peer is there to
+//! ask.
 //!
 //! # The gate
 //!
-//! Whether a round on a topic has ended in this process, and whether a
-//! peer answered one, is what the node's numbering of its own
-//! publications waits for ([`Gate`]). It is kept while the node
-//! subscribes to the topic without a break.
+//! Whether a round on a topic has ended in this process, and whether one
+//! has sufficed, is what the node's numbering of its own publications
+//! waits for ([`Gate`]). It is kept while the node subscribes to the
+//! topic without a break.
 //!
 //! # Strikes
 //!
@@ -91,9 +119,62 @@ use crate::message::{PublisherId, SignedMessage};
 use crate::peer::PeerId;
 use crate::topic::TopicId;
 
-/// How often one peer is asked again in one round after it answered
-/// `Busy`. A constant of the implementation, not a setting.
+/// How often one peer is asked again after it answered `Busy`, without a
+/// page of it in between. A constant of the implementation, not a
+/// setting.
 pub(crate) const BUSY_RETRIES: u8 = 8;
+
+/// The keys the node signs with, as its rounds read them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct OwnKeys {
+    /// The bound just below the node's identity key, where a peer's walk
+    /// begins while no round on the topic has sufficed. `None` for a key
+    /// that has no bound below it.
+    pub(crate) bound: Option<PublisherId>,
+    /// Every key the node signs with, its identity key among them. A
+    /// peer is heard when its pages have passed each.
+    pub(crate) keys: Vec<PublisherId>,
+}
+
+/// Why a round gave a peer up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Lapse {
+    /// A request was not answered in time.
+    TimedOut,
+    /// The peer answered `Busy` too often in a row.
+    StayedBusy,
+    /// The peer's walk had more pages than one peer is asked for.
+    PagesRanOut,
+    /// The node's session with the peer ended.
+    SessionEnded,
+    /// The node holds no link with the peer on the topic any more.
+    LinkGone,
+    /// The peer sent a response the node refuses, on this topic or on
+    /// another.
+    Refused,
+}
+
+impl Lapse {
+    /// The tag of this reason in the operator's log.
+    pub(crate) const fn log_tag(self) -> &'static str {
+        match self {
+            Self::TimedOut => "timed_out",
+            Self::StayedBusy => "stayed_busy",
+            Self::PagesRanOut => "pages_ran_out",
+            Self::SessionEnded => "session_ended",
+            Self::LinkGone => "link_gone",
+            Self::Refused => "response_refused",
+        }
+    }
+}
+
+/// A peer a round gave up, for the operator's log.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GivenUp {
+    pub(crate) topic: TopicId,
+    pub(crate) peer: PeerId,
+    pub(crate) why: Lapse,
+}
 
 /// What the rounds need to know of the node's peers. The node's state
 /// answers it; a round holds no link itself.
@@ -126,7 +207,8 @@ pub(crate) struct AskLimits {
     refresh_ticks: u64,
     /// How long after a round nobody answered the next begins.
     retry_ticks: u64,
-    /// How many pages beyond its first one peer is asked for.
+    /// How many pages one peer is asked for after a page that said that
+    /// there is more.
     max_pages: u16,
     /// How many requests may be pending at one peer.
     per_peer: usize,
@@ -139,17 +221,23 @@ impl AskLimits {
     ///
     /// The wait before a busy peer is asked again is the time one peer's
     /// serving allowance takes to regain more than the cost of a request,
-    /// at most the time a peer has to answer. The node does not know its
-    /// peer's settings and reckons with its own. More than the cost, and
-    /// not the cost: a peer charges a request before it looks at what the
-    /// answer costs, so an allowance that regained the cost and no more
-    /// would pay for every request and for no answer.
+    /// and one tick more, at most the time a peer has to answer. The node
+    /// does not know its peer's settings and reckons with its own. More
+    /// than the cost, and not the cost: a peer charges a request before
+    /// it looks at what the answer costs, so an allowance that regained
+    /// the cost and no more would pay for every request and for no
+    /// answer. One tick more: the wait is counted in the node's ticks and
+    /// the allowance in the peer's, each node reads its own clock, and a
+    /// peer says `Busy` once in a tick and nothing more in it. A request
+    /// sent a tick after a `Busy` can reach a peer that is still in the
+    /// tick it said it in, and would be lost; one sent two ticks after
+    /// cannot, while the two clocks are less than a slot apart.
     pub(crate) fn of(config: &RecoveryConfig) -> Self {
         let timeout_ticks = config.request_timeout_ticks.max(1);
         let busy_wait = REQUEST_COST_BYTES
             .checked_div(config.serve_peer_refill_bytes)
             .map_or(timeout_ticks, |ticks| {
-                ticks.saturating_add(1).min(timeout_ticks)
+                ticks.saturating_add(2).min(timeout_ticks)
             });
         Self {
             peers: usize::from(config.catchup_peers),
@@ -191,31 +279,62 @@ enum Standing {
     },
     /// The peer's walk reached its end.
     Answered,
-    /// The peer did not answer: a request timed out, its session ended,
-    /// its pages ran out, it stayed busy, or it sent what the node
-    /// refuses.
-    Failed,
+    /// The peer did not answer, and the round gave it up.
+    Failed(Lapse),
 }
 
-/// A peer a round asked.
+/// A peer a round turned to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Asked {
     standing: Standing,
-    /// How many pages beyond the first the peer was asked for.
+    /// How many pages the peer was asked for after a page that said that
+    /// there is more.
     further: u16,
-    /// How often the peer answered `Busy` in this round.
+    /// How often the peer answered `Busy` since its last page.
     busy: u8,
     /// Whether the peer's walk is on its last stretch: it began at the
     /// lowest key, or was begun again there after it reached the highest.
     last_stretch: bool,
+    /// Whether the peer has sent a page in this round.
+    paged: bool,
+    /// The keys the node signs with that no page of the peer has passed.
+    unseen: Vec<PublisherId>,
+}
+
+impl Asked {
+    /// Whether the peer has shown the node what it holds of the node's
+    /// own streams: it sent a page, and its pages have passed every key
+    /// the node signs with.
+    fn heard(&self) -> bool {
+        self.paged && self.unseen.is_empty()
+    }
+
+    /// Whether the peer is one of those the round asked, as the round
+    /// counts them: every peer but one that was given up as busy before
+    /// it sent a page.
+    fn counts(&self) -> bool {
+        self.paged || self.standing != Standing::Failed(Lapse::StayedBusy)
+    }
+}
+
+/// Whether a page that began at `after` and ends as `end` says has passed
+/// `key`: the key lies above where the page began, and not above where
+/// the next begins.
+fn passed(after: Option<&PublisherId>, end: &PageEnd, key: &PublisherId) -> bool {
+    let above = after.is_none_or(|after| key > after);
+    let within = match end {
+        PageEnd::More(next) => key <= next,
+        PageEnd::Last => true,
+    };
+    above && within
 }
 
 /// How a round ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ended {
     at: Tick,
-    /// Whether a peer answered.
-    answered: bool,
+    /// Whether the round sufficed.
+    sufficed: bool,
 }
 
 /// One catch-up round on one topic.
@@ -224,24 +343,38 @@ struct Round {
     /// Which round of the topic in this epoch, from zero.
     number: u64,
     started_at: Tick,
-    /// Whether the round follows an answered one and asks one peer.
+    /// Whether the round follows one that sufficed and asks one peer.
     refresh: bool,
     /// Where a peer's walk begins, if not at the lowest key: the bound
     /// just below the node's own key.
     begin: Option<PublisherId>,
-    /// The peers the round asked.
+    /// The keys the node signs with, which a peer's pages have to pass
+    /// for the peer to be heard.
+    keys: Vec<PublisherId>,
+    /// The peers the round turned to. Each is one the node held a link
+    /// with on the topic, and is in here once.
     peers: BTreeMap<PeerId, Asked>,
+    /// Whether the round has sufficed. It does not cease to.
+    sufficed: bool,
     ended: Option<Ended>,
 }
 
 impl Round {
-    fn new(number: u64, started_at: Tick, refresh: bool, begin: Option<PublisherId>) -> Self {
+    fn new(
+        number: u64,
+        started_at: Tick,
+        refresh: bool,
+        begin: Option<PublisherId>,
+        keys: Vec<PublisherId>,
+    ) -> Self {
         Self {
             number,
             started_at,
             refresh,
             begin,
+            keys,
             peers: BTreeMap::new(),
+            sufficed: false,
             ended: None,
         }
     }
@@ -268,7 +401,18 @@ impl Round {
 
     /// The peers that answered, or may yet.
     fn live(&self) -> usize {
-        self.count(|standing| *standing != Standing::Failed)
+        self.count(|standing| !matches!(standing, Standing::Failed(_)))
+    }
+
+    /// How many peers the round asked, as it counts them
+    /// ([`Asked::counts`]).
+    fn asked(&self) -> usize {
+        self.peers.values().filter(|asked| asked.counts()).count()
+    }
+
+    /// Whether every peer the round turned to was heard.
+    fn all_heard(&self) -> bool {
+        self.peers.values().all(Asked::heard)
     }
 
     fn open(&self) -> usize {
@@ -276,15 +420,19 @@ impl Round {
     }
 
     /// The peer did not answer, if the round was still waiting for it.
-    fn fail(&mut self, peer: &PeerId) {
-        if let Some(asked) = self.peers.get_mut(peer) {
-            if matches!(
-                asked.standing,
-                Standing::InFlight | Standing::Waiting { .. }
-            ) {
-                asked.standing = Standing::Failed;
-            }
+    /// Whether it was.
+    fn fail(&mut self, peer: &PeerId, why: Lapse) -> bool {
+        let Some(asked) = self.peers.get_mut(peer) else {
+            return false;
+        };
+        let waited_for = matches!(
+            asked.standing,
+            Standing::InFlight | Standing::Waiting { .. }
+        );
+        if waited_for {
+            asked.standing = Standing::Failed(why);
         }
+        waited_for
     }
 }
 
@@ -294,9 +442,9 @@ impl Round {
 pub(crate) enum Gate {
     /// No round on the topic has ended.
     Pending,
-    /// A round ended, and in none that did has a peer answered.
+    /// A round ended, and none has sufficed.
     Unanswered,
-    /// A round ended in which a peer answered.
+    /// A round has sufficed.
     Answered,
 }
 
@@ -304,10 +452,20 @@ pub(crate) enum Gate {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Completed {
     pub(crate) topic: TopicId,
-    /// How many peers the round asked.
+    /// How many peers the round asked. A peer that was given up as busy
+    /// before it sent a page is not one of them.
     pub(crate) asked: u8,
     /// How many of them answered.
     pub(crate) answered: u8,
+}
+
+/// What a look at a round found.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Settled {
+    /// The round has sufficed, and had not before. Said once of a round.
+    pub(crate) sufficed: bool,
+    /// The round ended.
+    pub(crate) completed: Option<Completed>,
 }
 
 /// What a tick has the node do for its rounds.
@@ -315,6 +473,8 @@ pub(crate) struct Completed {
 pub(crate) struct Tock {
     /// The requests to send, each to its peer.
     pub(crate) asks: Vec<(PeerId, CatchUpRequest)>,
+    /// The topics whose round has sufficed at this tick.
+    pub(crate) sufficed: Vec<TopicId>,
     /// The rounds that ended.
     pub(crate) completed: Vec<Completed>,
 }
@@ -342,9 +502,14 @@ pub(crate) struct Requester {
     /// response to a request of the node, so the node's own requests
     /// bound it.
     struck: BTreeSet<PeerId>,
-    /// For each topic on which a round ended in this process: whether a
-    /// peer answered one. Kept for the topics the node subscribes to.
+    /// For each topic on which a round ended or sufficed in this
+    /// process: whether one sufficed. Kept for the topics the node
+    /// subscribes to.
     caught_up: BTreeMap<TopicId, bool>,
+    /// The peers the rounds gave up since the node's state last took
+    /// them for its log ([`take_lapses`](Self::take_lapses)). A peer
+    /// enters once for a round that turned to it.
+    lapses: Vec<GivenUp>,
 }
 
 impl Default for Requester {
@@ -355,6 +520,7 @@ impl Default for Requester {
             rounds: BTreeMap::new(),
             struck: BTreeSet::new(),
             caught_up: BTreeMap::new(),
+            lapses: Vec::new(),
         }
     }
 }
@@ -379,25 +545,28 @@ impl Requester {
         self.struck.len()
     }
 
+    /// The peers the rounds gave up since this was last asked, for the
+    /// operator's log. The node's state takes them after every transition
+    /// that reaches the rounds.
+    pub(crate) fn take_lapses(&mut self) -> Vec<GivenUp> {
+        std::mem::take(&mut self.lapses)
+    }
+
     /// An epoch was installed, in which the node subscribes to `topics`.
     /// The requests and the strikes of the epoch before are let go with
     /// its links, what was known of a topic the node no longer subscribes
-    /// to is forgotten, and a round begins on every topic. `own_bound` is
-    /// the bound just below the node's own key.
-    pub(crate) fn begin_epoch(
-        &mut self,
-        topics: &BTreeSet<TopicId>,
-        now: Tick,
-        own_bound: Option<&PublisherId>,
-    ) {
+    /// to is forgotten, and a round begins on every topic. `own` are the
+    /// keys the node signs with.
+    pub(crate) fn begin_epoch(&mut self, topics: &BTreeSet<TopicId>, now: Tick, own: &OwnKeys) {
         self.pending.clear();
         self.struck.clear();
         self.caught_up.retain(|topic, _| topics.contains(topic));
         self.rounds = topics
             .iter()
             .map(|topic| {
-                let begin = self.begin_of(topic, own_bound);
-                (topic.clone(), Round::new(0, now, false, begin))
+                let begin = self.begin_of(topic, own);
+                let round = Round::new(0, now, false, begin, own.keys.clone());
+                (topic.clone(), round)
             })
             .collect();
     }
@@ -409,11 +578,11 @@ impl Requester {
     }
 
     /// Where a peer's walk begins in a round on `topic` that begins now.
-    fn begin_of(&self, topic: &TopicId, own_bound: Option<&PublisherId>) -> Option<PublisherId> {
+    fn begin_of(&self, topic: &TopicId, own: &OwnKeys) -> Option<PublisherId> {
         if self.gate(topic) == Gate::Answered {
             None
         } else {
-            own_bound.cloned()
+            own.bound.clone()
         }
     }
 
@@ -426,7 +595,7 @@ impl Requester {
         now: Tick,
         epoch: EpochIndex,
         limits: &AskLimits,
-        own_bound: Option<&PublisherId>,
+        own: &OwnKeys,
         peers: &dyn Neighbours,
     ) -> Tock {
         let mut tock = Tock::default();
@@ -438,7 +607,7 @@ impl Requester {
             .collect();
         for id in expired {
             if let Some(pending) = self.pending.remove(&id) {
-                self.failed(&pending.topic, &pending.peer);
+                self.failed(&pending.topic, &pending.peer, Lapse::TimedOut);
             }
         }
         let topics: Vec<TopicId> = self.rounds.keys().cloned().collect();
@@ -449,17 +618,22 @@ impl Requester {
                 continue;
             }
             let linked = peers.linked(&topic);
-            self.begin_next(&topic, limits, now, own_bound, &linked);
+            self.begin_next(&topic, limits, now, own, &linked);
             self.ask_again(&topic, now, epoch, limits, &linked, &mut tock.asks);
             self.ask_more(&topic, now, epoch, limits, peers, &linked, &mut tock.asks);
-            tock.completed
-                .extend(self.settle_among(&topic, now, limits, &linked));
+            let settled = self.settle_among(&topic, now, limits, &linked);
+            if settled.sufficed {
+                tock.sufficed.push(topic);
+            }
+            tock.completed.extend(settled.completed);
         }
         tock
     }
 
     /// Whether the round on `topic` has something to do at `now`: it has
-    /// not ended, or the round that follows it is due.
+    /// not ended, or the round that follows it is due. The round that
+    /// follows one which turned to no peer is due at once: it waits for a
+    /// peer to ask, and for nothing else.
     fn is_due(&self, topic: &TopicId, now: Tick, limits: &AskLimits) -> bool {
         let Some(round) = self.rounds.get(topic) else {
             return false;
@@ -467,7 +641,10 @@ impl Requester {
         let Some(ended) = round.ended else {
             return true;
         };
-        let wait = if !ended.answered {
+        if round.peers.is_empty() && !ended.sufficed {
+            return true;
+        }
+        let wait = if !ended.sufficed {
             limits.retry_ticks
         } else if limits.refresh_ticks > 0 {
             limits.refresh_ticks
@@ -479,14 +656,14 @@ impl Requester {
 
     /// Begin the round that follows the one that ended on `topic`, which
     /// is due ([`is_due`](Self::is_due)), if the node holds a link with a
-    /// peer it may ask. A round that asks one peer follows an answered
-    /// one.
+    /// peer it may ask. A round that asks one peer follows one that
+    /// sufficed.
     fn begin_next(
         &mut self,
         topic: &TopicId,
         limits: &AskLimits,
         now: Tick,
-        own_bound: Option<&PublisherId>,
+        own: &OwnKeys,
         linked: &[PeerId],
     ) {
         let Some(round) = self.rounds.get(topic) else {
@@ -502,10 +679,10 @@ impl Requester {
             return;
         }
         let number = round.number.saturating_add(1);
-        let begin = self.begin_of(topic, own_bound);
+        let begin = self.begin_of(topic, own);
         self.rounds.insert(
             topic.clone(),
-            Round::new(number, now, ended.answered, begin),
+            Round::new(number, now, ended.sufficed, begin, own.keys.clone()),
         );
     }
 
@@ -535,9 +712,10 @@ impl Requester {
             })
             .collect();
         for (peer, after) in due {
-            let reachable = linked.contains(&peer) && !self.struck.contains(&peer);
-            if !reachable {
-                self.failed(topic, &peer);
+            if self.struck.contains(&peer) {
+                self.failed(topic, &peer, Lapse::Refused);
+            } else if !linked.contains(&peer) {
+                self.failed(topic, &peer, Lapse::LinkGone);
             } else if self.pending_at(&peer) < limits.per_peer {
                 if let Some(asked) = self
                     .rounds
@@ -573,7 +751,7 @@ impl Requester {
             };
             if round.ended.is_some()
                 || round.live() >= round.target(limits)
-                || round.peers.len() >= limits.peers_max
+                || round.asked() >= limits.peers_max
             {
                 return;
             }
@@ -586,6 +764,8 @@ impl Requester {
                 further: 0,
                 busy: 0,
                 last_stretch: begin.is_none(),
+                paged: false,
+                unseen: round.keys.clone(),
             };
             if let Some(round) = self.rounds.get_mut(topic) {
                 round.peers.insert(peer.clone(), asked);
@@ -595,7 +775,7 @@ impl Requester {
     }
 
     /// The next peer `round` asks: the first of the walk that it has not
-    /// asked, that is not struck, that the node selected itself while only
+    /// turned to, that is not struck, that the node selected itself while only
     /// such peers are asked, and that has room for a request.
     fn pick(
         &self,
@@ -667,19 +847,22 @@ impl Requester {
         (peer.clone(), request)
     }
 
-    /// End the round on `topic` if it has nothing left to wait for.
+    /// Look at the round on `topic`: say whether it has sufficed now, and
+    /// end it if it has nothing left to wait for.
     pub(crate) fn settle(
         &mut self,
         topic: &TopicId,
         now: Tick,
         limits: &AskLimits,
         peers: &dyn Neighbours,
-    ) -> Option<Completed> {
-        if self.rounds.get(topic)?.ended.is_some() {
-            return None;
+    ) -> Settled {
+        match self.rounds.get(topic) {
+            Some(round) if round.ended.is_none() => {
+                let linked = peers.linked(topic);
+                self.settle_among(topic, now, limits, &linked)
+            }
+            _ => Settled::default(),
         }
-        let linked = peers.linked(topic);
-        self.settle_among(topic, now, limits, &linked)
     }
 
     /// [`settle`](Self::settle), with the peers linked on the topic.
@@ -689,40 +872,51 @@ impl Requester {
         now: Tick,
         limits: &AskLimits,
         linked: &[PeerId],
-    ) -> Option<Completed> {
-        let round = self.rounds.get(topic)?;
-        if round.ended.is_some() || round.open() > 0 {
-            return None;
+    ) -> Settled {
+        let mut settled = Settled::default();
+        let Some(round) = self.rounds.get_mut(topic) else {
+            return settled;
+        };
+        if round.ended.is_some() {
+            return settled;
         }
         let answered = round.answered();
-        let asked = round.peers.len();
-        // Somebody is left to ask: a linked peer the round has not asked.
-        // Whether it may be asked at this tick is not looked at, so a
+        let asked = round.asked();
+        let target = round.target(limits);
+        // Somebody is left to ask: a linked peer the round has not turned
+        // to. Whether it may be asked at this tick is not looked at, so a
         // round waits for the peers it may only ask later.
         let somebody_left = asked < limits.peers_max
             && linked
                 .iter()
                 .any(|peer| !round.peers.contains_key(peer) && !self.struck.contains(peer));
-        if answered < round.target(limits) && somebody_left {
-            return None;
+        // Enough answers; or an answer, nobody the round turned to left
+        // unheard, and nobody it is yet to turn to.
+        let suffices = answered >= target
+            || (answered > 0 && round.all_heard() && (round.live() >= target || !somebody_left));
+        if suffices && !round.sufficed {
+            round.sufficed = true;
+            settled.sufficed = true;
+            self.caught_up.insert(topic.clone(), true);
         }
         let patience = limits.fallback_ticks.saturating_add(limits.timeout_ticks);
-        if answered == 0 && now < round.started_at.saturating_add(patience) {
-            return None;
+        let waits = round.open() > 0
+            || (answered < target && somebody_left)
+            || (answered == 0 && now < round.started_at.saturating_add(patience));
+        if waits {
+            return settled;
         }
-        let ended = Ended {
+        round.ended = Some(Ended {
             at: now,
-            answered: answered > 0,
-        };
-        if let Some(round) = self.rounds.get_mut(topic) {
-            round.ended = Some(ended);
-        }
-        *self.caught_up.entry(topic.clone()).or_insert(false) |= ended.answered;
-        Some(Completed {
+            sufficed: round.sufficed,
+        });
+        self.caught_up.entry(topic.clone()).or_insert(false);
+        settled.completed = Some(Completed {
             topic: topic.clone(),
             asked: u8::try_from(asked).unwrap_or(u8::MAX),
             answered: u8::try_from(answered).unwrap_or(u8::MAX),
-        })
+        });
+        settled
     }
 
     /// The request `request_id` if it is pending at `from`: it is pending
@@ -740,17 +934,25 @@ impl Requester {
         self.struck.insert(peer.clone());
     }
 
-    /// `peer` did not answer the round on `topic`.
-    pub(crate) fn failed(&mut self, topic: &TopicId, peer: &PeerId) {
-        if let Some(round) = self.rounds.get_mut(topic) {
-            round.fail(peer);
+    /// `peer` did not answer the round on `topic`, for the reason `why`.
+    pub(crate) fn failed(&mut self, topic: &TopicId, peer: &PeerId, why: Lapse) {
+        let waited_for = self
+            .rounds
+            .get_mut(topic)
+            .is_some_and(|round| round.fail(peer, why));
+        if waited_for {
+            self.lapses.push(GivenUp {
+                topic: topic.clone(),
+                peer: peer.clone(),
+                why,
+            });
         }
     }
 
     /// The peer of `answered` said `Busy` to it. That is said of every
     /// request pending at the peer: each is pending no longer and is sent
     /// again after the wait, unless the peer has been busy too often in
-    /// the request's round.
+    /// a row in the request's round.
     pub(crate) fn busy(&mut self, answered: Pending, now: Tick, limits: &AskLimits) {
         let peer = answered.peer.clone();
         let others: Vec<u64> = self
@@ -773,20 +975,29 @@ impl Requester {
                 continue;
             }
             asked.busy = asked.busy.saturating_add(1);
-            asked.standing = if asked.busy > BUSY_RETRIES {
-                Standing::Failed
+            if asked.busy > BUSY_RETRIES {
+                asked.standing = Standing::Failed(Lapse::StayedBusy);
+                self.lapses.push(GivenUp {
+                    topic: request.topic,
+                    peer: peer.clone(),
+                    why: Lapse::StayedBusy,
+                });
             } else {
-                Standing::Waiting {
+                asked.standing = Standing::Waiting {
                     due: now.saturating_add(limits.busy_wait),
                     after: request.after,
-                }
-            };
+                };
+            }
         }
     }
 
     /// The peer of `request` answered it with a page that ends as `end`
     /// says. Returns the request for the peer's next page, if its walk
     /// goes on; otherwise the peer has answered, or its pages ran out.
+    ///
+    /// The page counts for the peer whatever follows it: the peer has not
+    /// been busy since, and its pages have passed the keys of the node
+    /// that lie within this one.
     pub(crate) fn page(
         &mut self,
         request: &Pending,
@@ -801,6 +1012,11 @@ impl Requester {
         if asked.standing != Standing::InFlight {
             return None;
         }
+        asked.busy = 0;
+        asked.paged = true;
+        asked
+            .unseen
+            .retain(|key| !passed(request.after.as_ref(), &end, key));
         let after = match end {
             // The last stretch ends where the walk began: what lies above
             // was the first stretch.
@@ -809,22 +1025,34 @@ impl Requester {
             {
                 None
             }
-            PageEnd::More(next) => Some(Some(next)),
+            PageEnd::More(next) => {
+                if asked.further >= limits.max_pages {
+                    asked.standing = Standing::Failed(Lapse::PagesRanOut);
+                    self.lapses.push(GivenUp {
+                        topic: request.topic.clone(),
+                        peer: request.peer.clone(),
+                        why: Lapse::PagesRanOut,
+                    });
+                    return None;
+                }
+                asked.further = asked.further.saturating_add(1);
+                Some(Some(next))
+            }
             PageEnd::Last if asked.last_stretch => None,
+            // The walk is begun again at the lowest key. That request
+            // follows no page that said there is more, and is not counted
+            // as one.
             PageEnd::Last => {
                 asked.last_stretch = true;
                 Some(None)
             }
         };
         let Some(after) = after else {
+            // A walk that reached its end has passed every key there is.
             asked.standing = Standing::Answered;
+            asked.unseen.clear();
             return None;
         };
-        if asked.further >= limits.max_pages {
-            asked.standing = Standing::Failed;
-            return None;
-        }
-        asked.further = asked.further.saturating_add(1);
         Some(self.send(&request.topic, &request.peer, after, now, epoch, limits))
     }
 
@@ -833,12 +1061,18 @@ impl Requester {
     /// not struck.
     pub(crate) fn peer_gone(&mut self, peer: &PeerId) {
         self.pending.retain(|_, pending| pending.peer != *peer);
-        for round in self.rounds.values_mut() {
-            round.fail(peer);
+        for (topic, round) in &mut self.rounds {
+            if round.fail(peer, Lapse::SessionEnded) {
+                self.lapses.push(GivenUp {
+                    topic: topic.clone(),
+                    peer: peer.clone(),
+                    why: Lapse::SessionEnded,
+                });
+            }
         }
     }
 
-    /// The rounds on `topic` are taken to have ended with an answer: for a
+    /// The rounds on `topic` are taken to have ended and sufficed: for a
     /// test about something else, whose node is to number its publications
     /// and ask nobody.
     #[cfg(test)]
@@ -847,11 +1081,12 @@ impl Requester {
         if let Some(round) = self.rounds.get_mut(topic) {
             let open: Vec<PeerId> = round.peers.keys().cloned().collect();
             for peer in open {
-                round.fail(&peer);
+                round.fail(&peer, Lapse::TimedOut);
             }
+            round.sufficed = true;
             round.ended = Some(Ended {
                 at: now,
-                answered: true,
+                sufficed: true,
             });
         }
         self.pending.retain(|_, pending| pending.topic != *topic);
@@ -880,6 +1115,22 @@ pub(crate) enum Violation {
     /// The next page begins below a publisher of this page, or not above
     /// where this page began.
     NextBehind,
+}
+
+impl Violation {
+    /// The tag of this rule in the operator's log.
+    pub(crate) const fn log_tag(self) -> &'static str {
+        match self {
+            Self::CarriesMessages => "carries_messages",
+            Self::NextMisplaced => "next_misplaced",
+            Self::TooManyHeads => "too_many_heads",
+            Self::TooManyBytes => "too_many_bytes",
+            Self::OtherTopic => "other_topic",
+            Self::NotAscending => "not_ascending",
+            Self::BadGroup => "bad_group",
+            Self::NextBehind => "next_behind",
+        }
+    }
 }
 
 /// Hold a catch-up response against what a response to the request for the
@@ -990,8 +1241,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        bound_below, check_heads, AskLimits, Completed, Gate, Neighbours, PageEnd, Requester,
-        Violation,
+        bound_below, check_heads, AskLimits, Completed, Gate, GivenUp, Lapse, Neighbours, OwnKeys,
+        PageEnd, Requester, Settled, Violation,
     };
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
@@ -1384,8 +1635,9 @@ mod tests {
     // ---- the settings a round reads ----------------------------------------
 
     // The wait before a busy peer is asked again: the ticks in which an
-    // allowance regains more than the 512 bytes a request costs, and at
-    // most the time a peer has to answer.
+    // allowance regains more than the 512 bytes a request costs and one
+    // more, for a peer whose clock is behind the node's, and at most the
+    // time a peer has to answer.
     #[test]
     fn the_wait_for_a_busy_peer_follows_the_refill() {
         let wait = |refill: u64, timeout: u64| {
@@ -1397,16 +1649,17 @@ mod tests {
             .busy_wait
         };
         assert_eq!(RecoveryConfig::default().serve_peer_refill_bytes, 65_536);
-        assert_eq!(wait(65_536, 10), 1);
-        assert_eq!(wait(513, 10), 1);
-        assert_eq!(wait(512, 10), 2, "the cost alone pays for no answer");
-        assert_eq!(wait(511, 10), 2);
-        assert_eq!(wait(128, 10), 5);
-        assert_eq!(wait(100, 10), 6);
+        assert_eq!(wait(65_536, 10), 2);
+        assert_eq!(wait(513, 10), 2);
+        assert_eq!(wait(512, 10), 3, "the cost alone pays for no answer");
+        assert_eq!(wait(511, 10), 3);
+        assert_eq!(wait(128, 10), 6);
+        assert_eq!(wait(100, 10), 7);
         assert_eq!(wait(1, 10), 10);
         assert_eq!(wait(0, 10), 10);
         assert_eq!(wait(0, 3), 3);
         assert_eq!(wait(128, 3), 3);
+        assert_eq!(wait(65_536, 1), 1);
     }
 
     #[test]
@@ -1423,7 +1676,7 @@ mod tests {
                 retry_ticks: 60,
                 max_pages: 256,
                 per_peer: 2,
-                busy_wait: 1,
+                busy_wait: 2,
             }
         );
     }
@@ -1458,6 +1711,7 @@ mod tests {
         fn a_walk_hands_over_every_head_a_peer_serves(
             publishers in proptest::collection::btree_map(0_u8..40, (any::<bool>(), any::<bool>()), 0..14),
             own in 0_u8..41,
+            second in 0_u8..41,
             allowances in proptest::collection::vec(700_u64..2_500, 1..5),
             answered_before in any::<bool>(),
         ) {
@@ -1482,18 +1736,27 @@ mod tests {
             let limits = AskLimits::of(&RecoveryConfig::default());
             let epoch = EpochIndex::new(7);
             let own_bound = bound_below(&[own; 32]);
+            // The node signs with its own key and with one more, which
+            // lies wherever the case has it.
+            let own_keys = OwnKeys {
+                bound: own_bound.clone(),
+                keys: vec![
+                    PublisherId::new(PublicKey::new(vec![own; 32])),
+                    PublisherId::new(PublicKey::new(vec![second; 32])),
+                ],
+            };
             let mut requester = Requester::default();
             let topics = BTreeSet::from([topic(1)]);
-            requester.begin_epoch(&topics, 10, own_bound.as_ref());
+            requester.begin_epoch(&topics, 10, &own_keys);
             if answered_before {
                 // A node that was answered before walks from the lowest
                 // key.
                 requester.assume_answered(&topic(1), 10);
-                requester.begin_epoch(&topics, 10, own_bound.as_ref());
+                requester.begin_epoch(&topics, 10, &own_keys);
             }
             prop_assert_eq!(requester.gate(&topic(1)) == Gate::Answered, answered_before);
 
-            let mut tock = requester.tick(11, epoch, &limits, own_bound.as_ref(), &peers);
+            let mut tock = requester.tick(11, epoch, &limits, &own_keys, &peers);
             prop_assert_eq!(tock.asks.len(), 1);
             let (_, mut request): (PeerId, CatchUpRequest) = tock.asks.remove(0);
             let begin = if answered_before { None } else { own_bound.clone() };
@@ -1529,11 +1792,17 @@ mod tests {
                 }
             }
             prop_assert_eq!(requester.outstanding(), 0);
+            // The peer answered: the round has sufficed, which it had not
+            // while the walk went on, and it ends.
             prop_assert_eq!(
                 requester.settle(&topic(1), 11, &limits, &peers),
-                Some(Completed { topic: topic(1), asked: 1, answered: 1 })
+                Settled {
+                    sufficed: true,
+                    completed: Some(Completed { topic: topic(1), asked: 1, answered: 1 }),
+                }
             );
             prop_assert_eq!(requester.gate(&topic(1)), Gate::Answered);
+            prop_assert!(requester.take_lapses().is_empty());
 
             // First what lies above where the walk began, then what lies
             // below it; a head above it may come a second time, with the
@@ -1568,9 +1837,10 @@ mod tests {
         });
         let epoch = EpochIndex::new(7);
         let mut requester = Requester::default();
-        requester.begin_epoch(&BTreeSet::from([topic(1)]), 0, None);
+        let own = OwnKeys::default();
+        requester.begin_epoch(&BTreeSet::from([topic(1)]), 0, &own);
         let mut request = requester
-            .tick(1, epoch, &limits, None, &peers)
+            .tick(1, epoch, &limits, &own, &peers)
             .asks
             .remove(0)
             .1;
@@ -1589,15 +1859,30 @@ mod tests {
         assert_eq!(requester.outstanding(), 0);
         // Nobody answered, so the round waits for the links to have had
         // their time, and then ends as unanswered.
-        assert_eq!(requester.settle(&topic(1), 14, &limits, &peers), None);
+        assert_eq!(
+            requester.settle(&topic(1), 14, &limits, &peers),
+            Settled::default()
+        );
         assert_eq!(
             requester.settle(&topic(1), 15, &limits, &peers),
-            Some(Completed {
-                topic: topic(1),
-                asked: 1,
-                answered: 0
-            })
+            Settled {
+                sufficed: false,
+                completed: Some(Completed {
+                    topic: topic(1),
+                    asked: 1,
+                    answered: 0
+                }),
+            }
         );
         assert_eq!(requester.gate(&topic(1)), Gate::Unanswered);
+        assert_eq!(
+            requester.take_lapses(),
+            [GivenUp {
+                topic: topic(1),
+                peer,
+                why: Lapse::PagesRanOut
+            }]
+        );
+        assert!(requester.take_lapses().is_empty(), "each is taken once");
     }
 }

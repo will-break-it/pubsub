@@ -43,8 +43,10 @@ pub struct RecoveryConfig {
     /// reported as not recovered.
     pub range_peers_per_pass: u8,
     /// How long a range reported as not recovered rests before it is asked
-    /// for again, and how long a catch-up round that no peer answered
-    /// rests before the next begins, in ticks.
+    /// for again, and how long a catch-up round that did not open the
+    /// node's numbering rests before the next begins, in ticks. A round
+    /// that found no peer to ask does not rest: the next begins when a
+    /// peer is there.
     pub retry_ticks: u64,
     /// The longest a peer or a range is left alone after repeated failures,
     /// in ticks.
@@ -52,22 +54,33 @@ pub struct RecoveryConfig {
     /// How many peers a catch-up round asks.
     pub catchup_peers: u8,
     /// How many peers a catch-up round asks at most, when answers are
-    /// missing.
+    /// missing. A peer that only said that it is busy is not one of them.
     pub catchup_peers_max: u8,
     /// How long a catch-up round asks only the peers the node selected
     /// itself before it asks others, in ticks. A round that no peer has
     /// answered does not end before this and `request_timeout_ticks` have
     /// passed since it began.
     pub catchup_fallback_ticks: u64,
-    /// How long after a catch-up round that a peer answered the next
-    /// begins, which asks one peer, in ticks. Zero: never.
+    /// How long after a catch-up round that opened the node's numbering
+    /// the next begins, which asks one peer, in ticks. Zero: never.
     pub catchup_refresh_ticks: u64,
     /// How many further pages of a partial catch-up answer are asked of one
-    /// peer. A peer whose pages run out before it has said everything is
-    /// not counted as having answered. A page holds the heads of at most
-    /// 64 publishers, so under the default one peer hands over the heads
-    /// of some 16,000 publishers of a topic; the nodes of a topic with
-    /// more need a higher setting to be answered at all.
+    /// peer: the pages asked for after one that said that there is more.
+    /// The request that begins a walk again at the lowest key is not one
+    /// of them. A peer whose pages run out before it has said everything
+    /// is not counted as having answered.
+    ///
+    /// What a peer hands over within the setting depends on the size of
+    /// the heads, because a page carries what the peer's serving
+    /// allowance pays for and at most the heads of 64 publishers. Under
+    /// the defaults on both sides that is the allowance's 4 MiB at once
+    /// and about 128 KiB with every page after: the heads of some 16,000
+    /// publishers if a head is under 2 KiB, some 8,000 at 4 KiB, some 500
+    /// at 64 KiB. The nodes of a topic that holds more are never answered
+    /// under the defaults, and a node that has no record of its own
+    /// stream there does not publish without `fresh_start`; such a topic
+    /// needs a higher setting here and a larger serving allowance at its
+    /// peers.
     pub catchup_max_pages: u16,
     /// How many requests may be unanswered at once.
     pub max_inflight_total: u8,

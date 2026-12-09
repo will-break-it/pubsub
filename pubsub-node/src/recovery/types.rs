@@ -240,14 +240,21 @@ pub enum AppNotification {
     /// A catch-up round on a topic ended. The heads known to `answered` of
     /// the `asked` peers were compared with the node's own; this is not
     /// proof that nothing was missed.
+    ///
+    /// The counts do not say whether the node numbers its own
+    /// publications on the topic now. That takes as many answers as a
+    /// round asks for, or an answer and no peer the round turned to left
+    /// unheard; it can come before the round ends, and a round can end
+    /// with an answer and without it.
     CatchUpCompleted {
         /// The topic.
         topic: TopicId,
         /// The epoch the round ran in.
         epoch: EpochIndex,
-        /// How many peers were asked.
+        /// How many peers were asked. A peer that only said that it is
+        /// busy, and was given up, is not counted.
         asked: u8,
-        /// How many of them answered.
+        /// How many of them answered: handed over everything they serve.
         answered: u8,
     },
 }

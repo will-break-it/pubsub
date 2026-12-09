@@ -128,10 +128,13 @@
 //!
 //! A catch-up response is taken only if it answers a request the node has
 //! pending at the peer that sent it; any other is dropped and changes
-//! nothing. One that is taken is held against what a response to its
-//! request may be before a message of it is looked at: a response that is
-//! not is dropped whole and its peer struck, which is asked nothing more
-//! in this epoch. A `Busy` is no answer: the node asks the peer again.
+//! nothing. The node asked the peer because it held a link with it on the
+//! topic: the response of a peer that gave the link up since is dropped
+//! as well, and the peer has not answered. One that is taken is held
+//! against what a response to its request may be before a message of it
+//! is looked at: a response that is not is dropped whole and its peer
+//! struck, which is asked nothing more in this epoch. A `Busy` is no
+//! answer: the node asks the peer again.
 //!
 //! The messages of a response then take the message path, each from the
 //! check of its topic on: in place of the link a delivery arrives on
@@ -148,8 +151,10 @@
 //! When a round ends the application is told how many peers were asked and
 //! how many answered. An answer is not proof that nothing was missed. What
 //! the node's own numbering of its publications waits for, and what a
-//! round that was answered changes in it, `Recovery::next_publication`
-//! says.
+//! round that has sufficed changes in it, `Recovery::next_publication`
+//! says. A peer the rounds gave up, a peer that was struck and a stream
+//! of the node whose place a round moved are written to the operator's
+//! log.
 //!
 //! The node sends no range request yet, so a range response answers
 //! nothing and is dropped.
@@ -170,9 +175,9 @@ use crate::recovery::{
     accounted_size, bound_below, catch_up_response_bytes, check_edges, check_heads,
     range_response_bytes, serve_heads, serve_range, AppNotification, AskLimits, CatchUpRequest,
     CatchUpResponse, ChainCheck, Charge, Completed, Contents, Delivery, DeliveryRecord,
-    DeliverySource, Neighbours, PageEnd, PeerClass, RangeRequest, RangeResponse, Recovery,
-    RecoveryMessage, ResponseStatus, SeqRange, SlotClass, StreamKey, StreamTrack, Tick, TrackEvent,
-    TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY, ACCEPT_HEAD_RESERVE,
+    DeliverySource, Lapse, Neighbours, OwnKeys, PageEnd, PeerClass, RangeRequest, RangeResponse,
+    Recovery, RecoveryMessage, ResponseStatus, SeqRange, SlotClass, StreamKey, StreamTrack, Tick,
+    TrackEvent, TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY, ACCEPT_HEAD_RESERVE,
 };
 use crate::state::DropCause;
 use crate::topic::TopicId;
@@ -607,10 +612,10 @@ fn gap_effects(stream: &StreamKey, events: Vec<TrackEvent>) -> impl Iterator<Ite
 ///    application.
 /// 2. The catch-up rounds move on: requests that were not answered in time
 ///    have failed, and the requests the rounds now make are sent.
-/// 3. The application is told of each round that ended. A round a peer
-///    answered also moves on the node's numbering of a stream of its own
-///    whose head it found further on
-///    ([`Recovery::follow_heads`]).
+/// 3. A round that has sufficed moves on the node's numbering of a
+///    stream of its own whose head it found further on
+///    ([`Recovery::follow_heads`]), and the application is told of each
+///    round that ended.
 ///
 /// A node that is in no epoch asks nobody and waits for no answer. A
 /// state that keeps no recovery state does nothing.
@@ -633,16 +638,22 @@ pub(super) fn on_tick(state: &mut NodeState, now: Tick) -> Vec<Effect> {
                 recovery.now,
                 epoch,
                 &AskLimits::of(&recovery.config),
-                own_bound(state).as_ref(),
+                &own_keys(state),
                 &Links { state, epoch },
             );
             effects.extend(tock.asks.into_iter().map(ask));
-            for round in tock.completed {
-                effects.push(conclude(&mut recovery, epoch, round));
+            for topic in &tock.sufficed {
+                follow_heads(&state.self_id, &mut recovery, topic);
             }
+            effects.extend(
+                tock.completed
+                    .into_iter()
+                    .map(|round| conclude(epoch, round)),
+            );
         }
         None => recovery.requester.stop(),
     }
+    log_lapses(&state.self_id, &mut recovery);
     state.recovery = Some(recovery);
     effects
 }
@@ -684,16 +695,20 @@ impl Neighbours for Links<'_> {
     }
 }
 
-/// The bound just below the node's own key, where a peer's first page
-/// begins while the node has not been answered on a topic. `None` for a
-/// key that is not 32 bytes, which a node of the CIP profile does not
-/// have, and for the lowest key there is.
-fn own_bound(state: &NodeState) -> Option<PublisherId> {
-    state
-        .self_id
-        .as_public_key()
-        .ed25519_bytes()
-        .and_then(bound_below)
+/// The keys the node signs with, as its catch-up rounds read them: the
+/// bound just below its identity key, where a peer's first page begins
+/// while no round on a topic has sufficed, and every key it signs with.
+/// The bound is `None` for a key that is not 32 bytes, which a node of
+/// the CIP profile does not have, and for the lowest key there is.
+fn own_keys(state: &NodeState) -> OwnKeys {
+    let identity = state.self_id.as_public_key();
+    OwnKeys {
+        bound: identity.ed25519_bytes().and_then(bound_below),
+        keys: std::iter::once(identity)
+            .chain(state.local_signers.keys())
+            .map(|key| PublisherId::new(key.clone()))
+            .collect(),
+    }
 }
 
 /// The effect that sends a request of a round to its peer.
@@ -704,13 +719,8 @@ fn ask((to, request): (PeerId, CatchUpRequest)) -> Effect {
     }
 }
 
-/// A round ended in the epoch `epoch`: what the application is told. If a
-/// peer answered it, the node's numbering of its own streams on the topic
-/// follows the heads the round found.
-fn conclude(recovery: &mut Recovery, epoch: EpochIndex, round: Completed) -> Effect {
-    if round.answered > 0 {
-        recovery.follow_heads(&round.topic);
-    }
+/// A round ended in the epoch `epoch`: what the application is told.
+fn conclude(epoch: EpochIndex, round: Completed) -> Effect {
     Effect::Notify(AppNotification::CatchUpCompleted {
         topic: round.topic,
         epoch,
@@ -719,12 +729,59 @@ fn conclude(recovery: &mut Recovery, epoch: EpochIndex, round: Completed) -> Eff
     })
 }
 
+/// The round on `topic` has sufficed: the node's numbering of its own
+/// streams on the topic follows the heads the round found, and the
+/// operator's log has each stream whose place moved.
+fn follow_heads(self_id: &crate::peer::PeerId, recovery: &mut Recovery, topic: &TopicId) {
+    for (stream, from, to) in recovery.follow_heads(topic) {
+        tracing::info!(
+            target: "pubsub_node::node",
+            event = "own_stream_followed",
+            self_id = %self_id,
+            topic = %stream.topic,
+            publisher_id = %stream.publisher,
+            from,
+            to,
+        );
+    }
+}
+
+/// Write the peers the rounds gave up since this was last done to the
+/// operator's log.
+fn log_lapses(self_id: &crate::peer::PeerId, recovery: &mut Recovery) {
+    for lapse in recovery.requester.take_lapses() {
+        tracing::info!(
+            target: "pubsub_node::node",
+            event = "catch_up_peer_given_up",
+            cause = lapse.why.log_tag(),
+            self_id = %self_id,
+            peer = %lapse.peer,
+            topic = %lapse.topic,
+        );
+    }
+}
+
+/// Write to the operator's log that the node asks `peer` nothing more in
+/// this epoch, for a response on `topic` that broke the rule `cause`
+/// names.
+fn log_strike(self_id: &crate::peer::PeerId, peer: &PeerId, topic: &TopicId, cause: &'static str) {
+    tracing::info!(
+        target: "pubsub_node::node",
+        event = "peer_struck",
+        cause,
+        self_id = %self_id,
+        peer = %peer,
+        topic = %topic,
+    );
+}
+
 /// The network's session with `peer` ended: what the node asked the peer
 /// is answered no more. The rounds that waited for it ask another peer at
 /// the next tick. A state that keeps no recovery state does nothing.
 pub(super) fn on_peer_disconnected(state: &mut NodeState, peer: &PeerId) {
     if let Some(recovery) = state.recovery.as_mut() {
         recovery.requester.peer_gone(peer);
+        log_lapses(&state.self_id, recovery);
     }
 }
 
@@ -871,7 +928,7 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
     };
     recovery
         .requester
-        .begin_epoch(asked_on, recovery.now, own_bound(state).as_ref());
+        .begin_epoch(asked_on, recovery.now, &own_keys(state));
 
     state.recovery = Some(recovery);
     effects
@@ -1157,6 +1214,19 @@ fn take_catch_up_response(
     from: &PeerId,
     response: CatchUpResponse,
 ) -> (MessageOutcome, Vec<Effect>) {
+    let (outcome, effects) = catch_up_response(state, from, response);
+    if let Some(recovery) = state.recovery.as_mut() {
+        log_lapses(&state.self_id, recovery);
+    }
+    (outcome, effects)
+}
+
+/// [`take_catch_up_response`], without the log of the peers given up.
+fn catch_up_response(
+    state: &mut NodeState,
+    from: &PeerId,
+    response: CatchUpResponse,
+) -> (MessageOutcome, Vec<Effect>) {
     let Some(epoch) = state.epoch_context().map(|context| context.index) else {
         return (Err(DropCause::NotParticipating), Vec::new());
     };
@@ -1169,15 +1239,32 @@ fn take_catch_up_response(
     };
     let limits = AskLimits::of(&recovery.config);
     let now = recovery.now;
+    // The node asked the peer because it held a link with it on the
+    // topic. A peer that gave the link up since is not heard: it holds no
+    // place among the node's peers, and what it sends is not looked at.
+    if !is_linked(state, &request.topic, from) {
+        if let Some(recovery) = state.recovery.as_mut() {
+            recovery
+                .requester
+                .failed(&request.topic, from, Lapse::LinkGone);
+        }
+        return (Err(DropCause::NotLinked), Vec::new());
+    }
     let well_formed = check_heads(
         &request.topic,
         request.after.as_ref(),
         &response,
         &|message| profile.message_hash(&message.plain),
     );
-    if well_formed.is_err() {
+    let Some(recovery) = state.recovery.as_mut() else {
+        return (Err(DropCause::RecoveryDisabled), Vec::new());
+    };
+    if let Err(violation) = well_formed {
         recovery.requester.strike(from);
-        recovery.requester.failed(&request.topic, from);
+        recovery
+            .requester
+            .failed(&request.topic, from, Lapse::Refused);
+        log_strike(&state.self_id, from, &request.topic, violation.log_tag());
         return (Err(DropCause::MalformedResponse), Vec::new());
     }
     if response.status == ResponseStatus::Busy {
@@ -1209,16 +1296,28 @@ fn take_catch_up_response(
                         severed = Some(kind);
                     }
                 }
-                effects.push(Effect::Misbehaved {
-                    peer: from.clone(),
-                    topic: request.topic.clone(),
-                    kind: severed.unwrap_or(LinkKind::Relay),
-                    cause: DropCause::InvalidSignature.log_tag(),
-                });
+                // The report says that a link was severed, and names its
+                // kind: it is made of a link that was.
+                if let Some(kind) = severed {
+                    effects.push(Effect::Misbehaved {
+                        peer: from.clone(),
+                        topic: request.topic.clone(),
+                        kind,
+                        cause: DropCause::InvalidSignature.log_tag(),
+                    });
+                }
                 if let Some(recovery) = state.recovery.as_mut() {
                     recovery.requester.strike(from);
-                    recovery.requester.failed(&request.topic, from);
+                    recovery
+                        .requester
+                        .failed(&request.topic, from, Lapse::Refused);
                 }
+                log_strike(
+                    &state.self_id,
+                    from,
+                    &request.topic,
+                    DropCause::InvalidSignature.log_tag(),
+                );
                 return (Err(DropCause::InvalidSignature), effects);
             }
         }
@@ -1230,12 +1329,13 @@ fn take_catch_up_response(
     };
     let next = recovery.requester.page(&request, end, now, epoch, &limits);
     effects.extend(next.map(ask));
-    let ended = recovery
+    let settled = recovery
         .requester
         .settle(&request.topic, now, &limits, &Links { state, epoch });
-    if let Some(round) = ended {
-        effects.push(conclude(&mut recovery, epoch, round));
+    if settled.sufficed {
+        follow_heads(&state.self_id, &mut recovery, &request.topic);
     }
+    effects.extend(settled.completed.map(|round| conclude(epoch, round)));
     state.recovery = Some(recovery);
     (Ok(()), effects)
 }

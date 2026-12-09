@@ -23,7 +23,8 @@ use sha2::{Digest, Sha256};
 use super::super::recovery::receive_recovery;
 use super::super::*;
 use super::cip_message::{
-    bulk, caught_up, hash_of, id, link, message, plain, sign, store, topic_t, CAST, EPOCH, NODE,
+    bulk, caught_up, hash_of, id, key, link, message, plain, sign, store, topic_t, CAST, EPOCH,
+    NODE,
 };
 use super::cip_recovery::{chained, snapshot_leaving_out, snapshot_with, START};
 use super::*;
@@ -476,6 +477,25 @@ impl Mesh {
             let effects = at(self.node(n), slot);
             self.carry(n, effects);
         }
+    }
+
+    /// The slot clock tells the nodes numbered `order` the slot `slot`, in
+    /// that order: the clocks of two nodes are not in step, and a test
+    /// says whose is ahead.
+    fn tick_in(&mut self, slot: u64, order: &[u16]) {
+        for n in order {
+            let effects = at(self.node(*n), slot);
+            self.carry(*n, effects);
+        }
+    }
+
+    /// The statuses of the catch-up responses node `from` sent, in the
+    /// order it sent them.
+    fn statuses(&self, from: u16) -> Vec<ResponseStatus> {
+        self.responses(from)
+            .iter()
+            .map(|response| response.status)
+            .collect()
     }
 
     /// Node `n` is asked to publish `payload` on the topic. The answer,
@@ -1046,13 +1066,14 @@ fn an_answered_round_is_followed_by_one_that_asks_one_peer() {
     quiet(&mut state, START + 2, START + 99);
 }
 
-// A peer is asked for at most `catchup_max_pages` pages beyond its first.
-// A peer whose pages ran out before its walk ended has not answered: what
-// it sent was taken, and the round counts it as asked.
+// A peer is asked for at most `catchup_max_pages` pages after a page that
+// said that there is more. A peer whose pages ran out before its walk
+// ended has not answered: what it sent was taken, and the round counts it
+// as asked.
 #[test]
 fn a_peer_whose_pages_run_out_has_not_answered() {
     let settings = RecoveryConfig {
-        catchup_max_pages: 2,
+        catchup_max_pages: 1,
         ..asking(1)
     };
     let mut state = asker(settings, &[1]);
@@ -1061,7 +1082,8 @@ fn a_peer_whose_pages_run_out_has_not_answered() {
 
     // The first page, from just below the node's key: nothing there.
     let first = asks(&at(&mut state, START + 1)).remove(0).1;
-    // One page beyond the first: the second stretch, with a head.
+    // The second stretch, which is not counted: a page with a head, which
+    // says that there is more.
     let second = asks(&respond(&mut state, 1, nothing(&first))).remove(0).1;
     let effects = respond(
         &mut state,
@@ -1074,8 +1096,8 @@ fn a_peer_whose_pages_run_out_has_not_answered() {
         ),
     );
     assert_eq!(delivered(&effects), std::slice::from_ref(&head));
-    // Two pages beyond the first: it says that there is more, and the
-    // node asks for no third.
+    // The one page the node asks for after such a page: it says that
+    // there is more again, and the node asks for no other.
     let third = asks(&effects).remove(0).1;
     let effects = respond(
         &mut state,
@@ -1173,7 +1195,7 @@ fn a_node_pages_through_what_a_peer_holds_from_its_own_key_on() {
 
 /// Settings under which a peer's serving allowance regains the cost of a
 /// request in four ticks, and more than that in five: a node under them
-/// waits five ticks before it asks a busy peer again.
+/// waits six ticks before it asks a busy peer again, one more than that.
 fn regaining_in_four(peers: u8) -> RecoveryConfig {
     RecoveryConfig {
         serve_peer_refill_bytes: 128,
@@ -1183,8 +1205,9 @@ fn regaining_in_four(peers: u8) -> RecoveryConfig {
 
 // A peer that answers `Busy` has not answered and is not replaced: the
 // round asks nobody in its place. After the time an allowance needs to
-// regain more than the cost of a request the same page is asked of the
-// same peer again, under a new id. Its answer then counts.
+// regain more than the cost of a request, and a tick more, the same page
+// is asked of the same peer again, under a new id. Its answer then
+// counts.
 #[test]
 fn a_busy_peer_is_asked_again_after_the_refill_and_is_not_counted() {
     let peers = [1, 2];
@@ -1194,9 +1217,9 @@ fn a_busy_peer_is_asked_again_after_the_refill_and_is_not_counted() {
     let effects = respond(&mut state, peer, busy(&first));
     assert!(effects.is_empty(), "nothing is told and nobody else asked");
     assert_eq!(pending_and_struck(&state), (0, 0));
-    quiet(&mut state, START + 2, START + 5);
+    quiet(&mut state, START + 2, START + 6);
 
-    let again = asks(&at(&mut state, START + 6));
+    let again = asks(&at(&mut state, START + 7));
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].0, peer);
     assert_eq!(again[0].1.after, first.after);
@@ -1210,14 +1233,16 @@ fn a_busy_peer_is_asked_again_after_the_refill_and_is_not_counted() {
     assert_eq!(completed(&end), [(1, 1)], "one asked, and it answered");
 }
 
-// A node under the default settings asks a busy peer again at the next
-// tick: an allowance regains more than a request costs in one.
+// A node under the default settings asks a busy peer again two ticks
+// later: an allowance regains more than a request costs in one, and the
+// peer may be a tick behind.
 #[test]
-fn the_wait_for_a_busy_peer_is_a_tick_by_default() {
+fn the_wait_for_a_busy_peer_is_two_ticks_by_default() {
     let mut state = asker(asking(1), &[1]);
     let first = asks(&at(&mut state, START + 1)).remove(0).1;
     respond(&mut state, 1, busy(&first));
-    assert_eq!(asked(&at(&mut state, START + 2)), [1]);
+    quiet(&mut state, START + 2, START + 2);
+    assert_eq!(asked(&at(&mut state, START + 3)), [1]);
 }
 
 // A peer is told `Busy` once in a tick, so of two requests pending at it
@@ -1239,10 +1264,10 @@ fn a_busy_is_read_as_said_of_every_request_pending_at_the_peer() {
     let (outcome, _) = outcome_of(&mut state, 1, nothing(&first[1].1));
     assert_eq!(outcome, Err(DropCause::UnsolicitedResponse));
 
-    for slot in START + 2..=START + 5 {
+    for slot in START + 2..=START + 6 {
         assert!(asks(&at(&mut state, slot)).is_empty(), "slot {slot}");
     }
-    let again = asks(&at(&mut state, START + 6));
+    let again = asks(&at(&mut state, START + 7));
     assert_eq!(again.len(), 2);
     let pages = |requests: &[(u16, CatchUpRequest)]| -> BTreeSet<(TopicId, Option<PublisherId>)> {
         requests
@@ -1254,8 +1279,9 @@ fn a_busy_is_read_as_said_of_every_request_pending_at_the_peer() {
     assert_eq!(pending_and_struck(&state), (2, 0));
 }
 
-// A peer that is busy again and again has not answered: after eight
-// further tries the round gives it up and asks the next peer.
+// A peer that is busy again and again, with no page in between, has not
+// answered: after eight further tries the round gives it up and asks the
+// next peer.
 #[test]
 fn a_peer_that_stays_busy_is_given_up() {
     let peers = [1, 2];
@@ -1266,7 +1292,8 @@ fn a_peer_that_stays_busy_is_given_up() {
     assert_eq!(request.0, order[0]);
     for attempt in 1..=8 {
         assert!(respond(&mut state, order[0], busy(&request.1)).is_empty());
-        slot += 1;
+        quiet(&mut state, slot + 1, slot + 1);
+        slot += 2;
         let again = asks(&at(&mut state, slot));
         assert_eq!(asked_peers(&again), [order[0]], "attempt {attempt}");
         request = again.into_iter().next().expect("one request");
@@ -1292,11 +1319,32 @@ fn a_busy_peer_that_lost_its_link_is_not_asked_again() {
     let key = LinkKey::new(topic_t(), id(order[0]), LinkKind::Relay);
     state.upstream.remove(&key);
     state.downstream.remove(&key);
-    // The wait runs out at the sixth tick; the round asks the other peer
-    // then, and not before, since it still waits for the first.
-    quiet(&mut state, START + 2, START + 5);
-    assert_eq!(asked(&at(&mut state, START + 6)), [order[1]]);
+    // The wait runs out at the seventh tick; the round asks the other
+    // peer then, and not before, since it still waits for the first.
+    quiet(&mut state, START + 2, START + 6);
+    assert_eq!(asked(&at(&mut state, START + 7)), [order[1]]);
     assert_eq!(pending_and_struck(&state), (1, 0));
+}
+
+/// Use up what node `from` may draw at `serving`, whose settings give a
+/// peer the smallest allowance there is: 262,656 bytes are 513 requests
+/// that carry nothing.
+fn use_up_allowance(serving: &mut NodeState, from: u16) {
+    for request_id in 1..=513 {
+        let effects = apply(
+            serving,
+            Event::MessageReceived {
+                from: id(from),
+                message: Message::Recovery(RecoveryMessage::CatchUpRequest(CatchUpRequest {
+                    request_id,
+                    epoch: EpochIndex::new(EPOCH),
+                    topic: topic_t(),
+                    after: Some(PublisherId::new(PublicKey::new(vec![0xff; 32]))),
+                })),
+            },
+        );
+        assert_eq!(effects.len(), 1, "the fixture's request is answered");
+    }
 }
 
 /// The peers of `requests`.
@@ -1316,30 +1364,9 @@ fn a_node_waits_for_a_peer_whose_allowance_is_used_up() {
         ..regaining_in_four(1)
     };
     let mut serving = responder(1, settings.clone(), &[NODE, 2]);
-    // The node's allowance at the peer: 262,656 bytes are 513 requests
-    // that carry nothing.
-    for request_id in 1..=513 {
-        let effects = apply(
-            &mut serving,
-            Event::MessageReceived {
-                from: id(NODE),
-                message: Message::Recovery(RecoveryMessage::CatchUpRequest(CatchUpRequest {
-                    request_id,
-                    epoch: EpochIndex::new(EPOCH),
-                    topic: topic_t(),
-                    after: Some(PublisherId::new(PublicKey::new(vec![0xff; 32]))),
-                })),
-            },
-        );
-        assert_eq!(effects.len(), 1, "the fixture's request is answered");
-    }
+    use_up_allowance(&mut serving, NODE);
     let mut mesh = Mesh::of([(NODE, asker(settings, &[1])), (1, serving)]);
-    let statuses = |mesh: &Mesh| -> Vec<ResponseStatus> {
-        mesh.responses(1)
-            .iter()
-            .map(|response| response.status)
-            .collect()
-    };
+    let statuses = |mesh: &Mesh| mesh.statuses(1);
     let bounds = |mesh: &Mesh| -> Vec<bool> {
         mesh.requests(NODE)
             .iter()
@@ -1351,13 +1378,13 @@ fn a_node_waits_for_a_peer_whose_allowance_is_used_up() {
     // finds nothing left.
     mesh.tick(START + 1);
     assert_eq!(statuses(&mesh), [ResponseStatus::Busy]);
-    for slot in START + 2..=START + 5 {
+    for slot in START + 2..=START + 6 {
         mesh.tick(slot);
         assert_eq!(mesh.requests(NODE).len(), 1, "slot {slot}");
     }
-    // Five ticks brought the peer 640 bytes for the node: the request is
+    // Six ticks brought the peer 768 bytes for the node: the request is
     // answered, and what is left does not cover the next.
-    mesh.tick(START + 6);
+    mesh.tick(START + 7);
     assert_eq!(
         statuses(&mesh),
         [
@@ -1368,11 +1395,11 @@ fn a_node_waits_for_a_peer_whose_allowance_is_used_up() {
     );
     assert_eq!(bounds(&mesh), [true, true, false]);
     assert!(mesh.rounds(NODE).is_empty());
-    for slot in START + 7..=START + 10 {
+    for slot in START + 8..=START + 12 {
         mesh.tick(slot);
         assert_eq!(mesh.requests(NODE).len(), 3, "slot {slot}");
     }
-    mesh.tick(START + 11);
+    mesh.tick(START + 13);
     assert_eq!(bounds(&mesh), [true, true, false, false]);
     assert_eq!(statuses(&mesh).last(), Some(&ResponseStatus::Empty));
     assert_eq!(mesh.rounds(NODE), [(1, 1)]);
@@ -2416,4 +2443,733 @@ fn a_message_above_the_nodes_last_blocks_until_the_round_has_ended() {
     let (sequence, next) = accepted(publish_local(&mut state, b"after"));
     assert_eq!(sequence, 2);
     assert_eq!(next.plain.parent_hash, Some(hash_of(&above)));
+}
+
+// ---- scripted peers over many slots ----------------------------------------
+
+/// What a node did over some slots among scripted peers.
+#[derive(Default)]
+struct Run {
+    /// The requests the node sent, each with its slot and its peer.
+    sent: Vec<(u64, u16, CatchUpRequest)>,
+    /// The rounds the node told to have ended, as `(asked, answered)`,
+    /// each with its slot.
+    ended: Vec<(u64, (u8, u8))>,
+}
+
+impl Run {
+    /// The slots at which `peer` was sent a request.
+    fn slots_of(&self, peer: u16) -> Vec<u64> {
+        self.sent
+            .iter()
+            .filter(|(_, to, _)| *to == peer)
+            .map(|(slot, _, _)| *slot)
+            .collect()
+    }
+
+    /// The peers that were sent a request, in the order they first were.
+    fn peers(&self) -> Vec<u16> {
+        let mut peers = Vec::new();
+        for (_, to, _) in &self.sent {
+            if !peers.contains(to) {
+                peers.push(*to);
+            }
+        }
+        peers
+    }
+
+    /// The rounds that ended, without their slots.
+    fn rounds(&self) -> Vec<(u8, u8)> {
+        self.ended.iter().map(|(_, round)| *round).collect()
+    }
+}
+
+/// The slot clock tells `state` every slot of `slots`. Each request the
+/// node sends is handed to `answer` at once, with the number of its peer;
+/// `answer` returns the effects of what the peer did, none for a peer
+/// that says nothing, and a request among them is handed to `answer` in
+/// its turn.
+fn drive(
+    state: &mut NodeState,
+    slots: std::ops::RangeInclusive<u64>,
+    mut answer: impl FnMut(&mut NodeState, u16, &CatchUpRequest) -> Vec<Effect>,
+) -> Run {
+    let mut run = Run::default();
+    for slot in slots {
+        let mut queue = VecDeque::from([at(state, slot)]);
+        while let Some(effects) = queue.pop_front() {
+            run.ended
+                .extend(completed(&effects).into_iter().map(|round| (slot, round)));
+            for (to, request) in asks(&effects) {
+                queue.push_back(answer(state, to, &request));
+                run.sent.push((slot, to, request));
+            }
+        }
+    }
+    run
+}
+
+/// What the node knows of the topic from its rounds.
+fn gate(state: &NodeState, topic: &TopicId) -> crate::recovery::Gate {
+    state
+        .recovery
+        .as_ref()
+        .expect("a CIP-profile state has its recovery state")
+        .requester
+        .gate(topic)
+}
+
+/// The refusal a node gives whose stream holds a message it did not
+/// publish above its own last.
+fn own_equivocation() -> PublishOutcome {
+    PublishOutcome::Rejected(PublishRejection::Blocked(PublishBlocked::OwnEquivocation))
+}
+
+// ---- two clocks ---------------------------------------------------------------
+
+// Two nodes read two clocks, and the ticks of one are not in step with
+// the other's. A peer says `Busy` once in a tick and answers nothing more
+// in it, so a request asked again while the peer is still in the tick of
+// its `Busy` would be lost, and its time would run out on a peer that had
+// only been busy. Here the peer's clock is ahead in the slot of the
+// `Busy` and the node's from the next on. The node waits a tick longer
+// than the refill takes; its second request finds the peer a tick on and
+// is answered.
+#[test]
+fn a_busy_peer_is_asked_again_when_the_tick_of_its_busy_has_passed() {
+    let settings = RecoveryConfig {
+        serve_peer_capacity_bytes: crate::recovery::config::MIN_SERVE_PEER_CAPACITY_BYTES,
+        ..asking(1)
+    };
+    let mut serving = responder(1, settings.clone(), &[NODE, 2]);
+    // The peer is told the slot first, and the node's allowance there is
+    // used up in that tick.
+    at(&mut serving, START + 1);
+    use_up_allowance(&mut serving, NODE);
+    let mut mesh = Mesh::of([(NODE, asker(settings, &[1])), (1, serving)]);
+    mesh.tick_in(START + 1, &[NODE]);
+    assert_eq!(mesh.statuses(1), [ResponseStatus::Busy]);
+
+    // The node is told the next slot before the peer: the peer is still in
+    // the tick of its `Busy`, and the node asks nothing.
+    mesh.tick_in(START + 2, &[NODE, 1]);
+    assert_eq!(mesh.requests(NODE).len(), 1);
+
+    mesh.tick_in(START + 3, &[NODE, 1]);
+    assert_eq!(
+        mesh.statuses(1),
+        [
+            ResponseStatus::Busy,
+            ResponseStatus::Empty,
+            ResponseStatus::Empty
+        ]
+    );
+    assert_eq!(mesh.rounds(NODE), [(1, 1)]);
+}
+
+// ---- a walk longer than an allowance ------------------------------------------
+
+// Two states: a peer holds more under the topic than its allowance for
+// the node covers at once. It serves a page when the allowance has
+// regained one and says `Busy` in between, again and again, and the walk
+// moves on with every page. The node counts the times a peer was busy
+// without a page in between, so such a peer is not given up: the walk
+// ends, the peer has answered, and the node holds every head.
+#[test]
+fn a_walk_larger_than_a_peers_allowance_ends_answered() {
+    let settings = RecoveryConfig {
+        serve_peer_capacity_bytes: crate::recovery::config::MIN_SERVE_PEER_CAPACITY_BYTES,
+        serve_peer_refill_bytes: 32_768,
+        ..asking(1)
+    };
+    // Two contents of 60,000 bytes at the head of the streams of seven
+    // publishers: more than three times what the allowance holds.
+    let mut serving = responder(1, settings.clone(), &[NODE, 2]);
+    let mut heads = BTreeSet::new();
+    for publisher in 1..CAST {
+        let pair = [bulk(publisher, 0, 0xb0), bulk(publisher, 0, 0xb1)];
+        hold(&mut serving, 2, &pair);
+        heads.extend(pair.iter().map(hash_of));
+    }
+    let mut mesh = Mesh::of([(NODE, asker(settings, &[1])), (1, serving)]);
+    for slot in START + 1..=START + 80 {
+        mesh.tick(slot);
+    }
+
+    assert_eq!(
+        mesh.rounds(NODE),
+        [(1, 1)],
+        "one round, and it was answered"
+    );
+    let busy = mesh
+        .statuses(1)
+        .into_iter()
+        .filter(|status| *status == ResponseStatus::Busy)
+        .count();
+    assert!(
+        busy > 8,
+        "the peer was busy more often than a peer may be in a row: {busy}"
+    );
+    let got: BTreeSet<MessageHash> = mesh
+        .deliveries(NODE)
+        .iter()
+        .map(|delivery| hash_of(&delivery.message))
+        .collect();
+    assert_eq!(got, heads);
+    assert_eq!(accepted(publish_local(mesh.node(NODE), b"first")).0, 0);
+}
+
+// ---- the pages of a walk ------------------------------------------------------
+
+// The request that begins a walk again at the lowest key is not a page
+// beyond the peer's first: a node whose setting allows no further page is
+// still answered by a peer that holds nothing, and numbers its
+// publications. A page that says that there is more is one beyond the
+// first, and under that setting it is not asked for.
+#[test]
+fn the_second_stretch_of_a_walk_is_not_a_further_page() {
+    let settings = RecoveryConfig {
+        catchup_max_pages: 0,
+        ..asking(1)
+    };
+    assert_eq!(settings.validate(), Ok(()));
+    let mut state = asker(settings.clone(), &[1]);
+    let first = asks(&at(&mut state, START + 1)).remove(0).1;
+    assert_eq!(
+        completed(&answer_with_nothing(&mut state, 1, &first)),
+        [(1, 1)]
+    );
+    assert_eq!(accepted(publish_local(&mut state, b"first")).0, 0);
+
+    let mut state = asker(settings, &[1]);
+    let first = asks(&at(&mut state, START + 1)).remove(0).1;
+    let effects = respond(
+        &mut state,
+        1,
+        page(&first, ResponseStatus::Partial, &[], Some(beside_own(1))),
+    );
+    assert!(effects.is_empty(), "no further page is asked for");
+    assert_eq!(pending_and_struck(&state), (0, 0));
+}
+
+// ---- a round that asked nobody ------------------------------------------------
+
+// A round that ended without a peer to ask is not waited out: the next
+// begins at the first tick the node holds a link with a peer it may ask.
+#[test]
+fn a_round_that_asked_nobody_is_begun_again_when_a_link_is_there() {
+    let mut state = asker_of(NODE, RecoveryConfig::default(), &[], &[3]);
+    quiet(&mut state, START + 1, START + 14);
+    assert_eq!(completed(&at(&mut state, START + 15)), [(0, 0)]);
+    quiet(&mut state, START + 16, START + 19);
+
+    link(&mut state, &topic_t(), 3);
+    let again = asks(&at(&mut state, START + 20));
+    assert_eq!(asked_peers(&again), [3]);
+    assert!(again[0].1.after.is_some(), "from below the node's own key");
+    assert_eq!(
+        completed(&answer_with_nothing(&mut state, 3, &again[0].1)),
+        [(1, 1)]
+    );
+}
+
+// ---- a peer whose link is gone ------------------------------------------------
+
+// A response is taken from a peer the node holds a link with on the
+// topic. A peer that gave its link up after it was asked is not heard:
+// its response is dropped whole, whatever it carries, nobody is reported
+// and nobody struck, and the round turns to another peer when it may.
+#[test]
+fn a_response_of_a_peer_whose_link_is_gone_is_not_taken() {
+    let head = message(NODE, 0, b"head");
+    for carried in [head.clone(), forged(&head)] {
+        let mut state = asker_of_one(asking(1), &[1, 2]);
+        let request = asks(&at(&mut state, START + 1)).remove(0).1;
+        // The link is given up, as a `Terminated` of the peer leaves it.
+        let key = LinkKey::new(topic_t(), id(1), LinkKind::Relay);
+        state.upstream.remove(&key);
+        state.downstream.remove(&key);
+
+        let (outcome, effects) = outcome_of(
+            &mut state,
+            1,
+            page(&request, ResponseStatus::Complete, &[carried], None),
+        );
+        assert_eq!(outcome, Err(DropCause::NotLinked));
+        assert!(effects.is_empty(), "nothing is taken and nobody reported");
+        assert_eq!(pending_and_struck(&state), (0, 0));
+        assert!(!store(&state).contains(&hash_of(&head)));
+        // The peer has not answered and is asked nothing more in the
+        // round. The other peer is one the node did not select: it is
+        // asked five ticks after the round began.
+        quiet(&mut state, START + 2, START + 4);
+        assert_eq!(asked(&at(&mut state, START + 5)), [2]);
+    }
+}
+
+// ---- how many answers a round waits for ---------------------------------------
+
+// A round goes on until `catchup_peers` peers have answered while a peer
+// is left that it may ask later: one answer at the first tick does not
+// end it, and does not open the gate. The peers the node did not select
+// are asked when their time has come, and the round ends with three
+// answers.
+#[test]
+fn a_round_goes_on_until_three_peers_answered() {
+    let peers = [1, 2, 3];
+    let mut state = asker_of(NODE, RecoveryConfig::default(), &peers, &[1]);
+    let first = asks(&at(&mut state, START + 1));
+    assert_eq!(asked_peers(&first), [1]);
+    let effects = answer_with_nothing(&mut state, 1, &first[0].1);
+    assert!(completed(&effects).is_empty(), "one answer of three");
+    assert_eq!(publish_local(&mut state, b"too early").0, pending());
+    quiet(&mut state, START + 2, START + 4);
+
+    let others = asks(&at(&mut state, START + 5));
+    let mut numbers = asked_peers(&others);
+    numbers.sort_unstable();
+    assert_eq!(numbers, [2, 3]);
+    let effects = answer_with_nothing(&mut state, others[0].0, &others[0].1);
+    assert!(completed(&effects).is_empty(), "two answers of three");
+    let effects = answer_with_nothing(&mut state, others[1].0, &others[1].1);
+    assert_eq!(completed(&effects), [(3, 3)]);
+    assert_eq!(accepted(publish_local(&mut state, b"first")).0, 0);
+}
+
+// ---- peers that only say Busy ---------------------------------------------------
+
+// A peer that only ever says `Busy` has not been asked, as far as the
+// round's count goes: it is given up after its ninth `Busy`, another is
+// asked in its place, and it does not use up one of the six peers a round
+// asks at most. Seven linked peers that are all busy are all turned to,
+// three at a time in the order of the walk. The round ends with nobody
+// asked and nobody answered, the node numbers nothing, and the next
+// round begins `retry_ticks` later and not at once.
+#[test]
+fn peers_that_only_say_busy_are_not_counted_as_asked() {
+    let peers = [1, 2, 3, 4, 5, 6, 7];
+    let mut state = asker(RecoveryConfig::default(), &peers);
+    let run = drive(&mut state, START + 1..=START + 111, |state, to, request| {
+        respond(state, to, busy(request))
+    });
+
+    assert_eq!(run.peers(), walk(&SECRET, 0, &peers));
+    for peer in peers {
+        assert_eq!(run.slots_of(peer).len(), 9, "peer {peer}");
+    }
+    // A busy peer is asked again two ticks later.
+    let first = run.peers()[0];
+    assert_eq!(
+        run.slots_of(first),
+        (0..9).map(|n| START + 1 + 2 * n).collect::<Vec<_>>()
+    );
+    assert_eq!(run.ended, [(START + 52, (0, 0))]);
+    assert_eq!(pending_and_struck(&state), (0, 0), "busy is no strike");
+    assert_eq!(publish_local(&mut state, b"nobody answered").0, pending());
+
+    assert_eq!(
+        asked(&at(&mut state, START + 112)),
+        walk(&SECRET, 1, &peers)[..3]
+    );
+}
+
+// ---- what opens the gate ------------------------------------------------------
+
+// The peers a node selected itself are busy, as peers are whose allowance
+// for the peers they admitted others have drawn down. They are given up.
+// A peer the node did not select then answers that it holds nothing. That
+// one answer does not open the gate: the round turned to peers it never
+// heard, and one of them may hold the head of the node's stream. The node
+// numbers nothing, where it would sign a sequence number a second time.
+// The round that follows hears the peer it selected, and the node
+// continues its stream.
+#[test]
+fn one_answer_does_not_open_the_gate_beside_a_peer_that_was_never_heard() {
+    let peers = [1, 4];
+    let chain = chained(NODE, 3);
+    let mut state = asker_of(NODE, RecoveryConfig::default(), &peers, &[1]);
+    let run = drive(&mut state, START + 1..=START + 30, |state, to, request| {
+        if to == 1 {
+            respond(state, 1, busy(request))
+        } else {
+            respond(state, to, nothing(request))
+        }
+    });
+    assert_eq!(run.slots_of(1).len(), 9);
+    assert_eq!(run.slots_of(4), [START + 5, START + 5], "both stretches");
+    // The busy peer is not counted as asked; the other answered.
+    assert_eq!(run.ended, [(START + 18, (1, 1))]);
+    assert_eq!(publish_local(&mut state, b"again").0, pending());
+
+    // Sixty ticks later the next round, which asks three again. The
+    // selected peer answers with the head it holds of the node's stream.
+    let run = drive(&mut state, START + 31..=START + 90, |state, to, request| {
+        if to == 1 && request.after.is_some() {
+            let head = std::slice::from_ref(&chain[2]);
+            respond(
+                state,
+                1,
+                page(request, ResponseStatus::Complete, head, None),
+            )
+        } else {
+            respond(state, to, nothing(request))
+        }
+    });
+    assert_eq!(run.slots_of(1)[0], START + 78);
+    assert_eq!(run.rounds(), [(2, 2)]);
+    let (sequence, next) = accepted(publish_local(&mut state, b"the fourth"));
+    assert_eq!(sequence, 3);
+    assert_eq!(next.plain.parent_hash, Some(hash_of(&chain[2])));
+}
+
+// Two of three peers answer and the third says nothing at all: its time
+// runs out and the node holds a link with nobody else. The round ends
+// with two answers, which are fewer than it asks for, beside a peer it
+// never heard, and the gate stays closed.
+#[test]
+fn two_answers_do_not_open_the_gate_beside_a_peer_that_was_never_heard() {
+    let peers = [1, 2, 3];
+    let silent = walk(&SECRET, 0, &peers)[2];
+    let mut state = asker(RecoveryConfig::default(), &peers);
+    let run = drive(&mut state, START + 1..=START + 20, |state, to, request| {
+        if to == silent {
+            Vec::new()
+        } else {
+            respond(state, to, nothing(request))
+        }
+    });
+    assert_eq!(run.ended, [(START + 11, (3, 2))]);
+    assert_eq!(publish_local(&mut state, b"two of three").0, pending());
+}
+
+// A peer that showed the node the page that begins at the node's own key
+// has been heard, whatever else its walk holds. When a peer has answered
+// and every other peer the round asked was heard, the gate opens: a peer
+// that walks slowly does not hold it. The round goes on, and ends when
+// the slow peer's walk does, here when its time is up.
+#[test]
+fn a_peer_that_showed_its_first_page_does_not_hold_the_gate() {
+    let peers = [1, 2, 3];
+    let slow = walk(&SECRET, 0, &peers)[2];
+    let mut state = asker(RecoveryConfig::default(), &peers);
+    let mut first = asks(&at(&mut state, START + 1));
+    assert_eq!(first.len(), 3);
+    let of_slow = first
+        .iter()
+        .position(|(to, _)| *to == slow)
+        .expect("the third of the walk is asked");
+    let (_, of_slow) = first.remove(of_slow);
+    for (to, request) in &first {
+        let effects = answer_with_nothing(&mut state, *to, request);
+        assert!(completed(&effects).is_empty());
+    }
+    assert_eq!(publish_local(&mut state, b"too early").0, pending());
+
+    // The slow peer's first page: nothing under the node's key, and more
+    // above it.
+    let effects = respond(
+        &mut state,
+        slow,
+        page(&of_slow, ResponseStatus::Partial, &[], Some(beside_own(1))),
+    );
+    assert!(completed(&effects).is_empty(), "the round goes on");
+    assert_eq!(asked(&effects), [slow]);
+    assert_eq!(accepted(publish_local(&mut state, b"first")).0, 0);
+
+    quiet(&mut state, START + 2, START + 10);
+    assert_eq!(completed(&at(&mut state, START + 11)), [(3, 2)]);
+    assert_eq!(accepted(publish_local(&mut state, b"second")).0, 1);
+}
+
+/// The node under test, which signs with the key of node `publisher`
+/// beside its own, with active links with the nodes numbered `linked`,
+/// all of which it selected itself.
+fn asker_signing_as(publisher: u16, settings: RecoveryConfig, linked: &[u16]) -> NodeState {
+    let parts = CipParts {
+        local_signers: vec![Arc::new(cip_signer(publisher))],
+        ..cip_parts(settings)
+    };
+    let mut state = cip_state_of(
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(NODE)),
+        strategies_with(NODE, SECRET, linked),
+        parts,
+    );
+    enter(&mut state, EPOCH, linked);
+    state
+}
+
+// A node that signs with a publisher key beside its identity key has two
+// streams of its own, and the second key can lie anywhere in a peer's
+// walk. A peer has been heard when its pages have passed every key the
+// node signs with: the page at the node's identity key is not enough for
+// such a node. Once with a second key at the low end of the keys and once
+// with one at the high end, so that one of the two lies below the node's
+// own key or above it, whichever the fixtures' keys have.
+#[test]
+fn a_peer_is_heard_when_its_pages_have_passed_every_key_the_node_signs_with() {
+    let others: Vec<u16> = by_key().into_iter().filter(|n| *n != NODE).collect();
+    for other in [others[0], others[others.len() - 1]] {
+        let mut state = asker_signing_as(other, RecoveryConfig::default(), &[1, 2]);
+        let publish_as_other = |state: &mut NodeState| {
+            let mut effects = apply(
+                state,
+                Event::PublishLocal {
+                    request_id: REQUEST,
+                    topic: topic_t(),
+                    publisher: Some(key(other)),
+                    payload: Arc::from(&b"under the other key"[..]),
+                    timestamp: Timestamp::from_millis(1_700_000_000_000),
+                },
+            );
+            match effects.pop() {
+                Some(Effect::PublishOutcome { outcome, .. }) => outcome,
+                _ => panic!("a request to publish is answered last"),
+            }
+        };
+        let first = asks(&at(&mut state, START + 1));
+        assert_eq!(first.len(), 2);
+        let (answering, walking) = (&first[0], &first[1]);
+        answer_with_nothing(&mut state, answering.0, &answering.1);
+
+        // The other peer's first page ends at the node's identity key.
+        let effects = respond(
+            &mut state,
+            walking.0,
+            page(
+                &walking.1,
+                ResponseStatus::Partial,
+                &[],
+                Some(publisher(NODE)),
+            ),
+        );
+        let mut request = asks(&effects).remove(0).1;
+        assert_eq!(publish_as_other(&mut state), pending(), "key of {other}");
+        assert_eq!(publish_local(&mut state, b"identity").0, pending());
+
+        // Its walk reaches the other key: on this stretch if that key is
+        // above the node's own, and on the next if it is below.
+        if publisher(other) < publisher(NODE) {
+            request = asks(&respond(&mut state, walking.0, nothing(&request)))
+                .remove(0)
+                .1;
+            assert_eq!(request.after, None);
+            assert_eq!(publish_as_other(&mut state), pending(), "key of {other}");
+        }
+        let effects = respond(
+            &mut state,
+            walking.0,
+            page(
+                &request,
+                ResponseStatus::Partial,
+                &[],
+                Some(publisher(other)),
+            ),
+        );
+        assert!(completed(&effects).is_empty(), "the walk goes on");
+        assert_eq!(asked(&effects).len(), 1);
+        assert!(
+            matches!(
+                publish_as_other(&mut state),
+                PublishOutcome::Accepted { sequence: 0, .. }
+            ),
+            "the gate is open: key of {other}"
+        );
+    }
+}
+
+// ---- the node's own numbering, further ------------------------------------------
+
+// A cursor exists while the gate of its topic is closed: the node
+// published on a topic, left it for an epoch and came back. What the
+// rounds said of the topic is forgotten, the node's place in its stream
+// is not, and its next publication follows its last without waiting for
+// a round.
+#[test]
+fn a_known_cursor_is_used_while_the_gate_of_its_topic_is_closed() {
+    let mut state = idle_with(NODE, SECRET, asking(1), &[1]);
+    enter_both(&mut state, EPOCH);
+    for (to, request) in asks(&at(&mut state, START + 1)) {
+        answer_with_nothing(&mut state, to, &request);
+    }
+    let (sequence, first) = accepted(publish_on(&mut state, topic_u(), b"first"));
+    assert_eq!(sequence, 0);
+
+    // An epoch on the first topic alone, and then on both again.
+    enter(&mut state, EPOCH + 1, &[1]);
+    enter_both(&mut state, EPOCH + 2);
+    assert_eq!(gate(&state, &topic_u()), crate::recovery::Gate::Pending);
+
+    let (sequence, second) = accepted(publish_on(&mut state, topic_u(), b"second"));
+    assert_eq!(sequence, 1);
+    assert_eq!(second.plain.parent_hash, Some(hash_of(&first)));
+}
+
+/// A message under the node's own key on `topic` that follows `last`,
+/// which the node did not publish.
+fn above_on(topic: TopicId, last: &SignedMessage) -> SignedMessage {
+    sign(
+        NODE,
+        PlainMessage {
+            parent_hash: Some(hash_of(last)),
+            ..plain(NODE, topic, last.plain.sequence + 1, b"elsewhere")
+        },
+    )
+}
+
+// A message above the node's own last blocks its next publication until
+// a round was answered. A round that nobody answered taught the node
+// nothing, and the block stays.
+#[test]
+fn a_cursor_that_is_behind_stays_blocked_after_a_round_nobody_answered() {
+    let mut state = asker(asking(1), &[1]);
+    let request = asks(&at(&mut state, START + 1)).remove(0).1;
+    answer_with_nothing(&mut state, 1, &request);
+    let (_, own) = accepted(publish_local(&mut state, b"mine"));
+    hold(&mut state, 1, &[above_on(topic_t(), &own)]);
+    assert_eq!(publish_local(&mut state, b"blocked").0, own_equivocation());
+
+    // The next epoch's round: the peer says nothing.
+    enter(&mut state, EPOCH + 1, &[1]);
+    let next = START + CIP_EPOCH_SLOTS;
+    let run = drive(&mut state, next + 1..=next + 20, |_, _, _| Vec::new());
+    assert_eq!(run.rounds(), [(1, 0)]);
+    assert_eq!(publish_local(&mut state, b"blocked").0, own_equivocation());
+}
+
+// A round on one topic says nothing of another: an answered round moves
+// the node's place in its streams on that topic, and on no other.
+#[test]
+fn a_round_on_one_topic_does_not_move_a_cursor_on_another() {
+    let mut state = idle_with(NODE, SECRET, asking(1), &[1]);
+    enter_both(&mut state, EPOCH);
+    for (to, request) in asks(&at(&mut state, START + 1)) {
+        answer_with_nothing(&mut state, to, &request);
+    }
+    let (_, own) = accepted(publish_on(&mut state, topic_u(), b"mine"));
+    let above = above_on(topic_u(), &own);
+    let effects = apply(
+        &mut state,
+        Event::MessageReceived {
+            from: id(1),
+            message: Message::Dissemination(above.clone()),
+        },
+    );
+    assert_eq!(delivered(&effects), [above]);
+    let blocked = |state: &mut NodeState| publish_on(state, topic_u(), b"blocked").0;
+    assert_eq!(blocked(&mut state), own_equivocation());
+
+    // The next epoch: the round on the first topic is answered, the one
+    // on the second is not.
+    enter_both(&mut state, EPOCH + 1);
+    let next = START + CIP_EPOCH_SLOTS;
+    let run = drive(&mut state, next + 1..=next + 1, |state, to, request| {
+        if request.topic == topic_t() {
+            respond(state, to, nothing(request))
+        } else {
+            Vec::new()
+        }
+    });
+    assert_eq!(run.sent.len(), 2, "one request on each topic");
+    assert_eq!(run.rounds(), [(1, 1)], "the round on the first topic");
+    assert_eq!(blocked(&mut state), own_equivocation());
+}
+
+// ---- further rules of a round ---------------------------------------------------
+
+// A node whose epoch ended without a next one is in no epoch: it waits
+// for no answer any more.
+#[test]
+fn a_node_whose_epoch_ended_waits_for_no_answer() {
+    let mut state = asker(asking(1), &[1]);
+    assert_eq!(asked(&at(&mut state, START + 1)), [1]);
+    assert_eq!(pending_and_struck(&state), (1, 0));
+
+    let effects = at(&mut state, START + 10 * CIP_EPOCH_SLOTS);
+    assert!(state.epoch_context().is_none(), "the node left its epoch");
+    assert!(asks(&effects).is_empty());
+    assert_eq!(pending_and_struck(&state), (0, 0));
+}
+
+// A struck peer is nobody a round could still ask: a round that lacks an
+// answer does not wait for a linked peer that is struck.
+#[test]
+fn a_round_does_not_wait_for_a_struck_peer() {
+    let mut state = idle_with(NODE, SECRET, asking(2), &[1, 2]);
+    enter_both(&mut state, EPOCH);
+    link(&mut state, &topic_u(), 2);
+    let first = asks(&at(&mut state, START + 1));
+    assert_eq!(first.len(), 3, "one peer on one topic, two on the other");
+    let on = |topic: TopicId, to: u16| -> CatchUpRequest {
+        first
+            .iter()
+            .find(|(peer, request)| *peer == to && request.topic == topic)
+            .expect("the peer is asked on the topic")
+            .1
+            .clone()
+    };
+    // Node 2 is struck for what it sends on the second topic.
+    let of_two = on(topic_u(), 2);
+    let (outcome, _) = outcome_of(
+        &mut state,
+        2,
+        page(&of_two, ResponseStatus::Complete, &[], Some(publisher(1))),
+    );
+    assert_eq!(outcome, Err(DropCause::MalformedResponse));
+    assert_eq!(pending_and_struck(&state).1, 1);
+
+    // A link with it on the first topic changes nothing there: the round
+    // ends with the one answer of the one peer it can ask.
+    link(&mut state, &topic_t(), 2);
+    let end = answer_with_nothing(&mut state, 1, &on(topic_t(), 1));
+    assert_eq!(completed_in(&end), [(topic_t(), EPOCH, 1, 1)]);
+}
+
+// A busy peer is asked again only when it has room for a request: the
+// limit of requests pending at one peer holds for a request that is sent
+// again as for a first one.
+#[test]
+fn a_busy_peer_is_asked_again_only_when_it_has_room() {
+    let one_at_a_time = RecoveryConfig {
+        max_inflight_per_peer: 1,
+        ..asking(1)
+    };
+    let mut state = idle_with(NODE, SECRET, one_at_a_time, &[1]);
+    enter_both(&mut state, EPOCH);
+    let first = asks(&at(&mut state, START + 1));
+    assert_eq!(first.len(), 1, "one request at the one peer");
+    assert!(respond(&mut state, 1, busy(&first[0].1)).is_empty());
+
+    // The other topic's round has room at the peer now.
+    let second = asks(&at(&mut state, START + 2));
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].1.topic, first[0].1.topic);
+    // The wait of the first is over, and the peer has no room.
+    assert!(asks(&at(&mut state, START + 3)).is_empty());
+    assert!(asks(&at(&mut state, START + 4)).is_empty());
+
+    answer_with_nothing(&mut state, 1, &second[0].1);
+    let again = asks(&at(&mut state, START + 5));
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].1.topic, first[0].1.topic);
+    assert_eq!(again[0].1.after, first[0].1.after);
+}
+
+// The round that follows an answered one asks one peer, the one the
+// secret names, whether the node selected it or not: the time in which
+// only the node's own selections are asked is a full round's.
+#[test]
+fn the_round_after_an_answered_one_asks_whom_the_secret_names() {
+    let peers = [1, 2];
+    let named = walk(&SECRET, 1, &peers)[0];
+    let selected = if named == 1 { 2 } else { 1 };
+    let mut state = asker_of(NODE, refreshing(1), &peers, &[selected]);
+    let first = asks(&at(&mut state, START + 1));
+    assert_eq!(asked_peers(&first), [selected]);
+    assert_eq!(
+        completed(&answer_with_nothing(&mut state, selected, &first[0].1)),
+        [(1, 1)]
+    );
+    quiet(&mut state, START + 2, START + 20);
+    assert_eq!(asked(&at(&mut state, START + 21)), [named]);
 }

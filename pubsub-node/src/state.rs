@@ -778,7 +778,8 @@ pub(crate) enum Effect {
     /// the same is said of a peer whose answer to a catch-up request
     /// carries such a message: the node asked the peer because it holds a
     /// link with it on the topic, and gives up every link it holds with
-    /// the peer there.
+    /// the peer there. An answer is taken only from a peer the node still
+    /// holds a link with, so the report is of a link that was held.
     ///
     /// **A link-handshake violation** (CIP profile): the peer delivered a
     /// link message that carries another emitter than itself, or whose

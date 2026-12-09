@@ -64,7 +64,8 @@ use crate::topic::TopicId;
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
 pub(crate) use requester::{
-    bound_below, check_heads, AskLimits, Completed, Gate, Neighbours, PageEnd, Requester,
+    bound_below, check_heads, AskLimits, Completed, Gate, Lapse, Neighbours, OwnKeys, PageEnd,
+    Requester,
 };
 pub(crate) use serve::{
     catch_up_response_bytes, range_response_bytes, serve_heads, serve_range, Charge, PeerClass,
@@ -234,14 +235,16 @@ impl Recovery {
     ///   ([`PublishBlocked::OwnEquivocation`]). A second content at the
     ///   position of the node's last publication does not block: the
     ///   node continues its own. The block ends when a catch-up round on
-    ///   the topic is answered ([`follow_heads`](Self::follow_heads)).
+    ///   the topic has sufficed ([`follow_heads`](Self::follow_heads)).
     /// - For any other stream the node first has to have asked its peers:
-    ///   a catch-up round on the topic has to have ended in this process
-    ///   with a peer answering ([`Gate::Answered`]). Until then the node
-    ///   cannot tell a stream it never published on from one it
-    ///   published on before it was restarted, and numbers nothing
-    ///   ([`PublishBlocked::CatchUpPending`]). A round that ended with no
-    ///   peer answering opens the gate only for a node whose operator
+    ///   a catch-up round on the topic has to have sufficed in this
+    ///   process ([`Gate::Answered`]): enough peers answered it, or one
+    ///   did and every peer the round turned to showed the node what it
+    ///   holds of the node's own streams. Until then the node cannot tell
+    ///   a stream it never published on from one it published on before
+    ///   it was restarted, and numbers nothing
+    ///   ([`PublishBlocked::CatchUpPending`]). A round that ended without
+    ///   having sufficed opens the gate only for a node whose operator
     ///   states that its keys have never published in the deployment
     ///   (`fresh_start`).
     /// - Behind the gate, a stream the node tracks, having accepted
@@ -305,7 +308,7 @@ impl Recovery {
             .map_or_else(|| self.store.slot_hashes(stream, head), Contents::hashes)
     }
 
-    /// A catch-up round on `topic` ended with a peer answering: every
+    /// A catch-up round on `topic` has sufficed: every
     /// stream of the topic the node numbers, whose head is above the last
     /// message the node published on it, continues after that head, if
     /// the node knows exactly one message there.
@@ -313,12 +316,15 @@ impl Recovery {
     /// A message under the node's key above its own last publication
     /// blocks the next ([`next_publication`](Self::next_publication)):
     /// the node cannot tell from one message how far the stream reaches.
-    /// When it has asked its peers and one answered, it knows the stream's
+    /// When it has asked its peers and the round sufficed, it knows the stream's
     /// head as well as a node does that was restarted without its record,
     /// and continues from it as that node would. A head with two messages
     /// stays a block.
-    pub(crate) fn follow_heads(&mut self, topic: &TopicId) {
-        let behind: Vec<(StreamKey, u64, MessageHash)> = self
+    ///
+    /// Returns each stream whose place moved, with the sequence number it
+    /// moved from and the one it moved to.
+    pub(crate) fn follow_heads(&mut self, topic: &TopicId) -> Vec<(StreamKey, u64, u64)> {
+        let behind: Vec<(StreamKey, u64, u64, MessageHash)> = self
             .cursors
             .iter()
             .filter(|(stream, _)| stream.topic == *topic)
@@ -328,15 +334,19 @@ impl Recovery {
                     return None;
                 }
                 match self.head_contents(stream, track).as_slice() {
-                    [only] => Some((stream.clone(), track.head(), only.clone())),
+                    [only] => Some((stream.clone(), cursor.sequence, track.head(), only.clone())),
                     _ => None,
                 }
             })
             .collect();
-        for (stream, sequence, hash) in behind {
-            self.cursors
-                .insert(stream, PublisherCursor { sequence, hash });
-        }
+        behind
+            .into_iter()
+            .map(|(stream, from, sequence, hash)| {
+                self.cursors
+                    .insert(stream.clone(), PublisherCursor { sequence, hash });
+                (stream, from, sequence)
+            })
+            .collect()
     }
 
     /// The node published the message with this hash on `stream`, at
