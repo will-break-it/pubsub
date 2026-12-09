@@ -517,7 +517,10 @@ pub(super) async fn run_session<S>(
         },
     );
     shared.stats.sessions_established.add();
-    tracing::info!(
+    // At debug, this and the session's end: nothing yet limits how often a
+    // registered peer opens a session, so at a level an operator reads by
+    // default one peer could fill the log. Both are counted.
+    tracing::debug!(
         target: "pubsub_node::network::tcp",
         peer = %peer,
         session,
@@ -567,11 +570,12 @@ pub(super) async fn run_session<S>(
         let _ = timeout(shared.limits.close_drain, parting).await;
     }
     shared.stats.sessions_closed.add();
-    tracing::info!(
+    tracing::debug!(
         target: "pubsub_node::network::tcp",
         peer = %peer,
         session,
         end = ?end,
+        unwritten,
         "session.closed",
     );
 }

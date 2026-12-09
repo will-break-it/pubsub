@@ -472,7 +472,8 @@ impl Shared {
         let payload = match offered {
             Offered::Queued => return Ok(()),
             Offered::Full => {
-                self.stats.dropped_outbound_queue_full.add();
+                drop(table);
+                self.dropped_for_want_of_room(to, "session");
                 return Ok(());
             }
             Offered::Closed(payload) => payload,
@@ -482,21 +483,37 @@ impl Shared {
         let bound = self.limits.dial_queue;
         if let Some(waiting) = &mut entry.dial {
             if !waiting.push(Instant::now(), payload, bound) {
-                self.stats.dropped_outbound_queue_full.add();
+                drop(table);
+                self.dropped_for_want_of_room(to, "dial");
             }
             return Ok(());
         }
         let mut waiting = DialQueue::default();
-        if !waiting.push(Instant::now(), payload, bound) {
-            self.stats.dropped_outbound_queue_full.add();
-        }
+        let room = waiting.push(Instant::now(), payload, bound);
         entry.dial = Some(waiting);
         if self.dials.send(to.clone()).is_err() {
             // The task that dials is gone, and the transport with it.
             table.remove(to);
             return Err(NetworkError::Closed);
         }
+        drop(table);
+        if !room {
+            self.dropped_for_want_of_room(to, "dial");
+        }
         Ok(())
+    }
+
+    /// A frame for `to` found the queue it was offered to full, and is
+    /// dropped: counted, and said at debug, since a peer that reads slowly
+    /// causes one of these for every frame the node sends it.
+    fn dropped_for_want_of_room(&self, to: &PeerId, queue: &'static str) {
+        self.stats.dropped_outbound_queue_full.add();
+        tracing::debug!(
+            target: "pubsub_node::network::tcp",
+            peer = %to,
+            queue,
+            "send.dropped",
+        );
     }
 
     /// A handshake with `peer` completed: `session` is the one the node
@@ -518,36 +535,58 @@ impl Shared {
         } else {
             entry.dial.as_mut().map(std::mem::take)
         };
+        let (mut expired, mut refused) = (0usize, 0usize);
         if let Some(mut waited) = waited {
-            let (fresh, expired) = waited.drain(now, self.limits.dial_queue_age);
-            self.stats.dropped_outbound_expired.add_many(expired);
+            let (fresh, old) = waited.drain(now, self.limits.dial_queue_age);
+            expired = old;
             for payload in fresh {
                 if session.queue.offer(payload) != Offered::Queued {
-                    self.stats.dropped_outbound_queue_full.add();
+                    refused = refused.saturating_add(1);
                 }
             }
         }
         if let Some(replaced) = entry.session.replace(session) {
             replaced.close(CloseReason::Duplicate);
         }
+        drop(table);
+        self.stats.dropped_outbound_expired.add_many(expired);
+        self.stats.dropped_outbound_queue_full.add_many(refused);
+        if expired > 0 || refused > 0 {
+            tracing::info!(
+                target: "pubsub_node::network::tcp",
+                peer = %peer,
+                expired,
+                refused,
+                "dial.frames_dropped",
+            );
+        }
     }
 
-    /// The dial to `peer` ended without a session: the frames that waited
-    /// for it are dropped.
-    fn dial_failed(&self, peer: &PeerId) {
+    /// The dial to `peer` ended without a session, because of `why`: the
+    /// frames that waited for it are dropped.
+    fn dial_failed(&self, peer: &PeerId, why: &'static str) {
         self.stats.dials_failed.add();
         let mut table = self.table();
-        let Some(entry) = table.get_mut(peer) else {
-            return;
-        };
-        if let Some(waited) = entry.dial.take() {
-            self.stats
-                .dropped_outbound_dial_failed
-                .add_many(waited.len());
+        let mut dropped = 0usize;
+        if let Some(entry) = table.get_mut(peer) {
+            if let Some(waited) = entry.dial.take() {
+                dropped = waited.len();
+            }
+            if entry.session.is_none() {
+                table.remove(peer);
+            }
         }
-        if entry.session.is_none() {
-            table.remove(peer);
-        }
+        drop(table);
+        self.stats.dropped_outbound_dial_failed.add_many(dropped);
+        // A dial is started by a message of the node's own, so a peer
+        // cannot have this said more often than the node sends to it.
+        tracing::info!(
+            target: "pubsub_node::network::tcp",
+            peer = %peer,
+            why,
+            dropped,
+            "dial.failed",
+        );
     }
 
     /// The session numbered `number` with `peer` is over. If it is the one
@@ -619,6 +658,11 @@ async fn accept_connections<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>) {
         let accepted = Instant::now();
         let Ok(place) = Arc::clone(&shared.pending).try_acquire_owned() else {
             shared.stats.handshakes_refused_inbound.add();
+            tracing::debug!(
+                target: "pubsub_node::network::tcp",
+                %from,
+                "handshake.no_place",
+            );
             continue;
         };
         let session = Arc::clone(&shared);

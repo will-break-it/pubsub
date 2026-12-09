@@ -275,7 +275,7 @@ where
 /// the time a lookup is given covers the wait for a place: with every
 /// place held by a lookup that has not returned, the name is one that did
 /// not resolve, and the resolver is not asked.
-async fn addresses_of(shared: &Shared, target: Target) -> Vec<SocketAddr> {
+async fn addresses_of(shared: &Shared, peer: &PeerId, target: Target) -> Vec<SocketAddr> {
     match target {
         Target::Address(addr) => vec![addr],
         Target::Name(name, port) => {
@@ -285,15 +285,24 @@ async fn addresses_of(shared: &Shared, target: Target) -> Vec<SocketAddr> {
                 let asked = (shared.resolver)(name, port, at_most, LookupPlace(place));
                 asked.await.ok()
             };
-            match timeout(shared.limits.dns_timeout, lookup).await {
+            let why = match timeout(shared.limits.dns_timeout, lookup).await {
                 Ok(Some(mut found)) => {
                     // Whatever the resolver was asked for, no more than
                     // this is looked at.
                     found.truncate(at_most);
-                    found
+                    return found;
                 }
-                Ok(None) | Err(_) => Vec::new(),
-            }
+                Ok(None) => "no_answer",
+                Err(_) => "not_in_time",
+            };
+            // The peer and not the name, which is untrusted text.
+            tracing::debug!(
+                target: "pubsub_node::network::tcp",
+                peer = %peer,
+                why,
+                "dial.name_unresolved",
+            );
+            Vec::new()
         }
     }
 }
@@ -309,7 +318,7 @@ async fn reach<F: Fabric>(
     let endpoints = shared.directory.endpoints(peer);
     let looked_at = shared.limits.max_endpoints_per_peer;
     for endpoint in endpoints.iter().take(looked_at) {
-        for addr in addresses_of(shared, target_of(endpoint)).await {
+        for addr in addresses_of(shared, peer, target_of(endpoint)).await {
             if !address_allowed(&addr, shared.allow_private) {
                 tracing::debug!(
                     target: "pubsub_node::network::tcp",
@@ -358,20 +367,22 @@ async fn reach<F: Fabric>(
 struct UnderWay {
     shared: Arc<Shared>,
     peer: PeerId,
-    reached: bool,
+    /// Why the dial has no session, were it to end now; `None` once it
+    /// has one.
+    without: Option<&'static str>,
 }
 
 impl UnderWay {
     /// The dial has its session: the table is told by the session.
     fn reached(mut self) {
-        self.reached = true;
+        self.without = None;
     }
 }
 
 impl Drop for UnderWay {
     fn drop(&mut self) {
-        if !self.reached {
-            self.shared.dial_failed(&self.peer);
+        if let Some(why) = self.without {
+            self.shared.dial_failed(&self.peer, why);
         }
     }
 }
@@ -384,19 +395,23 @@ impl Drop for UnderWay {
 /// one they are dropped, and the next message the node sends the peer
 /// starts another dial.
 pub(super) async fn dial<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>, peer: PeerId) {
-    let under_way = UnderWay {
+    let mut under_way = UnderWay {
         shared: Arc::clone(&shared),
         peer: peer.clone(),
-        reached: false,
+        without: Some("interrupted"),
     };
     let reached = timeout(
         shared.limits.dial_budget,
         reach(&shared, fabric.as_ref(), &peer),
     )
     .await;
-    if let Ok(Some((stream, keys))) = reached {
-        under_way.reached();
-        run_session(shared, peer, true, stream, keys).await;
+    match reached {
+        Ok(Some((stream, keys))) => {
+            under_way.reached();
+            run_session(shared, peer, true, stream, keys).await;
+        }
+        Ok(None) => under_way.without = Some("no_endpoint_answered"),
+        Err(_) => under_way.without = Some("budget_spent"),
     }
 }
 
