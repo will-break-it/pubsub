@@ -2018,7 +2018,21 @@ under; what the TCP sender does with it is this package's and WP24's (the
 cool-off). The test network `network::probe` gives a test the other end of
 one node's handle, with a window or without.
 
-- [ ] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
+**Note (as built)**: the package has no decision record; what it decides
+is in `deviations.md` (W22-1 to W22-12). In short: the network is
+`TcpNetwork`, a transport over a `Fabric` (`src/network/tcp/fabric.rs`),
+which is the only file that names a TCP socket; the table of sessions is
+a map under a lock in `src/network/tcp/mod.rs` and there is no manager
+task yet (W22-3); the newest authenticated session with a peer replaces
+the one held, whoever opened each (W22-4); the limits that exist are in
+`src/network/tcp/limits.rs` (W22-10); and the tests of everything that
+depends on time are inside the crate, over pipes in memory and a paused
+clock, while `tests/tcp_transport.rs` runs on loopback sockets through
+the public interface (W22-11). The owner's question whether another
+transport than TCP could be supported is answered in W22-2, for ADR 0056
+to record.
+
+- [x] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
       link and dissemination messages; a different deployment yields no
       session; an unregistered initiator is refused; a hello slower than one
@@ -2026,20 +2040,45 @@ one node's handle, with a window or without.
       protocol body closes with `Close(Violation)`; the address policy table;
       endpoints are tried in order and the first success wins; a send before
       the session exists is queued and delivered after the handshake;
-      registering an identity other than the signer's fails.
-- [ ] T082 [US5] Implement. Scope: DESIGN 13.2 (both procedures and their
+      registering an identity other than the signer's fails. Done, with two
+      differences that `deviations.md` records (W22-11). The tests were
+      not written first: the bodies came before them, and in place of a
+      failing first run each rule was broken in the code, one change at a
+      time, to see a test fail: 52 changes, of which 50 fail a test, and
+      the two that fail nothing are explained there. And the tests of
+      every rule that depends on time run inside the crate, over pipes in
+      memory and a paused clock (`src/network/tcp/tests.rs`), not on
+      sockets; `tests/tcp_transport.rs` has twelve tests on loopback
+      sockets through the public interface. 93 tests in all, each of the
+      plan's ten among them by the name W22-11 gives.
+- [x] T082 [US5] Implement. Scope: DESIGN 13.2 (both procedures and their
       deadlines), 13.4 (`TcpConfig`, `TcpNetwork::bind`), 13.5 (send path);
       App C 2.6 (dial procedure, address policy). One session per peer,
       protocol frames in both directions, the registered check. No limits
       beyond the frame size yet. Adds tokio features `net`, `io-util`. Files:
       `Cargo.toml`, `src/network/tcp/{mod,peer,dial}.rs`,
-      `tests/tcp_transport.rs`.
-- [ ] T083 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `tests/tcp_transport.rs`. Also new: `src/network/tcp/fabric.rs`,
+      `src/network/tcp/limits.rs` and `src/network/tcp/tests.rs`; also
+      changed: `Cargo.lock`, `src/network/mod.rs`, `src/lib.rs`,
+      `src/wire/mod.rs`, and an attribute each on five items of
+      `src/network/tcp/frame.rs` and `src/network/tcp/session.rs`
+      (W22-1). "No limits beyond the frame size" was not kept to the
+      letter: every read, every handshake under way, every deadline and
+      every queue the code has is bounded (W22-5 to W22-8, W22-10), since
+      what arrives before a handshake completes comes from anyone; the
+      limits on sessions and on what a session sends are WP24's.
+- [x] T083 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: 2,222 tests pass, 93 of them
+      new (2,005 in the library, 1,924 before, and the twelve of
+      `tests/tcp_transport.rs`); the six pin tests pass with their recorded
+      digests and no other file under `tests/` changed; no file under
+      `src/experiments/` or `src/bin/experiments.rs` names the network.
+      The lock file was resolved once without `--locked` for the two tokio
+      features and is committed with them.
 
 ---
 
@@ -2120,6 +2159,42 @@ ask itself. Three things follow for this package.
    `Node::shutdown` awaits nothing after its loop: the deadline is a limit
    of the transport (`shutdown_flush`), which this package brings.
 
+**Note (from WP22)**: what this package finds built (`deviations.md`,
+W22-3, W22-4, W22-7, W22-9). There is no `manager.rs`: the table is
+`Shared::table` in `src/network/tcp/mod.rs`, a map from peer to an entry
+of an optional session and an optional queue of frames that wait for a
+dial, changed by `offer`, `install`, `dial_failed`, `session_ended` and
+`close_session` and by nothing else. `install` is where a second
+authenticated session with a peer meets the first: today the newest
+replaces the one held and that one is closed with `Close(Duplicate)`,
+its queued frames lost; `resolve_collision` and `Collision`
+(`session.rs`) are not called and expect dead code, as do
+`ping_payload`, `pong_payload` and `nonce_payload` (`frame.rs`) and, in
+`src/network/mod.rs`, `Inbound::PeerDisconnected`: each attribute goes
+with the package that uses the item. `install` is told which side
+opened the session (`dialled`) and does not keep it; the collision rule
+needs it kept. An inbound Hello touches nothing the node holds for the
+identity it claims: the frames that wait for a dial are taken by an
+inbound session only once it is authenticated, and the dial is never
+cancelled, so the forged-Hello test of T084 can be written against the
+code as it is. A session is one task (`peer::run_session`) that waits
+on the node's decision to close, the reading loop and the writing loop;
+the reader is dropped when the session's end is decided, so a frame it
+was waiting to deliver is given up (the first of the three things the
+note from WP21 asks), and the place to say `Inbound::PeerDisconnected`
+is after that point, where `session_ended` is called. A session has one
+queue (`peer::OutboundQueue`, bounded in frames and bytes, the newest
+dropped when full); the writer is safe to stop in the middle of a frame
+(`FrameWriter` keeps how much was written), which the three queues and
+`flush_and_close` can rely on, and `say_close` finishes the frame under
+way before the Close. After its end is decided a session reads and
+discards for at most `close_drain` and delivers nothing. Dropping the
+network and its handles ends every task without a Close;
+`flush_and_close` is this package's. The harness of the in-crate tests
+is `src/network/tcp/tests.rs` (`World`, `Node`, and `Raw`, the test's
+own end of a session, which can say what no node would); the loopback
+tests through the public interface are in `tests/tcp_transport.rs`.
+
 - [ ] T084 [US5] Tests first, failing for the right reason before T085: a
       simultaneous open from both sides ends with exactly one session, the one
       initiated by the smaller key, and no queued message is lost; **a forged
@@ -2163,6 +2238,45 @@ of `session_admissible` ("a pending or active dial to the peer") does not
 hold for a peer that reconnects in between; the second clause (a candidate
 that passes the gate) is the one that can admit it, and the truth table
 of this package should have that row.
+
+**Note (from WP22)**: what this package finds built, and what ADR 0056
+has to record of it (`deviations.md`, W22-2, W22-5, W22-6, W22-10).
+
+- *For the ADR.* The tokio features `net` and `io-util` were added by
+  WP22 (`analysis.md`, C2). And W22-2: the owner asked whether the node
+  is bound to TCP. The transport is bound to an ordered, reliable byte
+  stream behind `Fabric`, not to TCP; QUIC with one bidirectional
+  stream for a connection would be a second fabric with nothing above
+  the seam changed; bare UDP would need a new session version. What a
+  second fabric needs and nothing has: the registry endpoint has no
+  protocol tag (a host and a port), so a dialler cannot tell which
+  fabric listens there, and that is a question for the datum and the
+  CIP; the network holds one fabric and is named for TCP; and the
+  limits and the backoff this package keys on a source or a socket
+  address have to include the fabric, and over UDP hold only after the
+  address is validated. The ADR should state the seam as a decision and
+  these as its open ends.
+- *The pending handshakes* are bounded by a count
+  (`max_pending_inbound`, a semaphore in `Shared`): a connection beyond
+  it is closed at once. The table with eviction of the oldest and two
+  per claimed identity (DESIGN 13.2) takes its place; the place is held
+  from the accept to the end of the handshake and not during the
+  session.
+- *After a refused Hello, a violation or a failed dial nothing is
+  remembered*: no cool-off, no backoff. `Shared::dial_failed` drops the
+  waiting frames and the next send dials again; `End::Violation` in
+  `peer::run_session` and `TcpSender::report_violation` are where a
+  cool-off starts. `accept_session` asks `is_registered` and nothing
+  else; `SessionPolicy::admissible` belongs after it.
+- *Ping and Pong* are read and dropped and no Ping is sent; the session
+  has no idle or dead timer. A silent peer is noticed when a write is
+  not taken for `write_timeout`.
+- *The address policy* refuses more than App C 2.6 lists (W22-6); the
+  backoff keyed on a socket address sees addresses after it.
+- *`TransportLimits`* has the fields WP22 reads, `TransportStats` the
+  counts it makes, and `TcpConfig` no `jitter_seed`. `effective()` is
+  where a new limit that could make the code panic is clamped.
+- The tokio dev feature `test-util` is already in `Cargo.toml`.
 
 - [ ] T087 [US5] Tests first, failing for the right reason before T088: a full
       pending table evicts the oldest and the newest proceeds; a third pending

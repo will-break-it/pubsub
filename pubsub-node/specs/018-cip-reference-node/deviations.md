@@ -4526,3 +4526,608 @@ under `tests/` changed.
   the package that adds the call, with the file it is added in.
 - **Counts.** 36 tests of the package where there were 34: two added,
   one replaced, one extended. 1,862 pass where 1,860 did.
+
+## WP22 — TCP network I: listener, dial, handshake, session I/O
+
+Starting commit `778a5d8`. The package has no decision record of its own
+(ADR 0056 is written in WP24); what it decides is recorded here, and
+W22-2 is the part of it that ADR 0056 has to carry. A node's network
+over TCP exists: it listens, dials the peers the node's state
+addresses, runs the session handshake of WP20 on both sides, and
+carries protocol messages in both directions under the identity each
+session authenticated. Nothing builds a node on it yet: `Node::new`,
+`NodeState::new`, the in-memory network and the experiments are as they
+were, the integration tests that were under `tests/` are unedited and
+pass, and the six pin tests pass with their recorded digests. One dependency
+changed: tokio gains the features `net` and `io-util`, and the lock file
+gains what they bring, `bytes` 1.12.2 and `socket2` 0.6.5.
+
+### W22-1 — files beyond the plan's list
+
+The plan lists `Cargo.toml`, `src/network/tcp/{mod,peer,dial}.rs` and
+`tests/tcp_transport.rs`. Also changed or new:
+
+- `src/network/tcp/fabric.rs`, new: the `Fabric` trait, `TcpFabric`, and
+  for the tests `DuplexFabric`. App C 2.7.1 names the file and the
+  types; no package of the plan lists it. It is here because every
+  behaviour of this package that depends on time is tested through it
+  (W22-11), and because of W22-2.
+- `src/network/tcp/limits.rs`, new: `TransportLimits`, `QueueBound`,
+  `TransportStats` and the counters. DESIGN 3.1 places them there and
+  the plan lists the file at WP24. `TcpConfig` has a field of that type
+  (DESIGN 13.4), so the type has to exist now; it holds the limits that
+  code of this package applies and no other (W22-10).
+- `src/network/tcp/tests.rs`, new, test build only: the transport as a
+  whole over pipes in memory and a paused clock.
+- `src/network/mod.rs`: the `Tcp` variant of `NetworkSender` and its two
+  arms; the public names of the transport; three of the four attributes
+  that expected dead code are gone (`mod tcp`, `InboundWindow::new`,
+  `InboundWindow::admit`), and the one on `Inbound::PeerDisconnected`
+  stays, with its reason reworded, because no network says it yet
+  (W22-4).
+- `src/lib.rs`: the same public names (`TcpNetwork`, `TcpConfig`,
+  `TransportLimits`, `QueueBound`, `TransportStats`, `TransportError`).
+- `src/wire/mod.rs`: the attribute on `mod convert` is gone; the sender
+  and the reader call it.
+- `src/network/tcp/frame.rs` and `src/network/tcp/session.rs`: with the
+  attribute on `mod tcp` gone, what no code of this package calls
+  expects dead code by name and with a reason: `ping_payload`,
+  `pong_payload` and `nonce_payload` (the keep-alive, WP24) and
+  `Collision` and `resolve_collision` (WP23). Each attribute is for the
+  build that is not the test build, and each has to go with the package
+  that calls the item. No other line of either file changed.
+- `Cargo.lock`, `specs/018-cip-reference-node/tasks.md` and this file.
+
+### W22-2 — the seam is a byte stream, not TCP: what a second fabric would need
+
+The owner asked whether the node is bound to one network protocol, or
+whether QUIC or UDP could be supported as well. What is built answers
+part of it, and the rest is for ADR 0056 to record.
+
+- **The seam.** `Fabric` (App C 2.7.1, built as designed) is the one
+  place a connection is opened or accepted: `connect(addr)`, `accept()`,
+  `local_addr()`, and an associated `Stream` that is any `AsyncRead +
+  AsyncWrite + Unpin + Send`. `TcpStream` and `TcpListener` are named in
+  `fabric.rs` and in no other file; `set_nodelay` is called there. The
+  dial procedure, the address policy, both sides of the handshake, the
+  frames, the queues and the table of sessions are generic over the
+  fabric or do not know it, and the tests run all of them over a second
+  fabric that is not TCP (pipes in memory). The public type is
+  `TcpNetwork`, a `Transport<TcpFabric>`; `Transport<F>` is private to
+  the crate.
+- **What the layers above the seam assume of a connection**: bytes in
+  both directions, delivered in the order written, each once, or the
+  connection fails. The handshake messages have fixed lengths and no
+  framing of their own, and a frame's tag covers a sequence number that
+  is not on the wire: it is the count of frames before it in its
+  direction (DESIGN 13.3). A fabric that loses, repeats or reorders
+  anything breaks the first tag after it, and the session ends.
+- **QUIC fits as a second fabric.** One QUIC connection with one
+  bidirectional stream is such a byte stream. A `QuicFabric` would
+  implement the three functions, and nothing above the seam would
+  change for it. Two things would be redundant and harmless: QUIC brings
+  its own TLS handshake, while a node's identity is still proven by the
+  session handshake under its Ed25519 registry key (the TLS certificate
+  would be self-signed and not looked at, or bound to the node key, a
+  decision of its own); and QUIC encrypts, which version 1 sessions do
+  not ask for (App C, D6). Using more than one stream of a QUIC
+  connection, one for each link or each class of frame, is not a change
+  of fabric: it gives up the single sequence of frames per direction,
+  which App C's D1 decided, and would need a session version of its
+  own.
+- **Bare UDP does not fit** under the session and frame layer as it is.
+  Datagrams are lost and reordered, and version 1 has no sequence number
+  on the wire, no window against replay, no retransmission, and frames
+  of up to 1 MiB, far above a datagram. A transport over datagrams is a
+  new session version with its own frame layer, not a fabric.
+- **What a second fabric needs that is not built.**
+  1. *The registry endpoint has no protocol tag.* `Endpoint` is a host
+     and a port (CIP datum, `chain::Endpoint`), and a dialler cannot
+     tell from it which fabric listens there. The ways out: a
+     convention (the same port number on both, the dialler tries one
+     and then the other, which doubles what a dial costs and what a
+     registry entry can make a node do); a field in the datum, which is
+     a change to the CIP and to the datum decoder; or an address record
+     signed off the chain (CIP l.691, out of scope for version 1).
+     This is the part that cannot be decided inside the transport.
+  2. *One network, several fabrics.* `Transport<F>` holds one fabric:
+     one listener and one way to connect. A node that speaks two would
+     hold both, run one accept loop for each, and choose the fabric for
+     each endpoint it dials. The table of sessions already keys on the
+     peer and not on how the session came, so one session per peer
+     holds across fabrics; the collision rule of WP23 would compare
+     sessions of different fabrics, which it can, since it compares who
+     opened each. `TcpConfig::listen` is one socket address and
+     `TcpNetwork` is named for TCP: both would be renamed or gain a
+     sibling, which is a change to a public name.
+  3. *What is keyed on an address.* The address policy judges a socket
+     address and applies as it is. The limits of WP24 that are keyed on
+     the source of a connection (accepts per source, pending handshakes
+     per source) rest, over TCP, on the address having completed the
+     handshake of TCP itself; over UDP a source address is a claim until
+     QUIC's address validation has run, so those limits have to be
+     applied after it. The backoff of WP24, keyed on identity and
+     socket address, would have to include the fabric.
+  4. *`accept` returns a socket address* for the log and for those
+     limits. A fabric whose peers have no socket address (none is
+     planned) would need another type there.
+- **Not decided here.** Whether a second fabric is wanted is the
+  owner's decision; this package keeps the seam so that the decision is
+  open, and builds nothing for it.
+
+### W22-3 — no manager task: a table under a lock, a task for each connection
+
+- **Design** (App C 2.7.1, 2.7.2): one manager task owns the peer table
+  and all policy and takes commands on a bounded channel; handshake
+  tasks ask it through a oneshot; `PeerState` has five states.
+- **Built**: `Shared` (in `mod.rs`) holds what every task of one
+  transport needs, the table among it: a map from peer to an entry of
+  two optional parts, the session the node holds with the peer and the
+  frames that wait for a dial to it. The map is under a mutex of the
+  standard library that is held for a change to the map and never
+  across a wait. There is one task for the listener, one that starts
+  dials, and one for each connection from its accept or its dial to the
+  end of its session.
+- **Why**: the plan gives `manager.rs`, the collision rule, the three
+  queues, the end of a session and the shutdown to WP23, and the states
+  `Backoff` and the cool-off to WP24. What this package needs of a
+  table is three operations (offer a frame, install a session, end
+  one), each a few lines that wait on nothing, and a send has to return
+  without waiting (DESIGN 13.5: "it never waits on a socket"), which a
+  lock held for a map operation gives and a bounded command channel
+  gives only by dropping. WP23 may move the table into `manager.rs` and
+  behind a task when it has policy to own; nothing outside `mod.rs`
+  reaches into the table.
+- **The sender is not generic.** `NetworkSender::Tcp(TcpSender)` is a
+  variant of an enum the node holds, so `TcpSender` cannot have the
+  fabric as a parameter. `Shared` is therefore not generic either; a
+  send that needs a dial puts the peer on an unbounded channel that the
+  dial-starting task, which is generic, reads. The channel is bounded
+  by the table: a peer is put on it only when no dial to it is under
+  way.
+
+### W22-4 — one session with a peer, before the collision rule exists
+
+- **Design** (13.2): two authenticated sessions with one peer are
+  resolved by `resolve_collision` when they were opened from opposite
+  sides, and a new one replaces the old when they were opened from the
+  same side; the queued frames of the session that goes are moved.
+  The plan gives the rule to WP23 and asks this package for "one
+  session per peer".
+- **Built**: the session whose handshake completed last is the one the
+  node holds, whoever opened it; the one it held is closed with
+  `Close(Duplicate)`. That is the design's replacement rule applied to
+  both cases. Frames still in the queue of the session that goes are
+  not moved: they are lost and counted
+  (`dropped_outbound_session_ended`), as are the frames that wait on
+  any session when it ends. `Collision` and `resolve_collision` are not
+  called.
+- **What that costs until WP23**: two nodes that dial each other at the
+  same moment can each close the session the other keeps, and dial
+  again. And a registered peer that opens session after session has
+  each one replace the last, the replaced one holding its connection
+  for up to `close_drain` more; how many such connections there are at
+  once is bounded by how fast the peer completes handshakes and by
+  nothing else until the limits of WP24. Nothing runs a node on this
+  network before WP23 and WP24 are in, and the tests of this package
+  open sessions from one side at a time, except the one that shows the
+  replacement.
+- **An inbound session and a dial under way.** A session the peer
+  opened, once authenticated, takes the frames that wait for the node's
+  own dial to that peer, and they are the first it writes. The dial is
+  not cancelled: it runs to its end, and if it completes, its session
+  replaces the other by the rule above. App C 2.7.2 cancels a dial that
+  is still connecting when a Hello arrives for its peer; DESIGN 13.2
+  overrules that ("an inbound hello never cancels, delays or otherwise
+  touches the node's own outbound attempt"), and here nothing is taken
+  from a dial before the peer has proven its identity. The forged-Hello
+  test the plan asks of WP23 can be written against this as it is.
+- **The node is not told that a session ended.** No
+  `Inbound::PeerDisconnected` is put in the mailbox (WP23). When it is,
+  W21-4 holds: the reader of a session that has ended delivers nothing
+  more. That half is built: a session's reader and writer are one task,
+  the reader is dropped at the moment the session's end is decided, and
+  a reader dropped while it waits for a place in the window has taken
+  none and delivers nothing (test:
+  `a_reader_waits_for_a_place_in_the_window`, its last part).
+
+### W22-5 — the accepting side: what a stranger can make the node do
+
+- **Order** (DESIGN 13.2, steps 1 to 6), built as designed: 129 bytes
+  into an array within `hello_timeout` (1 s from accept); magic and
+  version; deployment, responder, and that the initiator is not this
+  node, by comparison of bytes; the claimed identity parsed as a key
+  and asked of `PeerDirectory::is_registered`; then one ephemeral key,
+  one signature and the Reply; 64 bytes within `handshake_timeout` (5 s
+  from accept, not from the Hello); the signature verified; only then
+  the Diffie–Hellman value and the keys. On any failure nothing more is
+  read or written and the connection is dropped: a Hello the node does
+  not answer gets no byte.
+- **The three comparisons are made twice.** `Responder::reply` (WP20)
+  repeats them before it signs. Removing the transport's own call
+  changes no test's outcome for that reason (W22-11); it stays because
+  it comes before the key is parsed and the directory is asked.
+- **The handshakes under way** are bounded by `max_pending_inbound`
+  (64): a connection accepted beyond it is closed at once, before its
+  Hello is waited for (App C 2.7.4). DESIGN 13.2 has the oldest pending
+  handshake closed to make room, and at most two per claimed identity;
+  that table is WP24's, with the limits per source. Until then 64
+  connections that say nothing keep other handshakes out for one second
+  at a time. A place is given back when the handshake ends, however it
+  ends, before the session runs.
+- **What a pending connection holds**: one place, one task, the array
+  of 129 bytes, and after an answered Hello one ephemeral secret, for
+  five seconds at most.
+- **Not built** (WP24): the cool-off, `SessionPolicy::admissible`, the
+  limits per source address, the cap on sessions. A registered identity
+  is admitted; before WP24 a registered peer that shares no topic with
+  the node can hold a session.
+- **The accept loop** pauses 100 ms after a failed `accept` (a process
+  out of file descriptors would otherwise spin). Connections are
+  accepted from the moment the node registers and not from `bind`:
+  until there is a mailbox they wait in the listener's backlog.
+
+### W22-6 — the dial
+
+- **Built as App C 2.6 has it**: the peer's endpoints from the
+  directory, the first `max_endpoints_per_peer` (4) in order; a literal
+  address as it is, a host name resolved under `dns_timeout` (5 s) and
+  its first `max_addrs_per_name` (4) addresses in the resolver's order;
+  each address held to the address policy; `connect` under
+  `connect_timeout` (5 s); the handshake under `handshake_timeout`
+  (5 s); the first address at which the peer proves its identity wins;
+  the whole within `dial_budget` (15 s). An endpoint at which somebody
+  else answers (the Reply does not verify under the key the node
+  dialled) is passed over like one that does not answer.
+- **The resolver is a value** (`dial::Resolver`, a function from a name,
+  a port and a count to addresses), `tokio::net::lookup_host` for
+  `TcpNetwork`. App C's D2 has "address resolution behind a trait"; the
+  tests give a table, so that no test resolves a name it does not own,
+  except two loopback tests that resolve `localhost`. A host name is
+  never written to the log: it is untrusted text (W10-4). Addresses
+  are, at debug.
+- **The address policy** is applied to every socket address a dial
+  would open, after resolution, of a literal and of a name alike (the
+  note at WP22 in `tasks.md`). Beyond the classes App C 2.6 lists it
+  refuses, always: the rest of `0.0.0.0/8` (on Linux a connection to
+  `0.0.0.0` reaches the machine itself, and the unspecified address was
+  already listed; the block is "this host on this network"). And it
+  judges an IPv6 address that stands for an IPv4 one, IPv4-mapped
+  (`::ffff:a.b.c.d`) or under the well-known translation prefix
+  (`64:ff9b::/96`), as the IPv4 address it stands for: a socket open to
+  both families connects the first as IPv4, so `::ffff:127.0.0.1` is
+  loopback under another spelling. Refused unless private addresses are
+  allowed, beyond the list: site-local IPv6 (`fec0::/10`, the
+  predecessor of unique-local) and the local-use translation prefix
+  (`64:ff9b:1::/48`, RFC 8215), since what it reaches is for the
+  network around the node to say.
+- **What the policy does not judge**: 6to4 (`2002::/16`), Teredo and
+  IPv4-compatible addresses, which embed an IPv4 address that a relay,
+  not this host, would use; the documentation and benchmark ranges and
+  `240.0.0.0/4`, which lead nowhere. Each is an address a dial to which
+  fails or leaves the machine.
+- **No backoff** (WP24). After a dial that failed, the frames that
+  waited are dropped and counted, and the next message the node sends
+  that peer starts another dial. One dial to a peer is under way at a
+  time, and each ends within its budget, so a registry entry that
+  points nowhere costs the node one attempt at a time; how often is
+  bounded only by how often the node sends, until WP24. A refused
+  address is a failed attempt like any other and is not resolved again
+  within the dial.
+- **A dial starts for a message and for nothing else.** The transport
+  opens no connection to a peer the node's state has not addressed.
+
+### W22-7 — a session: one task, two loops
+
+- **Design** (App C 2.7.1): a reader task and a writer task for each
+  session.
+- **Built**: one task that waits on three things at once: this node's
+  decision to close the session, the reading loop, the writing loop.
+  The first to end ends the session, and the task then says what there
+  is to say and drops the connection. One task means that the end of a
+  session is one place in the code and that nothing of a session
+  outlives it.
+- **The reader** reads four length bytes and checks them against the
+  frame limit before it reads anything else; then exactly as many bytes
+  as they announce, into a buffer that grows as the bytes arrive, so
+  that a length with nothing behind it makes the node hold nothing;
+  then verifies the tag. A buffer that grew beyond 64 KiB for one frame
+  is given back before the next. Only a frame whose tag verified is
+  interpreted.
+- **What ends a session, and what is said**: the connection failing or
+  ending, a length outside the limits, a tag that fails: closed with
+  nothing said and nothing held against the peer (anyone on the path
+  can cause each; DESIGN 13.3). A frame that is malformed under a tag
+  that verified (an unknown frame type, a control frame of the wrong
+  shape, a protocol body that does not decode, a message `from_wire`
+  refuses): `Close(Violation)`, and `violations` counts it. No cool-off
+  follows yet (WP24). The peer's `Close`: the session ends and nothing
+  is written back. A message of an unknown kind is skipped and counted.
+- **`report_violation`**, which the node's executor calls for a peer
+  that broke the link handshake (W21-5), closes the session with that
+  peer with `Close(Violation)`. With no session it does nothing.
+- **A Close is never written inside a frame.** The writer keeps how
+  much of the frame it is writing the connection has taken, and whoever
+  writes next continues that frame. So when the session is closed while
+  a frame is partly written, the frame is finished, then the Close is
+  written, then the writing side is shut down. Without this a Close
+  could land in the middle of a frame and the peer would read a tag
+  that fails where it should read the reason. Then the node reads and
+  discards until the peer closes or `close_drain` (2 s) has passed, so
+  that the Close is not lost to a reset of a connection with unread
+  bytes; the whole of it is within `close_drain`.
+- **After its end is decided a session delivers nothing.** App C 2.7.2
+  has the reader of a session that is being closed keep delivering
+  until the end of the stream or `close_drain`. Here it discards: W21-4
+  needs every frame of a session to come before the word that it ended,
+  and a session the node closes for a violation has no claim to more.
+- **Ping and Pong** are read and dropped, and no Ping is sent: the
+  keep-alive (`ping_after`, `dead_after`, the Pong) is WP24's with the
+  ping timeout. A session with a peer that has gone silently is
+  noticed, until then, when a write to it fails or is not taken for
+  `write_timeout` (30 s).
+- **One queue for a session**, of 1,024 frames and 8 MiB, the bound
+  App C 2.7.3 gives the data queue; a frame offered beyond either is
+  dropped and counted, the newest and not the oldest. The three queues
+  by class and their order are WP23's. A frame is sealed when the
+  writer takes it, not when it is offered: the sequence number under
+  the tag is the order of writing. What still waits when the session
+  ends is dropped and counted; a frame that was partly written is in
+  neither count.
+- **The frame is delivered under the session's identity** (App C, D8):
+  `RoutingFrame::from` is the peer the handshake authenticated, and
+  nothing in a frame can say otherwise.
+
+### W22-8 — the send path
+
+- `NetworkSender::send` for the TCP variant turns the message into its
+  wire form, puts the frame type in front and offers the payload to the
+  table. It waits on nothing.
+- **Errors**: `NetworkError::NotEncodable` for a message with no wire
+  form (a prototype message on a CIP network) and for one whose frame
+  would be above the frame limit (`WireError::TooLarge`); neither
+  starts a dial. `NetworkError::Closed` when the transport's tasks are
+  gone. Everything else is `Ok`: a frame dropped because a queue is
+  full, because the dial failed, or because it waited too long is
+  counted and not reported, since to the node an unreachable peer is a
+  silent one (CIP l.689).
+- **A message the node addresses to itself** is dropped and counted
+  (`dropped_self`), and opens nothing.
+- **What waits for a dial**: 256 frames, 1 MiB, 30 s (App C 2.7.2);
+  beyond the first two the newest frame is dropped. The age is looked
+  at once, when the session is there: a frame older than 30 s at that
+  moment is dropped and counted (`dropped_outbound_expired`). With the
+  defaults nothing reaches that age, since a dial ends within its
+  budget of 15 s; the bound matters when the budget is set above the
+  age, and its test sets it so.
+
+### W22-9 — the life of the network
+
+- `TcpNetwork::bind` looks at the signer's key before it binds: a key
+  that is not an Ed25519 key is `TransportError::UnsupportedIdentity`,
+  and no socket was opened. A listening address that cannot be bound is
+  `TransportError::Bind` with the address.
+- `register` accepts the identity of the network's signer and no other
+  (`NetworkError::IdentityMismatch`), once
+  (`NetworkError::DuplicateRegistration`); a refusal registers nothing.
+  It starts the listener's task and the dial-starting task, so it is
+  called on a tokio runtime, as `Node::from_parts` calls it.
+- **Every task ends when the network and every handle of it are
+  dropped.** The network and each sender hold one end of a channel
+  nothing is ever sent on; every task waits on the other end beside its
+  work and ends when the channel closes. The listening socket is closed
+  with the listener's task, and each session's connection with its
+  task, without a Close: the graceful shutdown is WP23's
+  (`flush_and_close`). A network that is dropped while its node's
+  handle lives goes on running: the handle is what sends.
+
+### W22-10 — the limits and the counters that exist
+
+- `TransportLimits` has the fields this package's code reads:
+  `max_frame_payload`, `max_pending_inbound`, `hello_timeout`,
+  `handshake_timeout`, `connect_timeout`, `dns_timeout`, `dial_budget`,
+  `max_endpoints_per_peer`, `max_addrs_per_name`, `write_timeout`,
+  `close_drain`, `inbound_window`, `session_queue`, `dial_queue`,
+  `dial_queue_age`, with App C's defaults. WP23 and WP24 add theirs.
+  The struct is public and not marked non-exhaustive, like the crate's
+  other settings: a field added is a change for whoever builds one by
+  hand and not through `Default`.
+- **No setting makes the transport panic.** `effective()` reads a frame
+  limit of 0 as 1 and one above the protocol's 1 MiB as that; a count
+  above what tokio's semaphore takes as that maximum; a session queue
+  of no frame as one of one; and gives each queue room in bytes for one
+  frame of the largest size. A deadline of no time refuses what it
+  bounds.
+- `TcpConfig` has no `jitter_seed` (DESIGN 13.4): nothing draws jitter
+  before the backoff of WP24.
+- `TransportStats` is what a test reads in place of the log: sessions
+  established and closed; handshakes failed and refused, inbound, and
+  failed, outbound; dials failed; frames in and out; frames of an
+  unknown kind; tag failures; violations; and what was dropped, by
+  reason. Each count only grows.
+- The dev-dependency feature `test-util` of tokio, which the plan has
+  WP24 add, is already there (WP21's tests use the paused clock).
+
+### W22-11 — the tests: where they run, not written first, shown to fail
+
+- **Where.** The plan has every test of the package in
+  `tests/tcp_transport.rs`, on loopback sockets, waiting on state and
+  not on time. Sockets of the operating system do not follow tokio's
+  paused clock, and a rule about one second or five cannot be tested on
+  them without waiting that long and trusting the machine to be on
+  time. So the tests are in two places.
+  - `src/network/tcp/tests.rs` runs the whole transport, from
+    `register` to the mailbox, over `DuplexFabric` (pipes in memory)
+    with the clock paused. One end of most tests is a transport as a
+    node runs it; the other is the test, which speaks the handshake and
+    the frames by hand and can say what no node would. Deadlines are
+    held to a few milliseconds of the runtime's clock, and no test
+    waits in real time. It can read the frames a node was delivered,
+    which is private to the crate.
+  - `tests/tcp_transport.rs` runs `TcpNetwork` on loopback sockets, on
+    ports the operating system chose, through the public interface
+    alone. What it observes is `connected_peers()` and `stats()`. It
+    waits until the networks are in the state it expects, asking every
+    two milliseconds, and fails after thirty seconds; one test sets a
+    Hello deadline of 300 ms and waits for the connection to be closed.
+  - The units have tests of their own beside them: `peer.rs` (the
+    queue, the reader, the writer, what a payload asks), `dial.rs` (the
+    address policy, the queue of a dial), `fabric.rs` (both fabrics;
+    the TCP one on loopback), `limits.rs`.
+- **The plan's list, and the test for each** (in `tests.rs` unless a
+  file is named; `tcp_transport.rs` has a test of the same name for the
+  first three, the eighth, the ninth and the tenth):
+  two networks exchange link and dissemination messages,
+  `two_networks_exchange_link_and_dissemination_messages` and, on
+  sockets with the frames read,
+  `two_networks_exchange_messages_over_loopback_sockets`; a different
+  deployment, `a_different_deployment_yields_no_session`; an
+  unregistered initiator, `an_unregistered_initiator_is_refused`; a
+  slow Hello, `a_hello_slower_than_one_second_is_closed`; a bad tag,
+  `a_bad_tag_closes_without_a_word_and_is_not_held_against_the_peer`
+  ("without cool-off" is, until a cool-off exists, that no violation is
+  counted, nothing is said, and the same identity is answered at once);
+  a malformed body,
+  `a_malformed_protocol_body_closes_with_close_violation` (eleven
+  bodies); the address policy table, `the_address_policy_by_class` in
+  `dial.rs` and, through a dial,
+  `an_address_the_policy_refuses_is_not_dialled`; endpoints in order,
+  `endpoints_are_tried_in_order_and_the_first_success_wins`; a send
+  before the session,
+  `a_send_before_the_session_exists_is_queued_and_delivered_after_the_handshake`;
+  another identity,
+  `registering_an_identity_other_than_the_signers_fails`.
+- **Beyond the list**: 93 tests in all, 81 in the library and 12 in
+  `tests/tcp_transport.rs`. In `tests.rs` (43): the identity a frame is
+  delivered under; an inbound session and the frames of a dial; a
+  message to the node itself; a message with no wire form; a signer
+  that is no Ed25519 key; no answer before registration; the seven
+  Hellos the node does not answer; a slow Finish; a Finish that does
+  not prove the claimed identity; the bound on handshakes under way; an
+  endpoint where somebody else answers; names and the two limits; a
+  peer with no endpoint; each deadline of a dial; the dial budget; the
+  bounds of what waits for a dial; a repeated frame; a length outside
+  the limits; unknown kind, Ping and Pong; the peer's Close; a reported
+  peer; a peer that does not close in turn; a replaced session; the
+  window; the write deadline; the
+  session queue in bytes; a message above the frame limit; dropping
+  the network; a node that is gone; and three properties: no bytes
+  from a stranger are answered, a Hello changed in any byte the node
+  checks is not answered, and no bytes in place of a Finish open a
+  session. In `peer.rs` (23): four properties among them (any payload
+  is interpreted without a panic and only the encoding of a message is
+  delivered; the same for a message with a byte changed and cut short;
+  bytes without the session's key give no payload; what a writer wrote
+  a reader reads, through a pipe of any size). In `dial.rs` (8): three
+  properties (an IPv4 address and the IPv6 forms of it are judged
+  alike; allowing private addresses never refuses what was allowed;
+  the queue of a dial never exceeds its bound).
+- **Not written first.** The bodies of this package were written
+  before its tests: the session, the dial and the table were worked out
+  together against the design, and the tests came when the code
+  compiled. T081 asks for the tests first, failing for the right
+  reason, and that was not done. What was done in its place is below:
+  every rule the tests claim was broken in the code, one change at a
+  time, to see a test fail. The same was recorded for WP37 (W37-2) and
+  for the window of WP21 (W21-8).
+- **What the tests found when first run**: of the 39 tests of
+  `tests.rs` as first written, 37 passed and two failed, both by an
+  error of the test (five endpoints where a dial looks at four; a read
+  of the table before the node had installed the session). The address
+  policy's table had two rows that stated what the code did and not
+  what it should: site-local IPv6 and the local-use translation prefix
+  were let through as public addresses, and are refused now (W22-6).
+- **Shown to fail.** Single changes, each made in the checkout, run
+  against the tests of `network::tcp` and, where a socket test covers
+  the rule, against `tests/tcp_transport.rs`, and undone.
+  52 changes; 50 fail a test.
+  - *The accepting side* (7, of which 6 fail): the directory not asked
+    whether the initiator is registered; the Hello given the deadline
+    of the whole handshake; no deadline for the Finish; the deployment
+    taken from the Hello, in both places that compare it; a connection
+    beyond the bound of handshakes waiting for a place; the place kept
+    for the length of the session; and the transport's own comparison
+    removed, which fails nothing (below).
+  - *The reader* (11): a failed tag treated as a violation; a
+    malformed frame skipped; a violation with no Close said; a frame
+    delivered under the node's own identity; no place taken in the
+    window; the peer's Close ignored; an unknown kind treated as a
+    violation; a mailbox that is gone ignored; the buffer made for the
+    announced length at once; the length not checked before the
+    payload is read; the buffer of a large frame kept.
+  - *The writer, the queue and the end of a session* (8): no deadline
+    for a write; the Close written without finishing the frame under
+    way; the queue's bytes not bounded; a later reason to close
+    replacing the first; no bound on the wait for the peer to close in
+    turn; frames written not counted; frames lost with the session not
+    counted; the ended queue not emptied.
+  - *The dial* (14): private addresses always allowed; the policy not
+    applied to the addresses of a name; an IPv6 form of an IPv4 address
+    not judged as it; port 0 allowed; the endpoints in reverse; the
+    endpoints not limited; the addresses of a name not limited; no
+    deadline for the connection, for the resolver, for the dial as a
+    whole; a handshake that fails at one endpoint ending the dial; the
+    age of a waiting frame ignored; the queue of a dial not bounded in
+    frames, and not in bytes.
+  - *The table and the network* (12, of which 11 fail): the frames
+    that waited not written on the new session; an inbound session
+    leaving them; the registered identity not compared with the
+    signer's; a message to the node itself dialled; a replaced session
+    left open; a report that does nothing; the frame limit not checked
+    where a message is sent; the tasks outliving the network; the entry
+    of an ended session left in the table; a failed dial leaving its
+    queue; a second dial for a peer that is being dialled; and a
+    session whose queue is closed left in the table, which fails
+    nothing (below).
+- **Four changes failed nothing when first made.** Two showed a rule
+  no test held, and each has its test now. A dial that failed while
+  the node held a session the peer had opened, changed to leave its
+  empty queue in the table: no message to that peer would start a dial
+  again once the session ended.
+  `a_session_the_peer_opens_takes_the_frames_that_wait_for_the_dial`
+  now ends the session and sends once more. And the wait for the peer
+  to close in turn, changed to have no bound:
+  `a_peer_that_does_not_close_in_turn_is_left_after_two_seconds` is
+  new. Both changes fail those tests.
+- **Two changes still fail nothing, and why.** Removing the
+  transport's own check that a Hello names this deployment, this node
+  as responder and another as initiator changes no outcome, because
+  `Responder::reply` makes the three comparisons again before it signs
+  (W22-5); with the deployment taken from the Hello in both places the
+  tests of a different deployment fail. And `Shared::offer` forgets a
+  session whose queue turns out to be closed: no path reaches that
+  state, since a session is taken out of the table before its queue is
+  ended, short of a session's task ending by a panic, which nothing in
+  it does. The line stays as the repair for that case and has no test.
+- **One test was strengthened by the run.** The socket test of the
+  Hello deadline passed with the deadline of the whole handshake in its
+  place (it sets 300 ms and saw the connection closed after five
+  seconds). It now sets a handshake deadline beyond its own patience,
+  and fails under that change.
+- **Repeated.** The tests on sockets were run 100 times and the tests
+  of `network::tcp` 25 times, without a failure.
+
+### W22-12 — what is left to WP23 and WP24
+
+Stated where each is decided above, and in the notes at WP23 and WP24
+in `tasks.md`. In one place:
+
+- **WP23**: the collision rule in place of "the newest replaces"
+  (W22-4), with the frames of the session that goes moved and not lost;
+  `Inbound::PeerDisconnected`, said after the session's reader has
+  ended; the three queues by class and control before data (W22-7);
+  `flush_and_close` and `Close(Shutdown)` (W22-9); `manager.rs`, if the
+  table is to be owned by a task (W22-3).
+- **WP24**: the table of pending handshakes with eviction, the limits
+  per source and per claimed identity, `SessionPolicy`, the cap on
+  sessions and eviction (W22-5); the backoff, keyed on identity, socket
+  address and (W22-2) fabric, and `jitter_seed` (W22-6, W22-10); the
+  cool-off after a violation (W22-7); the limits on what a session may
+  send; the keep-alive and the ping timeout (W22-7); ADR 0056, which
+  records the tokio features `net` and `io-util` (`analysis.md`, C2)
+  and the seam with what a second fabric would need (W22-2).
+- **Until both are in**, nothing should run a node on `TcpNetwork`
+  outside a test: a registered peer is not limited in what it sends,
+  two nodes that dial each other at once can keep replacing each
+  other's session, and the node's state is not told when a session
+  ends.
