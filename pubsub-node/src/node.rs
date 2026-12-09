@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -131,10 +131,7 @@ impl Drop for EndOfLoop {
         {
             // A poisoned list is closed all the same: its waiters are let
             // go.
-            let mut waiters = self
-                .waiters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
             waiters.stopped = true;
             waiters.pending.clear();
         }
@@ -727,16 +724,26 @@ impl Node {
         }
     }
 
+    /// The state, for a getter to read.
+    ///
+    /// The lock is poisoned once a thread has panicked while it held it.
+    /// The getters read the state all the same. An event loop that
+    /// panics inside a transition does so with the lock held; the node
+    /// has stopped then ([`stopped`](Self::stopped)), and whoever asks it
+    /// something before the process ends is answered and not made to
+    /// panic as well. What a getter reads then is the state as that
+    /// transition left it, which it may have changed in part.
+    fn read_state(&self) -> MutexGuard<'_, NodeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// What the node reports of itself now: where it stands with respect
     /// to its dissemination epochs, the topics it is a member of with
     /// their members, links and admissions, the publisher keys the chain
     /// tip has revoked, and the counters of its recovery state.
     #[must_use]
     pub fn status(&self) -> CoreStatus {
-        self.state
-            .lock()
-            .expect("status: state mutex poisoned")
-            .status()
+        self.read_state().status()
     }
 
     /// A receiver of what the node reports of itself. It holds what
@@ -762,10 +769,7 @@ impl Node {
         // lock and offered with the lock released, as the loop does.
         let mut receiver = self.status.value.subscribe();
         let reading = {
-            let state = self
-                .state
-                .lock()
-                .expect("watch_status: state mutex poisoned");
+            let state = self.read_state();
             self.status.read(&state)
         };
         self.status.offer(reading);
@@ -781,6 +785,13 @@ impl Node {
     /// The one way a loop stops by itself is a panic in it. A node that
     /// was shut down ([`shutdown`](Self::shutdown)) or dropped did not
     /// stop by itself, and the future of such a node never resolves.
+    ///
+    /// The getters of a node that stopped still answer, and so does
+    /// [`watch_status`](Self::watch_status), wherever in the loop the
+    /// panic was. If it was inside a transition, they report the state as
+    /// that transition left it, and the event it was applying may be
+    /// applied in part. That state shows where the node stood when it
+    /// stopped; it is not one to continue from.
     pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
         let mut stopped = self.stopped.subscribe();
         async move {
@@ -806,10 +817,7 @@ impl Node {
     /// The candidate set is what the selection strategies draw from.
     #[must_use]
     pub fn candidates(&self, topic: &TopicId) -> Vec<PeerId> {
-        self.state
-            .lock()
-            .expect("candidates: state mutex poisoned")
-            .candidates_snapshot(topic)
+        self.read_state().candidates_snapshot(topic)
     }
 
     /// Return a snapshot of every delivery observed by this node so far,
@@ -824,10 +832,7 @@ impl Node {
     /// inside the message itself, independent of origin.
     #[must_use]
     pub fn received_messages(&self) -> Vec<ReceivedDelivery> {
-        self.state
-            .lock()
-            .expect("received_messages: state mutex poisoned")
-            .received_snapshot()
+        self.read_state().received_snapshot()
     }
 
     /// Return a snapshot of this node's subscription set — the topics it
@@ -842,10 +847,7 @@ impl Node {
     /// stream may supersede the snapshot. Entry order is unspecified.
     #[must_use]
     pub fn subscriptions(&self) -> Vec<TopicId> {
-        self.state
-            .lock()
-            .expect("subscriptions: state mutex poisoned")
-            .subscriptions_snapshot()
+        self.read_state().subscriptions_snapshot()
     }
 
     /// Whether the node has **synced** — both registry snapshots have been
@@ -854,10 +856,7 @@ impl Node {
     /// startup. The observable `Syncing`/`Synced` lifecycle mode.
     #[must_use]
     pub fn is_synced(&self) -> bool {
-        self.state
-            .lock()
-            .expect("is_synced: state mutex poisoned")
-            .is_synced()
+        self.read_state().is_synced()
     }
 
     /// What a node of the CIP profile reports of its epoch: where it
@@ -870,10 +869,7 @@ impl Node {
     /// epoch: its epoch is a nonce, not an installed one.
     #[must_use]
     pub fn epoch_status(&self) -> EpochStatus {
-        self.state
-            .lock()
-            .expect("epoch_status: state mutex poisoned")
-            .epoch_status()
+        self.read_state().epoch_status()
     }
 
     /// The dissemination epoch the node is in, with its randomness, if it
@@ -885,11 +881,7 @@ impl Node {
     /// is always in the epoch of its epoch nonce, at index zero.
     #[must_use]
     pub fn epoch_context(&self) -> Option<EpochContext> {
-        self.state
-            .lock()
-            .expect("epoch_context: state mutex poisoned")
-            .epoch_context()
-            .copied()
+        self.read_state().epoch_context().copied()
     }
 
     /// Whether `topic` is **registered** (a legitimate topic) in the node's
@@ -901,10 +893,7 @@ impl Node {
     /// later update may supersede the answer.
     #[must_use]
     pub fn is_registered(&self, topic: &TopicId) -> bool {
-        self.state
-            .lock()
-            .expect("is_registered: state mutex poisoned")
-            .is_registered(topic)
+        self.read_state().is_registered(topic)
     }
 
     /// Return a snapshot of this node's **relay upstream** links — the
@@ -917,10 +906,7 @@ impl Node {
     /// visible diagnostic — a request awaiting an answer that may never come.
     #[must_use]
     pub fn upstream_relays(&self) -> Vec<(PeerId, TopicId, LinkState)> {
-        self.state
-            .lock()
-            .expect("upstream_relays: state mutex poisoned")
-            .upstream_relays()
+        self.read_state().upstream_relays()
     }
 
     /// Return a snapshot of this node's **relay downstream** links — the
@@ -930,10 +916,7 @@ impl Node {
     /// entry order is unspecified.
     #[must_use]
     pub fn downstream_relays(&self) -> Vec<(PeerId, TopicId)> {
-        self.state
-            .lock()
-            .expect("downstream_relays: state mutex poisoned")
-            .downstream_relays()
+        self.read_state().downstream_relays()
     }
 
     /// Return a snapshot of this node's **publisher upstream** links — the
@@ -943,10 +926,7 @@ impl Node {
     /// entry order is unspecified.
     #[must_use]
     pub fn upstream_publishers(&self) -> Vec<(PeerId, TopicId)> {
-        self.state
-            .lock()
-            .expect("upstream_publishers: state mutex poisoned")
-            .upstream_publishers()
+        self.read_state().upstream_publishers()
     }
 
     /// Return a snapshot of this node's **publisher downstream** links — the
@@ -957,10 +937,7 @@ impl Node {
     /// entry order is unspecified.
     #[must_use]
     pub fn downstream_publishers(&self) -> Vec<(PeerId, TopicId, LinkState)> {
-        self.state
-            .lock()
-            .expect("downstream_publishers: state mutex poisoned")
-            .downstream_publishers()
+        self.read_state().downstream_publishers()
     }
 
     /// Gracefully shut the node down: drain any already-queued events, send one
@@ -1675,7 +1652,7 @@ mod tests {
     // ---- a node of the CIP profile, built from its parts -----------------------
 
     mod from_parts {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
         use std::future::Future;
         use std::str::FromStr;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1689,7 +1666,7 @@ mod tests {
         use super::Collected;
         use crate::chain::follower::EPOCHS_KEPT_BEHIND;
         use crate::chain::{BlockRef, Slot};
-        use crate::connection_state::LinkState;
+        use crate::connection_state::{LinkKey, LinkState};
         use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
         use crate::crypto::mock::{MockCryptoScheme, TestVerifier};
         use crate::crypto::{PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError};
@@ -1713,7 +1690,7 @@ mod tests {
         use crate::strategies::acceptance::UnifiedAcceptance;
         use crate::strategies::config::{CipStrategyParams, NodeStrategies};
         use crate::strategies::connection::Selection;
-        use crate::strategies::fanout::{ForwardToAll, ForwardToRelays};
+        use crate::strategies::fanout::{FanoutStrategy, ForwardToAll, ForwardToRelays};
         use crate::subscription_registry::{InMemorySubscriptionRegistry, MembershipEvent};
         use crate::topic::TopicId;
         use crate::topic_registry::{InMemoryTopicRegistry, PublicationPolicy, TopicRegistryEvent};
@@ -3255,7 +3232,9 @@ mod tests {
             );
             assert!(resolves(before).await);
             assert!(resolves(failing.stopped()).await);
-            // The getters of a node that stopped still answer.
+            // The getters of a node that stopped still answer. Here the
+            // sink panicked after the transition, with the state's lock
+            // released; the test below has the panic under the lock.
             assert_eq!(failing.status().node_id, identity(1));
 
             // The loop of a node that is asked to shut down ends as well,
@@ -3271,6 +3250,82 @@ mod tests {
             // Nor does a node that is dropped tell anyone that it stopped.
             drop(asked);
             assert!(!resolves(early).await);
+        }
+
+        /// A fan-out policy that fails: it panics when it is asked whom a
+        /// message goes to. The node asks inside the transition, with the
+        /// state's lock held.
+        struct FailingFanout;
+
+        impl FanoutStrategy for FailingFanout {
+            fn targets(
+                &self,
+                _topic: &TopicId,
+                _downstream: &BTreeMap<LinkKey, LinkState>,
+                _origin: &Origin,
+                _exclude: Option<&PeerId>,
+            ) -> Vec<PeerId> {
+                panic!("the fan-out policy of this test fails");
+            }
+        }
+
+        // A loop that panics inside a transition holds the state's lock
+        // as it does, and the lock is poisoned from then on. The node has
+        // stopped by itself like any other whose loop panicked, and every
+        // getter still answers, with the state as the transition left it.
+        #[tokio::test(start_paused = true)]
+        async fn the_getters_of_a_node_that_stopped_inside_a_transition_still_answer() {
+            let (mut nodes, _) = pair_of(&[1, 2], |n, parts| {
+                if n == 1 {
+                    parts.fanout_strategy = Arc::new(FailingFanout);
+                }
+            })
+            .await;
+            let failing = nodes.remove(0);
+            let mut watcher = failing.watch_status();
+
+            // The node asks its fan-out policy whom the publication goes
+            // to, and the policy panics in the transition.
+            let request = failing.publish_local(topic(), None, payload(b"x"));
+            assert_eq!(
+                answered(request).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+            assert!(resolves(failing.stopped()).await);
+            assert!(
+                failing.state.is_poisoned(),
+                "the loop panicked with the state's lock held"
+            );
+            // A request made now is answered as one that was waiting.
+            assert_eq!(
+                answered(failing.publish_local(topic(), None, payload(b"later"))).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+
+            // What the publication does not touch reads as it was.
+            let status = failing.status();
+            assert_eq!(status.node_id, identity(1));
+            assert_eq!(status.phase, EpochPhase::Running);
+            assert_eq!(failing.epoch_status().phase, EpochPhase::Running);
+            assert_eq!(
+                failing.epoch_context().map(|epoch| epoch.index),
+                Some(EpochIndex::new(3))
+            );
+            assert_eq!(failing.subscriptions(), vec![topic()]);
+            assert!(failing.is_registered(&topic()));
+            assert_eq!(failing.candidates(&topic()), vec![identity(2)]);
+            // Both relay getters.
+            assert_eq!(linked(&failing), BTreeSet::from([identity(2)]));
+            assert_eq!(failing.upstream_publishers(), vec![]);
+            assert_eq!(failing.downstream_publishers(), vec![]);
+            // These two answer; what they say is not this test's.
+            let _synced = failing.is_synced();
+            let _received = failing.received_messages();
+
+            // A watcher is handed the status of a stopped node as well,
+            // the one that watched before and one that begins now.
+            assert_eq!(failing.watch_status().borrow().node_id, identity(1));
+            assert_eq!(watcher.borrow_and_update().node_id, identity(1));
         }
 
         // A node of the prototype profile answers that it does not take
