@@ -16,6 +16,8 @@ How to read it:
   - Appendix C: `transport-wire.md` (wire codec, TCP sessions)
   - Appendix D: `recovery.md` (message store, gaps, catch-up, range recovery)
   - Appendix E: `runtime-devnet.md` (commands, configuration, local interface, devnet)
+  - Appendix F: `post-quantum-frozen.md` (publisher signature schemes, message version 2,
+    frozen-snapshot mode; added 2026-12-09 with packages WP40 to WP43, beside version 1)
 - "Epoch" always means a dissemination epoch. Cardano's is "ledger epoch".
 - "CIP l.N" cites `docs/cip/README.md` at line N. `docs/` and `formal_spec/` at the repository root
   are read-only; everything this work writes lives under `pubsub-node/`.
@@ -2054,6 +2056,8 @@ Each is written in `pubsub-node/docs/decisions/` by the package named in `PLAN.m
 | 0062 | CIP-profile construction and core accessors | `Node::new` and `NodeState::new` stay the prototype constructors; `Node::from_parts` and `NodeState::into_cip` are the only way to the CIP profile, and only two configurations are reachable. Other modules read the core through `epoch_context`, `publisher_standing` and `topic_retention`. Drop causes are an enum. |
 | 0063 | Indexer trust, cross-checking and rollback handling | The indexer is trusted for confirmed history and the design says so. Non-loopback plain HTTP is refused; a second source can be cross-checked; a deep rollback rebuilds the index and stops the node if its running snapshot changed; the confirmation depth has a floor on Cardano networks. |
 | 0064 | Experiments pin test and all-features CI | One test pins the experiments' output bytes and is the definition of "experiments unchanged"; CI builds and tests with all features on every push. |
+| 0065 | Publisher signature schemes and message version 2 | See Appendix F.7. Written by WP40 and WP42. |
+| 0066 | Frozen-snapshot mode | See Appendix F.7. Written by WP43. |
 
 ---
 
