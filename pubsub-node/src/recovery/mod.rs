@@ -139,12 +139,15 @@ pub const ACCEPT_HEAD_RESERVE: u64 = ACCEPT_BUCKET_CAPACITY / 2;
 #[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
 pub enum PublishBlocked {
     /// The node does not know the last message of the stream yet. It has
-    /// not published on the stream in this process, and it has not yet
-    /// asked its peers on the topic what they hold and had an answer of
-    /// one, so it cannot tell whether a message under its key exists that
-    /// it does not hold. Or it knows that the stream has messages and
-    /// does not know the last of them by its hash, and cannot name the
-    /// message its next one follows.
+    /// not published on the stream in this process, and no catch-up round
+    /// on the topic has sufficed: the node has not yet asked its peers
+    /// what they hold, or the answers it had were not enough to tell
+    /// whether a message under its key exists that it does not hold. That
+    /// can be so after a round that peers answered: beside a peer the
+    /// round turned to and never heard, or when none of the peers the
+    /// node selected itself was heard. Or the node knows that the stream
+    /// has messages and does not know the last of them by its hash, and
+    /// cannot name the message its next one follows.
     #[error("the node does not know the last message of this stream yet")]
     CatchUpPending,
     /// Somebody else publishes on the stream with the key the node would
@@ -238,15 +241,16 @@ impl Recovery {
     ///   the topic has sufficed ([`follow_heads`](Self::follow_heads)).
     /// - For any other stream the node first has to have asked its peers:
     ///   a catch-up round on the topic has to have sufficed in this
-    ///   process ([`Gate::Answered`]): enough peers answered it, or one
-    ///   did and every peer the round turned to showed the node what it
-    ///   holds of the node's own streams. Until then the node cannot tell
-    ///   a stream it never published on from one it published on before
-    ///   it was restarted, and numbers nothing
+    ///   process ([`Gate::Answered`]): the peers the node selected itself
+    ///   that the round turned to showed the node what they hold of its
+    ///   own streams, and enough peers answered, or one did and every
+    ///   peer the round turned to showed as much. Until then the node
+    ///   cannot tell a stream it never published on from one it published
+    ///   on before it was restarted, and numbers nothing
     ///   ([`PublishBlocked::CatchUpPending`]). A round that ended without
-    ///   having sufficed opens the gate only for a node whose operator
-    ///   states that its keys have never published in the deployment
-    ///   (`fresh_start`).
+    ///   having sufficed, with answers or without, opens the gate only
+    ///   for a node whose operator states that its keys have never
+    ///   published in the deployment (`fresh_start`).
     /// - Behind the gate, a stream the node tracks, having accepted
     ///   messages of it from its peers, continues after its head, with
     ///   the message accepted there as the parent. Two messages accepted

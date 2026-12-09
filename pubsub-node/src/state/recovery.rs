@@ -696,8 +696,8 @@ impl Neighbours for Links<'_> {
 }
 
 /// The keys the node signs with, as its catch-up rounds read them: the
-/// bound just below its identity key, where a peer's first page begins
-/// while no round on a topic has sufficed, and every key it signs with.
+/// bound just below its identity key, where a peer's walk begins while
+/// no round on a topic has sufficed, and every key it signs with.
 /// The bound is `None` for a key that is not 32 bytes, which a node of
 /// the CIP profile does not have, and for the lowest key there is.
 fn own_keys(state: &NodeState) -> OwnKeys {

@@ -37,7 +37,8 @@ pub struct RecoveryConfig {
     /// application is told and recovery starts, in ticks. Zero declares at
     /// once.
     pub gap_grace_ticks: u64,
-    /// How long a peer has to answer a request, in ticks.
+    /// How long a peer has to answer a request, in ticks. A busy peer is
+    /// asked again after two ticks at the least, whatever this is.
     pub request_timeout_ticks: u64,
     /// How many peers are asked for a missing range before the range is
     /// reported as not recovered.
@@ -54,7 +55,8 @@ pub struct RecoveryConfig {
     /// How many peers a catch-up round asks.
     pub catchup_peers: u8,
     /// How many peers a catch-up round asks at most, when answers are
-    /// missing. A peer that only said that it is busy is not one of them.
+    /// missing. A peer that only said that it is busy is not one of them;
+    /// with those, a round turns to twice as many peers at most.
     pub catchup_peers_max: u8,
     /// How long a catch-up round asks only the peers the node selected
     /// itself before it asks others, in ticks. A round that no peer has
@@ -69,6 +71,12 @@ pub struct RecoveryConfig {
     /// The request that begins a walk again at the lowest key is not one
     /// of them. A peer whose pages run out before it has said everything
     /// is not counted as having answered.
+    ///
+    /// The setting also gives a peer's walk its time: the time a peer has
+    /// to answer one request, and for each of the pages above, and two
+    /// more, the wait for a busy peer and one tick; 784 ticks under the
+    /// defaults. A peer that is not through by then is not counted as
+    /// having answered either.
     ///
     /// What a peer hands over within the setting depends on the size of
     /// the heads, because a page carries what the peer's serving
@@ -128,10 +136,18 @@ pub struct RecoveryConfig {
     /// The operator's statement that the node's keys have never published in
     /// this deployment. With it a node that knows no earlier publication of
     /// its own starts at sequence number zero once a catch-up round on the
-    /// topic has ended without a peer's answer; without it such a node does
-    /// not publish until a peer has answered. Before a round has ended the
-    /// node does not publish either way, and a node that a peer answered
-    /// does not read the setting.
+    /// topic has ended without having sufficed; without it such a node does
+    /// not publish until a round has.
+    ///
+    /// A round suffices when the peers the node selected itself stand
+    /// behind it and enough peers answered it; the catch-up rounds'
+    /// documentation has the rule. A round can therefore end with answers
+    /// and without having sufficed: beside a peer that was never heard, or
+    /// with the answers of none but peers the node did not select. The
+    /// setting is read then too, and a node without it stays closed
+    /// although peers answered. Before a round has ended the node does not
+    /// publish either way, and once a round has sufficed the setting is
+    /// not read.
     pub fresh_start: bool,
 }
 

@@ -242,10 +242,14 @@ pub enum AppNotification {
     /// proof that nothing was missed.
     ///
     /// The counts do not say whether the node numbers its own
-    /// publications on the topic now. That takes as many answers as a
-    /// round asks for, or an answer and no peer the round turned to left
-    /// unheard; it can come before the round ends, and a round can end
-    /// with an answer and without it.
+    /// publications on the topic now. That takes the word of the peers
+    /// the node selected itself, as far as the round turned to them, and
+    /// as many answers as a round asks for, or an answer and no peer the
+    /// round turned to left unheard. It can come before the round ends,
+    /// and a round can end with answers, even with as many as it asks
+    /// for, and without it: an application that is refused with
+    /// `CatchUpPending` after this notification asks again after the
+    /// next.
     CatchUpCompleted {
         /// The topic.
         topic: TopicId,

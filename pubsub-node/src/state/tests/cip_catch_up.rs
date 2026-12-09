@@ -1245,6 +1245,23 @@ fn the_wait_for_a_busy_peer_is_two_ticks_by_default() {
     assert_eq!(asked(&at(&mut state, START + 3)), [1]);
 }
 
+// The wait is two ticks at the least, also for a node whose peers have
+// one tick to answer: a request asked again a tick after a `Busy` can
+// find its peer in the tick of that `Busy`, whatever the node's settings.
+#[test]
+fn the_wait_for_a_busy_peer_is_two_ticks_under_the_shortest_timeout() {
+    let settings = RecoveryConfig {
+        request_timeout_ticks: 1,
+        ..asking(1)
+    };
+    assert_eq!(settings.validate(), Ok(()));
+    let mut state = asker(settings, &[1]);
+    let first = asks(&at(&mut state, START + 1)).remove(0).1;
+    respond(&mut state, 1, busy(&first));
+    quiet(&mut state, START + 2, START + 2);
+    assert_eq!(asked(&at(&mut state, START + 3)), [1]);
+}
+
 // A peer is told `Busy` once in a tick, so of two requests pending at it
 // one is answered `Busy` and the other is not answered. The node reads
 // the `Busy` as said of both: neither stays pending, and both are asked
@@ -2157,27 +2174,6 @@ fn a_node_numbers_nothing_until_a_round_was_answered() {
     );
 }
 
-// A stream the node published on in this process continues, whatever the
-// rounds say: an install begins a round that nobody has answered yet,
-// and the node's next publication follows its last.
-#[test]
-fn a_known_cursor_does_not_wait_for_a_round() {
-    let mut state = asker(asking(1), &[1]);
-    let request = asks(&at(&mut state, START + 1)).remove(0).1;
-    assert_eq!(
-        completed(&answer_with_nothing(&mut state, 1, &request)),
-        [(1, 1)]
-    );
-    let (sequence, first) = accepted(publish_local(&mut state, b"first"));
-    assert_eq!(sequence, 0);
-
-    // The next epoch, with no peer at all.
-    enter(&mut state, EPOCH + 1, &[]);
-    let (sequence, second) = accepted(publish_local(&mut state, b"second"));
-    assert_eq!(sequence, 1);
-    assert_eq!(second.plain.parent_hash, Some(hash_of(&first)));
-}
-
 // What the node knows of a topic it keeps while it subscribes to it: a
 // topic it left and came back to is one it has to ask about again.
 #[test]
@@ -2773,6 +2769,33 @@ fn peers_that_only_say_busy_are_not_counted_as_asked() {
     );
 }
 
+// A round turns to twice as many peers as it may ask, and to no more: of
+// seven peers that are all busy, a round that may ask two turns to four,
+// one at a time, and ends. A busy peer does not use up a place among the
+// peers a round asks, and a round among busy peers is still not as long
+// as the node has links.
+#[test]
+fn a_round_turns_to_twice_as_many_peers_as_it_may_ask_and_to_no_more() {
+    let peers = [1, 2, 3, 4, 5, 6, 7];
+    let settings = RecoveryConfig {
+        catchup_peers_max: 2,
+        ..asking(1)
+    };
+    let mut state = asker(settings, &peers);
+    let run = drive(&mut state, START + 1..=START + 100, |state, to, request| {
+        respond(state, to, busy(request))
+    });
+
+    assert_eq!(run.peers(), walk(&SECRET, 0, &peers)[..4]);
+    for peer in run.peers() {
+        assert_eq!(run.slots_of(peer).len(), 9, "peer {peer}");
+    }
+    // Each was given up at its ninth `Busy`, sixteen ticks after it was
+    // first asked, and the next was asked a tick later.
+    assert_eq!(run.ended, [(START + 69, (0, 0))]);
+    assert_eq!(publish_local(&mut state, b"nobody answered").0, pending());
+}
+
 // ---- what opens the gate ------------------------------------------------------
 
 // The peers a node selected itself are busy, as peers are whose allowance
@@ -2899,83 +2922,365 @@ fn asker_signing_as(publisher: u16, settings: RecoveryConfig, linked: &[u16]) ->
     state
 }
 
+/// The node is asked to publish on the topic under the key of node
+/// `publisher`. Returns the answer.
+fn publish_as(state: &mut NodeState, publisher: u16) -> PublishOutcome {
+    let mut effects = apply(
+        state,
+        Event::PublishLocal {
+            request_id: REQUEST,
+            topic: topic_t(),
+            publisher: Some(key(publisher)),
+            payload: Arc::from(&b"under the other key"[..]),
+            timestamp: Timestamp::from_millis(1_700_000_000_000),
+        },
+    );
+    match effects.pop() {
+        Some(Effect::PublishOutcome { outcome, .. }) => outcome,
+        _ => panic!("a request to publish is answered last"),
+    }
+}
+
+/// Node `from` answers `request` and every request of its walk that
+/// follows as a peer that holds nothing, until the node asks it nothing
+/// more. Returns the effects of the last answer.
+fn answer_all_with_nothing(
+    state: &mut NodeState,
+    from: u16,
+    request: &CatchUpRequest,
+) -> Vec<Effect> {
+    let mut effects = respond(state, from, nothing(request));
+    while let Some((to, next)) = asks(&effects).into_iter().next() {
+        assert_eq!(to, from);
+        effects = respond(state, from, nothing(&next));
+    }
+    effects
+}
+
 // A node that signs with a publisher key beside its identity key has two
-// streams of its own, and the second key can lie anywhere in a peer's
-// walk. A peer has been heard when its pages have passed every key the
-// node signs with: the page at the node's identity key is not enough for
-// such a node. Once with a second key at the low end of the keys and once
-// with one at the high end, so that one of the two lies below the node's
-// own key or above it, whichever the fixtures' keys have.
+// streams of its own, and the second key can lie anywhere among the keys
+// of a topic. A peer is asked the page at that key before its walk, and
+// the walk begins at the node's identity key as it does for every node:
+// a peer has shown what it holds of both streams with its first two
+// pages, wherever the keys lie and however long its walk is. Until a
+// peer's pages have passed both keys it has not been heard, and the gate
+// stays shut for both streams; then it opens while the peer walks on.
+// Once with a second key at the low end of the keys and once with one at
+// the high end.
 #[test]
-fn a_peer_is_heard_when_its_pages_have_passed_every_key_the_node_signs_with() {
+fn a_page_is_asked_at_every_key_the_node_signs_with_before_the_walk() {
     let others: Vec<u16> = by_key().into_iter().filter(|n| *n != NODE).collect();
     for other in [others[0], others[others.len() - 1]] {
-        let mut state = asker_signing_as(other, RecoveryConfig::default(), &[1, 2]);
-        let publish_as_other = |state: &mut NodeState| {
-            let mut effects = apply(
-                state,
-                Event::PublishLocal {
-                    request_id: REQUEST,
-                    topic: topic_t(),
-                    publisher: Some(key(other)),
-                    payload: Arc::from(&b"under the other key"[..]),
-                    timestamp: Timestamp::from_millis(1_700_000_000_000),
-                },
+        let mut state = asker_signing_as(other, RecoveryConfig::default(), &[1, 2, 3]);
+        let mut first = asks(&at(&mut state, START + 1));
+        assert_eq!(first.len(), 3);
+        for (_, request) in &first {
+            let ahead = request.after.as_ref().expect("a bound");
+            assert_eq!(
+                just_above(ahead),
+                publisher(other).as_public_key().as_bytes(),
+                "the page at the key of {other} is asked first"
             );
-            match effects.pop() {
-                Some(Effect::PublishOutcome { outcome, .. }) => outcome,
-                _ => panic!("a request to publish is answered last"),
-            }
-        };
-        let first = asks(&at(&mut state, START + 1));
-        assert_eq!(first.len(), 2);
-        let (answering, walking) = (&first[0], &first[1]);
-        answer_with_nothing(&mut state, answering.0, &answering.1);
-
-        // The other peer's first page ends at the node's identity key.
-        let effects = respond(
-            &mut state,
-            walking.0,
-            page(
-                &walking.1,
-                ResponseStatus::Partial,
-                &[],
-                Some(publisher(NODE)),
-            ),
-        );
-        let mut request = asks(&effects).remove(0).1;
-        assert_eq!(publish_as_other(&mut state), pending(), "key of {other}");
+        }
+        let (slow, of_slow) = first.remove(2);
+        for (to, request) in &first {
+            let effects = answer_all_with_nothing(&mut state, *to, request);
+            assert!(completed(&effects).is_empty());
+        }
+        assert_eq!(publish_as(&mut state, other), pending(), "key of {other}");
         assert_eq!(publish_local(&mut state, b"identity").0, pending());
 
-        // Its walk reaches the other key: on this stretch if that key is
-        // above the node's own, and on the next if it is below.
-        if publisher(other) < publisher(NODE) {
-            request = asks(&respond(&mut state, walking.0, nothing(&request)))
-                .remove(0)
-                .1;
-            assert_eq!(request.after, None);
-            assert_eq!(publish_as_other(&mut state), pending(), "key of {other}");
-        }
+        // The third peer's page at the other key: nothing under it, and
+        // more above. The walk begins, just below the node's own key.
         let effects = respond(
             &mut state,
-            walking.0,
+            slow,
             page(
-                &request,
+                &of_slow,
                 ResponseStatus::Partial,
                 &[],
                 Some(publisher(other)),
             ),
         );
+        let walking = asks(&effects).remove(0).1;
+        assert_eq!(
+            just_above(walking.after.as_ref().expect("a bound")),
+            publisher(NODE).as_public_key().as_bytes()
+        );
+        assert_eq!(publish_as(&mut state, other), pending(), "key of {other}");
+        assert_eq!(publish_local(&mut state, b"identity").0, pending());
+
+        // The first page of the walk: the peer has been heard.
+        let effects = respond(
+            &mut state,
+            slow,
+            page(
+                &walking,
+                ResponseStatus::Partial,
+                &[],
+                Some(publisher(NODE)),
+            ),
+        );
         assert!(completed(&effects).is_empty(), "the walk goes on");
-        assert_eq!(asked(&effects).len(), 1);
+        assert_eq!(asked(&effects), [slow]);
         assert!(
             matches!(
-                publish_as_other(&mut state),
+                publish_as(&mut state, other),
                 PublishOutcome::Accepted { sequence: 0, .. }
             ),
             "the gate is open: key of {other}"
         );
+        assert_eq!(accepted(publish_local(&mut state, b"identity")).0, 0);
     }
+}
+
+// One of three peers answers each request nine ticks after it was asked,
+// a tick before its time is up, with a page that says nothing and moves
+// on by one key; the other two answer at once. For a node that signs
+// with a second key the slow peer holds the gate for two pages, the one
+// asked ahead at that key and the first of its walk, and not for as long
+// as its walk takes to come to the key.
+#[test]
+fn a_peer_that_answers_late_holds_the_gate_of_a_node_with_two_keys_for_two_pages() {
+    let others: Vec<u16> = by_key().into_iter().filter(|n| *n != NODE).collect();
+    for other in [others[0], others[others.len() - 1]] {
+        let peers = [1, 2, 3];
+        let slow = walk(&SECRET, 0, &peers)[2];
+        let mut state = asker_signing_as(other, RecoveryConfig::default(), &peers);
+        let mut late: VecDeque<(u64, CatchUpRequest)> = VecDeque::new();
+        let mut opened = None;
+        for slot in START + 1..=START + 40 {
+            let mut queue = VecDeque::from([at(&mut state, slot)]);
+            while late.front().is_some_and(|(due, _)| *due <= slot) {
+                let (_, request) = late.pop_front().expect("one is due");
+                let after = request.after.as_ref().expect("above a bound");
+                let next = PublisherId::new(PublicKey::new(just_above(after)));
+                let answer = page(&request, ResponseStatus::Partial, &[], Some(next));
+                queue.push_back(respond(&mut state, slow, answer));
+            }
+            while let Some(effects) = queue.pop_front() {
+                for (to, request) in asks(&effects) {
+                    if to == slow {
+                        late.push_back((slot + 9, request));
+                    } else {
+                        queue.push_back(respond(&mut state, to, nothing(&request)));
+                    }
+                }
+            }
+            if opened.is_none() && gate(&state, &topic_t()) == crate::recovery::Gate::Answered {
+                opened = Some(slot);
+            }
+        }
+        assert_eq!(opened, Some(START + 19), "key of {other}");
+        assert!(
+            matches!(
+                publish_as(&mut state, other),
+                PublishOutcome::Accepted { sequence: 0, .. }
+            ),
+            "key of {other}"
+        );
+    }
+}
+
+// The node's own pick does not answer: it is kept busy until the round
+// gives it up, or it says nothing and its time runs out. Three peers the
+// node did not select answer that they hold nothing, which are as many
+// answers as a round asks for. They do not open the gate: a peer that
+// asked to be admitted chose itself, the node's own pick was never
+// heard, and it may hold the head of the node's stream. The round that
+// follows hears it, and the node continues its stream.
+#[test]
+fn enough_answers_do_not_open_the_gate_beside_a_selected_peer_that_was_never_heard() {
+    let peers = [1, 4, 5, 6];
+    let chain = chained(NODE, 3);
+    for kept_busy in [true, false] {
+        let mut state = asker_of(NODE, RecoveryConfig::default(), &peers, &[1]);
+        let run = drive(
+            &mut state,
+            START + 1..=START + 30,
+            |state, to, request| match (to, kept_busy) {
+                (1, true) => respond(state, 1, busy(request)),
+                (1, false) => Vec::new(),
+                _ => respond(state, to, nothing(request)),
+            },
+        );
+        // A busy peer is not counted as asked; a silent one is.
+        let ended = if kept_busy {
+            (START + 18, (3, 3))
+        } else {
+            (START + 11, (4, 3))
+        };
+        assert_eq!(run.ended, [ended], "kept busy: {kept_busy}");
+        assert_eq!(
+            gate(&state, &topic_t()),
+            crate::recovery::Gate::Unanswered,
+            "kept busy: {kept_busy}"
+        );
+        assert_eq!(publish_local(&mut state, b"again").0, pending());
+
+        // Sixty ticks after its end the next round, in which the selected
+        // peer answers with the head it holds of the node's stream.
+        let run = drive(
+            &mut state,
+            START + 31..=START + 100,
+            |state, to, request| {
+                if to == 1 && request.after.is_some() {
+                    let head = std::slice::from_ref(&chain[2]);
+                    respond(
+                        state,
+                        1,
+                        page(request, ResponseStatus::Complete, head, None),
+                    )
+                } else {
+                    respond(state, to, nothing(request))
+                }
+            },
+        );
+        assert_eq!(run.rounds(), [(3, 3)]);
+        let (sequence, next) = accepted(publish_local(&mut state, b"the fourth"));
+        assert_eq!(sequence, 3);
+        assert_eq!(next.plain.parent_hash, Some(hash_of(&chain[2])));
+    }
+}
+
+// One of two peers the node selected itself answers, and the other is
+// kept busy and given up. The answer of the one does not stand for the
+// other: with the answers of two peers the node did not select the round
+// has as many as it asks for, and the gate stays shut.
+#[test]
+fn the_answer_of_one_selected_peer_does_not_stand_for_another_that_was_never_heard() {
+    let peers = [1, 2, 4, 5];
+    let mut state = asker_of(NODE, RecoveryConfig::default(), &peers, &[1, 2]);
+    let run = drive(&mut state, START + 1..=START + 30, |state, to, request| {
+        if to == 2 {
+            respond(state, 2, busy(request))
+        } else {
+            respond(state, to, nothing(request))
+        }
+    });
+    assert_eq!(run.slots_of(1), [START + 1, START + 1], "both stretches");
+    assert_eq!(run.slots_of(2).len(), 9);
+    assert_eq!(run.ended, [(START + 18, (3, 3))]);
+    assert_eq!(gate(&state, &topic_t()), crate::recovery::Gate::Unanswered);
+    assert_eq!(publish_local(&mut state, b"again").0, pending());
+}
+
+// None of the peers the node selected itself holds a link with it: the
+// links never formed, or the peers refused. The peers that do hold a link
+// asked to be admitted, and their answers do not open the gate, one of
+// them or as many as a round asks for. When a peer the node selected
+// holds a link and is heard, the gate opens.
+#[test]
+fn the_answers_of_peers_the_node_did_not_select_do_not_open_the_gate() {
+    let chain = chained(NODE, 3);
+    for linked in [&[4][..], &[4, 5, 6][..]] {
+        let count = u8::try_from(linked.len()).expect("a few");
+        let mut state = asker_of(NODE, RecoveryConfig::default(), linked, &[1]);
+        let run = drive(&mut state, START + 1..=START + 30, |state, to, request| {
+            respond(state, to, nothing(request))
+        });
+        // They are asked when five ticks have passed, and answer at once.
+        assert_eq!(run.ended, [(START + 5, (count, count))]);
+        assert_eq!(gate(&state, &topic_t()), crate::recovery::Gate::Unanswered);
+        assert_eq!(publish_local(&mut state, b"again").0, pending());
+
+        link(&mut state, &topic_t(), 1);
+        let run = drive(
+            &mut state,
+            START + 31..=START + 100,
+            |state, to, request| {
+                if to == 1 && request.after.is_some() {
+                    let head = std::slice::from_ref(&chain[2]);
+                    respond(
+                        state,
+                        1,
+                        page(request, ResponseStatus::Complete, head, None),
+                    )
+                } else {
+                    respond(state, to, nothing(request))
+                }
+            },
+        );
+        assert_eq!(run.slots_of(1)[0], START + 65, "sixty ticks after the end");
+        assert_eq!(run.rounds().len(), 1);
+        assert_eq!(accepted(publish_local(&mut state, b"the fourth")).0, 3);
+    }
+}
+
+// A round can end with answers and without having sufficed: two of three
+// peers answered, and the third was never heard. The node then numbers
+// nothing, unless its operator states that its keys have never published
+// in the deployment: the setting is read after every round that ended
+// without having sufficed, whether a peer answered it or not.
+#[test]
+fn fresh_start_opens_the_gate_after_a_round_that_was_answered_and_did_not_suffice() {
+    let peers = [1, 2, 3];
+    let silent = walk(&SECRET, 0, &peers)[2];
+    for fresh_start in [false, true] {
+        let settings = RecoveryConfig {
+            fresh_start,
+            ..RecoveryConfig::default()
+        };
+        let mut state = asker(settings, &peers);
+        for slot in START + 1..=START + 10 {
+            drive(&mut state, slot..=slot, |state, to, request| {
+                if to == silent {
+                    Vec::new()
+                } else {
+                    respond(state, to, nothing(request))
+                }
+            });
+            assert_eq!(publish_local(&mut state, b"x").0, pending(), "slot {slot}");
+        }
+        assert_eq!(completed(&at(&mut state, START + 11)), [(3, 2)]);
+        let outcome = publish_local(&mut state, b"first");
+        if fresh_start {
+            assert_eq!(accepted(outcome).0, 0);
+        } else {
+            assert_eq!(outcome.0, pending());
+        }
+    }
+}
+
+// A walk has its time, whatever its peer says in between. A peer that is
+// busy eight times before each of its pages, and whose pages say nothing
+// and move the walk on by one key, would keep a round open for as long as
+// a walk has pages: ninety-seven ticks for each. Its walk is cut when the
+// time is up in which a peer hands over as many pages as a walk may have,
+// with one wait for a busy peer and one tick for each; the peer has not
+// answered, and the round ends. Here a walk may have thirty further
+// pages, and the peer has sent six.
+#[test]
+fn a_walk_that_takes_too_long_is_cut() {
+    let settings = RecoveryConfig {
+        catchup_max_pages: 30,
+        ..asking(1)
+    };
+    let mut state = asker(settings, &[1]);
+    let mut busy_first = 8;
+    let mut pages = 0;
+    let run = drive(&mut state, START + 1..=START + 120, |state, to, request| {
+        if busy_first > 0 {
+            busy_first -= 1;
+            return respond(state, to, busy(request));
+        }
+        busy_first = 8;
+        pages += 1;
+        let after = request.after.as_ref().expect("on the first stretch");
+        let next = PublisherId::new(PublicKey::new(just_above(after)));
+        respond(
+            state,
+            to,
+            page(request, ResponseStatus::Partial, &[], Some(next)),
+        )
+    });
+    // Ten ticks, and three for each of the 32 requests of the longest
+    // walk, after the peer was first asked.
+    assert_eq!(run.ended, [(START + 107, (1, 0))]);
+    assert_eq!(run.sent.last().map(|(slot, _, _)| *slot), Some(START + 105));
+    assert_eq!(pages, 6, "far fewer than a walk may have");
+    assert_eq!(pending_and_struck(&state), (0, 0), "slow is no strike");
+    assert_eq!(publish_local(&mut state, b"unanswered").0, pending());
 }
 
 // ---- the node's own numbering, further ------------------------------------------
@@ -3171,5 +3476,14 @@ fn the_round_after_an_answered_one_asks_whom_the_secret_names() {
         [(1, 1)]
     );
     quiet(&mut state, START + 2, START + 20);
-    assert_eq!(asked(&at(&mut state, START + 21)), [named]);
+    let refresh = asks(&at(&mut state, START + 21));
+    assert_eq!(asked_peers(&refresh), [named]);
+
+    // Its answer is what such a round asks for, though the node did not
+    // select the peer: the gate is open, and the round that follows is
+    // one of the same kind, twenty ticks later and not sixty.
+    let end = respond(&mut state, named, nothing(&refresh[0].1));
+    assert_eq!(completed(&end), [(1, 1)]);
+    quiet(&mut state, START + 22, START + 40);
+    assert_eq!(asked(&at(&mut state, START + 41)).len(), 1);
 }

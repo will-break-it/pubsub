@@ -28,12 +28,13 @@
 //!    publish on it ([`PublishRejection::Check`]);
 //! 6. the node can number the publication
 //!    ([`PublishRejection::Blocked`]): it published on the stream in this
-//!    process, or a catch-up round on the topic has ended with a peer's
-//!    answer, so that it knows of the messages under its key that its
-//!    peers hold (`Recovery::next_publication` has the rule in full). A
-//!    node that was just started, or that just began to subscribe to the
-//!    topic, refuses until then; the application asks again after the
-//!    `CatchUpCompleted` notification of the topic.
+//!    process, or a catch-up round on the topic has sufficed, so that it
+//!    knows of the messages under its key that its peers hold
+//!    (`Recovery::next_publication` has the rule in full). A node that
+//!    was just started, or that just began to subscribe to the topic,
+//!    refuses until then; the application asks again after the
+//!    `CatchUpCompleted` notification of the topic, and after the next
+//!    if it is refused again: a round can end without having sufficed.
 //!
 //! Only then is the message built, with the sequence number and the
 //! parent the node's record of the stream gives, and signed. It goes
