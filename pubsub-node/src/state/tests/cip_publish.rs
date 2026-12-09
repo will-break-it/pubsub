@@ -23,9 +23,9 @@ use proptest::prelude::*;
 
 use super::super::*;
 use super::cip_message::{
-    delivered, fingerprint, forwarded, forwards, hash_of, id, key, kinds, message, notifications,
-    payload_above_a_share, plain, ready, ready_node, ready_of, receive, restricted, sign,
-    small_store, store, strategies_of, topic_t, EPOCH, NODE,
+    caught_up, delivered, fingerprint, forwarded, forwards, hash_of, id, key, kinds, message,
+    notifications, payload_above_a_share, plain, ready, ready_node, ready_of, receive, restricted,
+    sign, small_store, store, strategies_of, topic_t, EPOCH, NODE,
 };
 use super::cip_recovery::{chained, install, largest, node, restricting, START};
 use super::*;
@@ -906,6 +906,9 @@ fn a_signed_message_the_message_path_drops_is_refused_with_its_cause() {
         named.clone(),
         TopicEntry::from_policy(PublicationPolicy::Open),
     );
+    // Written into the state like the topic itself: the node numbers a
+    // publication on it, and it is the form that refuses the message.
+    caught_up(&mut state, &named);
     let no_form = SignedMessage {
         plain: plain(4, named.clone(), 0, b"hello"),
         signature: Signature::new(vec![0; 64]),

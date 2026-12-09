@@ -79,6 +79,9 @@ pub enum DropCause {
     ServeBudgetExhausted,
     /// A response of the recovery exchange answers no request of the node.
     UnsolicitedResponse,
+    /// A response of the recovery exchange is not one a response to its
+    /// request may be.
+    MalformedResponse,
 }
 
 impl DropCause {
@@ -114,6 +117,7 @@ impl DropCause {
             Self::MalformedRequest => "malformed_request",
             Self::ServeBudgetExhausted => "serve_budget_exhausted",
             Self::UnsolicitedResponse => "unsolicited_response",
+            Self::MalformedResponse => "malformed_response",
         }
     }
 
@@ -144,7 +148,7 @@ mod tests {
 
     /// Every cause, written out: a cause added to the enum is added here by
     /// the `match` below, which does not compile without it.
-    const ALL: [DropCause; 24] = [
+    const ALL: [DropCause; 25] = [
         DropCause::NotLinked,
         DropCause::TopicNotSubscribed,
         DropCause::TopicNotRegistered,
@@ -169,6 +173,7 @@ mod tests {
         DropCause::MalformedRequest,
         DropCause::ServeBudgetExhausted,
         DropCause::UnsolicitedResponse,
+        DropCause::MalformedResponse,
     ];
 
     /// The position of a cause in [`ALL`]. Exhaustive, so that a new cause
@@ -199,6 +204,7 @@ mod tests {
             DropCause::MalformedRequest => 21,
             DropCause::ServeBudgetExhausted => 22,
             DropCause::UnsolicitedResponse => 23,
+            DropCause::MalformedResponse => 24,
         }
     }
 

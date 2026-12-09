@@ -25,6 +25,10 @@
 //! - [`wire`]: the recovery exchange, the two requests a node sends a
 //!   linked peer for messages it missed and the answer to each
 //!   ([`RecoveryMessage`]), and their bodies as a session carries them.
+//! - `requester`: the node as the one that asks. The catch-up rounds,
+//!   in which it asks its peers on a topic for the newest message they
+//!   hold of each publisher; whom it asks and for which page; what it
+//!   refuses a response for.
 //! - `Recovery`: what a node in the CIP profile holds of all this, its
 //!   settings, its store, its tracks, what it may still serve, where each
 //!   stream it publishes on stands and the last tick it was told. The
@@ -36,6 +40,7 @@
 
 mod chain;
 pub mod config;
+mod requester;
 mod serve;
 #[cfg_attr(
     not(test),
@@ -58,6 +63,9 @@ use crate::topic::TopicId;
 
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
+pub(crate) use requester::{
+    bound_below, check_heads, AskLimits, Completed, Gate, Neighbours, PageEnd, Requester,
+};
 pub(crate) use serve::{
     catch_up_response_bytes, range_response_bytes, serve_heads, serve_range, Charge, PeerClass,
     ServeBudget, ServeLimits,
@@ -129,8 +137,13 @@ pub const ACCEPT_HEAD_RESERVE: u64 = ACCEPT_BUCKET_CAPACITY / 2;
 /// Why the node cannot number its next publication on a stream.
 #[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
 pub enum PublishBlocked {
-    /// The node knows that the stream has messages and does not know the
-    /// last of them: it cannot name the message its next one follows.
+    /// The node does not know the last message of the stream yet. It has
+    /// not published on the stream in this process, and it has not yet
+    /// asked its peers on the topic what they hold and had an answer of
+    /// one, so it cannot tell whether a message under its key exists that
+    /// it does not hold. Or it knows that the stream has messages and
+    /// does not know the last of them by its hash, and cannot name the
+    /// message its next one follows.
     #[error("the node does not know the last message of this stream yet")]
     CatchUpPending,
     /// Somebody else publishes on the stream with the key the node would
@@ -186,6 +199,9 @@ pub(crate) struct Recovery {
     /// for each topic and key the node published under, and the keys are
     /// the node's own and the topics those it subscribed to.
     cursors: BTreeMap<StreamKey, PublisherCursor>,
+    /// The node as the one that asks: its catch-up rounds, the requests
+    /// it has pending and the peers it asks nothing more in this epoch.
+    pub(crate) requester: Requester,
 }
 
 impl Recovery {
@@ -201,6 +217,7 @@ impl Recovery {
             serve,
             now: 0,
             cursors: BTreeMap::new(),
+            requester: Requester::default(),
         }
     }
 
@@ -216,16 +233,26 @@ impl Recovery {
     ///   node knows to be taken, which a publisher must not sign
     ///   ([`PublishBlocked::OwnEquivocation`]). A second content at the
     ///   position of the node's last publication does not block: the
-    ///   node continues its own.
-    /// - A stream the node has not published on in this process and
-    ///   tracks, having accepted messages of it from its peers, continues
-    ///   after its head, with the message accepted there as the parent.
-    ///   Two messages accepted there are a conflict the node cannot
-    ///   continue ([`PublishBlocked::OwnEquivocation`]), and a head whose
-    ///   message the node no longer knows by its hash has no parent to
-    ///   name ([`PublishBlocked::CatchUpPending`]).
-    /// - A stream the node knows nothing of begins at sequence number
-    ///   zero.
+    ///   node continues its own. The block ends when a catch-up round on
+    ///   the topic is answered ([`follow_heads`](Self::follow_heads)).
+    /// - For any other stream the node first has to have asked its peers:
+    ///   a catch-up round on the topic has to have ended in this process
+    ///   with a peer answering ([`Gate::Answered`]). Until then the node
+    ///   cannot tell a stream it never published on from one it
+    ///   published on before it was restarted, and numbers nothing
+    ///   ([`PublishBlocked::CatchUpPending`]). A round that ended with no
+    ///   peer answering opens the gate only for a node whose operator
+    ///   states that its keys have never published in the deployment
+    ///   (`fresh_start`).
+    /// - Behind the gate, a stream the node tracks, having accepted
+    ///   messages of it from its peers, continues after its head, with
+    ///   the message accepted there as the parent. Two messages accepted
+    ///   there are a conflict the node cannot continue
+    ///   ([`PublishBlocked::OwnEquivocation`]), and a head whose message
+    ///   the node no longer knows by its hash has no parent to name
+    ///   ([`PublishBlocked::CatchUpPending`]).
+    /// - Behind the gate, a stream the node knows nothing of begins at
+    ///   sequence number zero.
     ///
     /// Reads the state and changes nothing: a sequence number is taken
     /// when the publication is accepted
@@ -250,20 +277,65 @@ impl Recovery {
             }
             return after(cursor.sequence, cursor.hash.clone());
         }
+        let asked = match self.requester.gate(&stream.topic) {
+            Gate::Answered => true,
+            Gate::Unanswered => self.config.fresh_start,
+            Gate::Pending => false,
+        };
+        if !asked {
+            return Err(PublishBlocked::CatchUpPending);
+        }
         let Some(track) = self.tracks.get(stream) else {
             return Ok((0, None));
         };
-        let head = track.head();
-        // What was accepted at the head, as the acceptance point reads
-        // it: what the track remembers of the position, or else what the
-        // store's slot records.
-        let accepted = track
-            .contents(head)
-            .map_or_else(|| self.store.slot_hashes(stream, head), Contents::hashes);
-        match accepted.as_slice() {
+        match self.head_contents(stream, track).as_slice() {
             [] => Err(PublishBlocked::CatchUpPending),
-            [only] => after(head, only.clone()),
+            [only] => after(track.head(), only.clone()),
             _ => Err(PublishBlocked::OwnEquivocation),
+        }
+    }
+
+    /// What was accepted at the head of `stream`, as the acceptance point
+    /// reads it: what the track remembers of the position, or else what
+    /// the store's slot records.
+    fn head_contents(&self, stream: &StreamKey, track: &StreamTrack) -> Vec<MessageHash> {
+        let head = track.head();
+        track
+            .contents(head)
+            .map_or_else(|| self.store.slot_hashes(stream, head), Contents::hashes)
+    }
+
+    /// A catch-up round on `topic` ended with a peer answering: every
+    /// stream of the topic the node numbers, whose head is above the last
+    /// message the node published on it, continues after that head, if
+    /// the node knows exactly one message there.
+    ///
+    /// A message under the node's key above its own last publication
+    /// blocks the next ([`next_publication`](Self::next_publication)):
+    /// the node cannot tell from one message how far the stream reaches.
+    /// When it has asked its peers and one answered, it knows the stream's
+    /// head as well as a node does that was restarted without its record,
+    /// and continues from it as that node would. A head with two messages
+    /// stays a block.
+    pub(crate) fn follow_heads(&mut self, topic: &TopicId) {
+        let behind: Vec<(StreamKey, u64, MessageHash)> = self
+            .cursors
+            .iter()
+            .filter(|(stream, _)| stream.topic == *topic)
+            .filter_map(|(stream, cursor)| {
+                let track = self.tracks.get(stream)?;
+                if track.head() <= cursor.sequence {
+                    return None;
+                }
+                match self.head_contents(stream, track).as_slice() {
+                    [only] => Some((stream.clone(), track.head(), only.clone())),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (stream, sequence, hash) in behind {
+            self.cursors
+                .insert(stream, PublisherCursor { sequence, hash });
         }
     }
 
@@ -312,9 +384,15 @@ impl Recovery {
         self.cursors.get(stream)
     }
 
-    /// The counters of the recovery state, for the status view. The node
-    /// sends no request of the recovery exchange yet, so none is
-    /// outstanding and no peer is left out.
+    /// The node asks nobody on `topic` and numbers its publications as if
+    /// a peer had answered it there: for a test about something else,
+    /// whose links a fixture wrote into the state.
+    #[cfg(test)]
+    pub(crate) fn assume_caught_up(&mut self, topic: &TopicId) {
+        self.requester.assume_answered(topic, self.now);
+    }
+
+    /// The counters of the recovery state, for the status view.
     pub(crate) fn status(&self) -> RecoveryStatus {
         let (streams, declared_gaps) = self.tracks.counts();
         RecoveryStatus {
@@ -322,8 +400,8 @@ impl Recovery {
             cached_messages: self.store.len(),
             cached_bytes: self.store.bytes(),
             declared_gaps,
-            outstanding_requests: 0,
-            struck_peers: 0,
+            outstanding_requests: self.requester.outstanding(),
+            struck_peers: self.requester.struck_peers(),
         }
     }
 }

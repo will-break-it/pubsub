@@ -12,10 +12,10 @@ use proptest::prelude::*;
 use super::super::recovery::{accept, AcceptRefusal};
 use super::super::*;
 use super::cip_link::{
-    accepted, admitted, admitted_count, delivered, dialled, enters, holds_nothing_for, id, ids,
-    is_linked, is_reply, link_key, link_message, link_sends, member, on_topic, picking, primed,
-    rejected, request, selected, snapshot, snapshot_of, strategies, topic_snapshot, topic_t,
-    valid_at, Act, Binding, ACTS,
+    accepted, admitted, admitted_count, beside_catch_up, delivered, dialled, enters,
+    holds_nothing_for, id, ids, is_linked, is_reply, link_key, link_message, link_sends, member,
+    on_topic, picking, primed, rejected, request, selected, snapshot, snapshot_of, strategies,
+    topic_snapshot, topic_t, valid_at, Act, Binding, ACTS,
 };
 use super::*;
 use crate::chain::BlockRef;
@@ -1047,7 +1047,7 @@ proptest! {
 fn retry_slots(state: &mut NodeState, installed_at: u64, slots: u64) -> Vec<u64> {
     let mut passes = Vec::new();
     for offset in 1..=slots {
-        let effects = apply(state, tick(installed_at + offset));
+        let effects = beside_catch_up(apply(state, tick(installed_at + offset)));
         if !effects.is_empty() {
             assert_eq!(dialled(state, &effects), ids(1..=2), "offset {offset}");
             passes.push(offset);
@@ -1103,7 +1103,7 @@ fn the_interval_of_the_later_dial_passes_is_the_configured_one() {
     );
     // One slot and not none: the pass of a slot is made once, also when
     // the slot is told again or a prepared epoch arrives in it.
-    assert!(apply(&mut state, tick(start + 35)).is_empty());
+    assert!(beside_catch_up(apply(&mut state, tick(start + 35))).is_empty());
     let ahead = cip_inputs(2, topic_snapshot(2));
     assert!(apply(&mut state, prepared(ahead)).is_empty());
 
@@ -1144,7 +1144,7 @@ fn a_repeated_pass_asks_only_the_peers_that_have_not_answered() {
     apply(&mut state, accepted(1));
     apply(&mut state, rejected(2));
 
-    let effects = apply(&mut state, tick(1));
+    let effects = beside_catch_up(apply(&mut state, tick(1)));
     assert_eq!(dialled(&state, &effects), ids([3]));
     assert!(is_linked(&state, 1));
     assert!(holds_nothing_for(&state, 2));

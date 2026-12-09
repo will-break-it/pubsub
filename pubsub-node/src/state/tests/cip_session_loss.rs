@@ -17,9 +17,9 @@ use proptest::prelude::*;
 
 use super::super::*;
 use super::cip_link::{
-    accepted, admitted, admitted_count, dialled, enters, holds_nothing_for, id, ids, is_linked,
-    is_reply, link_key, link_message, on_topic, on_topic_remembering, picking, rejected, request,
-    selected, snapshot, strategies, topic_t, Act, Binding,
+    accepted, admitted, admitted_count, beside_catch_up, dialled, enters, holds_nothing_for, id,
+    ids, is_linked, is_reply, link_key, link_message, on_topic, on_topic_remembering, picking,
+    rejected, request, selected, snapshot, strategies, topic_t, Act, Binding,
 };
 use super::*;
 
@@ -205,13 +205,14 @@ fn the_dial_pass_the_slot_clock_brings_asks_again() {
     apply(&mut state, accepted(1));
     // The retries of the install, which find the link held.
     for slot in 1..=40 {
-        assert!(apply(&mut state, tick(slot)).is_empty(), "slot {slot}");
+        let pass = beside_catch_up(apply(&mut state, tick(slot)));
+        assert!(pass.is_empty(), "slot {slot}");
     }
 
     assert!(apply(&mut state, session_lost(1)).is_empty());
     let mut asked_at = None;
     for slot in 41..CIP_EPOCH_SLOTS {
-        let pass = apply(&mut state, tick(slot));
+        let pass = beside_catch_up(apply(&mut state, tick(slot)));
         if !pass.is_empty() {
             assert_eq!(dialled(&state, &pass), ids([1]));
             asked_at = Some(slot);

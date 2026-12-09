@@ -1685,7 +1685,7 @@ mod tests {
         use crate::peer::PeerId;
         use crate::profile::{CipProfile, DeploymentId, Profile, ProfileError};
         use crate::received::Origin;
-        use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig};
+        use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig, RecoveryMessage};
         use crate::state::{EpochConfig, EpochPhase, LinkStatus, PopulationRange};
         use crate::strategies::acceptance::UnifiedAcceptance;
         use crate::strategies::config::{CipStrategyParams, NodeStrategies};
@@ -2672,11 +2672,18 @@ mod tests {
 
         /// What the node sent from the `from`-th message on: the peer and
         /// the action of each, which must be a link message on the topic.
+        /// What it asks a linked peer in a catch-up round is left out.
         fn link_sends(probe: &Probe, from: usize) -> Vec<(PeerId, ConnectionAction)> {
             probe
                 .sent()
                 .into_iter()
                 .skip(from)
+                .filter(|(_, message)| {
+                    !matches!(
+                        message,
+                        Message::Recovery(RecoveryMessage::CatchUpRequest(_))
+                    )
+                })
                 .map(|(to, message)| {
                     let Message::Link(link) = message else {
                         panic!("the node sent something that is no link message");
@@ -2884,8 +2891,18 @@ mod tests {
             settle().await;
             assert_eq!(linked(&nodes[0]), BTreeSet::from([identity(2)]));
             assert_eq!(linked(&nodes[1]), BTreeSet::from([identity(1)]));
+            // The next slot: each node asks the other for the heads of
+            // the topic's streams and is answered, so that it numbers its
+            // publications from then on.
+            for node in &nodes {
+                node.events().push(Event::SlotTick { slot: PAIRED_AT });
+            }
+            settle().await;
             (nodes, sinks)
         }
+
+        /// The slot the nodes of [`pair_of`] are at.
+        const PAIRED_AT: Slot = Slot(3 * EPOCH_SLOTS + 1);
 
         /// [`pair_of`] the two nodes alone, with their parts as they are.
         async fn pair() -> (Vec<Node>, Vec<Arc<Collected>>) {
@@ -3189,12 +3206,16 @@ mod tests {
         }
 
         /// The sink of an application that fails: it panics at the first
-        /// thing it is told.
+        /// message it is told of. (That a catch-up round ended it takes:
+        /// the nodes of [`pair_of`] were told so before the test begins.)
         struct Failing;
 
         impl NotificationSink for Failing {
-            fn notify(&self, _notification: AppNotification) {
-                panic!("the sink of this test fails");
+            fn notify(&self, notification: AppNotification) {
+                assert!(
+                    matches!(notification, AppNotification::CatchUpCompleted { .. }),
+                    "the sink of this test fails"
+                );
             }
         }
 
@@ -3405,9 +3426,7 @@ mod tests {
             // Events that leave the status as it is: the slot the node is
             // at, told again; a request it refuses; a message from a node
             // it holds no link with.
-            node.events().push(Event::SlotTick {
-                slot: Slot(3 * EPOCH_SLOTS),
-            });
+            node.events().push(Event::SlotTick { slot: PAIRED_AT });
             let refused =
                 answered(node.publish_local(topic(), Some(signer(2).public_key()), payload(b"x")))
                     .await;
@@ -3425,12 +3444,12 @@ mod tests {
             // The clock moves on: the status says so, and the watcher is
             // woken.
             node.events().push(Event::SlotTick {
-                slot: Slot(3 * EPOCH_SLOTS + 1),
+                slot: Slot(PAIRED_AT.0 + 1),
             });
             settle().await;
             assert!(watcher.has_changed().expect("the node lives"));
             let seen = Arc::clone(&watcher.borrow_and_update());
-            assert_eq!(seen.now_slot, Slot(3 * EPOCH_SLOTS + 1));
+            assert_eq!(seen.now_slot, Slot(PAIRED_AT.0 + 1));
             assert_eq!(*seen, node.status());
 
             // An accepted publication changes the counters of the store.

@@ -8,8 +8,9 @@
 //! none is another, [`UNSTATED_RETENTION`], so that a test that passes read
 //! the topic's. An install clears the links, as it does in a
 //! node; the fixture then writes active links back into the state, the
-//! handshake having its own tests. Time passes as the slot clock's tick,
-//! through `apply`.
+//! handshake having its own tests, and has the catch-up round of the
+//! install end as answered, the rounds having theirs. Time passes as the
+//! slot clock's tick, through `apply`.
 //!
 //! The messages are those of `cip_message` ([`message`], [`sized`],
 //! [`bulk`]), which name no parent, and where a test is about the parent
@@ -22,9 +23,10 @@ use proptest::prelude::*;
 use super::super::recovery::{accept, Accepted};
 use super::super::*;
 use super::cip_message::{
-    assert_dropped_unchanged, bulk, clique_under, flood, forwarded, forwards, hash_of, id, key,
-    link, member, message, narrow_streams, notifications, plain, profile, publish, receive, sign,
-    sized, smallest_store, spread, store, strategies_of, topic_t, Entry, BULK, CAST, EPOCH, NODE,
+    assert_dropped_unchanged, bulk, caught_up, clique_under, flood, forwarded, forwards, hash_of,
+    id, key, link, member, message, narrow_streams, notifications, plain, profile, publish,
+    receive, sign, sized, smallest_store, spread, store, strategies_of, topic_t, Entry, BULK, CAST,
+    EPOCH, NODE,
 };
 use super::*;
 use crate::chain::BlockRef;
@@ -129,6 +131,10 @@ pub(super) fn install_as(
         for peer in linked {
             link(state, &topic, *peer);
         }
+        // The fixture answers for the peers it linked: the catch-up round
+        // of the install is taken to have ended with an answer, and the
+        // node asks nobody (`cip_catch_up` has the rounds).
+        caught_up(state, &topic);
     }
     notifications(&effects)
 }

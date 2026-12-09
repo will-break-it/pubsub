@@ -43,7 +43,8 @@ pub struct RecoveryConfig {
     /// reported as not recovered.
     pub range_peers_per_pass: u8,
     /// How long a range reported as not recovered rests before it is asked
-    /// for again, in ticks.
+    /// for again, and how long a catch-up round that no peer answered
+    /// rests before the next begins, in ticks.
     pub retry_ticks: u64,
     /// The longest a peer or a range is left alone after repeated failures,
     /// in ticks.
@@ -53,13 +54,20 @@ pub struct RecoveryConfig {
     /// How many peers a catch-up round asks at most, when answers are
     /// missing.
     pub catchup_peers_max: u8,
-    /// How long a catch-up round waits for the peers the node selected
-    /// itself before it asks others, in ticks.
+    /// How long a catch-up round asks only the peers the node selected
+    /// itself before it asks others, in ticks. A round that no peer has
+    /// answered does not end before this and `request_timeout_ticks` have
+    /// passed since it began.
     pub catchup_fallback_ticks: u64,
-    /// How often catch-up is repeated within an epoch, in ticks. Zero: never.
+    /// How long after a catch-up round that a peer answered the next
+    /// begins, which asks one peer, in ticks. Zero: never.
     pub catchup_refresh_ticks: u64,
     /// How many further pages of a partial catch-up answer are asked of one
-    /// peer.
+    /// peer. A peer whose pages run out before it has said everything is
+    /// not counted as having answered. A page holds the heads of at most
+    /// 64 publishers, so under the default one peer hands over the heads
+    /// of some 16,000 publishers of a topic; the nodes of a topic with
+    /// more need a higher setting to be answered at all.
     pub catchup_max_pages: u16,
     /// How many requests may be unanswered at once.
     pub max_inflight_total: u8,
@@ -106,8 +114,11 @@ pub struct RecoveryConfig {
     pub snapshot_interval_ticks: u64,
     /// The operator's statement that the node's keys have never published in
     /// this deployment. With it a node that knows no earlier publication of
-    /// its own, and found no peer to ask, starts at sequence number zero;
-    /// without it such a node does not publish.
+    /// its own starts at sequence number zero once a catch-up round on the
+    /// topic has ended without a peer's answer; without it such a node does
+    /// not publish until a peer has answered. Before a round has ended the
+    /// node does not publish either way, and a node that a peer answered
+    /// does not read the setting.
     pub fresh_start: bool,
 }
 

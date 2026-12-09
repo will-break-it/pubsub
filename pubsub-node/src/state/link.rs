@@ -276,12 +276,20 @@ fn rejected(state: &mut NodeState, emitter: PeerId, topic: TopicId) -> Vec<Effec
 /// node holds any more and is dropped; the dial pass that follows asks
 /// again.
 ///
-/// A node that holds no link with the peer is not changed.
+/// A request of the recovery exchange the node has pending at the peer is
+/// pending no longer, and the catch-up round that waited for its answer
+/// asks another peer. The peer is not held to it: it is asked again in a
+/// later round like any other.
+///
+/// A node that holds no link with the peer, and waits for no answer of
+/// it, is not changed.
 pub(super) fn handle_peer_disconnected(state: &mut NodeState, peer: &PeerId) -> Vec<Effect> {
     let held = state.upstream.len() + state.downstream.len();
     state.upstream.retain(|key, _| key.peer != *peer);
     state.downstream.retain(|key, _| key.peer != *peer);
     let dropped = held.saturating_sub(state.upstream.len() + state.downstream.len());
+    // What the node asked the peer is not answered any more.
+    super::recovery::on_peer_disconnected(state, peer);
     if dropped > 0 {
         tracing::info!(
             target: "pubsub_node::node",

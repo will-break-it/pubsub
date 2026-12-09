@@ -518,7 +518,7 @@ fn the_recovery_counters_follow_what_the_node_accepts_and_declares() {
     assert_eq!(
         (held.outstanding_requests, held.struck_peers),
         (0, 0),
-        "the node asks nobody yet"
+        "the fixture's node asks nobody"
     );
 
     // The grace period ends: the gap of stream 4 is declared.

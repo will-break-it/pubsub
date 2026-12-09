@@ -774,7 +774,11 @@ pub(crate) enum Effect {
     /// **A severed link**: an `Active` upstream forwarded a payload that
     /// failed signature verification after passing every earlier check
     /// (FR-017), and the transition removed the link that admitted it. The
-    /// executor logs it (`connection_severed`, warn).
+    /// executor logs it (`connection_severed`, warn). In the CIP profile
+    /// the same is said of a peer whose answer to a catch-up request
+    /// carries such a message: the node asked the peer because it holds a
+    /// link with it on the topic, and gives up every link it holds with
+    /// the peer there.
     ///
     /// **A link-handshake violation** (CIP profile): the peer delivered a
     /// link message that carries another emitter than itself, or whose
@@ -1546,28 +1550,7 @@ fn record_and_fanout(
             Origin::Local => DeliverySource::Publish,
             Origin::Peer(_) => DeliverySource::Dissemination,
         };
-        let mut effects = Vec::new();
-        let accepted = recovery::accept(state, &signed, hash, origin.clone(), source, &mut effects);
-        return match accepted {
-            Ok(recovery::Accepted::Delivered { .. }) => {
-                let forwards = fanout(state, &signed.plain.topic, &signed, &origin, exclude);
-                effects.extend(forwards);
-                (Ok(()), effects)
-            }
-            Err(refusal) => {
-                let cause = DropCause::from(refusal);
-                tracing::info!(
-                    target: "pubsub_node::node",
-                    event = "message_dropped",
-                    cause = cause.log_tag(),
-                    self_id = %state.self_id,
-                    topic = %signed.plain.topic,
-                    publisher_id = %signed.plain.publisher_id,
-                );
-                // The acceptance point appends nothing when it refuses.
-                (Err(cause), Vec::new())
-            }
-        };
+        return accept_and_fanout(state, &signed, hash, &origin, source, exclude);
     }
     // `insert` returns false if the hash was already present: that is the
     // duplicate, dropped before any record or fan-out.
@@ -1590,6 +1573,44 @@ fn record_and_fanout(
         message: Message::Dissemination(signed),
     });
     (Ok(()), effects)
+}
+
+/// The record point of the CIP profile: hand a verified message to the
+/// acceptance point ([`recovery::accept`]) and, if it is accepted, forward
+/// it after its notifications. `source` says what brought the message: a
+/// publication, a peer's delivery on a link, or a peer's answer to a
+/// request of the node, which takes this way like any other message. A
+/// refused message has no effect.
+fn accept_and_fanout(
+    state: &mut NodeState,
+    signed: &SignedMessage,
+    hash: MessageHash,
+    origin: &Origin,
+    source: DeliverySource,
+    exclude: Option<&PeerId>,
+) -> (MessageOutcome, Vec<Effect>) {
+    let mut effects = Vec::new();
+    let accepted = recovery::accept(state, signed, hash, origin.clone(), source, &mut effects);
+    match accepted {
+        Ok(recovery::Accepted::Delivered { .. }) => {
+            let forwards = fanout(state, &signed.plain.topic, signed, origin, exclude);
+            effects.extend(forwards);
+            (Ok(()), effects)
+        }
+        Err(refusal) => {
+            let cause = DropCause::from(refusal);
+            tracing::info!(
+                target: "pubsub_node::node",
+                event = "message_dropped",
+                cause = cause.log_tag(),
+                self_id = %state.self_id,
+                topic = %signed.plain.topic,
+                publisher_id = %signed.plain.publisher_id,
+            );
+            // The acceptance point appends nothing when it refuses.
+            (Err(cause), Vec::new())
+        }
+    }
 }
 
 /// Transition for a locally-originated publish (`Event::Publish`).

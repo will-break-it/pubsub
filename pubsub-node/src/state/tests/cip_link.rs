@@ -421,6 +421,25 @@ pub(super) fn link_sends(state: &NodeState, effects: &[Effect]) -> Vec<(PeerId, 
         .collect()
 }
 
+/// A batch of effects without what the catch-up put into it: the requests
+/// a round sends to a linked peer and the notification that a round ended.
+/// A tick of the slot clock carries both beside the dial pass; the rounds
+/// have their own tests (`cip_catch_up`).
+pub(super) fn beside_catch_up(effects: Vec<Effect>) -> Vec<Effect> {
+    effects
+        .into_iter()
+        .filter(|effect| {
+            !matches!(
+                effect,
+                Effect::Send {
+                    message: Message::Recovery(crate::recovery::RecoveryMessage::CatchUpRequest(_)),
+                    ..
+                } | Effect::Notify(AppNotification::CatchUpCompleted { .. })
+            )
+        })
+        .collect()
+}
+
 /// The peers a batch of effects sends a `Request` on the topic to, and
 /// nothing else.
 pub(super) fn dialled(state: &NodeState, effects: &[Effect]) -> BTreeSet<PeerId> {

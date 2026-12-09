@@ -8,6 +8,7 @@
 //! re-exported `pub(crate)` so each submodule picks them up via `use super::*`.
 
 mod apply_basics;
+mod cip_catch_up;
 mod cip_epoch;
 mod cip_link;
 mod cip_message;

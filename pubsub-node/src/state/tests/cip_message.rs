@@ -440,7 +440,21 @@ pub(super) fn ready_of(
     for peer in linked {
         link(&mut state, &topic_t(), *peer);
     }
+    // The fixture wrote the links, and it answers for the peers too: the
+    // node numbers its publications as one whose peers answered it, and
+    // asks nobody. The catch-up has its own tests (`cip_catch_up`).
+    caught_up(&mut state, &topic_t());
     (state, verifier)
+}
+
+/// Have the state take its peers on `topic` to have answered a catch-up
+/// round: it numbers its publications there, and asks nobody.
+pub(super) fn caught_up(state: &mut NodeState, topic: &TopicId) {
+    state
+        .recovery
+        .as_mut()
+        .expect("a CIP-profile state has its recovery state")
+        .assume_caught_up(topic);
 }
 
 /// [`ready_with`] under the default settings.
