@@ -81,6 +81,14 @@
 //! - [`PeerDirectory`] — the two questions the transport has about a peer
 //!   before it spends anything on it: where the registry says the peer can
 //!   be reached, and whether it is registered at all.
+//! - [`TcpNetwork`] — the network of a node of the CIP profile: one
+//!   authenticated session with each peer the node's state addresses and
+//!   with each registered peer that addresses it, over TCP, carrying the
+//!   protocol messages of [`wire`] in frames that are authenticated one by
+//!   one. It is made with a [`TcpConfig`], whose [`TransportLimits`] bound
+//!   what a peer or a stranger can make it hold or wait for, and reports
+//!   what it has counted as [`TransportStats`]. This is the first part of
+//!   it: no node is run on it yet.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
@@ -164,7 +172,10 @@ pub use message::{
     ConnectionAction, ConnectionMessage, HandshakeKind, LinkMessage, Message, MessagePayload,
     PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,
 };
-pub use network::{InMemoryNetwork, Network, NetworkHandle, PeerDirectory};
+pub use network::{
+    InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, TcpConfig, TcpNetwork,
+    TransportError, TransportLimits, TransportStats,
+};
 pub use node::{Node, NodeParts};
 pub use peer::{PeerId, PeerIdError};
 pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};

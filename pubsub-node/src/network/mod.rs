@@ -31,17 +31,11 @@ mod directory;
 mod in_memory;
 #[cfg(test)]
 pub(crate) mod probe;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the session and frame layers have no caller until the TCP network exists"
-    )
-)]
 mod tcp;
 
 pub use directory::PeerDirectory;
 pub use in_memory::InMemoryNetwork;
+pub use tcp::{QueueBound, TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats};
 
 /// Network-layer routing wrapper: carries a [`Message`] from a sender's
 /// [`PeerId`] to a receiver's mailbox.
@@ -73,7 +67,7 @@ pub(crate) enum Inbound {
         not(test),
         expect(
             dead_code,
-            reason = "said by a network that holds sessions, which the TCP network is the first to do"
+            reason = "the TCP network holds sessions and does not say yet that one ended"
         )
     )]
     PeerDisconnected(PeerId),
@@ -111,6 +105,8 @@ pub trait Network: Send + Sync + 'static {
 pub(crate) enum NetworkSender {
     /// The in-process network.
     InMemory(in_memory::InMemorySender),
+    /// The network of sessions over TCP.
+    Tcp(tcp::TcpSender),
     /// A sender that keeps what it is asked, for the tests of the shell.
     #[cfg(test)]
     Probe(probe::ProbeSender),
@@ -127,6 +123,10 @@ impl NetworkSender {
     ) -> Result<(), NetworkError> {
         match self {
             Self::InMemory(sender) => sender.send(from, to, message).await,
+            // The sender of a frame is the identity the session
+            // authenticated, which is the network's own: `from` has
+            // nothing to add.
+            Self::Tcp(sender) => sender.send(to, &message),
             #[cfg(test)]
             Self::Probe(sender) => {
                 sender.sent(to, message);
@@ -145,6 +145,7 @@ impl NetworkSender {
     pub(crate) fn report_violation(&self, peer: &PeerId) {
         match self {
             Self::InMemory(sender) => sender.report_violation(peer),
+            Self::Tcp(sender) => sender.report_violation(peer),
             #[cfg(test)]
             Self::Probe(sender) => sender.reported(peer),
         }
@@ -251,13 +252,6 @@ impl InboundWindow {
     /// A window of no place would admit nothing, ever, and is taken as a
     /// window of one. A size above what the semaphore counts is taken as
     /// that.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "built by a network that reads frames off sockets, which the TCP network is the first to do"
-        )
-    )]
     pub(crate) fn new(frames: usize) -> Self {
         Self {
             permits: Semaphore::new(frames.clamp(1, Semaphore::MAX_PERMITS)),
@@ -270,13 +264,6 @@ impl InboundWindow {
     /// asked for.
     ///
     /// A caller that stops waiting has taken nothing.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by a network that reads frames off sockets, which the TCP network is the first to do"
-        )
-    )]
     pub(crate) async fn admit(&self) {
         // The semaphore is never closed, so a place is always given in the
         // end; were it closed, nothing would be taken and nothing counted.

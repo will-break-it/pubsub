@@ -54,13 +54,6 @@ use crate::recovery::wire::{
     CatchUpRequestBody, CatchUpResponseBody, RangeRequestBody, RangeResponseBody,
 };
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "core values and wire values meet where a network sends and receives over sessions"
-    )
-)]
 pub(crate) mod convert;
 pub mod link;
 
