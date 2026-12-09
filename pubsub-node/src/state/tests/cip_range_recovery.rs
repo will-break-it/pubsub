@@ -952,6 +952,33 @@ fn a_peer_excluded_from_range_requests_is_still_asked_for_heads() {
     assert_eq!((heads(&effects), asked(&effects)), (1, vec![]));
 }
 
+// And the other way round: a peer that lets a request of a catch-up round
+// run out has shown that it does not answer, and is asked for no range
+// for as long as one that let a range request run out.
+#[test]
+fn a_peer_that_lets_a_catch_up_request_run_out_is_asked_for_no_range_for_a_while() {
+    let mut state = cip_state_recovering(
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(NODE)),
+        strategies_of(NODE),
+        paced(2, 1, 16),
+    );
+    cip_install(&mut state, EPOCH, snapshot_with([]));
+    link(&mut state, &topic_t(), 1);
+    state.selected.insert((topic_t(), id(1)));
+    // The round asks node 1 at slot 1, and nothing is missing.
+    assert_eq!(status(&state).outstanding_requests, 0);
+    assert!(range_asks(&at(&mut state, 1)).is_empty());
+    assert_eq!(status(&state).outstanding_requests, 1);
+    // Its request runs out at slot 3. A gap is revealed after that.
+    at(&mut state, 3);
+    assert_eq!(status(&state).outstanding_requests, 0);
+    another_gap(&mut state, 2);
+
+    assert!(range_asks(&at(&mut state, 4)).is_empty(), "excluded");
+    assert_eq!(asked(&at(&mut state, 5)), [1]);
+}
+
 // ---- a session that ends ---------------------------------------------------
 
 // The end of a peer's session fails what the node had pending at it. The
