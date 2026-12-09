@@ -3066,6 +3066,14 @@ its allowance meanwhile.
       among them a property that what `serve_range` serves passes
       `check_run`, and three tests in `tracker.rs`. Fifty-one single
       changes to the code each fail a named test (W34-16).
+      After the review (addendum 33, F211–F224): the table had a row
+      that did not fail in the form the review ran, and ten behaviours
+      no test held. Twenty-one tests are added (fifteen through `apply`,
+      six beside the requester), one of `tracker.rs` is replaced, and
+      the disconnect test and the property are changed so that the
+      first holds "without exclusion" and the second moves the honest
+      peer; W34-18 has the single change each fails under and which of
+      them failed against the code as the review found it.
 - [x] T122 [US7] Implement. Scope: DESIGN 14.7; the scheduling, range-response
       and timeout algorithms of App D section 3. Files:
       `src/recovery/requester.rs`, `src/state/recovery.rs`,
@@ -3087,6 +3095,15 @@ its allowance meanwhile.
       note from the review of WP31); one `GapUpdated` per range and
       response (W34-12). ADR 0059 is amended. Nine things for the owner:
       W34-15.
+      After the review (W34-17): the streams take turns and age orders
+      the ranges of one stream, where DESIGN 14.7 has the ranges by age
+      (W34-3); a range is not rested for want of a link and `NoPeers`
+      is told once the links of an epoch had their time (W34-5); the
+      peer that brought a message is asked for the rest only after a
+      prompt or a whole answer (W34-4); a look reads the tracks that
+      changed and turns to a bounded number of streams (W34-2,
+      W34-13); `Busy` is counted in a row, and an install ends the
+      hints that wait. Twelve things for the owner: W34-15.
 - [x] T123 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
@@ -3098,6 +3115,9 @@ its allowance meanwhile.
       tests with their recorded digests. A prototype state keeps no
       recovery state, asks for no range and drops a range response as
       `recovery_disabled` (`a_node_in_the_prototype_profile_drops_the_exchange`).
+      After the review (addendum 33): all three pass at each of its
+      commits; 2159 tests in the library (2138), and the six pin tests
+      with their recorded digests.
 
 ---
 
@@ -3148,6 +3168,14 @@ set aside. The first two are said of the links of an epoch and an epoch
 install takes them back; a snapshot that carries them should not bring
 them back after a restart.
 
+**Note (from the review of WP34)**: the requester learns of a range
+through the streams the tracks name as changed (`Tracks::take_changed`;
+`deviations.md`, W34-13), and no longer by reading every track. A track
+that is restored with a missing range is named when it is put in
+(`Tracks::insert`); a restore that writes tracks another way has to
+name them, or their ranges are not asked for until something else
+changes them.
+
 - [ ] T124 [US7] Tests first, failing for the right reason before T125: the
       48-byte cursor vector; a torn segment tail is truncated; a corrupt
       tracker file is set aside, a corrupt cursor file is an error; another
@@ -3189,6 +3217,16 @@ entry of the `gaps` query says in `unrecoverable` how the last pass of
 requests for a range ended while the node is still asking for it
 (`NoPeerHadIt`, `NoPeers`), beside the reason of a range it is not
 asking for (W34-5, W34-13).
+
+**Note (from the review of WP34)**: two of these read differently now
+(`analysis.md`, addendum 33). A node that holds no link on a topic says
+`NoPeers` of a range once `catchup_fallback_ticks` and
+`request_timeout_ticks` have passed since the install, fifteen ticks
+under the defaults, and asks at the first tick it holds a link; a
+scenario that waits for `NoPeers` waits that long. And the ranges of
+several streams are asked for in turns, one request for each stream,
+so a scenario with gaps on more than one stream does not see them
+asked for in the order they went missing (W34-3).
 
 - [ ] T127 [US7] Tests first (separate processes), failing for the right
       reason before T128: a node that was down during publications reports the

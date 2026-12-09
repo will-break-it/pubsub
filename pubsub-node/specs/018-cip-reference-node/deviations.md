@@ -5816,7 +5816,12 @@ alternatives), and this section has what was built where the design
 documents differ from one another, are silent, or could not be built as
 written, and what the package changed outside the files the plan lists.
 It takes up what the notes in `tasks.md` left for it (from WP21, WP33,
-the two reviews of WP33 and the review of WP31).
+the two reviews of WP33 and the review of WP31). The review of the
+package changed four things the entries below describe: the order of the
+ranges (W34-3), the peer asked after progress (W34-4), the range that
+has nobody to ask (W34-5) and what a look reads (W34-2, W34-13). Each
+entry says what is built now and marks what the review changed; W34-17
+has the review, and W34-18 its tests.
 
 ### W34-1 — where it was built
 
@@ -5838,7 +5843,7 @@ the two reviews of WP33 and the review of WP31).
   `apply` and whose fixtures the new file uses; the tests of
   `requester.rs` (17 more), of `tracker.rs` (3 more) and of
   `drop_cause.rs` (1 more). W34-14 has what changed in the tests of
-  other packages.
+  other packages, and W34-18 what the review added.
 
 ### W34-2 — what the node is doing about a range is kept by the requester
 
@@ -5853,7 +5858,11 @@ the two reviews of WP33 and the review of WP31).
   a part of one that a message split, keeps the record of the range
   that held its first sequence number; a range that is new gets a new
   one; the record of a range that is gone is let go, and with it the
-  request that was pending for that range alone.
+  request that was pending for that range alone. *Since the review
+  (W34-17; F222)* a look brings in line the records of the streams whose
+  missing ranges changed since the last look, and of no other
+  (`Tracks::take_changed`, W34-13); the record of the lowest part of a
+  range is moved and not copied.
 - **Why**: a track is what the acceptance point reads and what WP35
   persists. Whom the node asked in this epoch is neither, and is let go
   at every install.
@@ -5863,13 +5872,28 @@ the two reviews of WP33 and the review of WP31).
   (W34-8).
   `a_part_of_a_range_keeps_what_was_known_of_the_range`,
   `a_request_for_a_range_that_is_gone_is_pending_no_longer`,
-  `a_range_of_a_publisher_that_lost_its_standing_is_not_asked_for`.
+  `a_range_of_a_publisher_that_lost_its_standing_is_not_asked_for`,
+  `a_range_revealed_beside_one_that_is_being_asked_for_is_a_range_of_its_own`.
 - **Bounds**: the records are as many as the tracks have ranges. The
   exclusions and the waits for busy peers are by peer and are let go at
-  every install; the hints are bounded per stream (W34-4). A look walks
-  the streams that have a missing range (W34-13), at every tick and after
-  every range response that answers a pending request; a response that
-  answers none is dropped before it (`Requester::awaits_range`).
+  every install; the hints are bounded per stream (W34-4). The node
+  looks at every tick and after every range response that answers a
+  pending request; a response that answers none is dropped before it
+  (`Requester::awaits_range`).
+- **What a look costs** (*since the review*; F222). As first built a
+  look read the track of every stream with a missing range, copied every
+  record and sorted every range that was due, twice for each response.
+  Built now: a look reads the tracks that changed; it turns to one
+  stream for each request it makes and to `LOOK_SPAN` (32) streams more
+  at the most, and comes to the others at the looks that follow (W34-3);
+  the ranges whose rest is over are found by their time
+  (`Requester::wake`), and whether a stream's allowance covers a message
+  is asked for the streams a look turns to. Two things go through more,
+  once each: an epoch install goes through every range, and a review of
+  the publishers' standing, which reads every track as it did, names
+  every stream with a missing range as changed.
+  `a_look_turns_to_a_bounded_number_of_streams_and_comes_to_each`,
+  `the_streams_whose_missing_ranges_changed_are_named_once`.
 
 ### W34-3 — the order of the ranges, and when the node looks at them
 
@@ -5877,12 +5901,35 @@ the two reviews of WP33 and the review of WP31).
   scheduler (3.6) walks the streams in the order of their keys and the
   ranges of a stream from the highest down, and stops at the bound on
   the requests.
-- **Built**: by age. A range is given a number when the requester first
-  meets it; of two met at one look the higher is the older, and a part of
-  a range is as old as the range was. Under the appendix's order the
-  ranges of the streams with the highest keys wait behind every range of
-  the others for as long as eight requests are pending.
-  `the_oldest_range_is_asked_for_first`.
+- **First built**: by age over all streams. A range is given a number
+  when the requester first meets it; of two met at one look the higher
+  is the older, and a part of a range is as old as the range was. Under
+  the appendix's order the ranges of the streams with the highest keys
+  wait behind every range of the others for as long as eight requests
+  are pending.
+- **Built since the review** (W34-17; F224): **the streams take turns,
+  and age orders the ranges of one stream.** A turn is one request. The
+  stream whose turn came longest ago is the next; a stream the node
+  begins to ask about comes after those that wait; a stream that cannot
+  be asked about when its turn comes (its allowance covers no message,
+  or no peer is free for any of its ranges) has had it. Within a stream
+  the range known longest comes first, and a range whose pass ended
+  without a message of it is from then on the youngest of its stream.
+  An epoch install keeps the ages and the turns.
+- **Why, against DESIGN 14.7**: by age over all streams a range nobody
+  can fill is older, after its rest, than everything that went missing
+  since. Registered keys on an open topic make such ranges at will, by
+  publishing every other sequence number; the review's node did not ask
+  for a later gap of an honest stream once in 188 ticks beside 1,280 of
+  them. With the turns one stream takes one request in as many as there
+  are streams that wait, whatever it has missing. DESIGN 17 lists the
+  starving of range recovery as met; under 14.7's order it was not. Put
+  to the owner (W34-15).
+  `the_oldest_range_is_asked_for_first`,
+  `of_two_ranges_met_at_one_look_the_higher_is_asked_for_first`,
+  `a_gap_on_a_stream_of_its_own_is_not_kept_waiting_by_the_older_gaps_of_other_streams`,
+  `a_new_stream_waits_for_one_turn_of_each_stream_and_not_for_every_older_range`,
+  `a_range_whose_pass_ended_goes_behind_the_other_ranges_of_its_stream`.
 - **When**: at every tick, after the gaps that are due were declared and
   the rounds moved on, and after every range response that was taken
   (`pursue_ranges`). Not from the acceptance point: a delivery that
@@ -5899,14 +5946,47 @@ the two reviews of WP33 and the review of WP31).
   and so does an epoch install; a hinted peer that holds no link, or
   that cannot be asked at the tick, is passed over. A stream keeps
   `max_gaps_per_stream` hints at the most, those of the highest ranges,
-  and a hint for a range that is not missing is let go at the next look.
+  and a hint for a range that is not missing is let go when the stream
+  is next looked at. *Since the review* (F213) an epoch install ends the
+  hints that wait for a range to be declared as well; as first built
+  they went on to the range in the new epoch.
   `the_peer_that_revealed_a_gap_is_asked_first_and_once`,
+  `the_peer_that_brought_a_message_above_the_head_is_asked_first`,
   `a_hint_waits_for_its_gap_to_be_declared`,
-  `a_stream_keeps_as_many_hints_as_it_tracks_ranges`.
+  `a_stream_keeps_as_many_hints_as_it_tracks_ranges`,
+  `an_epoch_install_lets_go_of_the_hint_for_a_gap_that_is_not_declared`.
 - **After progress** the appendix says "the same peer may be asked
-  again". Built as a preference: the peer whose answer brought a message
-  is asked for what is left, until an answer of it brings nothing.
-  `a_range_is_asked_for_in_chunks_of_64_from_its_highest_positions`.
+  again". First built as a preference without a bound: the peer whose
+  answer brought a message was asked for what was left, until an answer
+  of it brought nothing. A peer that answered each request at the last
+  moment with one message was then the only peer asked for the range:
+  one position in nine ticks under the defaults, 9,200 ticks for a
+  range of 1,024, with no strike and nothing told (F212, F223). **Built
+  since the review**: the peer is preferred only if its answer came
+  within a tick of the request (`PROMPT_TICKS`) or its run was every
+  sequence number asked for (a `Complete` response). Otherwise the turn
+  passes. The preference is not dropped: with the turns alone every
+  slow peer would have its share of each chunk. The review's rule read
+  "or its run reached the first sequence number of the request"; a peer
+  that answers late with the lowest message alone meets that, and kept
+  a range of thirty positions for the sixty ticks of a test, so a run
+  has to be all that was asked. What a node serves is a run from the
+  highest position it holds downwards (`serve_range`), so a part of a
+  request is either all the peer holds of it or all its allowance
+  covered, and only the second is a reason to ask it again, which its
+  being prompt stands for.
+  `a_range_is_asked_for_in_chunks_of_64_from_its_highest_positions`,
+  `the_peer_that_brought_a_message_is_asked_for_what_is_left`,
+  `a_peer_that_brought_little_and_late_is_not_asked_for_the_rest_first`,
+  `a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others`,
+  `a_peer_that_drips_a_range_out_from_below_does_not_keep_it_either`,
+  `a_slow_peer_that_brings_all_that_was_asked_is_asked_for_the_rest`.
+- **What is left of it**: a peer that answers at once with one message
+  keeps the preference and fills one position for each exchange; a peer
+  that answers at the last moment with all of each request keeps it
+  too, at sixty-four positions for each; and a late peer is asked again
+  when the turn comes back to it, which is one request in as many as
+  the range has peers that may be asked. Put to the owner (W34-15).
 - **The turns** are a cursor per topic over the linked peers in the order
   of their keys, as the appendix has it. A request to a hinted peer does
   not move it. A round's order comes from the node's secret (W33-3); the
@@ -5930,10 +6010,29 @@ the two reviews of WP33 and the review of WP31).
   when a parked range is retried; a pass without progress is reported
   once and parked for `retry_ticks`. The appendix (R10) rests a range
   for `reask_ticks` when no unasked peer remains and clears the set then.
-- **Built** as both say, with three ends of a pass: three peers asked
+- **Built** as both say, with two ends of a pass: three peers asked
   (`NoPeerHadIt`, `retry_ticks`); every linked peer that may be asked was
   asked (`NoPeerHadIt`, `reask_ticks`, and all may be asked again after
-  it); no linked peer that may be asked (`NoPeers`, `retry_ticks`).
+  it). As first built there was a third: no linked peer that may be
+  asked (`NoPeers`, `retry_ticks`).
+- **A range is not rested because the node holds no link** (*since the
+  review*, W34-17; F211). The tick that installs an epoch lets go of the
+  links and looks at the ranges in the same transition, before a link
+  of the new epoch has formed. As first built every declared range was
+  reported as `NoPeers` there and rested for `retry_ticks` beside the
+  new links, against the appendix's R10 ("the new epoch's links are
+  tried at once"); under epochs no longer than `retry_ticks` a range
+  that met an install was never asked for again, and was given up at
+  its horizon. Built now: the range waits, and the first look that
+  finds a link asks. The application is told `NoPeers` once, and not
+  before `catchup_fallback_ticks + request_timeout_ticks` have passed
+  since the install, the time a round gives the links of an epoch
+  to form; the gap report shows it from then. An install takes it
+  back.
+  `a_range_is_asked_for_at_the_first_tick_with_a_link_after_an_install`,
+  `a_node_without_a_link_reports_that_it_has_nobody_to_ask`,
+  `an_epoch_install_takes_back_that_nobody_could_be_asked`,
+  `a_range_nobody_can_be_asked_for_waits_for_a_link_and_is_told_after_a_while`.
 - **A range is not rested because nobody can be asked at this tick.**
   The appendix parks when its choice of a peer finds none. With two
   requests at a peer, a node with one linked peer and three missing
@@ -5965,13 +6064,18 @@ the two reviews of WP33 and the review of WP31).
   another peer meanwhile. A `Busy` to a request of either kind ends every
   request of both kinds pending at the peer; those of the rounds are
   sent again as before. More than `BUSY_RETRIES` (8) in a row for one
-  range count the last peer as asked. Under the appendix's rule three
-  peers that are refilling their allowance end a pass, and the
-  application is told that no peer had a range nobody was asked for.
+  range count the last peer as asked; *since the review* (F214) an
+  answer of another kind or a failure between them ends the row, where
+  the count ran from the range's last progress. Under the appendix's
+  rule three peers that are refilling their allowance end a pass, and
+  the application is told that no peer had a range nobody was asked
+  for.
   `a_busy_peer_is_passed_over_for_the_wait_and_is_not_counted`,
   `a_busy_is_read_as_said_of_every_range_request_pending_at_the_peer`,
   `a_busy_to_a_catch_up_request_ends_the_range_requests_at_the_peer`,
-  `a_peer_that_stays_busy_is_counted_in_the_end`.
+  `a_busy_to_a_range_request_ends_the_catch_up_requests_at_the_peer`,
+  `a_peer_that_stays_busy_is_counted_in_the_end`,
+  `a_row_of_busy_answers_ends_with_an_answer_of_another_kind`.
 
 ### W34-6 — a peer that does not answer in time
 
@@ -6011,14 +6115,20 @@ the two reviews of WP33 and the review of WP31).
   of the rounds (`Requester::peer_gone`). The peer is not excluded, and
   it was not asked as a pass counts it: it said nothing of the range.
   With the link gone the range is asked of another peer at the next tick,
-  or reported for want of one.
+  or waits for a link (W34-5).
   `a_disconnect_fails_pending_requests_without_exclusion`,
   `the_answer_to_a_request_a_disconnect_failed_is_dropped`.
+  *Since the review* (F215) the first of them holds "without
+  exclusion": its request has a time of four ticks, and the peer is
+  asked again at the second tick after its session ended, where an
+  excluded peer would not be. As it was written the exclusion and the
+  range's rest ended at one tick.
 - **A range response of a peer the node no longer holds a link with on
   the topic** is dropped as `not_linked`, like a catch-up response
   (W33-9, as the note from the review of WP33 asked). Its request has
   ended; the peer is neither struck nor counted.
-  `a_range_response_of_a_peer_whose_link_is_gone_is_not_taken`.
+  `a_range_response_of_a_peer_whose_link_is_gone_is_not_taken`,
+  `a_peer_whose_link_was_gone_when_it_answered_is_asked_again`.
 
 ### W34-8 — a response that answers nothing strikes nobody
 
@@ -6156,12 +6266,19 @@ the two reviews of WP33 and the review of WP31).
 ### W34-13 — the tracker
 
 - `StreamTrack::report` is in use and lost its allowance for dead code.
-- **`Tracks::gapped`**: the streams with a missing range, kept as a
-  record per topic beside the one of the streams with a suspected range,
-  so that a look at the ranges does not walk every track. It follows an
-  acceptance, a change that is none, a track that is inserted or
-  removed, and the end of a topic.
-  `the_streams_with_a_missing_range_are_named_in_their_order`.
+- **`Tracks::take_changed`** (*since the review*; F222): the streams
+  whose missing ranges may have changed since they were last taken,
+  each named once. A stream is named by an acceptance on it that had or
+  has a missing range, by the declaration of a suspected range, by a
+  track that is put in with a missing range, by the end of its topic
+  and by a visit to every track (an epoch install, a review of the
+  standings). A track that is displaced to make room has no range that
+  is asked for and is not named.
+  `the_streams_whose_missing_ranges_changed_are_named_once`. It stands
+  where `Tracks::gapped` stood, the record of every stream with a
+  missing range, which a look read whole; its test
+  (`the_streams_with_a_missing_range_are_named_in_their_order`) went
+  with it.
 - **`StreamTrack::set_outcome`** and **`Tracks::note_on`**: how the last
   pass for a range ended, written into `parked` for every range that
   begins within the span given. A range set aside for
@@ -6174,7 +6291,9 @@ the two reviews of WP33 and the review of WP31).
   range from being asked for. An epoch install takes the second back.
 - **For WP35**: a snapshot of a track would carry `NoPeerHadIt` or
   `NoPeers` in `parked`. They are of the links of an epoch and mean
-  nothing after a restart.
+  nothing after a restart. A track that is restored with a missing
+  range is named as changed when it is put in (`Tracks::insert`), which
+  is how the requester comes to ask for it.
 
 ### W34-14 — what changed in the tests of other packages
 
@@ -6210,9 +6329,15 @@ the two reviews of WP33 and the review of WP31).
    where DESIGN 14.7 lists it.
 4. **`Busy` is no answer for a range** (W34-5), where the appendix counts
    it as one.
-5. **The ranges are asked for by age** as DESIGN has it and not in the
-   order of the streams as the appendix has it (W34-3); "age" is the
-   order in which the requester met them.
+5. **The streams take turns, and the ranges are asked for by age
+   within a stream alone** (W34-3, since the review). DESIGN 14.7 says
+   "in order of age" and the appendix walks the streams in the order of
+   their keys; neither is built. By age over all streams, ranges nobody
+   can fill keep later ones from being asked for. What the owner
+   decides: whether 14.7 is to read so, and whether one request for
+   each turn is the share a stream should have (a stream with a long
+   backfill beside many streams with one gap each fills at one chunk in
+   as many requests as there are streams).
 6. **`max_inflight_per_peer` counts both kinds of request together**
    (W34-4): under the defaults a peer that is walking for a round is
    asked for one range at a time.
@@ -6220,7 +6345,24 @@ the two reviews of WP33 and the review of WP31).
    (W34-10).
 8. **The gap report keeps the reason of the last failed pass** in the
    field that also says that a range is set aside (W34-13).
-9. **The tests were written after the code** (W34-16).
+9. **The tests were written after the code** (W34-16), and the table
+   that stood in for the order did not hold (W34-17).
+10. **The peer that brought a message is asked for the rest only after
+    a prompt or a whole answer** (W34-4, since the review). The rule
+    took one of the three the review named, and narrowed it to a run
+    that is all that was asked. A peer that answers at once
+    with one message of sixty-four is still preferred; whether a share
+    of the chunk should be asked as well, or a bound on the requests in
+    a row to one peer for one range, is the owner's to say.
+11. **`NoPeers` is told once the links of an epoch had their time, and
+    not at the tick the node finds none** (W34-5, since the review):
+    fifteen ticks after the install under the defaults. A range is not
+    rested for it.
+12. **A look turns to thirty-two streams beyond those it asks about**
+    (`LOOK_SPAN`, W34-2). A constant of the implementation: with more
+    streams waiting than that, none of which can be asked about, a
+    stream that can is reached some looks later, and a look is made at
+    every tick and after every answer.
 
 ### W34-16 — tests, and what was shown to fail
 
@@ -6255,9 +6397,8 @@ the two reviews of WP33 and the review of WP31).
   `with_one_honest_peer_the_range_is_filled_within_a_bounded_number_of_ticks`.
 - **The property**: up to five peers that are silent, answer `Empty` or
   answer `Busy`, each in a pattern of one to three steps that repeats;
-  one honest peer that is a state of its own and answers as a node does,
-  anywhere in the order of the keys; the gap revealed by any of them or
-  by nobody; a range of one to eleven positions for the most part and of
+  one honest peer that is a state of its own and answers as a node does;
+  the gap revealed by any of them or by nobody; a range of one to eleven positions for the most part and of
   sixty to sixty-nine now and then, which takes two requests where it is
   longer than sixty-four. Under a
   timeout of two ticks, a rest of three and of eight, the range is
@@ -6266,6 +6407,14 @@ the two reviews of WP33 and the review of WP31).
   cases. `the_honest_peer_is_reached_behind_five_silent_ones` is the
   worst case by hand, and shows the bound is not slack: the range is
   filled after the tenth tick and by the eighteenth.
+  **This entry said the honest peer was "anywhere in the order of the
+  keys". It was not** (F220): the honest peer was always the node
+  numbered 7, whose key is the last of the six, and the input that was
+  to move it moved only which peer revealed the gap. Last is the worst
+  place for the bound, so the property was not empty; a honest peer that
+  comes earlier, or is the one the hint passes over, was never drawn.
+  *Since the review* the linked peers are a draw of some of the six and
+  the honest one is any of them, in sixty-four cases.
 - **Beyond the list**: the tests named in W34-2 to W34-13.
 - **No test reads the log.**
 
@@ -6276,6 +6425,13 @@ second column says where: `requester` is `src/recovery/requester.rs`,
 `state` is `src/state/recovery.rs`, `tracker` is
 `src/recovery/tracker.rs` and `node` is `src/node.rs`. All fifty-one were
 run against the code as it stands at the package's last commit of code.
+The table is of that form of the code and is kept as it was written, but
+for one row: "a disconnect excludes the peer" named a test that does not
+fail under the change in the form the review ran it (F215), and says so
+now. Three rows are of code the review's fixes replaced: the record of
+gapped streams is gone (W34-13), nobody linked is told later and not
+never (W34-5), and the order of the streams is the turns (W34-3). W34-18
+has the changes that hold what stands in their place.
 
 | Change | In | Tests that fail |
 |---|---|---|
@@ -6290,7 +6446,7 @@ run against the code as it stands at the package's last commit of code.
 | a range request that runs out does not exclude | requester | `a_request_for_a_range_that_is_not_answered_in_time_fails_and_excludes_its_peer`, `a_peer_excluded_from_range_requests_is_still_asked_for_heads`, and two more |
 | a valid answer does not clear the exclusion | requester | `a_peer_that_does_not_answer_is_left_alone_for_twice_as_long_each_time`, `a_timeout_excludes_the_peer_for_a_doubling_period_and_a_valid_answer_clears_it` |
 | a disconnect counts as a timeout for the range | requester | `a_disconnect_fails_pending_requests_without_exclusion` |
-| a disconnect excludes the peer | requester | `a_disconnect_fails_pending_requests_without_exclusion` |
+| a disconnect excludes the peer | requester | none, in the form the review ran: the peer excluded in `on_peer_disconnected` as a timeout excludes it (F215). The test as it is since the review fails under it (W34-18) |
 | a run outside the range passes | requester | `a_run_is_a_stretch_of_the_stream_within_the_range_asked_for`, `each_kind_of_structurally_invalid_response_strikes_and_is_reported` |
 | the status of a run is not held against it | requester | `the_status_of_a_range_response_is_held_against_its_run`, `each_kind_of_structurally_invalid_response_strikes_and_is_reported` |
 | a conflicting message may be the message of the run | requester | `a_conflicting_message_stands_beside_a_message_of_the_run`, `each_kind_of_structurally_invalid_response_strikes_and_is_reported` |
@@ -6333,4 +6489,164 @@ run against the code as it stands at the package's last commit of code.
 
 **Counts**: 2,138 tests in the library where 2,077 were: sixty-one
 added and none removed. The six pin tests pass with their recorded
+digests.
+
+### W34-17 — the review of the package
+
+The review made fourteen findings (`analysis.md`, addendum 33, F211 to
+F224): two blockers, five major, seven minor. All are confirmed and none
+is rejected; F212 and F223 are one defect seen twice. What changed in
+what a node does, each with the entry that has it:
+
+- A range is not rested because the node holds no link, and `NoPeers`
+  is told once the links of an epoch had their time (W34-5; F211).
+- The peer that brought a message is asked for the rest only after an
+  answer that was prompt or brought all that was asked (W34-4; F212,
+  F223).
+- An epoch install ends the hints that wait for a range to be declared
+  (W34-4; F213).
+- `Busy` is counted in a row (W34-5; F214).
+- A look reads the tracks that changed and turns to a bounded number of
+  streams (W34-2, W34-13; F222).
+- The streams take turns, and a range whose pass ended is the youngest
+  of its stream (W34-3; F224). This is the one that corrects DESIGN
+  14.7: the smallest change found that keeps ranges nobody can fill from
+  starving the others, which section 17 says is met.
+
+**The design, and what is put to the owner**: W34-15, items 5 and 10 to
+12.
+
+**Not done**: the message of `fdb9a2b` is not reworded (F221). No commit
+of this lane is rewritten; W34-16 says what the message should have
+said.
+
+**What was not measured**: the review's timings (0.16 ms to 37 ms for a
+response, 72.8 s for a pass over 6,400 ranges) were taken in an
+optimised build of a scratch copy and were not taken again, before or
+after. The mechanism was read in the code, and the tests hold what a
+look reads and turns to, not how long it takes.
+
+**What is left to an adversary** after the fixes: a peer that answers
+at once with one message of a chunk keeps the preference for the range,
+and so does one that answers at the last moment with all of each
+request (W34-4); the keys that plant ranges nobody can fill still take a turn
+each in every round of the streams, so with a thousand such streams a
+stream of an honest publisher has one request in a thousand and one,
+which the bound on the streams of a topic (`max_streams_per_topic`) and
+the registration of a key are what limit; and an epoch install and a
+review of the standings still go through every range once.
+
+### W34-18 — the tests of the review, and what was shown to fail
+
+Twenty-one tests added: fifteen in `cip_range_recovery.rs` and six
+beside the requester. One of `tracker.rs` is replaced
+(`the_streams_whose_missing_ranges_changed_are_named_once` for
+`the_streams_with_a_missing_range_are_named_in_their_order`). Changed:
+`a_disconnect_fails_pending_requests_without_exclusion` and
+`a_node_without_a_link_reports_that_it_has_nobody_to_ask` (W34-5,
+W34-7), `a_peer_excluded_from_range_requests_is_still_asked_for_heads`
+(it goes on to the catch-up response that ends the exclusion), the
+property (W34-16), and five tests beside the requester for what a look
+is handed (`a_part_of_a_range_keeps_what_was_known_of_the_range`,
+`a_request_for_a_range_that_is_gone_is_pending_no_longer`,
+`a_range_is_asked_for_when_it_is_declared_and_may_be_filled`,
+`a_stream_keeps_as_many_hints_as_it_tracks_ranges`,
+`the_peer_that_brought_a_message_is_asked_for_what_is_left`).
+
+**Not all first.** The schedule of the requests was rebuilt for F222 and
+F224, and its tests were written beside it and not before it. One test
+was written before the code it holds and seen to fail for its reason:
+`a_peer_that_drips_a_range_out_from_below_does_not_keep_it_either`,
+against the rule as the review worded it (W34-4), which left the range
+unfilled after sixty ticks and six answers of the one peer. What was
+established afterwards, in the checkout: the three source files were
+put back as they were at `11568a6`, the tests of `cip_range_recovery.rs`
+were run as they are now, and the files were restored. Of its
+fifty-five tests eight fail against the code as the review found it:
+
+- for the defect each holds:
+  `a_range_is_asked_for_at_the_first_tick_with_a_link_after_an_install`
+  (F211),
+  `a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others`
+  and `a_peer_that_drips_a_range_out_from_below_does_not_keep_it_either`
+  (F212, F223),
+  `an_epoch_install_lets_go_of_the_hint_for_a_gap_that_is_not_declared`
+  (F213),
+  `a_gap_on_a_stream_of_its_own_is_not_kept_waiting_by_the_older_gaps_of_other_streams`
+  (F224);
+- for F211, which each of them meets:
+  `a_node_without_a_link_reports_that_it_has_nobody_to_ask` and
+  `a_disconnect_fails_pending_requests_without_exclusion` as they read
+  now, and `an_epoch_install_takes_back_that_nobody_could_be_asked`,
+  which was written for the gap report after an install (F219) and
+  fails there for the time of the report.
+
+The other nine new tests of that file pass against that code: they hold
+behaviour that was right and that no test held (F216 to F219, and that
+a slow peer which brings all that was asked is asked for the rest), and
+each fails under a single change below. The property passes against it
+too, with the honest peer drawn. The six tests beside the requester
+cannot be run against that code, whose functions they do not fit; each
+fails under a single change below. Nothing holds F222 as a time: its tests hold that a look
+handed no stream changes nothing, that the tracks name a stream once
+when its ranges change, and that a look turns to thirty-two streams
+beyond those it asks about and comes to the others at the next.
+
+**Single changes, each made in the checkout, run against the tests of
+`cip_range_recovery`, `cip_catch_up`, `cip_recovery`, `cip_serving`,
+`cip_session_loss`, `cip_status`, `requester` and `tracker`, and
+undone.** The third column says where, as in W34-16. All thirty-eight
+were run against the code as it stands at the review's commit of code;
+every test the review added or changed fails under one of them at the
+least.
+
+| Finding | Change | In | Tests that fail |
+|---|---|---|---|
+| F211 | nobody linked is told at once | requester | `a_range_nobody_can_be_asked_for_waits_for_a_link_and_is_told_after_a_while`, `a_disconnect_fails_pending_requests_without_exclusion`, and three more |
+| F211 | a range rests when nobody is linked | requester | `a_range_nobody_can_be_asked_for_waits_for_a_link_and_is_told_after_a_while`, `a_disconnect_fails_pending_requests_without_exclusion`, and three more |
+| F211 | nobody linked is told at every look | requester | `a_range_nobody_can_be_asked_for_waits_for_a_link_and_is_told_after_a_while` |
+| F212, F223 | the peer that brought a message is always asked next | requester | `a_peer_that_brought_little_and_late_is_not_asked_for_the_rest_first`, `a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others`, and one more |
+| F212, F223 | the peer that brought a message is never asked next | requester | `a_peer_that_brought_little_and_late_is_not_asked_for_the_rest_first`, `a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others`, and five more |
+| F212, F223 | an answer that came late keeps no preference, though it brought all that was asked | requester | `a_peer_that_brought_little_and_late_is_not_asked_for_the_rest_first`, `a_slow_peer_that_brings_all_that_was_asked_is_asked_for_the_rest` |
+| F212, F223 | an answer is prompt for two ticks | requester | `a_peer_that_brought_little_and_late_is_not_asked_for_the_rest_first` |
+| F212, F223 | a run that reaches the first sequence number asked for is taken for all of it | state | `a_peer_that_drips_a_range_out_from_below_does_not_keep_it_either` |
+| F212, F223 | no answer is taken for all that was asked | state | `a_slow_peer_that_brings_all_that_was_asked_is_asked_for_the_rest` |
+| F212, F223 | every answer is taken for all that was asked | state | `a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others`, `a_peer_that_drips_a_range_out_from_below_does_not_keep_it_either` |
+| F213 | an epoch install keeps the waiting hints | requester | `an_epoch_install_lets_go_of_the_hint_for_a_gap_that_is_not_declared` |
+| F214 | only progress ends a row of `Busy` | requester | `a_row_of_busy_answers_ends_with_an_answer_of_another_kind` |
+| F215 | a disconnect excludes the peer as a timeout does | state | `a_disconnect_fails_pending_requests_without_exclusion` |
+| F215 | a disconnect counts the peer as asked | requester | `a_disconnect_fails_pending_requests_without_exclusion` |
+| F216 | no hint for a message above the head | state | `the_peer_that_brought_a_message_above_the_head_is_asked_first` |
+| F217 | a failed parent-hash check is not told as a conflict | state | `a_run_that_does_not_lead_to_what_the_node_holds_is_told_as_a_conflict` |
+| F218 | a new range takes the record of the range below it | requester | `a_range_revealed_beside_one_that_is_being_asked_for_is_a_range_of_its_own`, `a_part_of_a_range_keeps_what_was_known_of_the_range` |
+| F219 | a catch-up response does not end the exclusion | state | `a_peer_excluded_from_range_requests_is_still_asked_for_heads` |
+| F219 | a `Busy` to a range request leaves the catch-up requests | requester | `a_busy_to_a_range_request_ends_the_catch_up_requests_at_the_peer` |
+| F219 | a peer whose link is gone counts as asked | requester | `a_peer_whose_link_was_gone_when_it_answered_is_asked_again` |
+| F219 | an epoch install keeps `NoPeers` in the gap report | state | `an_epoch_install_takes_back_that_nobody_could_be_asked` |
+| F219 | of two ranges met at one look the lower is the older | requester | `a_range_whose_pass_ended_goes_behind_the_other_ranges_of_its_stream`, `of_two_ranges_met_at_one_look_the_higher_is_asked_for_first`, and one more |
+| F219 | what a response filled is verified without a body above it | state | `what_a_response_filled_below_a_missing_position_is_not_verified` |
+| F219 | an epoch install keeps the waits for busy peers | requester | `an_epoch_install_lets_go_of_the_waits_for_busy_peers_and_of_the_turns` |
+| F219 | an epoch install keeps the turns of the peers | requester | `an_epoch_install_lets_go_of_the_waits_for_busy_peers_and_of_the_turns` |
+| F222 | a look turns to every stream that waits | requester | `a_look_turns_to_a_bounded_number_of_streams_and_comes_to_each` |
+| F222 | a stream that cannot be asked about keeps its turn | requester | `a_look_turns_to_a_bounded_number_of_streams_and_comes_to_each`, `a_peer_excluded_from_range_requests_is_still_asked_for_heads`, and three more |
+| F222 | an acceptance does not name its stream as changed | tracker | `the_streams_whose_missing_ranges_changed_are_named_once`, `a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others`, and eleven more |
+| F222 | a declared range does not name its stream as changed | tracker | `the_streams_whose_missing_ranges_changed_are_named_once`, `an_epoch_install_lets_go_of_the_hint_for_a_gap_that_is_not_declared`, and one more |
+| F222 | a change of standing does not name the streams as changed | tracker | `the_streams_whose_missing_ranges_changed_are_named_once`, `a_range_of_a_publisher_that_lost_its_standing_is_not_asked_for` |
+| F222 | a topic that ends does not name its streams as changed | tracker | `the_streams_whose_missing_ranges_changed_are_named_once` |
+| F222 | a new track does not name its stream as changed | tracker | `the_streams_whose_missing_ranges_changed_are_named_once` |
+| F222 | the ranges whose rest is over are not woken | requester | `a_range_nobody_can_be_asked_for_waits_for_a_link_and_is_told_after_a_while`, `a_range_that_made_progress_is_asked_for_among_all_peers_again`, and four more |
+| F222 | a look reads the readiness of no stream | requester | `a_look_turns_to_a_bounded_number_of_streams_and_comes_to_each`, `a_range_is_asked_for_when_it_is_declared_and_may_be_filled`, and two more |
+| F224 | a stream that was asked keeps its turn | requester | `a_look_turns_to_a_bounded_number_of_streams_and_comes_to_each`, `a_new_stream_waits_for_one_turn_of_each_stream_and_not_for_every_older_range`, and twelve more |
+| F224 | a new stream comes before those that wait | requester | `a_look_turns_to_a_bounded_number_of_streams_and_comes_to_each`, `a_new_stream_waits_for_one_turn_of_each_stream_and_not_for_every_older_range`, and four more |
+| F224 | a range whose pass ended keeps its age | requester | `a_range_whose_pass_ended_goes_behind_the_other_ranges_of_its_stream` |
+| F224 | a turn is as many requests as the stream has ranges | requester | `a_new_stream_waits_for_one_turn_of_each_stream_and_not_for_every_older_range`, `a_range_whose_pass_ended_goes_behind_the_other_ranges_of_its_stream`, and two more |
+
+Under one of these, a stream that keeps its turn after it was asked
+about, `a_gap_on_a_stream_of_its_own_is_not_kept_waiting_by_the_older_gaps_of_other_streams`
+did not end as it was first written: it waited for a request that never
+came. It and the test of the twenty streams beside the requester count
+their looks now and fail.
+
+**Counts**: 2,159 tests in the library where 2,138 were: twenty-one
+added, one replaced. The six pin tests pass with their recorded
 digests.

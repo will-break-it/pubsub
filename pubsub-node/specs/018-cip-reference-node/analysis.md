@@ -3332,3 +3332,202 @@ things wait for the owner (W33-21). ADR 0059 is amended.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 2,077 tests pass in the library (2,064 before), and
 the six of the pin with their recorded digests.
+
+## Addendum 33 — 2026-12-09 (WP34 review findings F211–F224)
+
+Numbered in the lane that built WP33 and WP34.
+
+The review of WP34 (`39bd2c4` to `11568a6`) made fourteen findings: two
+blockers, five major and seven minor. Each was checked against the code,
+DESIGN 14.7 and 17, the appendix (R10 and its scheduler), ADR 0059 and
+the CIP ("Dissemination, recovery and retention"). All fourteen are
+confirmed; none is rejected. One pair is one defect seen twice (F212
+with F223). Thirteen are resolved in the code, the tests or the records;
+of F221 the message of a commit is left as it is, with its reason. Four
+of them change the schedule of the requests, and one of those changes an
+order DESIGN 14.7 states: three more things wait for the owner
+(`deviations.md`, W34-15, items 5 and 10 to 12). The tests of the fixes
+were not all written before the code was changed: the schedule was
+rebuilt and its tests written beside it. Run afterwards against the
+code as the review found it, eight tests of `cip_range_recovery.rs`
+fail, five of them new and each for the defect it holds (F211, F212
+with F223, F213, F224); the other new tests hold behaviour that was
+right and unheld, or cannot be run against that code, and each fails
+under a single change (`deviations.md`, W34-18). The code and the tests
+of the fixes are `05c8c6d`. ADR 0059 is amended.
+
+- **F211 (BLOCKER; range recovery stalls at every epoch install)** — the
+  tick that installs an epoch lets go of the links and looks at the
+  ranges in the same transition. Every declared range ended a pass as
+  `NoPeers` there, was reported to the application, and rested for
+  `retry_ticks` beside the links that formed a slot later; under epochs
+  no longer than `retry_ticks` a range that met an install was never
+  asked for again. Against the appendix's R10, the documentation of
+  `on_epoch_installed` and ADR 0059, and recorded nowhere. Checked:
+  confirmed in `pursue` and in `handle_slot_tick`, and through `apply`
+  in the order a running node installs (the inputs prepared, then the
+  tick of the epoch's first slot, then a link); the package's tests
+  installed in another order (`cip_install` ticks before it hands over
+  the inputs) and wrote the links before the next tick. **Resolution**:
+  the first of the two the review named. A range is not rested while
+  the node holds no link with a peer it may ask: the first look that
+  finds one asks. The application is told `NoPeers` once, and only when
+  `catchup_fallback_ticks + request_timeout_ticks` have passed since
+  the install (`Requester::epoch_began`, `Hunt::alone`), the time a
+  round gives the links of an epoch. Waking a rested range from the
+  handshake's transition (the appendix's `on_link_active`) was not
+  taken: it puts the requester there. Tests:
+  `a_range_is_asked_for_at_the_first_tick_with_a_link_after_an_install`
+  (production order, a rest longer than the epoch),
+  `an_epoch_install_takes_back_that_nobody_could_be_asked`,
+  `a_range_nobody_can_be_asked_for_waits_for_a_link_and_is_told_after_a_while`
+  (beside the requester); `a_node_without_a_link_reports_that_it_has_nobody_to_ask`
+  reads with the report at the fifteenth tick and a request at the
+  first tick with a link. The module's documentation, that of
+  `retry_ticks`, of `UnrecoverableReason::NoPeers` and of
+  `on_epoch_installed`, ADR 0059 and W34-5 say what is built.
+- **F212 (MAJOR; a linked peer can keep a range to itself)** and **F223
+  (MAJOR; the same, as an attack)** — after any answer that brought a
+  message its peer was asked for the rest, with no bound: a peer that
+  answered each request a tick before its time with the highest message
+  alone was the only peer asked for the range, at one position in nine
+  ticks under the defaults, with no strike and nothing told. Checked:
+  confirmed in `Hunt::take` and `pursue`, and through `apply` with three
+  linked peers of which one drips. **Resolution**: F223's rule, with
+  one change. The peer is preferred after progress only if its answer
+  came within a tick of the request (`RangeAsk::sent`, `PROMPT_TICKS`)
+  or its run was every sequence number asked for
+  (`RangeOutcome::Progress { whole }`, a `Complete` response);
+  otherwise the turn passes. F223 named a run that reaches the first
+  sequence number of the request: a peer that answers late with the
+  lowest message alone meets that and keeps the range, which a test
+  written before the rule was narrowed showed
+  (`a_peer_that_drips_a_range_out_from_below_does_not_keep_it_either`:
+  not filled in sixty ticks, six answers of the one peer). The
+  preference is not dropped, which would give every slow peer its
+  share of each chunk. Tests:
+  `a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others` (a
+  range of 150 positions is filled at the tenth tick, one of them by
+  the dripping peer),
+  `a_peer_that_brought_little_and_late_is_not_asked_for_the_rest_first`,
+  `a_slow_peer_that_brings_all_that_was_asked_is_asked_for_the_rest`.
+  **Left, and for the owner** (W34-15, item 10): a peer that answers at
+  once with one message keeps the preference, at one position for each
+  exchange; and a peer that answers late with all of each request keeps
+  it at sixty-four positions for each.
+- **F213 (MINOR; an epoch install keeps the hints that wait)** — W34-4
+  and the module's documentation said an install ends a hint;
+  `begin_epoch` let go of those the ranges had and not of those that
+  waited for a range to be declared. Checked: confirmed.
+  **Resolution**: an install lets go of them. Test:
+  `an_epoch_install_lets_go_of_the_hint_for_a_gap_that_is_not_declared`.
+- **F214 (MINOR; `Busy` is not counted "in a row")** — the count ran
+  from the range's last progress, so `Busy` answers with `Empty`
+  answers or failures between them added up to the ninth. Checked:
+  confirmed in `Hunt::take`. **Resolution**: any outcome that is not
+  `Busy` ends the row. Test:
+  `a_row_of_busy_answers_ends_with_an_answer_of_another_kind`.
+- **F215 (MAJOR; the plan's test of a disconnect does not hold "without
+  exclusion")** — a node that excludes a peer whose session ended as it
+  excludes one that timed out passed it and every other test: under
+  the fixture's timeout of two ticks the exclusion and the range's rest
+  ended at one tick. The row of W34-16 that names the test was wrong in
+  that form. Checked: confirmed by the times. **Resolution**: the test
+  has a timeout of four ticks, and asserts that nothing is told and
+  nothing rests while nobody is linked, and that the peer is asked at
+  the first tick its link is back. It fails with the peer excluded and
+  with the peer counted as asked. The row is corrected.
+- **F216 (MAJOR; the hint is tested for a stream's first message
+  alone)** — checked: confirmed; the three tests of the hint each bring
+  the first message of a stream. **Resolution**:
+  `the_peer_that_brought_a_message_above_the_head_is_asked_first`.
+- **F217 (MINOR; no test holds the conflict in the one update of a
+  response)** — checked: confirmed. **Resolution**:
+  `a_run_that_does_not_lead_to_what_the_node_holds_is_told_as_a_conflict`.
+- **F218 (MINOR; no test holds that a range revealed beside one that is
+  being asked for is a range of its own)** — checked: confirmed.
+  **Resolution**:
+  `a_range_revealed_beside_one_that_is_being_asked_for_is_a_range_of_its_own`.
+- **F219 (MINOR; seven behaviours stated as built and held by no
+  test)** — checked: each confirmed by reading the tests there were.
+  **Resolution**, a test for each: (a) a valid catch-up response ends
+  the exclusion
+  (`a_peer_excluded_from_range_requests_is_still_asked_for_heads`,
+  which goes on to it); (b)
+  `a_busy_to_a_range_request_ends_the_catch_up_requests_at_the_peer`;
+  (c) `a_peer_whose_link_was_gone_when_it_answered_is_asked_again`;
+  (d) `an_epoch_install_takes_back_that_nobody_could_be_asked`; (e)
+  `of_two_ranges_met_at_one_look_the_higher_is_asked_for_first`; (f)
+  `what_a_response_filled_below_a_missing_position_is_not_verified`;
+  (g) `an_epoch_install_lets_go_of_the_waits_for_busy_peers_and_of_the_turns`.
+- **F220 (MINOR; the property never moves the honest peer)** — the
+  honest peer was the node numbered 7, whose key is the last of the
+  six, in every case, and W34-16 said "anywhere in the order of the
+  keys". Checked: confirmed. **Resolution**: the linked peers are a
+  draw of some of the six and the honest one is any of them; sixty-four
+  cases where there were thirty-two; the bound of eighteen ticks
+  stands. W34-16 says what the property was.
+- **F221 (MINOR; the tests came after the code, and the table that
+  stands in for the order is wrong in one row and misses others)** —
+  checked: confirmed. **Resolution**: the row is corrected, and W34-18
+  has the single changes of this review with the tests each fails. The
+  order cannot be undone, and stays the owner's to take or not (W34-15,
+  item 9). **Not done**: the message of `fdb9a2b` says three tests came
+  with it where it was two tests and assertions in a third. No commit
+  of this lane is rewritten, so the message stands and W34-16 says what
+  it should have said.
+- **F222 (BLOCKER; the work for one answer grows with everything the
+  node misses)** — every range response that answered a request had the
+  node read the track of every stream with a missing range twice, copy
+  every record of a range with the peers asked for it, and sort every
+  range that was due; and every answer is followed by the next request.
+  Sixty-four ranges for each of some registered keys on an open topic,
+  which their publishers make by never publishing the even sequence
+  numbers, cost every subscriber that work for every `Empty` answer:
+  37 ms for a response beside 64,000 ranges in the review's
+  measurement. Checked: confirmed by reading `range_response`,
+  `sought`, `survey` and `ask_ranges`; the figures were not measured
+  again. **Resolution**: a look reads the tracks that changed since the
+  last one (`Tracks::take_changed`, which stands where the record of
+  every gapped stream stood; `survey_ranges`), moves the record of a
+  range and copies it only for the upper parts of one that a message
+  split, keeps the streams that have a range to ask for in the order
+  of their turns (`Requester::queue`) and the ranges that rest by the
+  tick their rest ends (`Requester::wakes`), and turns to one stream
+  for each request it makes and to `LOOK_SPAN` (32) more at the most.
+  Whether a stream's allowance covers a message is asked for the
+  streams a look turns to. Tests:
+  `a_look_turns_to_a_bounded_number_of_streams_and_comes_to_each`,
+  `the_streams_whose_missing_ranges_changed_are_named_once`,
+  `a_request_for_a_range_that_is_gone_is_pending_no_longer` (a look
+  that is handed no stream changes nothing). **Left**: an epoch install
+  goes through every range once, and a review of the publishers'
+  standing names every stream with a missing range as changed, once;
+  what a look costs after the change was not measured, and the tests
+  hold what it reads and turns to, not its time.
+- **F224 (MAJOR; older ranges nobody can fill keep a later gap from
+  being asked for)** — the ranges were asked for strictly by age under
+  one bound of eight requests, a range that ended a pass rested for
+  `retry_ticks` and kept its age, and so the planted ranges of F222
+  came before every gap that an honest stream suffered after them. It
+  is DESIGN 14.7's "in order of age", built as written; DESIGN 17
+  lists the starving of range recovery as met. Checked: confirmed in
+  `ask_ranges` and `begin_anew`. **Resolution**: the streams take turns, a
+  turn is one request, the stream whose turn came longest ago is the
+  next and a new one joins behind those that wait; within a stream the
+  ranges go by age, and a range whose pass ended without a message of
+  it is from then on the youngest of its stream. Tests:
+  `a_gap_on_a_stream_of_its_own_is_not_kept_waiting_by_the_older_gaps_of_other_streams`,
+  `a_new_stream_waits_for_one_turn_of_each_stream_and_not_for_every_older_range`
+  (behind twenty streams of eight ranges each that nobody fills, the
+  new stream's request is the twenty-first, where 160 ranges were older
+  than its own),
+  `a_range_whose_pass_ended_goes_behind_the_other_ranges_of_its_stream`.
+  **For the owner** (W34-15, item 5): this is a correction to the
+  order DESIGN 14.7 states, the smallest that meets section 17; a share
+  of `max_inflight_total` for each topic would not reach the streams
+  of one topic.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 2,159 tests pass in the library (2,138 before), and
+the six of the pin with their recorded digests.
