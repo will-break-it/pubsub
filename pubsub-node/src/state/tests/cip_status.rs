@@ -155,6 +155,33 @@ fn a_prototype_node_reports_its_topics_and_links_and_no_epoch() {
     assert_eq!(status.topics[1].policy, PolicyKind::Open);
     assert_eq!(status.topics[1].retention, None);
     assert!(status.topics[1].population_in_range);
+    assert_eq!(
+        (
+            status.topics[0].admissions_granted,
+            status.topics[1].admissions_granted
+        ),
+        (0, 0)
+    );
+
+    // The prototype counts its admissions for each kind of link: the
+    // status shows their sum for the topic, and no other topic's.
+    state
+        .admitted_counts
+        .insert((topic("t1"), LinkKind::Relay), 2);
+    state
+        .admitted_counts
+        .insert((topic("t1"), LinkKind::Publisher), 3);
+    state
+        .admitted_counts
+        .insert((topic("t0"), LinkKind::Relay), 1);
+    let status = state.status();
+    assert_eq!(
+        (
+            status.topics[0].admissions_granted,
+            status.topics[1].admissions_granted
+        ),
+        (1, 5)
+    );
 
     let nowhere = node_state("self", HashSet::new());
     assert!(!nowhere.status().registered);
@@ -473,16 +500,21 @@ fn the_recovery_counters_follow_what_the_node_accepts_and_declares() {
             },
         );
     }
-    apply(
-        &mut state,
-        Event::Publish(message(PUBLISHER_NODE, 0, b"own")),
-    );
+    let own = message(PUBLISHER_NODE, 0, b"own");
+    apply(&mut state, Event::Publish(own.clone()));
     let held = state.status().recovery.expect("a CIP-profile state");
     assert_eq!(
         (held.streams, held.cached_messages, held.declared_gaps),
         (2, 3, 0)
     );
-    assert!(held.cached_bytes > 0);
+    // A message counts as its payload and 256 bytes: the payloads are
+    // "link 0", "link 3" and "own", 15 bytes in all.
+    let payloads: usize = [&chain[0], &chain[3], &own]
+        .iter()
+        .map(|held| held.plain.payload.opaque_bytes().len())
+        .sum();
+    assert_eq!(payloads, 15);
+    assert_eq!(held.cached_bytes, 15 + 3 * 256);
     assert_eq!(
         (held.outstanding_requests, held.struck_peers),
         (0, 0),

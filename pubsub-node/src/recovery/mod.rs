@@ -53,6 +53,8 @@ use std::collections::BTreeMap;
 
 use crate::cip::message::MAX_ENCODED_LEN;
 use crate::crypto::MessageHash;
+use crate::epoch::EpochIndex;
+use crate::topic::TopicId;
 
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
@@ -61,7 +63,9 @@ pub(crate) use serve::{
     ServeBudget, ServeLimits,
 };
 pub(crate) use store::{accounted_size, MessageStore};
-pub(crate) use tracker::{Contents, SlotClass, StreamTrack, TrackEvent, TrackLimits, Tracks};
+pub(crate) use tracker::{
+    Contents, EndedStream, SlotClass, StreamTrack, TrackEvent, TrackLimits, Tracks,
+};
 pub use types::{
     AppNotification, ChainCheck, Delivery, DeliverySource, EquivocationEvidence, GapEntry,
     NotificationSink, RecoveryStatus, SeqRange, StreamKey, Tick, UnrecoverableReason,
@@ -129,9 +133,11 @@ pub enum PublishBlocked {
     /// last of them: it cannot name the message its next one follows.
     #[error("the node does not know the last message of this stream yet")]
     CatchUpPending,
-    /// The node holds two different messages at the head of the stream,
-    /// both signed with the key it would publish under.
-    #[error("the node holds two conflicting messages at the head of this stream")]
+    /// Somebody else publishes on the stream with the key the node would
+    /// sign with, and the node cannot continue it: it holds two different
+    /// messages at the head of the stream, or a message above the last
+    /// one it published itself.
+    #[error("this stream holds messages under the node's key that the node cannot continue")]
     OwnEquivocation,
     /// The stream's last message has the highest sequence number there
     /// is.
@@ -174,9 +180,11 @@ pub(crate) struct Recovery {
     ///
     /// An entry is made by a publication and stays for as long as the
     /// node runs, also when its topic has ended for the node: a topic that
-    /// comes back is published on where the node left it. There is one
-    /// entry for each topic and key the node published under, and the
-    /// keys are the node's own and the topics those it subscribed to.
+    /// comes back is published on where the node left it. The stream's
+    /// track stays as long ([`end_topic`](Self::end_topic)), so the node
+    /// knows what it accepted on a stream it numbers. There is one entry
+    /// for each topic and key the node published under, and the keys are
+    /// the node's own and the topics those it subscribed to.
     cursors: BTreeMap<StreamKey, PublisherCursor>,
 }
 
@@ -201,8 +209,14 @@ impl Recovery {
     /// stream.
     ///
     /// - A stream the node published on in this process continues after
-    ///   its last publication, whatever else the node has seen of the
-    ///   stream since.
+    ///   its last publication, unless the node has accepted a message of
+    ///   the stream above it. That message is not the node's: somebody
+    ///   else signs with the key, and a publication numbered after the
+    ///   node's own last could be a second content for a position the
+    ///   node knows to be taken, which a publisher must not sign
+    ///   ([`PublishBlocked::OwnEquivocation`]). A second content at the
+    ///   position of the node's last publication does not block: the
+    ///   node continues its own.
     /// - A stream the node has not published on in this process and
     ///   tracks, having accepted messages of it from its peers, continues
     ///   after its head, with the message accepted there as the parent.
@@ -227,6 +241,13 @@ impl Recovery {
                 .ok_or(PublishBlocked::SequenceExhausted)
         };
         if let Some(cursor) = self.cursors.get(stream) {
+            let above = self
+                .tracks
+                .get(stream)
+                .is_some_and(|track| track.head() > cursor.sequence);
+            if above {
+                return Err(PublishBlocked::OwnEquivocation);
+            }
             return after(cursor.sequence, cursor.hash.clone());
         }
         let Some(track) = self.tracks.get(stream) else {
@@ -263,6 +284,25 @@ impl Recovery {
             self.cursors
                 .insert(stream.clone(), PublisherCursor { sequence, hash });
         }
+    }
+
+    /// At the install of `current`: `topic` has ended for the node
+    /// ([`Tracks::end_topic`]). A stream stays tracked while the store
+    /// holds a body of it, and for as long as the node runs if the node
+    /// published on it in this process: the next publication on such a
+    /// stream follows the last, and a track that began anew there would
+    /// take every message the node published before for missing.
+    pub(crate) fn end_topic(&mut self, topic: &TopicId, current: EpochIndex) -> Vec<EndedStream> {
+        let limits = TrackLimits::of(&self.config);
+        let Self {
+            store,
+            tracks,
+            cursors,
+            ..
+        } = self;
+        tracks.end_topic(topic, current, &limits, |stream| {
+            cursors.contains_key(stream) || store.highest_held(stream, u64::MAX).is_some()
+        })
     }
 
     /// Where the stream stands that the node published on, if it did in

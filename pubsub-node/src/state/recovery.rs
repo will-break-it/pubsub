@@ -60,7 +60,8 @@
 //! knows it while it holds the body, and the track knows its position
 //! whatever the store kept, so a copy that comes back is refused. A track
 //! is removed only at an epoch install, when its topic has ended for the
-//! node and nothing accepted on it would still be held, or, to make room
+//! node and nothing accepted on it would still be held (never, for a
+//! stream the node published on in this process), or, to make room
 //! for a new stream, if nothing was accepted on it since the last
 //! install; links are cleared at an install, so no copy sent in one epoch
 //! arrives in the next. Within an epoch a node therefore accepts, and
@@ -628,7 +629,9 @@ fn review_standings(state: &NodeState, recovery: &mut Recovery) -> Vec<Effect> {
 ///    and until every message accepted on it would have expired, whatever
 ///    the store kept. A topic that comes back within that is not met
 ///    anew: what was accepted stays accepted, and a message for a position
-///    given up is taken, late.
+///    given up is taken, late. The track of a stream the node published
+///    on in this process stays for as long as the node runs, like the
+///    node's place in the stream's numbering.
 /// 3. The publishers' standings under the new snapshot are reviewed
 ///    ([`on_authorisation_changed`]).
 /// 4. Every track applies the horizon rule, for the topic's retention and
@@ -651,23 +654,14 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
     // on an allowance.
     recovery.serve.clear(recovery.now);
 
-    let Recovery {
-        config,
-        store,
-        tracks,
-        ..
-    } = &mut recovery;
-    let limits = TrackLimits::of(config);
-    let ended: Vec<TopicId> = tracks
+    let ended: Vec<TopicId> = recovery
+        .tracks
         .topics()
         .filter(|topic| !state.subscriptions.contains(*topic))
         .cloned()
         .collect();
     for topic in ended {
-        let streams = tracks.end_topic(&topic, current, &limits, |stream| {
-            store.highest_held(stream, u64::MAX).is_some()
-        });
-        for stream in streams {
+        for stream in recovery.end_topic(&topic, current) {
             if let Some(head) = stream.untracked_at {
                 log_untracked(
                     &state.self_id,
@@ -700,6 +694,7 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
         tracks,
         ..
     } = &mut recovery;
+    let limits = TrackLimits::of(config);
     tracks.for_each(|stream, track| {
         let horizon = config
             .retention_for(state.topic_retention(&stream.topic))

@@ -452,9 +452,8 @@ fn a_stream_met_from_the_peers_goes_on_after_its_head() {
 }
 
 // Once the node has published on a stream in this process, its next
-// publication follows its last, whatever its peers bring of the stream
-// meanwhile: a second content at the position it published at, or a
-// message far above.
+// publication follows its last, also when a peer brings a second content
+// for the position it published at: the node names its own.
 #[test]
 fn a_stream_the_node_published_on_goes_on_after_its_last_publication() {
     let (mut state, _) = ready();
@@ -465,10 +464,72 @@ fn a_stream_the_node_published_on_goes_on_after_its_last_publication() {
         receive(&mut state, 1, &message(NODE, 0, b"rival")).0,
         Ok(())
     );
-    assert_eq!(receive(&mut state, 1, &message(NODE, 9, b"far")).0, Ok(()));
     assert_eq!(next(&state, NODE), Ok((1, Some(hash_of(&first)))));
     let second = built(NODE, 1, Some(hash_of(&first)), b"two");
     assert_accepted(&mut state, local(b"two"), &second, &[1, 2, 3]);
+}
+
+// A message under the node's key above its last publication is one the
+// node did not publish: somebody else signs with the key. The node does
+// not number over it. A publication at the position after its own last
+// would be a second content there, signed by the node knowing the first,
+// and a third request would find two and be refused from then on. It
+// publishes nothing on the stream until the application hands in a
+// message that continues it.
+#[test]
+fn a_message_of_the_nodes_key_above_its_last_publication_blocks_the_next() {
+    for above in [1, 9] {
+        let (mut state, _) = ready();
+        let first = built(NODE, 0, None, b"one");
+        assert_accepted(&mut state, local(b"one"), &first, &[1, 2, 3]);
+
+        let theirs = message(NODE, above, b"signed elsewhere");
+        assert_eq!(receive(&mut state, 1, &theirs).0, Ok(()));
+        assert_eq!(next(&state, NODE), Err(PublishBlocked::OwnEquivocation));
+        assert_refused(
+            &mut state,
+            local(b"two"),
+            PublishRejection::Blocked(PublishBlocked::OwnEquivocation),
+        );
+        // Nothing was signed over the position: it holds one content.
+        assert_eq!(
+            store(&state).slot_hashes(&StreamKey::of(&theirs), above),
+            vec![hash_of(&theirs)]
+        );
+
+        // A signed message that follows the highest is a publication of
+        // the node's, and the stream goes on after it.
+        let follows = built(NODE, above + 1, Some(hash_of(&theirs)), b"follows");
+        let effects = apply(&mut state, signed(&follows));
+        assert!(matches!(
+            answer(&effects),
+            PublishOutcome::Accepted { sequence, .. } if sequence == above + 1
+        ));
+        let then = built(NODE, above + 2, Some(hash_of(&follows)), b"then");
+        assert_accepted(&mut state, local(b"then"), &then, &[1, 2, 3]);
+    }
+}
+
+// The head of a stream is known by what the node remembers of the
+// position where the store kept no body: a message a peer brought that is
+// above the store's share is the parent of the node's next publication,
+// and two of them are a conflict.
+#[test]
+fn a_head_the_store_did_not_keep_is_the_parent_or_a_conflict() {
+    let (mut state, _, _) = small_store();
+    let head = built(NODE, 0, None, &payload_above_a_share(0x63));
+    assert_eq!(receive(&mut state, 1, &head).0, Ok(()));
+    assert!(store(&state)
+        .slot_hashes(&StreamKey::of(&head), 0)
+        .is_empty());
+    assert_eq!(next(&state, NODE), Ok((1, Some(hash_of(&head)))));
+
+    let rival = built(NODE, 0, None, &payload_above_a_share(0x64));
+    assert_eq!(receive(&mut state, 2, &rival).0, Ok(()));
+    assert!(store(&state)
+        .slot_hashes(&StreamKey::of(&head), 0)
+        .is_empty());
+    assert_eq!(next(&state, NODE), Err(PublishBlocked::OwnEquivocation));
 }
 
 // A signed message of the node's own key that the application hands in is
@@ -638,9 +699,27 @@ impl Signer for NamesNoKey {
     }
 }
 
+/// A signer that names the key of node `names` and signs with the key of
+/// node `signs`: told apart from the signer of the key it names by what
+/// becomes of a publication it signed.
+struct SignsAs {
+    names: u16,
+    signs: u16,
+}
+
+impl Signer for SignsAs {
+    fn sign(&self, msg: &[u8]) -> Signature {
+        cip_signer(self.signs).sign(msg)
+    }
+
+    fn public_key(&self) -> PublicKey {
+        key(self.names)
+    }
+}
+
 // The publisher keys are checked when the state enters the profile: each
 // is a valid Ed25519 public key. A signer of the identity key adds
-// nothing, and of two signers of one key one is kept.
+// nothing, and of two signers of one key the first is kept.
 #[test]
 fn into_cip_keeps_one_signer_for_each_publisher_key_and_refuses_a_key_that_is_none() {
     let state = signing(&[NODE, 6, 6, 5], PublicationPolicy::Open);
@@ -651,6 +730,34 @@ fn into_cip_keeps_one_signer_for_each_publisher_key_and_refuses_a_key_that_is_no
     assert!(state.signer_for(&key(NODE)).is_some());
     assert!(state.signer_for(&key(6)).is_some());
     assert!(state.signer_for(&key(4)).is_none());
+
+    // Two signers that both name key 6, of which one signs with it: the
+    // first given is the one the node signs with, in either order.
+    let given = |first: Arc<dyn Signer>, second: Arc<dyn Signer>| {
+        let parts = CipParts {
+            local_signers: vec![first, second],
+            ..cip_parts(RecoveryConfig::default())
+        };
+        let (mut state, _) = ready_of(NODE, &[1, 2, 3], parts);
+        state
+            .registered_topics
+            .insert(topic_t(), TopicEntry::from_policy(restricted(&[NODE, 6])));
+        state
+    };
+    let other = || Arc::new(SignsAs { names: 6, signs: 5 });
+    let mut right_first = given(Arc::new(cip_signer(6)), other());
+    assert_accepted(
+        &mut right_first,
+        local_as(Some(6), topic_t(), b"x"),
+        &built(6, 0, None, b"x"),
+        &[1, 2, 3],
+    );
+    let mut wrong_first = given(other(), Arc::new(cip_signer(6)));
+    assert_refused(
+        &mut wrong_first,
+        local_as(Some(6), topic_t(), b"x"),
+        PublishRejection::InvalidSignature,
+    );
 
     let refused = NodeState::new(
         id(NODE),
@@ -679,6 +786,29 @@ fn a_signed_message_of_another_publisher_is_published() {
     assert_accepted(&mut state, signed(&theirs), &theirs, &[1, 2, 3]);
     assert_eq!(verifier.asked(), 1);
     assert!(store(&state).contains(&hash_of(&theirs)));
+}
+
+// The node numbers the publications of the keys it signs with, and of no
+// other: a signed message of another publisher leaves no record of where
+// that publisher's stream stands for the node's own numbering.
+#[test]
+fn a_signed_message_of_another_publisher_moves_no_cursor() {
+    let mut state = signing(&[6], restricted(&[NODE, 4, 6]));
+    let cursor = |state: &NodeState, publisher: u16| {
+        state
+            .recovery
+            .as_ref()
+            .expect("a CIP-profile state has its recovery state")
+            .cursor(&StreamKey::of(&stream(publisher)))
+            .map(|cursor| cursor.sequence)
+    };
+    for publisher in [NODE, 4, 6] {
+        let theirs = message(publisher, 2, b"signed");
+        assert_accepted(&mut state, signed(&theirs), &theirs, &[1, 2, 3]);
+    }
+    assert_eq!(cursor(&state, NODE), Some(2));
+    assert_eq!(cursor(&state, 6), Some(2));
+    assert_eq!(cursor(&state, 4), None);
 }
 
 // Exactly the message the node accepted before, however it came, is a
@@ -943,6 +1073,56 @@ fn the_streams_of_the_keys_a_node_signs_with_are_tracked_beyond_the_limit() {
     );
 }
 
+// A stream of a key the node signs with never makes room for another,
+// however idle it is: a node that lost the track of such a stream would
+// take the stream for one it knows nothing of, and number its next
+// publication under the key from zero.
+#[test]
+fn a_stream_of_a_key_the_node_signs_with_makes_no_room() {
+    let tracked = |state: &NodeState, publisher: u16| {
+        state
+            .recovery
+            .as_ref()
+            .expect("a CIP-profile state has its recovery state")
+            .tracks
+            .get(&StreamKey::of(&stream(publisher)))
+            .is_some()
+    };
+    let settings = RecoveryConfig {
+        max_streams_per_topic: 2,
+        ..RecoveryConfig::default()
+    };
+    let mut state = signing_under(&[6], settings, restricted(&[NODE, 3, 4, 5, 6]));
+    // A peer brings two messages of each of two publishers, which is as
+    // many streams as the topic tracks, and one of the key the node
+    // signs with: of the three streams the node's has the lowest head,
+    // and would be the first to go.
+    for publisher in [4, 5] {
+        for known in chained(publisher, 2) {
+            assert_eq!(receive(&mut state, 1, &known).0, Ok(()));
+        }
+    }
+    assert_eq!(receive(&mut state, 1, &message(6, 0, b"six")).0, Ok(()));
+
+    // Every body expires: the three streams are idle.
+    let mut later = EPOCH;
+    while store(&state).len() > 0 {
+        later += 1;
+        assert!(later < EPOCH + 10, "the bodies expire");
+        install(&mut state, later);
+    }
+    assert!(tracked(&state, 6) && tracked(&state, 4) && tracked(&state, 5));
+
+    // Two streams have to go for one that is new, and the stream of the
+    // node's key is not one of them.
+    assert_eq!(receive(&mut state, 1, &message(3, 0, b"three")).0, Ok(()));
+    assert!(tracked(&state, 6) && tracked(&state, 3));
+    assert!(!tracked(&state, 4) && !tracked(&state, 5));
+    // The node still knows that the stream has a message, though no
+    // longer which.
+    assert_eq!(next(&state, 6), Err(PublishBlocked::CatchUpPending));
+}
+
 // ---- the answer as a name --------------------------------------------------
 
 #[test]
@@ -1108,7 +1288,8 @@ proptest! {
     //   the answer says, which is every link;
     // - the publications of a key the node signs with form a chain: each
     //   local one has the next sequence number after the highest the
-    //   node published before it, and names that one as its parent.
+    //   node published before it, and names that one as its parent;
+    // - a local publication is never the second content of a position.
     #[test]
     fn a_request_to_publish_is_answered_once_and_a_refusal_changes_nothing(
         steps in prop::collection::vec(step(), 1..40),
@@ -1167,6 +1348,10 @@ proptest! {
                     prop_assert_eq!(&told[0].hash, &hash);
                     prop_assert_eq!(told[0].message.plain.sequence, sequence);
                     prop_assert_eq!(&told[0].origin, &Origin::Local);
+                    prop_assert!(
+                        !local || told[0].conflicts_with.is_none(),
+                        "the node signs no second content for a position"
+                    );
                     if let Some(key) = own_key {
                         let plain = &told[0].message.plain;
                         prop_assert_eq!(&plain.publisher_id, &PublisherId::from(key.clone()));

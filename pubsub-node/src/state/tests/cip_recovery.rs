@@ -1783,6 +1783,71 @@ fn a_stream_with_no_body_is_tracked_through_its_retention_after_its_topic_ended(
     assert!(!tracked(&state, 4));
 }
 
+// A stream the node published on keeps its track for as long as the node
+// runs, as the node keeps its place in the stream's numbering: when the
+// topic is back after every body has expired, the next publication
+// follows the last, nothing below it is missing, and a message the node
+// published before is not taken again.
+#[test]
+fn a_stream_the_node_published_on_is_tracked_when_its_topic_has_ended() {
+    let local = |payload: &[u8]| Event::PublishLocal {
+        request_id: 7,
+        topic: topic_t(),
+        publisher: None,
+        payload: Arc::from(payload),
+        timestamp: Timestamp::from_millis(1_700_000_000_000),
+    };
+    let accepted_at = |effects: &[Effect]| match effects.last() {
+        Some(Effect::PublishOutcome {
+            outcome: PublishOutcome::Accepted { sequence, .. },
+            ..
+        }) => Some(*sequence),
+        _ => None,
+    };
+    let mut state = node(RecoveryConfig::default());
+    for (sequence, payload) in [b"one", b"two", b"3rd"].into_iter().enumerate() {
+        let effects = apply(&mut state, local(payload));
+        assert_eq!(accepted_at(&effects), u64::try_from(sequence).ok());
+    }
+    let published = match notifications(&apply(&mut state, local(b"4th"))).as_slice() {
+        [AppNotification::Delivered(delivery)] => delivery.message.clone(),
+        other => panic!("one delivery: {other:?}"),
+    };
+    // A peer's stream, to compare: it is tracked no longer than its
+    // messages would be held.
+    assert_eq!(receive(&mut state, 1, &message(4, 0, b"four")).0, Ok(()));
+
+    for later in 1..=RETENTION + 3 {
+        install_as(&mut state, EPOCH + later, snapshot_without_the_topic(), &[]);
+    }
+    assert_eq!(store(&state).len(), 0);
+    assert!(tracked(&state, NODE));
+    assert!(!tracked(&state, 4));
+
+    let back = EPOCH + RETENTION + 4;
+    install(&mut state, back);
+    assert_dropped_unchanged(&mut state, 1, &published, DropCause::Settled);
+    let effects = apply(&mut state, local(b"5th"));
+    assert_eq!(accepted_at(&effects), Some(4));
+    let told = notifications(&effects);
+    assert!(
+        matches!(
+            told.as_slice(),
+            [AppNotification::Delivered(delivery)]
+                if delivery.message.plain.parent_hash == Some(hash_of(&published))
+        ),
+        "{told:?}"
+    );
+    // No gap is suspected, and none is declared when the grace period
+    // has passed.
+    assert_eq!(gaps(&state, NODE), vec![]);
+    let slot = back * CIP_EPOCH_SLOTS;
+    for later in 1..=4 {
+        assert_eq!(tick_to(&mut state, slot + later), vec![]);
+    }
+    assert_eq!(gaps(&state, NODE), vec![]);
+}
+
 // ---- the store at an install -----------------------------------------------
 
 // The store is divided among the topics the node subscribes to in the
