@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::epoch::EpochIndex;
 use crate::peer::PeerId;
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
@@ -56,6 +57,23 @@ pub trait ConnectionStrategy: Send + Sync {
     /// policy says otherwise: such a policy reads the node's identity
     /// from the view alone, or none.
     fn built_for(&self) -> Option<&PeerId> {
+        None
+    }
+
+    /// Where a node of the CIP profile begins among the peers it holds a
+    /// link with on `topic` when it asks them what they hold: a number no
+    /// other node can predict, for the catch-up round numbered `round` of
+    /// the dissemination epoch `epoch`. The node walks its peers on the
+    /// topic, in the order of their keys, from the peer at this number
+    /// modulo their count.
+    ///
+    /// The number comes from the secret the policy draws its picks with,
+    /// which is why the policy is asked: the secret stays where it is
+    /// held. `None` unless a policy says otherwise: such a policy holds no
+    /// secret, or has no draw for the topic, and its node begins at the
+    /// peer with the lowest key.
+    fn catch_up_offset(&self, topic: &TopicId, epoch: EpochIndex, round: u64) -> Option<u64> {
+        let _ = (topic, epoch, round);
         None
     }
 }

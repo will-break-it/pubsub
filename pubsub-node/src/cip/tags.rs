@@ -76,8 +76,6 @@ tags! {
     /// The seed of the node's private pick order.
     pub(crate) const SELECTION_DRAW_V1: &[u8] = b"pubsub-node/selection/v1";
     /// The per-round start offset among the peers asked during catch-up.
-    // Not read until catch-up exists.
-    #[allow(dead_code)]
     pub(crate) const CATCHUP_OFFSET_V1: &[u8] = b"pubsub-node/catchup-offset/v1";
 }
 

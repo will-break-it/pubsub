@@ -237,6 +237,36 @@ impl Selection {
         Some(Sha256::digest(&preimage).into())
     }
 
+    /// The number the node begins at among its peers on `topic` in the
+    /// catch-up round numbered `round` of the epoch `index`, under the
+    /// **CIP** profile: the first eight bytes, big-endian, of
+    /// `SHA-256( LP("pubsub-node/catchup-offset/v1") ‖ LP(secret) ‖ LP(T) ‖
+    /// e ‖ round )`, with `LP` the CIP's four-byte big-endian length
+    /// prefix, `secret` the instance's seed (the node's selection secret),
+    /// `T` the topic's 32-byte identifier, and `e` and `round` eight
+    /// big-endian bytes each.
+    ///
+    /// Like the pick draw it is private to the node and reads the epoch by
+    /// its index alone: a peer cannot tell where the node begins, and so
+    /// cannot arrange to be among the first it asks. It is this
+    /// implementation's own derivation: no other node reads it, and none
+    /// could check it.
+    ///
+    /// `None` for a topic that is not an identifier.
+    fn cip_catch_up_offset(&self, topic: &TopicId, index: EpochIndex, round: u64) -> Option<u64> {
+        let topic = topic.id()?;
+        let mut preimage = Vec::with_capacity(124);
+        lp_into(&mut preimage, tags::CATCHUP_OFFSET_V1);
+        lp_into(&mut preimage, &self.seed);
+        lp_into(&mut preimage, topic);
+        preimage.extend_from_slice(&index.to_be_bytes());
+        preimage.extend_from_slice(&round.to_be_bytes());
+        let digest = Sha256::digest(&preimage);
+        let mut first = [0_u8; 8];
+        first.copy_from_slice(&digest[..8]);
+        Some(u64::from_be_bytes(first))
+    }
+
     /// The seed of the pick draw on `topic` under `profile`, or `None` if
     /// the profile has no draw for it (then the node picks nobody there).
     fn pick_seed(
@@ -261,6 +291,10 @@ impl Selection {
 impl ConnectionStrategy for Selection {
     fn built_for(&self) -> Option<&PeerId> {
         Some(&self.self_id)
+    }
+
+    fn catch_up_offset(&self, topic: &TopicId, epoch: EpochIndex, round: u64) -> Option<u64> {
+        self.cip_catch_up_offset(topic, epoch, round)
     }
 
     fn expected_links(&self, view: &NodeView<'_>) -> BTreeSet<(PeerId, TopicId)> {
@@ -1201,6 +1235,71 @@ mod rules_and_cip_draw {
         );
     }
 
+    // Where a catch-up round begins among the node's peers, field by
+    // field: LP(tag) ‖ LP(secret) ‖ LP(T) ‖ epoch index ‖ round, the two
+    // numbers big-endian. The number is the first eight bytes of the hash,
+    // big-endian.
+    #[test]
+    fn the_catch_up_offset_is_read_off_the_hash_of_the_written_out_preimage() {
+        let mut preimage = Vec::new();
+        preimage.extend_from_slice(&[0, 0, 0, 29]);
+        preimage.extend_from_slice(b"pubsub-node/catchup-offset/v1");
+        preimage.extend_from_slice(&[0, 0, 0, 32]);
+        preimage.extend_from_slice(&SECRET);
+        preimage.extend_from_slice(&[0, 0, 0, 32]);
+        preimage.extend_from_slice(&TOPIC);
+        preimage.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        preimage.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 9]);
+        assert_eq!(preimage.len(), 121);
+        let digest: [u8; 32] = Sha256::digest(&preimage).into();
+        let mut first = [0_u8; 8];
+        first.copy_from_slice(&digest[..8]);
+
+        let selection = Selection::new(cip_peer(1), SECRET);
+        let offset = selection.catch_up_offset(
+            &TopicId::from_id(TOPIC),
+            EpochIndex::new(0x0102_0304_0506_0708),
+            9,
+        );
+        assert_eq!(offset, Some(u64::from_be_bytes(first)));
+        // The same value, computed outside this crate.
+        assert_eq!(offset, Some(0xd8f7_68bc_bb01_cc7c));
+        // The node's own key is no part of it: the secret is the node's.
+        assert_eq!(
+            Selection::new(cip_peer(2), SECRET).catch_up_offset(
+                &TopicId::from_id(TOPIC),
+                EpochIndex::new(0x0102_0304_0506_0708),
+                9,
+            ),
+            offset
+        );
+    }
+
+    // A topic that is a name has no offset, and a policy that holds no
+    // secret has none for any topic: its node begins at its first peer.
+    #[test]
+    fn there_is_no_catch_up_offset_without_an_identifier_or_a_secret() {
+        struct NoSecret;
+        impl ConnectionStrategy for NoSecret {
+            fn expected_links(
+                &self,
+                _view: &crate::strategies::view::NodeView<'_>,
+            ) -> BTreeSet<(PeerId, TopicId)> {
+                BTreeSet::new()
+            }
+        }
+        let index = EpochIndex::new(3);
+        let name: TopicId = "t".repeat(32).parse().expect("a name");
+        assert_eq!(
+            Selection::new(cip_peer(1), SECRET).catch_up_offset(&name, index, 0),
+            None
+        );
+        assert_eq!(
+            NoSecret.catch_up_offset(&TopicId::from_id(TOPIC), index, 0),
+            None
+        );
+    }
+
     // No CIP form, no seed: a topic that is a name (one of 32 bytes among
     // them) and a node whose key is not a 32-byte key.
     #[test]
@@ -1333,6 +1432,33 @@ mod rules_and_cip_draw {
             prop_assert_eq!(seed(secret, other_key, index, topic) == base, other_key == key);
             prop_assert_eq!(seed(secret, key, other_index, topic) == base, other_index == index);
             prop_assert_eq!(seed(secret, key, index, other_topic) == base, other_topic == topic);
+        }
+
+        // Each of the four inputs of the catch-up offset separates: the
+        // secret, the topic, the epoch index and the round. Two numbers of
+        // 64 bits that come from different inputs are taken to differ.
+        #[test]
+        fn the_catch_up_offset_separates_its_inputs(
+            secret in any::<[u8; 32]>(),
+            topic in any::<[u8; 32]>(),
+            index in any::<u64>(),
+            round in any::<u64>(),
+            other_secret in any::<[u8; 32]>(),
+            other_topic in any::<[u8; 32]>(),
+            other_index in any::<u64>(),
+            other_round in any::<u64>(),
+        ) {
+            let offset = |secret: [u8; 32], topic: [u8; 32], index: u64, round: u64| {
+                Selection::new(cip_peer(0), secret)
+                    .catch_up_offset(&TopicId::from_id(topic), EpochIndex::new(index), round)
+                    .expect("an identifier")
+            };
+            let base = offset(secret, topic, index, round);
+            prop_assert_eq!(offset(secret, topic, index, round), base);
+            prop_assert_eq!(offset(other_secret, topic, index, round) == base, other_secret == secret);
+            prop_assert_eq!(offset(secret, other_topic, index, round) == base, other_topic == topic);
+            prop_assert_eq!(offset(secret, topic, other_index, round) == base, other_index == index);
+            prop_assert_eq!(offset(secret, topic, index, other_round) == base, other_round == round);
         }
     }
 }
