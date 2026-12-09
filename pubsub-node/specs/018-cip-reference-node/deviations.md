@@ -4868,6 +4868,21 @@ pin tests pass with their recorded digests. No dependency changed.
   the guard the loop's task holds saw every end of the loop already
   (F169). WP35 has its failed write set the same flag; the notes at WP28
   and WP35 say so.
+- **The getters of a stopped node answer, wherever the loop panicked.**
+  A panic inside the transition is a panic with the state's lock held,
+  and the lock is poisoned from then on. The getters and `watch_status`
+  took the lock with `expect` and panicked in their turn, so a status
+  request served between the stop and the exit would have taken its
+  task with it (F185, from the check of the fixes). They read through
+  the poison now (`Node::read_state`), as the loop's guard already did
+  for the list of waiters
+  (`the_getters_of_a_node_that_stopped_inside_a_transition_still_answer`,
+  with a fan-out policy that panics in the transition). What they
+  report is the state as that transition left it, and the event it was
+  applying may be applied in part; the rustdoc of `stopped` says so.
+  The loop still takes the lock with `expect`: it finds the lock
+  poisoned only if a getter panicked while it read, and then the loop
+  stops and `stopped` says so.
 - **`NodeParts::persistence` is not added**, for the same reason; the
   parts added are `population` and `local_signers`.
 
@@ -5024,6 +5039,20 @@ are the review's, which passed all 1,980 tests before.
 | `src/node.rs` | `watch_status` does not mark the value seen | `from_parts::a_later_watcher_starts_from_the_status_of_its_moment` |
 | `src/node.rs` | `watch_status` does not offer its reading | `from_parts::a_watcher_of_the_status_is_woken_only_when_the_status_changes`, and the one above |
 | `src/node.rs` | the status is written under the state's lock (the code as it was) | `from_parts::a_getter_is_answered_while_a_watcher_holds_the_status` |
+
+**The check of the fixes** (`analysis.md`, addendum 30, F185) made one
+finding, minor and confirmed. The note at WP28 and a comment in the
+test of `Node::stopped()` said that the getters of a stopped node still
+answer, and the test stopped the loop with a sink that panics, which
+runs after the state's lock is released. A panic inside the transition
+poisons the lock, and every getter panicked on it. The getters read
+through the poison now (W26-8). The test,
+`from_parts::the_getters_of_a_node_that_stopped_inside_a_transition_still_answer`,
+was written first and failed with `status: state mutex poisoned`; it
+asks every getter, a watcher from before the stop and one from after,
+and makes a request to publish after the stop. The single change is
+the code as it was: with `expect` on the lock in `read_state` the test
+fails. 15 tests of the shell (14); 1,988 in the library (1,987).
 
 **Not held by a test**: that `watch_status` subscribes before it reads.
 Reading first would let an event fall between the reading and the

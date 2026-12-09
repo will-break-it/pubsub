@@ -3014,3 +3014,44 @@ WP26, where W26-12 has the tests and the single changes as a table.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1,987 tests pass in the library (1,980 before), and
 the six of the pin with their recorded digests.
+
+## Addendum 30 — 2026-12-09 (the check of the WP26 fixes: F185)
+
+Numbered in the lane that built WP26, like addendum 29.
+
+The check of the fixes for F168–F184 (`aa9bc07` to `ae37226`) made one
+finding, minor. It was checked against the code and reproduced by a
+test before anything was changed. It is confirmed, and it changes what
+a node does: a getter of a node that stopped inside a transition
+answers where it panicked.
+
+- **F185 (MINOR; the getters of a node that stopped inside a transition
+  panic)** — the note at WP28 in `tasks.md` and a comment in
+  `a_loop_that_ends_by_itself_is_told_to_whoever_awaits_it` said that
+  the getters of a stopped node still answer. The test stops the loop
+  with a notification sink that panics, and the sink runs after the
+  state's lock is released. A panic inside `apply` is a panic with the
+  lock held: the lock is poisoned, and every getter and `watch_status`
+  took it with `expect`. WP28 (T101) is told it may read a stopped
+  node; a status request served between the stop and the exit would
+  have panicked the task that served it. Checked: confirmed. A test
+  with a fan-out policy that panics in the transition saw `stopped()`
+  resolve and the waiting request answered `NodeStopped`, and then
+  failed in `Node::status` with `status: state mutex poisoned`.
+  **Resolution**: of the two the check offered, the getters read
+  through the poison (`Node::read_state`,
+  `unwrap_or_else(PoisonError::into_inner)`), as `EndOfLoop::drop` does
+  for the list of waiters; the other, to say that such getters panic,
+  would have left WP28 to guard every reading of a node it is about to
+  report on. What a getter reads then is the state as the transition
+  left it, and the event it was applying may be applied in part: the
+  rustdoc of `Node::stopped` and the note at WP28 say so, and that it
+  is not a state to continue from. The loop keeps its `expect`. Test:
+  `the_getters_of_a_node_that_stopped_inside_a_transition_still_answer`
+  asks all thirteen readings (the twelve getters and `watch_status`),
+  a watcher that began before the stop, and a request to publish made
+  after it. W26-8 and W26-12 have it.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 1,988 tests pass in the library (1,987 before), and
+the six of the pin with their recorded digests.

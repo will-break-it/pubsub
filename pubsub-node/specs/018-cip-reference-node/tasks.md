@@ -2340,7 +2340,8 @@ allowance does not apply to a publication.
       for and which cannot be made good; it is the owner's to accept. The
       review's fixes were written tests first, and their single changes
       are a table (`deviations.md`, W26-12). 35 tests are now in
-      `cip_publish.rs` and 14 of the shell.
+      `cip_publish.rs` and 14 of the shell, 15 after the check of the
+      fixes (`analysis.md`, F185).
 - [x] T096 [US6] Implement. Scope: DESIGN 6.2 (`PublishLocal`,
       `PublishSigned`), 6.3 (`PublishOutcome`), 8.4, 15.5 (`CoreStatus`,
       `watch_status`), `CipParts.local_signers`; App E 2.4, 2.7.
@@ -2496,7 +2497,15 @@ pending for a node that was shut down or dropped, so `wait` can select
 on it beside the signals. A test makes a loop stop by itself with a
 notification sink that panics (`src/node.rs`,
 `a_loop_that_ends_by_itself_is_told_to_whoever_awaits_it`). The getters
-of a stopped node still answer; `Node::shutdown` on it returns without
+of a stopped node still answer, and `watch_status` with them, wherever
+the loop panicked. A panic inside a transition poisons the state's
+lock, and the getters read through that
+(`the_getters_of_a_node_that_stopped_inside_a_transition_still_answer`;
+`analysis.md`, F185). What they report then is the state as the
+transition left it, in which the event it was applying may be applied
+in part: a status request served between the stop and the exit is
+answered, and the answer shows where the node stood, not a state to
+continue from. `Node::shutdown` on a stopped node returns without
 sending a notice, the loop that would send them being gone.
 
 - [ ] T101 [US6] Tests first, failing for the right reason before T102:
