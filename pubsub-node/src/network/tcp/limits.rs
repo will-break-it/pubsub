@@ -51,8 +51,14 @@ pub struct TransportLimits {
     pub handshake_timeout: Duration,
     /// How long opening a connection to one address is given.
     pub connect_timeout: Duration,
-    /// How long resolving one host name is given.
+    /// How long resolving one host name is given, the wait for a place
+    /// among the lookups in flight included.
     pub dns_timeout: Duration,
+    /// How many name lookups may be in flight at once. A lookup the dial
+    /// stopped waiting for is in flight until the system's resolver
+    /// returns, and holds its place until then. A name that gets no place
+    /// in the time a lookup is given is one that did not resolve.
+    pub max_name_lookups: usize,
     /// How long one dial is given over all the endpoints of a peer.
     pub dial_budget: Duration,
     /// How many of a peer's endpoints a dial looks at, from the first.
@@ -89,6 +95,7 @@ impl Default for TransportLimits {
             handshake_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(5),
             dns_timeout: Duration::from_secs(5),
+            max_name_lookups: 8,
             dial_budget: Duration::from_secs(15),
             max_endpoints_per_peer: 4,
             max_addrs_per_name: 4,
@@ -112,9 +119,9 @@ impl TransportLimits {
     /// The limits the transport runs with for these.
     ///
     /// - The frame size is at least 1 and at most [`MAX_FRAME_PAYLOAD`].
-    /// - The connections in their handshake and the frames of the session
-    ///   queue are at most what a semaphore counts, and the session queue
-    ///   holds one frame at least.
+    /// - The connections in their handshake, the name lookups in flight
+    ///   and the frames of the session queue are at most what a semaphore
+    ///   counts, and the session queue holds one frame at least.
     /// - Each queue has room, in bytes, for one frame of the largest size.
     ///
     /// Every other value is taken as it is. A deadline of no time refuses
@@ -125,6 +132,7 @@ impl TransportLimits {
     pub fn effective(mut self) -> Self {
         self.max_frame_payload = self.max_frame_payload.clamp(1, MAX_FRAME_PAYLOAD);
         self.max_pending_inbound = self.max_pending_inbound.min(Semaphore::MAX_PERMITS);
+        self.max_name_lookups = self.max_name_lookups.min(Semaphore::MAX_PERMITS);
         self.session_queue.frames = self.session_queue.frames.clamp(1, Semaphore::MAX_PERMITS);
         self.session_queue.bytes = self.session_queue.bytes.max(self.max_frame_payload);
         self.dial_queue.bytes = self.dial_queue.bytes.max(self.max_frame_payload);
@@ -269,6 +277,7 @@ mod tests {
         assert_eq!(limits.handshake_timeout, Duration::from_secs(5));
         assert_eq!(limits.connect_timeout, Duration::from_secs(5));
         assert_eq!(limits.dns_timeout, Duration::from_secs(5));
+        assert_eq!(limits.max_name_lookups, 8);
         assert_eq!(limits.dial_budget, Duration::from_secs(15));
         assert_eq!(limits.max_endpoints_per_peer, 4);
         assert_eq!(limits.max_addrs_per_name, 4);
@@ -302,6 +311,7 @@ mod tests {
         let none = TransportLimits {
             max_frame_payload: 0,
             max_pending_inbound: 0,
+            max_name_lookups: 0,
             session_queue: QueueBound {
                 frames: 0,
                 bytes: 0,
@@ -315,6 +325,7 @@ mod tests {
         .effective();
         assert_eq!(none.max_frame_payload, 1);
         assert_eq!(none.max_pending_inbound, 0, "none is a setting");
+        assert_eq!(none.max_name_lookups, 0, "and here");
         assert_eq!(
             none.session_queue,
             QueueBound {
@@ -333,6 +344,7 @@ mod tests {
         let all = TransportLimits {
             max_frame_payload: usize::MAX,
             max_pending_inbound: usize::MAX,
+            max_name_lookups: usize::MAX,
             session_queue: QueueBound {
                 frames: usize::MAX,
                 bytes: 5,
@@ -346,6 +358,7 @@ mod tests {
         .effective();
         assert_eq!(all.max_frame_payload, MAX_FRAME_PAYLOAD);
         assert_eq!(all.max_pending_inbound, Semaphore::MAX_PERMITS);
+        assert_eq!(all.max_name_lookups, Semaphore::MAX_PERMITS);
         assert_eq!(all.session_queue.frames, Semaphore::MAX_PERMITS);
         assert_eq!(all.session_queue.bytes, MAX_FRAME_PAYLOAD);
         assert_eq!(all.dial_queue.frames, usize::MAX);

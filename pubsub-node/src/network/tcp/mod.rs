@@ -229,6 +229,7 @@ impl<F: Fabric> Transport<F> {
             stats: Counters::default(),
             window: Arc::new(InboundWindow::new(limits.inbound_window)),
             pending: Arc::new(Semaphore::new(limits.max_pending_inbound)),
+            lookups: Arc::new(Semaphore::new(limits.max_name_lookups)),
             limits,
             mailbox: OnceLock::new(),
             table: Mutex::new(BTreeMap::new()),
@@ -369,6 +370,9 @@ pub(crate) struct Shared {
     /// One place for each accepted connection whose handshake is under
     /// way.
     pending: Arc<Semaphore>,
+    /// One place for each name lookup in flight, held until the resolver
+    /// is done with it.
+    lookups: Arc<Semaphore>,
     /// The node's mailbox, from its registration on.
     mailbox: OnceLock<UnboundedSender<Inbound>>,
     /// The peers the node holds a session with or is dialling.

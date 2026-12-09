@@ -25,13 +25,14 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{timeout, Instant};
 use zeroize::Zeroizing;
 
@@ -148,17 +149,40 @@ pub(crate) fn target_of(endpoint: &Endpoint) -> Target {
 /// The addresses a name resolves to.
 type Resolved = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
 
+/// One place among the name lookups in flight
+/// ([`max_name_lookups`](super::TransportLimits::max_name_lookups)).
+///
+/// A resolver is handed the place with the question and keeps it for as
+/// long as the work of answering goes on, which can be long after the dial
+/// that asked stopped waiting: dropping it is what gives the place back.
+pub(crate) struct LookupPlace(
+    #[allow(dead_code, reason = "held for what dropping it does")] OwnedSemaphorePermit,
+);
+
 /// Resolves a host name and a port into at most so many socket addresses,
 /// in the order the source of the answer gave them. The caller bounds the
-/// time it may take.
-pub(crate) type Resolver = Arc<dyn Fn(String, u16, usize) -> Resolved + Send + Sync>;
+/// time it waits; the resolver holds the place it is given until its own
+/// work is over.
+pub(crate) type Resolver = Arc<dyn Fn(String, u16, usize, LookupPlace) -> Resolved + Send + Sync>;
 
 /// The resolver of the operating system.
+///
+/// The system's lookup is a call that blocks and cannot be interrupted, so
+/// it runs on a thread of the runtime's pool for such calls, and a dial
+/// that gives up at its deadline leaves the thread where it is until the
+/// system answers or gives up in turn. The place goes with the call and
+/// comes back when the call returns: no more threads of that pool are
+/// ever held by lookups than there are places, however the names of the
+/// registry resolve.
 pub(crate) fn system_resolver() -> Resolver {
-    Arc::new(|name, port, at_most| {
+    Arc::new(|name, port, at_most, place| {
         Box::pin(async move {
-            let found = tokio::net::lookup_host((name.as_str(), port)).await?;
-            Ok(found.take(at_most).collect())
+            let lookup = tokio::task::spawn_blocking(move || {
+                let _held_until_the_call_returns = place;
+                let found = (name.as_str(), port).to_socket_addrs()?;
+                Ok::<Vec<SocketAddr>, io::Error>(found.take(at_most).collect())
+            });
+            lookup.await.map_err(io::Error::other)?
         })
     })
 }
@@ -246,20 +270,29 @@ where
 
 /// The socket addresses of `target`, at most as many as a name may give.
 /// None for a name that does not resolve in time.
+///
+/// A name is looked up in one of the places for lookups in flight, and
+/// the time a lookup is given covers the wait for a place: with every
+/// place held by a lookup that has not returned, the name is one that did
+/// not resolve, and the resolver is not asked.
 async fn addresses_of(shared: &Shared, target: Target) -> Vec<SocketAddr> {
     match target {
         Target::Address(addr) => vec![addr],
         Target::Name(name, port) => {
             let at_most = shared.limits.max_addrs_per_name;
-            let lookup = (shared.resolver)(name, port, at_most);
+            let lookup = async {
+                let place = Arc::clone(&shared.lookups).acquire_owned().await.ok()?;
+                let asked = (shared.resolver)(name, port, at_most, LookupPlace(place));
+                asked.await.ok()
+            };
             match timeout(shared.limits.dns_timeout, lookup).await {
-                Ok(Ok(mut found)) => {
+                Ok(Some(mut found)) => {
                     // Whatever the resolver was asked for, no more than
                     // this is looked at.
                     found.truncate(at_most);
                     found
                 }
-                Ok(Err(_)) | Err(_) => Vec::new(),
+                Ok(None) | Err(_) => Vec::new(),
             }
         }
     }

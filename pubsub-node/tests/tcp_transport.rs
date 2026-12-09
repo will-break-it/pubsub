@@ -440,22 +440,33 @@ async fn a_connection_that_says_nothing_is_closed_at_the_hello_deadline() {
 }
 
 // An endpoint that names a host is resolved, and the peer is reached at
-// the address the name gives.
+// the address the name gives. A lookup that returned holds no place among
+// the lookups in flight: with one place, a second name resolves after the
+// first.
 #[tokio::test]
 async fn an_endpoint_that_names_a_host_is_resolved() {
-    let (a, b) = (Member::start(1).await, Member::start(2).await);
-    b.knows(1, &a);
-    a.registry.set(
-        2,
-        vec![Endpoint {
-            host: HostAddr::Name("localhost".to_owned()),
-            port: b.port(),
-        }],
-    );
+    let a = Member::start_with(1, |settings| settings.limits.max_name_lookups = 1).await;
+    let (b, c) = (Member::start(2).await, Member::start(3).await);
+    for (n, member) in [(2, &b), (3, &c)] {
+        member.knows(1, &a);
+        a.registry.set(
+            n,
+            vec![Endpoint {
+                host: HostAddr::Name("localhost".to_owned()),
+                port: member.port(),
+            }],
+        );
+    }
 
     a.send(&b.id, link_message(1, 2)).await;
     until("the request arrived", || b.network.stats().frames_in == 1).await;
     assert_eq!(a.connected(), std::slice::from_ref(&b.id));
+
+    a.send(&c.id, link_message(1, 3)).await;
+    until("the second arrived", || c.network.stats().frames_in == 1).await;
+    let both = BTreeSet::from([b.id.clone(), c.id.clone()]);
+    assert_eq!(a.network.connected_peers(), both);
+    assert_eq!(a.network.stats().dials_failed, 0);
 }
 
 // With private addresses not allowed, a registry entry that points at

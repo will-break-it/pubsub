@@ -20,7 +20,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroizing;
 
-use super::dial::Resolver;
+use super::dial::{LookupPlace, Resolver};
 use super::fabric::{DuplexFabric, DuplexNet, Fabric};
 use super::frame::{
     close_payload, parse_payload, ping_payload, pong_payload, protocol_payload, CloseReason,
@@ -218,6 +218,11 @@ impl PeerDirectory for Registry {
 struct Names {
     known: Mutex<HashMap<String, Vec<SocketAddr>>>,
     silent: Mutex<HashSet<String>>,
+    /// The names whose lookup goes on after whoever asked stopped waiting.
+    stuck: Mutex<HashSet<String>>,
+    /// The places of those lookups, held as a resolver that has not
+    /// returned holds them.
+    held: Mutex<Vec<LookupPlace>>,
     asked: Mutex<Vec<(String, u16, usize)>>,
 }
 
@@ -231,6 +236,26 @@ impl Names {
     fn silence(&self, name: &str) {
         let mut silent = self.silent.lock().expect("not poisoned");
         silent.insert(name.to_owned());
+    }
+
+    /// Makes `name` one the resolver never answers for and never stops
+    /// working on: the place of each lookup of it stays taken until
+    /// [`unstick`](Self::unstick).
+    fn stick(&self, name: &str) {
+        self.silence(name);
+        let mut stuck = self.stuck.lock().expect("not poisoned");
+        stuck.insert(name.to_owned());
+    }
+
+    /// The lookups that were stuck return: their places are free.
+    fn unstick(&self) {
+        self.held.lock().expect("not poisoned").clear();
+    }
+
+    /// The names that were asked for, in the order asked.
+    fn asked_for(&self) -> Vec<String> {
+        let asked = self.asked.lock().expect("not poisoned");
+        asked.iter().map(|(name, _, _)| name.clone()).collect()
     }
 
     /// Notes the question and gives the answer, `None` for a silent name.
@@ -252,13 +277,22 @@ impl Names {
 
     /// A resolver that answers from the names: every address it knows for
     /// a name, however many were asked for, an error for a name it does
-    /// not know, and nothing at all for a silent one.
+    /// not know, and nothing at all for a silent one. It keeps the place
+    /// of a lookup for as long as it is waited for, and that of a stuck
+    /// name beyond.
     fn resolver(self: &Arc<Self>) -> Resolver {
         let names = Arc::clone(self);
-        Arc::new(move |name, port, at_most| {
+        Arc::new(move |name, port, at_most, place| {
             let names = Arc::clone(&names);
             let answer = names.answer(&name, port, at_most);
+            let place = if names.stuck.lock().expect("not poisoned").contains(&name) {
+                names.held.lock().expect("not poisoned").push(place);
+                None
+            } else {
+                Some(place)
+            };
             Box::pin(async move {
+                let _place = place;
                 match answer {
                     Some(answer) => answer,
                     None => std::future::pending().await,
@@ -1372,6 +1406,67 @@ async fn names_and_endpoints_are_looked_at_in_order_and_up_to_their_limits() {
         ]
     );
     assert!(a.connected().is_empty());
+}
+
+// The name lookups in flight are bounded, and a lookup is in flight until
+// the resolver is done with it, not until the dial stopped waiting. With
+// the one place held by a lookup that does not return, the next name is
+// given the time a lookup may take to get a place, gets none, and is an
+// endpoint that did not resolve: the resolver is not asked. When the
+// lookup that was stuck returns, names resolve again.
+#[tokio::test(start_paused = true)]
+async fn the_name_lookups_in_flight_are_bounded() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.max_name_lookups = 1);
+    let mut b = world.start(2);
+    world.registry.set(2, vec![named("b.example", 4000)]);
+    world.names.know("b.example", &[addr(2)]);
+    world.registry.set(3, vec![named("stuck.example", 4000)]);
+    world.names.stick("stuck.example");
+    let five_seconds = Duration::from_secs(5);
+
+    let started = Instant::now();
+    a.send(&identity(3), &link_message(1, 3)).await;
+    until_time("the dial has failed", || a.stats().dials_failed == 1).await;
+    assert!(about(started.elapsed(), five_seconds));
+
+    // The dial gave up; the lookup has not returned.
+    let started = Instant::now();
+    a.send(&b.id, &link_message(1, 2)).await;
+    until_time("the dial has failed", || a.stats().dials_failed == 2).await;
+    assert!(about(started.elapsed(), five_seconds));
+    assert_eq!(world.names.asked_for(), ["stuck.example"]);
+    assert!(world.net.connects().is_empty());
+    assert!(b.nothing_delivered());
+
+    world.names.unstick();
+    let request = link_message(1, 2);
+    a.send(&b.id, &request).await;
+    assert_eq!(b.next().await, (a.id.clone(), request));
+    assert_eq!(world.names.asked_for(), ["stuck.example", "b.example"]);
+}
+
+// A lookup that was only slow gives its place back when the dial stops
+// waiting for it, in the resolver of the tests as in any resolver whose
+// work ends with the wait: with one place, a name that never answers
+// costs the next name nothing.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_ended_holds_no_place() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.max_name_lookups = 1);
+    let mut b = world.start(2);
+    world.registry.set(
+        2,
+        vec![named("slow.example", 4000), named("b.example", 4000)],
+    );
+    world.names.silence("slow.example");
+    world.names.know("b.example", &[addr(2)]);
+
+    let started = Instant::now();
+    let request = link_message(1, 2);
+    a.send(&b.id, &request).await;
+    assert_eq!(b.next().await, (a.id.clone(), request));
+    assert!(about(started.elapsed(), Duration::from_secs(5)));
 }
 
 // A peer the registry gives no endpoint for is a peer that does not
