@@ -2,7 +2,7 @@
 
 **Status**: Accepted
 **Date**: 2026-12-04
-**Feature**: 018-cip-reference-node (work package WP08; the acceptance point, the tracker and persistence are built under this record by WP09, WP31 and WP35)
+**Feature**: 018-cip-reference-node (work package WP08; the acceptance point, the tracker and persistence are built under this record by WP09, WP31 and WP35, and WP26 added the node's own numbering of its streams)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 3.2, 14.1 to 14.4, 14.10, 17 and 19; `design/recovery.md` decisions R1 to R8 and R15 to R17, sections 2.2 to 2.5
 
 ## Context
@@ -269,6 +269,33 @@ W31-2, W31-5, W31-6 and W31-9), with four more:
 - The stream of the node's own key is not held to
   `max_streams_per_topic` and never makes room for another.
 
+As built by WP26, the local publish path, and after its review
+(`deviations.md`, W26-1, W26-4 and W26-5; `analysis.md`, addendum 29):
+
+- A stream has one allowance, the acceptance allowance, and a
+  publication made at the node is exempt from it, as the bullets above
+  and DESIGN 14.1 have it. The package first gave a track a second
+  allowance, for the node's own publications, and refused a publication
+  beyond it; the review had it removed. A limit on publications at the
+  source is recorded in W26-1 as a proposal for the owner.
+- The streams that are the node's own are those of every key it signs
+  with: its identity key and the publisher keys it was given a signer
+  for. None is held to `max_streams_per_topic` and none makes room.
+- The recovery state keeps a cursor for each stream the node published
+  on in this process (the sequence number and the hash of its last
+  publication there), which the next publication follows. The track of
+  such a stream is kept through its topic's end, for as long as the
+  node runs: a topic that comes back is published on where the node
+  left it, and a track begun anew there would take what the node
+  published before for missing.
+- `PublishBlocked` is defined with the cursor, in `src/recovery/mod.rs`:
+  `CatchUpPending`, `OwnEquivocation` and `SequenceExhausted`.
+  `OwnEquivocation` is also the answer while the node has accepted a
+  message under its own key above its last publication: a publication
+  numbered after the cursor could be a second content for a position
+  the node knows to be taken, which a publisher must not sign. The
+  catch-up gate proper is WP33's.
+
 ### What the application is told
 
 `AppNotification` (`#[non_exhaustive]`): `Delivered`, `GapDetected`,
@@ -376,7 +403,8 @@ this one (ADR 0060).
   removed.
 - **Not in this package**: the state container (`Recovery`, WP09), the
   acceptance allowance per publisher with its constants and the record of
-  conflicting pairs (WP31), `PublishBlocked` (WP33). The crate root
+  conflicting pairs (WP31), `PublishBlocked` (defined by WP26 with the
+  cursor's first form; the catch-up gate is WP33's). The crate root
   re-exports the types that exist.
 
 ## Consequences

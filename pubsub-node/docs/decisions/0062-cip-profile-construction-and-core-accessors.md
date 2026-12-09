@@ -2,8 +2,8 @@
 
 **Status**: Accepted
 **Date**: 2026-12-04
-**Feature**: 018-cip-reference-node (work package WP07)
-**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 6.4, 6.5, 8.3 and 19; `design/encodings-keys-profile.md` decision D10, sections 3.6 and 4; `design/PLAN.md`, WP07, WP09, WP14 and WP18
+**Feature**: 018-cip-reference-node (work package WP07; amended by WP18 for the shell's constructor and by WP26 for the parts it takes since)
+**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 6.4, 6.5, 8.3 and 19; `design/encodings-keys-profile.md` decision D10, sections 3.6 and 4; `design/PLAN.md`, WP07, WP09, WP14, WP18 and WP26
 
 ## Context
 

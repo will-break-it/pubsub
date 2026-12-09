@@ -2864,3 +2864,153 @@ enough answered `Empty`; every stream served.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1846 tests pass in the library (1845 before), and the
 six of the pin with their recorded digests.
+
+## Addendum 29 — 2026-12-09 (WP26 review findings F168–F184)
+
+Numbered in the lane that built WP26, like addenda 25 to 28.
+
+The review of WP26 (`98c9cb4` and `f650ed6`) made seventeen findings,
+three major and fourteen minor. Each was checked against the code,
+DESIGN 6.2, 6.3, 8.4, 14.1, 14.6, 15.4 and 15.5, appendix E 2.4 and 2.7,
+and the CIP ("Messages": a publisher signs one content for a sequence
+number; "Acceptance criteria", item 5: publication-rate limits remain to
+be defined). Sixteen are confirmed; one (F171) was right of the code as
+it stood and has nothing left to apply to. Six change what a node does:
+F168, F169, F170, F172, F174 and F180. Two wait for the owner: F168 as a
+proposal, F182 as an acceptance. The package has no ADR of its own;
+ADRs 0058 and 0062 are amended, and the rest is in `deviations.md`,
+WP26, where W26-12 has the tests and the single changes as a table.
+
+- **F168 (MAJOR; local publications are rate limited)** — the package
+  gave every stream a publication allowance and refused a publication
+  beyond it, against DESIGN 14.1 ("Local publications are exempt"); the
+  WP31 test that pinned the exemption was replaced. Checked: confirmed.
+  The sentence W26-1 quoted as the package's instruction is in no
+  document of the feature, the note under the package in `tasks.md`
+  says the acceptance allowance does not apply to a publication, and
+  the CIP defines no publication rate. The design is neither wrong nor
+  unbuildable here, so the plan's rule for a deviation does not cover
+  it. **Resolution**: the exemption is back as WP31 built it
+  (`b29ce1f`): the second allowance of a track is removed, WP31's test
+  is restored, and three tests of the requests to publish hold the
+  exemption for `PublishLocal`, for `PublishSigned`, and after a peer
+  has spent the stream's allowance. **For the owner**: the case for a
+  limit at the source stands as W26-1 states it (a publisher faster
+  than the acceptance rate is told `Accepted` and loads every peer's
+  recovery); bringing it back is the reverse of that commit, with
+  DESIGN 14.1 and 8.4 amended and F171 heeded.
+- **F169 (MAJOR; `Node::stopped()` is in scope and not built)** —
+  appendix E 2.4 defines it among the additions the plan gives this
+  package; W26-8 left it to WP35, and its first reader is WP28 (T101),
+  which comes before. Checked: confirmed. The reason given (a future
+  that never resolves would be a stub) does not hold: the loop's task
+  ends on a panic today, and the guard it holds sees that end.
+  **Resolution**: `Node::stopped()` resolves when the loop's task ended
+  by a panic and stays pending for a node that was shut down or
+  dropped; the guard (`EndOfLoop`) sets the flag as the panic unwinds.
+  Test: `a_loop_that_ends_by_itself_is_told_to_whoever_awaits_it`, with
+  a sink that panics, a node that is asked to shut down, and one that
+  is dropped. Notes at WP28 and WP35.
+- **F170 (MINOR; the cursor numbers over a message the node accepted
+  under its own key)** — with a cursor, `next_publication` gave the
+  position after it whatever the node had accepted there; the node
+  signed a second content for a position it knew to be taken, and with
+  two contents there every later request was refused for good.
+  Checked: confirmed, and DESIGN 14.6 ("a known cursor ... is used as
+  is") leads there: in this case the design contradicts the CIP's rule
+  for a publisher. **Resolution**: while the stream's head is above the
+  cursor the answer is `OwnEquivocation` and nothing is signed; a
+  second content at the cursor's own position does not block; a signed
+  message that continues the stream, handed in, moves the cursor on.
+  Test: `a_message_of_the_nodes_key_above_its_last_publication_blocks_the_next`
+  (at the next position and far above), and the property now holds that
+  a local publication is never the second content of a position.
+  Recorded in W26-4 and the note at WP33, with the block a cursor read
+  from a file can meet at start.
+- **F171 (MINOR; a publication is signed before the allowance is
+  asked)** — a request refused as `RateLimited` had produced a signature
+  for its sequence number already. Checked: right of the code as it
+  was. **No longer applies**: F168 removed the allowance, and after
+  F170 no check behind the signature refuses a message the node
+  numbered itself, except a signer that signs wrongly. W26-1 keeps the
+  point for whoever brings a limit back.
+- **F172 (MINOR; a gap on the node's own stream after its topic was
+  away)** — the cursor outlives the track; the first publication after
+  the track was gone began a new one that took everything below for
+  missing. Checked: confirmed, as the review ran it. **Resolution**:
+  the track of a stream the node published on in this process stays
+  through a topic's end, as the cursor does (`Recovery::end_topic`).
+  This also keeps the node from taking a copy of its own earlier
+  message as new. Test:
+  `a_stream_the_node_published_on_is_tracked_when_its_topic_has_ended`.
+- **F173 (MINOR; two behaviours the deviations claim have no test, and
+  the tests followed the code)** — a head the track alone remembers,
+  and no cursor for a key the node does not sign with. Checked:
+  confirmed, both single changes passed. **Resolution**: two tests,
+  `a_head_the_store_did_not_keep_is_the_parent_or_a_conflict` and
+  `a_signed_message_of_another_publisher_moves_no_cursor`. The order of
+  tests and code is F182.
+- **F174 (MAJOR; the status channel is written under the state's
+  lock)** — a watcher that held a borrow and called a getter stopped
+  the node for good on a runtime of several threads; every test of the
+  shell ran on one. Checked: confirmed; a test on two worker threads
+  failed against the code as it was. **Resolution**: the status is read
+  under the lock with the count of events applied and offered after
+  the lock is released; an older reading never replaces a newer one;
+  `watch_status` subscribes, reads, offers and marks the value seen.
+  Tests: `a_getter_is_answered_while_a_watcher_holds_the_status` (two
+  worker threads) and
+  `an_older_reading_of_the_status_never_replaces_a_newer_one`; the test
+  that held a borrow across `node.status()` clones the value out. What
+  a held borrow still delays is in the rustdoc of `watch_status` and in
+  W26-8. Appendix E 2.4 says "while still holding the lock"; W26-8
+  records the difference.
+- **F175 (MINOR; a local signer's stream that makes no room has no
+  test)** — Checked: confirmed. **Resolution**:
+  `a_stream_of_a_key_the_node_signs_with_makes_no_room`, in which the
+  node's stream has the lowest head and would be the first to go.
+- **F176 (MINOR; the track's memory of the head is not exercised)** —
+  the same branch as the first half of F173. **Resolution**: the same
+  test.
+- **F177 (MINOR; `cached_bytes` is asserted as positive)** — Checked:
+  confirmed. **Resolution**: the test asserts 783 bytes, three payloads
+  of 15 bytes in all and 256 for each message.
+- **F178 (MINOR; the admissions of a prototype state are not read by a
+  test)** — Checked: confirmed. **Resolution**: the prototype's status
+  test gives two kinds of one topic and one of another their counts and
+  asserts each topic's sum.
+- **F179 (MINOR; "the first of two signers is kept" has no test)** —
+  Checked: confirmed. **Resolution**: the test gives key 6 its signer
+  and one that names the key and signs with another, in both orders: a
+  publication under the key is accepted in one and refused as
+  `InvalidSignature` in the other.
+- **F180 (MINOR; a refusal before the message path leaves no log)** —
+  Checked: confirmed. **Resolution**: one info-level record,
+  `publish_refused`, with the cause's name, the request, the topic and
+  the publisher. No test reads it.
+- **F181 (MINOR; the decision records do not follow the code)** —
+  Checked: confirmed; no ADR 0060 is in the tree. **Resolution**: ADR
+  0058 has an "as built by WP26" paragraph (the exemption kept, the
+  streams of local signers, the track of a stream with a cursor, where
+  `PublishBlocked` is defined), ADR 0062 names the package, and the
+  section in `deviations.md` says that 0060 is WP25's and not written.
+- **F182 (MINOR; T095 is ticked though the tests were not written
+  first)** — Checked: confirmed; W26-11 declares it and it cannot be
+  undone. **Recorded, for the owner to accept or not**: T095 says so in
+  `tasks.md`. The holes the review found are closed (F173, F175 to
+  F179), and the single changes of this round are a table in W26-12.
+  The 33 of the first round stay a list in prose.
+- **F183 (MINOR; a watcher sees the chain reader well for an instant)**
+  — within one poll the follower pushes `Healthy` and then the trouble
+  it found, and a watched status shows both. Checked: read from the
+  code and the note from WP18, as the review did; not reproduced.
+  **Not changed, and recorded**: W26-8 and the note at WP27. The order
+  of the follower's events is WP17's.
+- **F184 (MINOR; the message of `98c9cb4` names a refusal
+  `NotCipProfile`)** — Checked: confirmed; the name is
+  `UnsupportedProfile`. **Not changed**: the history of the lane is not
+  rewritten. W26-9 has it.
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 1,987 tests pass in the library (1,980 before), and
+the six of the pin with their recorded digests.
