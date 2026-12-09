@@ -5,7 +5,10 @@
 //! ([`publish_message`](super::publish_message)), and each is answered with
 //! exactly one [`Effect::PublishOutcome`], the last effect of its
 //! transition. A request that is refused changes nothing in the state and
-//! has no other effect.
+//! has no other effect. The operator's log has one record of it: the
+//! message path's `message_dropped` for a message it dropped, and
+//! `publish_refused` for a request refused before it got there, each with
+//! the cause, the topic and the publisher.
 //!
 //! # A publication the node signs ([`handle_publish_local`])
 //!
@@ -60,7 +63,7 @@ use std::sync::Arc;
 use super::{publish_message, DropCause, Effect, NodeState};
 use crate::cip::message::MAX_PAYLOAD_LEN;
 use crate::crypto::{MessageHash, PublicKey, Timestamp};
-use crate::message::{Message, MessagePayload, PlainMessage, SignedMessage};
+use crate::message::{Message, MessagePayload, PlainMessage, PublisherId, SignedMessage};
 use crate::profile::Profile;
 use crate::recovery::{PublishBlocked, StreamKey};
 use crate::topic::TopicId;
@@ -175,8 +178,25 @@ pub(super) struct LocalPublication {
     pub(super) timestamp: Timestamp,
 }
 
-/// The one effect of a request that is refused.
-fn rejected(request_id: u64, rejection: PublishRejection) -> Vec<Effect> {
+/// The one effect of a request that is refused before its message
+/// reached the message path, which logs what it drops itself. The refusal
+/// is logged here, with the topic and the publisher the request was for.
+fn rejected(
+    state: &NodeState,
+    request_id: u64,
+    topic: &TopicId,
+    publisher: &PublisherId,
+    rejection: PublishRejection,
+) -> Vec<Effect> {
+    tracing::info!(
+        target: "pubsub_node::node",
+        event = "publish_refused",
+        cause = rejection.code(),
+        self_id = %state.self_id,
+        request_id,
+        topic = %topic,
+        publisher_id = %publisher,
+    );
     vec![Effect::PublishOutcome {
         request_id,
         outcome: PublishOutcome::Rejected(rejection),
@@ -248,12 +268,19 @@ pub(super) fn handle_publish_local(
     request_id: u64,
     publication: LocalPublication,
 ) -> Vec<Effect> {
+    // Whom the request is for, should it be refused.
+    let topic = publication.topic.clone();
+    let publisher: PublisherId = publication
+        .publisher
+        .clone()
+        .unwrap_or_else(|| state.self_id.as_public_key().clone())
+        .into();
     match sign_local(state, publication) {
         Ok(signed) => {
             let hash = state.profile.message_hash(&signed.plain);
             publish_and_answer(state, request_id, signed, hash)
         }
-        Err(rejection) => rejected(request_id, rejection),
+        Err(rejection) => rejected(state, request_id, &topic, &publisher, rejection),
     }
 }
 
@@ -316,7 +343,14 @@ pub(super) fn handle_publish_signed(
     message: SignedMessage,
 ) -> Vec<Effect> {
     if let Err(rejection) = admit(state, message.plain.payload.opaque_bytes().len()) {
-        return rejected(request_id, rejection);
+        let plain = &message.plain;
+        return rejected(
+            state,
+            request_id,
+            &plain.topic,
+            &plain.publisher_id,
+            rejection,
+        );
     }
     let hash = state.profile.message_hash(&message.plain);
     publish_and_answer(state, request_id, message, hash)
