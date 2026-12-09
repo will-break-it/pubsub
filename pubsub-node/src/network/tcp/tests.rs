@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use proptest::prelude::*;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{timeout, timeout_at, Instant};
@@ -152,6 +152,13 @@ fn message_of(payload: &[u8]) -> Message {
         panic!("not a protocol message");
     };
     convert::from_wire(wire).expect("a value of the core")
+}
+
+/// What the tasks of a transport share, of a transport that nothing runs:
+/// for a test of one piece of a session that reads its limits and counts.
+pub(super) fn shared_of_no_transport() -> Arc<Shared> {
+    let transport = World::new().transport(1, |_| {});
+    Arc::clone(&transport.shared)
 }
 
 /// What `wait` gives. A test that waits for something that never comes
@@ -498,6 +505,54 @@ impl Raw {
     async fn rest(&mut self) -> Vec<u8> {
         rest_of(&mut self.stream).await
     }
+
+    /// Has this end write frames the node reads and skips, one after the
+    /// other, for as long as the node takes them and the test runs: the
+    /// node's reader of this session always has something to read. What
+    /// is given back is the half the node writes to, which nothing reads
+    /// unless the test does.
+    fn flood(self) -> Listening {
+        let (read, mut write) = tokio::io::split(self.stream);
+        let mut sealer = self.sealer;
+        tokio::spawn(async move {
+            // [99, h'00']: a protocol message of a kind nobody defined.
+            let skipped = protocol_payload(&[0x82, 0x18, 0x63, 0x41, 0x00]);
+            let mut frame = Vec::new();
+            loop {
+                frame.clear();
+                sealer.seal(&skipped, &mut frame).expect("sealable");
+                if write.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Listening {
+            read,
+            opener: self.opener,
+        }
+    }
+}
+
+/// The reading half of the test's end of a session whose writing half
+/// floods the node.
+struct Listening {
+    read: ReadHalf<DuplexStream>,
+    opener: Opener,
+}
+
+impl Listening {
+    /// The message of the next frame the node wrote. Called when the frame
+    /// is there: with a flood under way the clock does not move by itself,
+    /// and a wait for what never comes would not end.
+    async fn next_message(&mut self) -> Message {
+        let mut header = [0; 4];
+        self.read.read_exact(&mut header).await.expect("a frame");
+        let follows = self.opener.expect(header).expect("a length in the limits");
+        let mut rest = vec![0; follows];
+        self.read.read_exact(&mut rest).await.expect("whole");
+        let payload = self.opener.open(header, &rest).expect("the tag verifies");
+        message_of(payload)
+    }
 }
 
 /// Everything the other side of `stream` writes until it closes.
@@ -690,6 +745,21 @@ async fn until_time(what: &str, mut reached: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     panic!("never, in two minutes of the clock: {what}");
+}
+
+/// Moves the clock a millisecond at a time until `reached` holds, and
+/// fails when it does not within `at_most`. For a test in which something
+/// is always ready to run: the paused clock then does not move by itself,
+/// and a sleep would not end.
+async fn until_stepped(what: &str, at_most: Duration, mut reached: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !reached() {
+        assert!(
+            started.elapsed() < at_most,
+            "not within {at_most:?}: {what}"
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
 }
 
 // A message the node addresses to itself is dropped and counted: no
@@ -1760,6 +1830,62 @@ async fn a_peer_that_reads_nothing_loses_its_session_at_the_write_deadline() {
     // with the session, and counted.
     assert_eq!(a.stats().dropped_outbound_session_ended, 4);
     drop(raw);
+}
+
+// A peer that sends without pause is written to all the same: the
+// session's writer does not wait for its reader to run out of frames to
+// read. The reader is stopped by the runtime after so many frames and
+// starts again at once; the writer has to get its turn in between.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_floods_is_still_written_to() {
+    let world = World::new();
+    let a = world.start(1);
+    world.registry.set(2, Vec::new());
+    let mut listening = world.session_as(2, 1).await.flood();
+    until("the flood is being read", || {
+        a.stats().unknown_kind_frames > 1_000
+    })
+    .await;
+
+    let out = published(1, 0, b"to a peer that floods");
+    a.send(&identity(2), &out).await;
+    until("the frame is written", || a.stats().frames_out == 1).await;
+    assert_eq!(listening.next_message().await, out);
+    let (read, closed) = (a.stats().unknown_kind_frames, a.stats().sessions_closed);
+    assert!(read > 1_000 && closed == 0, "and the flood is still read");
+}
+
+// The write deadline holds against a peer that floods and reads nothing:
+// its session is over when the frame it does not take has waited as long
+// as a frame may, however much the peer gives the reader to do meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_floods_and_reads_nothing_loses_its_session_at_the_write_deadline() {
+    let deadline = Duration::from_secs(2);
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.write_timeout = deadline);
+    world.registry.set(2, Vec::new());
+    let raw = world.session_as(2, 1).await;
+
+    // Two frames, each more than half of what a pipe holds: the first is
+    // written and the node is left inside the second.
+    let large = published(1, 0, &vec![0x55; 40_000]);
+    a.send(&identity(2), &large).await;
+    a.send(&identity(2), &large).await;
+    until("the first is written", || a.stats().frames_out == 1).await;
+    let started = Instant::now();
+    let _never_read = raw.flood();
+    until_stepped("the session is closed", deadline * 2, || {
+        a.stats().sessions_closed == 1
+    })
+    .await;
+    assert!(
+        about(started.elapsed(), deadline),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(a.connected().is_empty());
+    assert_eq!(a.stats().frames_out, 1);
+    assert!(a.stats().unknown_kind_frames > 1_000, "the flood was read");
 }
 
 // The bytes of a session's queue are bounded beside its frames.

@@ -16,6 +16,13 @@
 //! session's queue, which is bounded in frames and in bytes, seals each
 //! when it writes it, and gives a frame a bounded time to be written.
 //!
+//! Neither loop waits for the other. The runtime stops a task that has
+//! done so many operations without a wait, and a reader whose peer sends
+//! without pause is stopped that way every time it runs; were the writer
+//! held to the same count it would never write, and its deadline would
+//! never pass. So the writer runs outside that count and keeps one of its
+//! own: after so many frames it gives the task's turn back.
+//!
 //! What ends a session, and what is said to the peer when it does:
 //!
 //! - The connection fails or ends, a length is outside the limits, or a
@@ -43,6 +50,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
+use tokio::task::unconstrained;
 use tokio::time::{timeout, timeout_at, Instant};
 
 use super::dial::fresh_secret;
@@ -60,6 +68,13 @@ use crate::wire::{self, convert, Decoded};
 /// How much of the buffer a frame was read into is kept for the next one.
 /// A larger frame is read into a larger buffer, which is given back.
 const KEPT_BODY_BYTES: usize = 64 * 1024;
+
+/// How many frames a session's writer writes before it gives the turn of
+/// the session's task back to the runtime. The writer is not held to the
+/// runtime's own count of operations, which its reader may use up, so it
+/// keeps this one: a queue that is filled as fast as it is written does
+/// not keep the task, and the thread it runs on, from everything else.
+const FRAMES_PER_TURN: u32 = 32;
 
 /// What became of a payload offered to a session's queue.
 #[derive(Debug, PartialEq, Eq)]
@@ -183,7 +198,7 @@ impl SessionHandle {
 enum End {
     /// The connection failed or ended, a frame's length was outside the
     /// limits, a frame could not be written in time, or the session's
-    /// handle is gone.
+    /// handle is gone and gave no reason.
     Lost,
     /// A frame's tag did not verify.
     BadTag,
@@ -396,28 +411,50 @@ async fn read_frames<R: AsyncRead + Unpin>(
     }
 }
 
+/// Why a session's writer stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stopped {
+    /// A frame was not written: the connection failed, the frame was not
+    /// taken within the time a frame is given, or it could not be sealed.
+    NotWritten,
+    /// The session's handle is gone, and with it the end of the queue
+    /// that frames are offered to. Whoever dropped the handle may have
+    /// given the session a reason to close first.
+    HandleGone,
+}
+
 /// The writer's loop: payloads off the session's queue, each sealed when
 /// its turn comes and written within the time a frame is given.
+///
+/// Meant to run outside the runtime's count of operations (the module's
+/// text says why): after [`FRAMES_PER_TURN`] frames it gives the turn
+/// back.
 async fn write_frames<W: AsyncWrite + Unpin>(
     writer: &mut FrameWriter<W>,
     waiting: &mut Waiting,
     shared: &Shared,
-) -> End {
+) -> Stopped {
+    let mut this_turn = 0u32;
     loop {
         if writer.in_a_frame() {
             let in_time = timeout(shared.limits.write_timeout, writer.finish_frame());
             if !matches!(in_time.await, Ok(Ok(()))) {
-                return End::Lost;
+                return Stopped::NotWritten;
             }
             shared.stats.frames_out.add();
+            this_turn = this_turn.saturating_add(1);
+            if this_turn >= FRAMES_PER_TURN {
+                this_turn = 0;
+                tokio::task::yield_now().await;
+            }
         }
         let Some(payload) = waiting.next().await else {
-            return End::Lost;
+            return Stopped::HandleGone;
         };
         if writer.stage(&payload).is_err() {
             // A payload the peer's reader would refuse, or the end of the
             // sequence numbers: nothing more can be written.
-            return End::Lost;
+            return Stopped::NotWritten;
         }
     }
 }
@@ -427,6 +464,20 @@ async fn write_frames<W: AsyncWrite + Unpin>(
 async fn decided(closing: &mut watch::Receiver<Option<CloseReason>>) -> Option<CloseReason> {
     let decided = closing.wait_for(Option::is_some).await.ok()?;
     *decided
+}
+
+/// How a session ends whose writer stopped.
+///
+/// A handle that is dropped takes the queue's sending end with it, and the
+/// writer can see that before the session's task has looked again at the
+/// reason the handle was given a moment earlier: on another thread of the
+/// runtime, in the middle of a turn. The reason stands all the same, and
+/// the peer is told it.
+fn end_of_writing(stopped: Stopped, decided: Option<CloseReason>) -> End {
+    match (stopped, decided) {
+        (Stopped::HandleGone, Some(reason)) => End::Closing(reason),
+        (Stopped::HandleGone, None) | (Stopped::NotWritten, _) => End::Lost,
+    }
 }
 
 /// Runs the session that a completed handshake gave, until it ends.
@@ -473,12 +524,16 @@ pub(super) async fn run_session<S>(
         "session.established",
     );
 
-    let end = tokio::select! {
+    // The writer outside the runtime's count of operations: the reader,
+    // which is asked first, may have used all of it.
+    let outbound = unconstrained(write_frames(&mut writer, &mut waiting, &shared));
+    let (end, stopped) = tokio::select! {
         biased;
-        reason = decided(&mut closed) => reason.map_or(End::Lost, End::Closing),
-        end = read_frames(&mut reader, &shared, &peer) => end,
-        end = write_frames(&mut writer, &mut waiting, &shared) => end,
+        reason = decided(&mut closed) => (reason.map_or(End::Lost, End::Closing), None),
+        end = read_frames(&mut reader, &shared, &peer) => (end, None),
+        stopped = outbound => (End::Lost, Some(stopped)),
     };
+    let end = stopped.map_or(end, |stopped| end_of_writing(stopped, *closed.borrow()));
 
     // From here on a message for the peer starts a dial and does not wait
     // behind a session that is over. What waited behind it is lost with
@@ -612,14 +667,16 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
+    use std::future::{poll_fn, Future};
+    use std::pin::pin;
+    use std::task::Poll;
 
     use proptest::prelude::*;
     use tokio::io::{duplex, AsyncWriteExt};
     use tokio::time::Duration;
 
     use super::super::frame::{ping_payload, pong_payload, protocol_payload, TAG_LEN};
-    use super::super::tests::{link_message, payload_of, published};
+    use super::super::tests::{link_message, payload_of, published, shared_of_no_transport};
     use super::*;
 
     const KEY: [u8; 32] = [0x4b; 32];
@@ -765,6 +822,101 @@ mod tests {
         let (closing, mut closed) = watch::channel(None);
         drop(closing);
         assert_eq!(decided(&mut closed).await, None);
+    }
+
+    // A writer whose queue lost its sending end says so, after what
+    // waited, and the session then ends for the reason its handle was
+    // given before it was dropped: the peer is told `Close(Duplicate)`
+    // when a newer session took this one's place, whichever of the two
+    // the session's task sees first. Without a reason the session is
+    // lost, and so it is when a frame could not be written, whatever
+    // reason there is.
+    #[tokio::test]
+    async fn a_session_whose_handle_is_dropped_ends_for_the_reason_it_was_given() {
+        let shared = shared_of_no_transport();
+        let (queue, mut waiting) = OutboundQueue::new(bound(4, 100));
+        let (closing, closed) = watch::channel(None);
+        let handle = SessionHandle {
+            number: 0,
+            queue,
+            closing,
+        };
+        let (near, mut far) = duplex(1024);
+        let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
+
+        assert_eq!(handle.queue.offer(b"the last".to_vec()), Offered::Queued);
+        handle.close(CloseReason::Duplicate);
+        drop(handle);
+        let stopped = write_frames(&mut writer, &mut waiting, &shared).await;
+        assert_eq!(stopped, Stopped::HandleGone);
+        assert_eq!(shared.stats.snapshot().frames_out, 1);
+        assert_eq!(
+            end_of_writing(stopped, *closed.borrow()),
+            End::Closing(CloseReason::Duplicate)
+        );
+        // The Close then comes after the frame, as from a session that
+        // saw the reason first.
+        writer
+            .say_close(CloseReason::Duplicate)
+            .await
+            .expect("room");
+        let mut bytes = Vec::new();
+        far.read_to_end(&mut bytes).await.expect("until it closes");
+        let (payloads, _) = read_all(&bytes, SMALL).await;
+        let close = close_payload(CloseReason::Duplicate).to_vec();
+        assert_eq!(payloads, [b"the last".to_vec(), close]);
+
+        assert_eq!(end_of_writing(Stopped::HandleGone, None), End::Lost);
+        for decided in [None, Some(CloseReason::Duplicate)] {
+            assert_eq!(end_of_writing(Stopped::NotWritten, decided), End::Lost);
+        }
+    }
+
+    // A frame that cannot be written stops the writer as that: the
+    // connection is gone, or the payload is one no frame may carry.
+    #[tokio::test]
+    async fn a_writer_that_cannot_write_says_so() {
+        let shared = shared_of_no_transport();
+        let (queue, mut waiting) = OutboundQueue::new(bound(4, 1_000));
+        let (near, far) = duplex(1024);
+        drop(far);
+        let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
+        assert_eq!(queue.offer(vec![1]), Offered::Queued);
+        let stopped = write_frames(&mut writer, &mut waiting, &shared).await;
+        assert_eq!(stopped, Stopped::NotWritten);
+
+        let (near, _far) = duplex(1024);
+        let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
+        assert_eq!(queue.offer(vec![0; SMALL + 1]), Offered::Queued);
+        let stopped = write_frames(&mut writer, &mut waiting, &shared).await;
+        assert_eq!(stopped, Stopped::NotWritten);
+        assert_eq!(shared.stats.snapshot().frames_out, 0);
+    }
+
+    // The writer keeps a count of its own: with more frames waiting than
+    // it writes in one turn, and room for all of them, it writes that
+    // many and gives the turn back, and goes on when it is asked again.
+    #[tokio::test]
+    async fn the_writer_gives_its_turn_back_after_so_many_frames() {
+        let shared = shared_of_no_transport();
+        let (queue, mut waiting) = OutboundQueue::new(bound(100, 1_000));
+        for _ in 0..80 {
+            assert_eq!(queue.offer(vec![7]), Offered::Queued);
+        }
+        let (near, _far) = duplex(64 * 1024);
+        let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
+        let mut outbound = pin!(unconstrained(write_frames(
+            &mut writer,
+            &mut waiting,
+            &shared
+        )));
+        let written = || shared.stats.snapshot().frames_out;
+
+        for after in [32, 64, 80, 80] {
+            let turn = poll_fn(|cx| Poll::Ready(outbound.as_mut().poll(cx))).await;
+            assert_eq!(turn, Poll::Pending);
+            assert_eq!(written(), after);
+        }
     }
 
     // What each payload of a frame asks of the session.
