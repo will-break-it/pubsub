@@ -27,8 +27,9 @@
 //!   ([`RecoveryMessage`]), and their bodies as a session carries them.
 //! - `requester`: the node as the one that asks. The catch-up rounds,
 //!   in which it asks its peers on a topic for the newest message they
-//!   hold of each publisher; whom it asks and for which page; what it
-//!   refuses a response for.
+//!   hold of each publisher, and the requests for the ranges it misses;
+//!   whom it asks, for which page or which positions, and how many at
+//!   once; what it refuses a response for.
 //! - `Recovery`: what a node in the CIP profile holds of all this, its
 //!   settings, its store, its tracks, what it may still serve, where each
 //!   stream it publishes on stands and the last tick it was told. The
@@ -64,8 +65,8 @@ use crate::topic::TopicId;
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
 pub(crate) use requester::{
-    bound_below, check_heads, AskLimits, Completed, Gate, Lapse, Neighbours, OwnKeys, PageEnd,
-    Requester,
+    bound_below, check_heads, check_run, AskLimits, Completed, Gate, Lapse, Neighbours, OwnKeys,
+    PageEnd, RangeAsk, RangeOutcome, Requester, Sought,
 };
 pub(crate) use serve::{
     catch_up_response_bytes, range_response_bytes, serve_heads, serve_range, Charge, PeerClass,

@@ -641,6 +641,20 @@ impl StreamTrack {
         }
     }
 
+    /// Record how the last pass of requests ended for every range that
+    /// begins within `span`: `Some` with why it failed, `None` once the
+    /// range made progress. A range stays missing and is asked for again
+    /// either way; the record is what the gap report shows. A range that
+    /// is set aside because its publisher may not publish keeps that
+    /// reason, which stands until the publisher may again.
+    pub(crate) fn set_outcome(&mut self, span: SeqRange, outcome: Option<UnrecoverableReason>) {
+        for (_, range) in self.missing.range_mut(span.first()..=span.last()) {
+            if range.parked != Some(UnrecoverableReason::PublisherNotAcceptable) {
+                range.parked = outcome;
+            }
+        }
+    }
+
     /// The ranges the application was told are missing, ascending.
     pub(crate) fn declared(&self) -> Vec<SeqRange> {
         self.missing
@@ -658,14 +672,8 @@ impl StreamTrack {
             .count()
     }
 
-    /// The stream's missing ranges, ascending.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the node's gap report, which the local interface asks for"
-        )
-    )]
+    /// The stream's missing ranges, ascending: what the node's requests
+    /// for ranges go by, and what its gap report says.
     pub(crate) fn report(&self) -> Vec<GapEntry> {
         self.missing
             .iter()
@@ -778,6 +786,26 @@ struct TopicTracks {
     displaceable: BTreeSet<(u64, PublisherId)>,
     /// The streams with a suspected range.
     suspected: BTreeSet<PublisherId>,
+    /// The streams with a missing range, suspected or declared.
+    gapped: BTreeSet<PublisherId>,
+}
+
+impl TopicTracks {
+    /// Bring the two records of the streams with ranges in line with the
+    /// track of `publisher` after it changed: `suspected` says that it has
+    /// a suspected range, `complete` that it has no missing range.
+    fn index(&mut self, publisher: &PublisherId, suspected: bool, complete: bool) {
+        if suspected {
+            self.suspected.insert(publisher.clone());
+        } else {
+            self.suspected.remove(publisher);
+        }
+        if complete {
+            self.gapped.remove(publisher);
+        } else {
+            self.gapped.insert(publisher.clone());
+        }
+    }
 }
 
 /// What became of one stream of a topic that ended for the node.
@@ -859,6 +887,7 @@ impl Tracks {
             let (head, publisher) = tracks.displaceable.pop_first()?;
             tracks.streams.remove(&publisher);
             tracks.suspected.remove(&publisher);
+            tracks.gapped.remove(&publisher);
             removed.push((publisher, head));
         }
         Some(removed)
@@ -867,9 +896,11 @@ impl Tracks {
     /// Track a stream that was not tracked. The caller made room for it.
     pub(crate) fn insert(&mut self, stream: &StreamKey, track: StreamTrack) {
         let tracks = self.topics.entry(stream.topic.clone()).or_default();
-        if track.has_suspected() {
-            tracks.suspected.insert(stream.publisher.clone());
-        }
+        tracks.index(
+            &stream.publisher,
+            track.has_suspected(),
+            track.is_complete(),
+        );
         tracks.streams.insert(stream.publisher.clone(), track);
     }
 
@@ -888,12 +919,37 @@ impl Tracks {
             .displaceable
             .remove(&(track.head, stream.publisher.clone()));
         let result = change(track);
-        if track.has_suspected() {
-            tracks.suspected.insert(stream.publisher.clone());
-        } else {
-            tracks.suspected.remove(&stream.publisher);
-        }
+        let (suspected, complete) = (track.has_suspected(), track.is_complete());
+        tracks.index(&stream.publisher, suspected, complete);
         Some(result)
+    }
+
+    /// The streams that have a missing range, suspected or declared, each
+    /// with its track, in the order of the streams. A node's requests for
+    /// ranges look at these and at no other track.
+    pub(crate) fn gapped(&self) -> impl Iterator<Item = (StreamKey, &StreamTrack)> {
+        self.topics.iter().flat_map(|(topic, tracks)| {
+            tracks.gapped.iter().filter_map(move |publisher| {
+                let stream = StreamKey {
+                    topic: topic.clone(),
+                    publisher: publisher.clone(),
+                };
+                Some((stream, tracks.streams.get(publisher)?))
+            })
+        })
+    }
+
+    /// Note on the track of `stream` what does not change which of its
+    /// positions are missing: how a pass of requests for one of its
+    /// ranges ended. Nothing happens for a stream that is not tracked.
+    pub(crate) fn note_on(&mut self, stream: &StreamKey, note: impl FnOnce(&mut StreamTrack)) {
+        let track = self
+            .topics
+            .get_mut(&stream.topic)
+            .and_then(|tracks| tracks.streams.get_mut(&stream.publisher));
+        if let Some(track) = track {
+            note(track);
+        }
     }
 
     /// Declare every suspected range whose grace period has ended by
@@ -969,6 +1025,7 @@ impl Tracks {
             kept
         });
         tracks.suspected.clear();
+        tracks.gapped.clear();
         tracks.displaceable.clear();
         if tracks.streams.is_empty() {
             self.topics.remove(topic);
@@ -988,6 +1045,9 @@ impl Tracks {
                 visit(&stream, track);
                 if !track.has_suspected() {
                     tracks.suspected.remove(publisher);
+                }
+                if track.is_complete() {
+                    tracks.gapped.remove(publisher);
                 }
             }
         }
@@ -1755,6 +1815,60 @@ mod tests {
         assert_eq!(track, before);
     }
 
+    // How the last pass of requests for a range ended is a note beside
+    // the range: it shows in the report and changes nothing else.
+    #[test]
+    fn the_outcome_of_a_pass_shows_in_the_report_until_it_is_taken_back() {
+        use UnrecoverableReason::{NoPeerHadIt, NoPeers};
+        let limits = limits();
+        let (mut track, _) = StreamTrack::begin(2, NOW, true, &limits);
+        track.advance(5, NOW, true, &limits);
+        track.advance(9, NOW, false, &limits);
+        let outcomes = |track: &StreamTrack| -> Vec<Option<UnrecoverableReason>> {
+            track
+                .report()
+                .into_iter()
+                .map(|gap| gap.unrecoverable)
+                .collect()
+        };
+        let untouched = gaps(&track);
+        assert_eq!(untouched, [(0, 1, true), (3, 4, true), (6, 8, false)]);
+
+        // The ranges that begin within the span take the outcome.
+        track.set_outcome(range(3, 4), Some(NoPeerHadIt));
+        assert_eq!(outcomes(&track), [None, Some(NoPeerHadIt), None]);
+        track.set_outcome(range(1, 2), Some(NoPeers));
+        assert_eq!(
+            outcomes(&track),
+            [None, Some(NoPeerHadIt), None],
+            "no range begins at 1 or 2"
+        );
+        track.set_outcome(range(0, 8), Some(NoPeers));
+        assert_eq!(outcomes(&track), [Some(NoPeers); 3]);
+        assert_eq!(gaps(&track), untouched, "what is missing is as it was");
+        assert_eq!(class(&track, 0), SlotClass::Missing { declared: true });
+
+        // What is left of a range keeps its outcome, until the range is
+        // said to have made progress.
+        track.fill(3, &limits);
+        assert_eq!(outcomes(&track), [Some(NoPeers); 3]);
+        track.set_outcome(range(3, 4), None);
+        assert_eq!(outcomes(&track), [Some(NoPeers), None, Some(NoPeers)]);
+    }
+
+    // A range that is set aside because its publisher may not publish is
+    // not one a pass of requests ended for: it keeps its reason.
+    #[test]
+    fn the_outcome_of_a_pass_leaves_a_range_of_a_refused_publisher_as_it_is() {
+        let (mut track, _) = StreamTrack::begin(2, NOW, true, &limits());
+        track.park(PublisherNotAcceptable);
+        let before = track.clone();
+        track.set_outcome(range(0, 1), Some(UnrecoverableReason::NoPeerHadIt));
+        assert_eq!(track, before);
+        track.set_outcome(range(0, 1), None);
+        assert_eq!(track, before);
+    }
+
     #[test]
     fn the_declared_ranges_are_the_ones_the_application_was_told_of() {
         let (mut track, _) = StreamTrack::begin(2, NOW, true, &limits());
@@ -2030,6 +2144,57 @@ mod tests {
         assert_eq!(events, Some(vec![detected(1, 2)]));
         assert_eq!(tracks.accept_on(&stream(1, 2), |_| ()), None);
         assert_eq!(tracks.accept_on(&stream(2, 1), |_| ()), None);
+    }
+
+    /// The streams the tracks name as having a missing range.
+    fn gapped(tracks: &Tracks) -> Vec<StreamKey> {
+        tracks.gapped().map(|(stream, _)| stream).collect()
+    }
+
+    // The streams with a missing range are known without a walk over
+    // every track, and the record follows each way a track changes.
+    #[test]
+    fn the_streams_with_a_missing_range_are_named_in_their_order() {
+        let limits = limits();
+        let mut tracks = Tracks::default();
+        assert!(gapped(&tracks).is_empty());
+        track_from(&mut tracks, &stream(2, 1), 9);
+        track_from(&mut tracks, &stream(1, 2), 2);
+        track_from(&mut tracks, &stream(1, 1), 0);
+        assert_eq!(gapped(&tracks), [stream(1, 2), stream(2, 1)]);
+        let (_, track) = tracks.gapped().next().expect("two streams");
+        assert_eq!(gaps(track), [(0, 1, true)], "each with its track");
+
+        // A message that reveals a range, suspected or declared.
+        tracks.accept_on(&stream(1, 1), |track| track.advance(2, NOW, false, &limits));
+        assert_eq!(gapped(&tracks), [stream(1, 1), stream(1, 2), stream(2, 1)]);
+        // A message that fills a part of a range, and one that fills the
+        // rest of it.
+        tracks.accept_on(&stream(1, 2), |track| track.fill(0, &limits));
+        assert_eq!(gapped(&tracks).len(), 3);
+        tracks.accept_on(&stream(1, 2), |track| track.fill(1, &limits));
+        assert_eq!(gapped(&tracks), [stream(1, 1), stream(2, 1)]);
+        // A note on a track changes nothing of it.
+        tracks.note_on(&stream(1, 1), |track| {
+            track.set_outcome(range(1, 1), Some(UnrecoverableReason::NoPeers));
+        });
+        tracks.note_on(&stream(3, 3), |_| panic!("not tracked"));
+        assert_eq!(gapped(&tracks), [stream(1, 1), stream(2, 1)]);
+        assert_eq!(
+            tracks.get(&stream(1, 1)).expect("tracked").report()[0].unrecoverable,
+            Some(UnrecoverableReason::NoPeers)
+        );
+        // A change that is not an acceptance, which gives a range up.
+        tracks.for_each(|key, track| {
+            if *key == stream(1, 1) {
+                track.end(&limits);
+            }
+        });
+        assert_eq!(gapped(&tracks), [stream(2, 1)]);
+        // A topic that ends.
+        tracks.end_topic(&topic(2), epoch(1), &limits, |_| true);
+        assert!(gapped(&tracks).is_empty());
+        assert!(tracks.get(&stream(2, 1)).is_some(), "the track stays");
     }
 
     #[test]

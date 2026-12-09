@@ -278,8 +278,9 @@ fn rejected(state: &mut NodeState, emitter: PeerId, topic: TopicId) -> Vec<Effec
 ///
 /// A request of the recovery exchange the node has pending at the peer is
 /// pending no longer, and the catch-up round that waited for its answer
-/// asks another peer. The peer is not held to it: it is asked again in a
-/// later round like any other.
+/// asks another peer, as does the missing range that did. The peer is not
+/// held to it: it is asked again in a later round like any other, and for
+/// a range as soon as a link with it is back.
 ///
 /// A node that holds no link with the peer, and waits for no answer of
 /// it, is not changed.

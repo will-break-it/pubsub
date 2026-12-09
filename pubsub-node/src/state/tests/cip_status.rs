@@ -521,12 +521,14 @@ fn the_recovery_counters_follow_what_the_node_accepts_and_declares() {
         "the fixture's node asks nobody"
     );
 
-    // The grace period ends: the gap of stream 4 is declared.
+    // The grace period ends: the gap of stream 4 is declared, and the
+    // node asks a peer for it.
     tick_to(&mut state, START + 2);
     let declared = state.status().recovery.expect("a CIP-profile state");
     assert_eq!(
         RecoveryStatus {
             declared_gaps: 1,
+            outstanding_requests: 1,
             ..held
         },
         declared

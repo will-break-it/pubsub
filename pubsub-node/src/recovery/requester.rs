@@ -1,4 +1,5 @@
-//! The node as the one that asks: the catch-up rounds.
+//! The node as the one that asks: the catch-up rounds, and the requests
+//! for the ranges it misses.
 //!
 //! A *round* on a topic asks some of the peers the node holds a link with
 //! on the topic for the newest message they hold of each publisher. The
@@ -8,6 +9,11 @@
 //! to ask, when, and for which page. It reads no link and sends nothing:
 //! the node's state transitions hand it what it needs to know of the
 //! node's peers ([`Neighbours`]) and send what it asks for.
+//!
+//! A *missing range* of a stream is asked for from one peer at a time
+//! until it is filled or given up. Which ranges are missing is the
+//! tracker's to say; this module holds what the node is doing about each
+//! ([the ranges](#ranges)).
 //!
 //! # A round
 //!
@@ -140,15 +146,95 @@
 //! # Strikes
 //!
 //! A peer that sends a response the node refuses for its structure
-//! ([`check_heads`]), or a message whose signature does not verify, is
-//! *struck*: it is asked nothing more in this epoch.
+//! ([`check_heads`], [`check_run`]), or a message whose signature does not
+//! verify, is *struck*: it is asked nothing more in this epoch, for heads
+//! or for a range.
+//!
+//! # Ranges
+//!
+//! The tracks say which ranges of which streams are missing, and the node
+//! looks at them at every tick and after every answer to a request for a
+//! range ([`Requester::survey`], [`Requester::ask_ranges`]). A range is
+//! asked for once the application was told of it, and not while it is set
+//! aside because its publisher may not publish.
+//!
+//! **What is asked.** One request names at most [`MAX_RANGE_LEN`] sequence
+//! numbers: the highest of the range, since the newest positions are the
+//! ones a peer is most likely to hold still. What an answer leaves is
+//! asked for next. At most one request is pending for a range.
+//!
+//! **In what order.** The range the node has known longest comes first.
+//! Of two ranges met at one look the higher is the older, and a part of a
+//! range that a message split is as old as the range was.
+//!
+//! **How many at once.** `max_inflight_total` requests for ranges may be
+//! pending at once, and `max_inflight_per_peer` requests at one peer,
+//! those of the catch-up rounds counted with them. The rounds are not
+//! held to the first bound: what the node's numbering waits for is not
+//! kept waiting by ranges.
+//!
+//! **Whom.** The peer whose delivery revealed the range is asked first;
+//! after an answer that brought a message, the peer that sent it. Else
+//! the peers the node holds a link with on the topic take turns, in the
+//! order of their keys, the turn passing from range to range. A peer is
+//! asked if it is not struck, has not been asked for this range since the
+//! range last made progress, has room for a request, did not fail to
+//! answer a moment ago and did not say `Busy` a moment ago (below).
+//!
+//! **A pass.** The peers asked for a range one after the other, without
+//! any bringing a message of it, are a *pass*. A pass ends when
+//! `range_peers_per_pass` peers were asked, when every linked peer that
+//! may be asked was, or when the node holds no link with a peer it may
+//! ask. The range is then left alone: for `retry_ticks`, after which the
+//! pass that follows asks the peers that were not asked yet; or, once
+//! every peer was asked, for `reask_ticks`, after which all of them may
+//! be asked again. The application is told of the first pass that ends
+//! so, and not again until the range has made progress
+//! ([`PassEnded::first`]). An answer that brings a message of the range
+//! makes it a range nobody was asked for.
+//!
+//! **What counts as asked.** A peer that answered that it holds nothing
+//! of the range, that did not answer in time, or that sent a response the
+//! node refuses, was asked. A peer whose session or link ended before it
+//! answered was not, and neither was a peer whose answer the stream's
+//! acceptance allowance did not cover: it is asked again when the
+//! allowance does ([`RangeOutcome::Later`]).
+//!
+//! **Busy.** As in a round, a `Busy` is said of every request the node has
+//! pending at the peer, of both kinds, and is not an answer: the peer was
+//! not asked as a pass counts it. It is asked for no range until the wait
+//! of a round's busy peer is over, and the range goes to another peer
+//! meanwhile. A range whose peers said `Busy` more than [`BUSY_RETRIES`]
+//! times in a row counts the last of them as asked, so that a range among
+//! busy peers has passes that end.
+//!
+//! **A peer that does not answer.** A request has `request_timeout_ticks`.
+//! A peer that lets a request of either kind run out is asked for no
+//! range for that long; for twice as long each time it happens again, and
+//! for `reask_ticks` at the most. Requests that run out at one tick are
+//! one failure. A response of the peer that is what a response may be
+//! ends the exclusion, whatever it says. The rounds do not read it: they
+//! have their own rule for a peer that fails them, and replace it.
+//!
+//! **An answer to nothing.** A response whose id names no request pending
+//! at its peer is dropped unread and strikes nobody. An honest peer under
+//! load sends one: its answer arrives after the request's time, or after
+//! the range was filled by what a link brought.
+//!
+//! **An epoch install** lets go of the requests, the exclusions and the
+//! passes of the epoch before with its links: every range is asked for as
+//! one nobody was asked for. It keeps its age.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::config::RecoveryConfig;
-use super::types::Tick;
-use super::wire::{embedded_size, CatchUpRequest, CatchUpResponse, ResponseStatus};
-use super::{MAX_HEAD_MESSAGES, MAX_RESPONSE_BYTES, REQUEST_COST_BYTES};
+use super::types::{GapEntry, SeqRange, StreamKey, Tick, UnrecoverableReason};
+use super::wire::{
+    embedded_size, CatchUpRequest, CatchUpResponse, RangeRequest, RangeResponse, ResponseStatus,
+};
+use super::{
+    MAX_HEAD_MESSAGES, MAX_RANGE_LEN, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES, REQUEST_COST_BYTES,
+};
 use crate::crypto::MessageHash;
 use crate::epoch::EpochIndex;
 use crate::message::{PublisherId, SignedMessage};
@@ -259,6 +345,15 @@ pub(crate) struct AskLimits {
     per_peer: usize,
     /// How long the node waits before it asks a busy peer again.
     busy_wait: u64,
+    /// How many peers are asked for a missing range in one pass.
+    pass_peers: usize,
+    /// How many requests for ranges may be pending at once.
+    ranges_total: usize,
+    /// The longest a peer or a range is left alone.
+    reask_ticks: u64,
+    /// How many hints a stream keeps for ranges that are not asked for
+    /// yet: as many as it tracks ranges.
+    hints: usize,
 }
 
 impl AskLimits {
@@ -296,6 +391,10 @@ impl AskLimits {
             max_pages: config.catchup_max_pages,
             per_peer: usize::from(config.max_inflight_per_peer.max(1)),
             busy_wait,
+            pass_peers: usize::from(config.range_peers_per_pass.max(1)),
+            ranges_total: usize::from(config.max_inflight_total.max(1)),
+            reask_ticks: config.reask_ticks.max(1),
+            hints: config.max_gaps_per_stream.max(1),
         }
     }
 
@@ -655,6 +754,37 @@ pub(crate) struct Requester {
     /// them for its log ([`take_lapses`](Self::take_lapses)). A peer
     /// enters once for a round that turned to it.
     lapses: Vec<GivenUp>,
+    /// The requests for ranges sent and not answered, by id: at most
+    /// `max_inflight_total`, one for each range that is being asked for.
+    asking: BTreeMap<u64, RangeAsk>,
+    /// What the node is doing about each missing range it asks for, by
+    /// stream and by the first sequence number of the range, as the
+    /// tracks had them at the last look ([`survey`](Self::survey)). As
+    /// many as the tracks have declared ranges.
+    hunts: BTreeMap<StreamKey, BTreeMap<u64, Hunt>>,
+    /// The streams whose acceptance allowance covers a recovered message
+    /// now, as the last look found.
+    ready: BTreeSet<StreamKey>,
+    /// The age of the next range the node begins to ask for.
+    next_age: u64,
+    /// For ranges that are missing and not asked for yet: the peer whose
+    /// delivery revealed the range, by stream and by the last sequence
+    /// number of the range. At most as many per stream as it tracks
+    /// ranges, and none for a stream without a missing range.
+    hints: BTreeMap<StreamKey, BTreeMap<u64, PeerId>>,
+    /// The peer last asked for a range on each topic by the order of the
+    /// keys: the next is the one after it.
+    turns: BTreeMap<TopicId, PeerId>,
+    /// The peers that did not answer a request in time, each with how
+    /// long it is not asked for ranges. A peer enters for a request the
+    /// node sent it.
+    excluded: BTreeMap<PeerId, Exclusion>,
+    /// The peers that said `Busy`, each with the tick from which it is
+    /// asked for ranges again.
+    busy_until: BTreeMap<PeerId, Tick>,
+    /// The requests for ranges that failed since the node's state last
+    /// took them for its log ([`take_range_lapses`](Self::take_range_lapses)).
+    range_lapses: Vec<RangeLapse>,
 }
 
 impl Default for Requester {
@@ -666,6 +796,15 @@ impl Default for Requester {
             struck: BTreeSet::new(),
             caught_up: BTreeMap::new(),
             lapses: Vec::new(),
+            asking: BTreeMap::new(),
+            hunts: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            next_age: 0,
+            hints: BTreeMap::new(),
+            turns: BTreeMap::new(),
+            excluded: BTreeMap::new(),
+            busy_until: BTreeMap::new(),
+            range_lapses: Vec::new(),
         }
     }
 }
@@ -680,9 +819,9 @@ impl Requester {
         }
     }
 
-    /// How many requests are pending.
+    /// How many requests are pending, of both kinds.
     pub(crate) fn outstanding(&self) -> usize {
-        self.pending.len()
+        self.pending.len().saturating_add(self.asking.len())
     }
 
     /// How many peers are struck.
@@ -705,6 +844,17 @@ impl Requester {
     pub(crate) fn begin_epoch(&mut self, topics: &BTreeSet<TopicId>, now: Tick, own: &OwnKeys) {
         self.pending.clear();
         self.struck.clear();
+        // The links of the epoch before are gone: what was asked over
+        // them is answered no more, whoever did not answer or was busy
+        // may be another peer's link now, and every range is asked for
+        // anew among the links of this epoch.
+        self.asking.clear();
+        self.excluded.clear();
+        self.busy_until.clear();
+        self.turns.clear();
+        for hunt in self.hunts.values_mut().flat_map(BTreeMap::values_mut) {
+            hunt.begin_anew();
+        }
         self.caught_up.retain(|topic, _| topics.contains(topic));
         self.rounds = topics
             .iter()
@@ -720,6 +870,12 @@ impl Requester {
     pub(crate) fn stop(&mut self) {
         self.pending.clear();
         self.rounds.clear();
+        self.asking.clear();
+        for hunt in self.hunts.values_mut().flat_map(BTreeMap::values_mut) {
+            if matches!(hunt.attempt, Attempt::InFlight(_)) {
+                hunt.attempt = Attempt::Idle;
+            }
+        }
     }
 
     /// Where a peer's walk begins in a round on `topic` that begins now.
@@ -753,8 +909,10 @@ impl Requester {
         for id in expired {
             if let Some(pending) = self.pending.remove(&id) {
                 self.failed(&pending.topic, &pending.peer, Lapse::TimedOut);
+                self.exclude(&pending.peer, now, limits);
             }
         }
+        self.expire_ranges(now, limits);
         let topics: Vec<TopicId> = self.rounds.keys().cloned().collect();
         for topic in &topics {
             self.cut_walks(topic, now);
@@ -987,12 +1145,16 @@ impl Requester {
             .cloned()
     }
 
-    /// How many requests are pending at `peer`, on whatever topic.
+    /// How many requests are pending at `peer`, of both kinds and on
+    /// whatever topic.
     fn pending_at(&self, peer: &PeerId) -> usize {
-        self.pending
+        let heads = self
+            .pending
             .values()
             .filter(|pending| pending.peer == *peer)
-            .count()
+            .count();
+        let ranges = self.asking.values().filter(|ask| ask.peer == *peer).count();
+        heads.saturating_add(ranges)
     }
 
     /// Make the request for the page of `topic` that begins at `after`,
@@ -1142,13 +1304,27 @@ impl Requester {
     /// a row in the request's round.
     pub(crate) fn busy(&mut self, answered: Pending, now: Tick, limits: &AskLimits) {
         let peer = answered.peer.clone();
+        self.heads_busy(&peer, Some(answered), now, limits);
+        self.ranges_busy(&peer, now, limits);
+    }
+
+    /// [`busy`](Self::busy) for the requests of the rounds: `answered`
+    /// is the one the peer said `Busy` to, if it was one of them.
+    fn heads_busy(
+        &mut self,
+        peer: &PeerId,
+        answered: Option<Pending>,
+        now: Tick,
+        limits: &AskLimits,
+    ) {
+        let peer = peer.clone();
         let others: Vec<u64> = self
             .pending
             .iter()
             .filter(|(_, pending)| pending.peer == peer)
             .map(|(id, _)| *id)
             .collect();
-        let mut told = vec![answered];
+        let mut told: Vec<Pending> = answered.into_iter().collect();
         told.extend(others.into_iter().filter_map(|id| self.pending.remove(&id)));
         for request in told {
             let asked = self
@@ -1271,6 +1447,7 @@ impl Requester {
     /// longer and it has not answered the rounds that waited for it. It is
     /// not struck.
     pub(crate) fn peer_gone(&mut self, peer: &PeerId) {
+        self.ranges_gone(peer);
         self.pending.retain(|_, pending| pending.peer != *peer);
         for (topic, round) in &mut self.rounds {
             if round.fail(peer, Lapse::SessionEnded) {
@@ -1304,7 +1481,719 @@ impl Requester {
     }
 }
 
-/// Why a catch-up response is refused for its structure.
+// ---- ranges ----------------------------------------------------------------
+
+/// A request for a range the node sent and has no answer to yet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RangeAsk {
+    /// The peer it was sent to.
+    pub(crate) peer: PeerId,
+    /// The stream it asks about.
+    pub(crate) stream: StreamKey,
+    /// The sequence numbers it asks for.
+    pub(crate) range: SeqRange,
+    /// The tick from which it is no longer waited for.
+    deadline: Tick,
+}
+
+/// How a request for a range ended, as the range's hunt takes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RangeOutcome {
+    /// The answer brought a message the node accepted.
+    Progress,
+    /// The answer was one a peer may give and brought nothing the node
+    /// accepted: it was empty, or held only what the node has or refuses.
+    Nothing,
+    /// The peer said `Busy`, to this request or to another the node had
+    /// pending at it.
+    Busy,
+    /// The answer brought messages the stream's acceptance allowance did
+    /// not cover, and none it did.
+    Later,
+    /// The request was not answered: for this reason.
+    Failed(Lapse),
+}
+
+/// A request for a range that failed, for the operator's log.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RangeLapse {
+    pub(crate) stream: StreamKey,
+    pub(crate) range: SeqRange,
+    pub(crate) peer: PeerId,
+    pub(crate) why: Lapse,
+}
+
+/// What the tracks say of one stream that has a missing range.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Sought {
+    /// The stream.
+    pub(crate) stream: StreamKey,
+    /// Its missing ranges, ascending, declared or not.
+    pub(crate) gaps: Vec<GapEntry>,
+    /// Whether the stream's acceptance allowance covers a recovered
+    /// message now.
+    pub(crate) ready: bool,
+}
+
+/// A pass of requests for a range that ended without the range.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PassEnded {
+    pub(crate) stream: StreamKey,
+    pub(crate) range: SeqRange,
+    pub(crate) reason: UnrecoverableReason,
+    /// Whether this is the first pass that ended so since the range last
+    /// made progress: the one the application is told of.
+    pub(crate) first: bool,
+}
+
+/// What a look at the ranges has the node do.
+#[derive(Debug, Default)]
+pub(crate) struct Sweep {
+    /// The requests to send, each to its peer.
+    pub(crate) asks: Vec<(PeerId, RangeRequest)>,
+    /// The passes that ended without their range.
+    pub(crate) ended: Vec<PassEnded>,
+}
+
+/// How long a peer that did not answer in time is not asked for ranges.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Exclusion {
+    /// The tick from which the peer is asked again.
+    until: Tick,
+    /// How long the peer was excluded the last time: the next time is
+    /// twice as long.
+    period: u64,
+    /// The tick of the timeout that excluded it last.
+    at: Tick,
+}
+
+/// What the node is doing about a range at the moment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Attempt {
+    /// Nothing: a peer is asked at the next look.
+    Idle,
+    /// The request with this id is pending.
+    InFlight(u64),
+    /// A pass ended without the range, which is left alone until the tick
+    /// `until`. `anew` says that every peer had been asked: the pass that
+    /// follows begins with all of them.
+    Resting { until: Tick, anew: bool },
+}
+
+/// What the node is doing about one missing range.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Hunt {
+    /// The last sequence number of the range, as the tracks had it at the
+    /// last look.
+    last: u64,
+    /// When the node began to ask for the range, among all ranges: the
+    /// lower was first. A part of a range is as old as the range was.
+    age: u64,
+    /// The peers asked since the range last made progress, without any.
+    /// Each is one the node held a link with on the topic.
+    asked: BTreeSet<PeerId>,
+    /// How many of them were asked in the pass that is under way.
+    pass: usize,
+    /// How often in a row a peer said `Busy` when asked for the range.
+    busy: u8,
+    /// Whether the application was told that a pass ended without the
+    /// range, since the range last made progress.
+    reported: bool,
+    /// The peer that is asked first: the one whose delivery revealed the
+    /// range, until an answer of it brings nothing; then the one whose
+    /// answer last brought a message.
+    hint: Option<PeerId>,
+    attempt: Attempt,
+}
+
+impl Hunt {
+    fn new(last: u64, age: u64, hint: Option<PeerId>) -> Self {
+        Self {
+            last,
+            age,
+            asked: BTreeSet::new(),
+            pass: 0,
+            busy: 0,
+            reported: false,
+            hint,
+            attempt: Attempt::Idle,
+        }
+    }
+
+    /// An epoch was installed: the range is asked for among its links as
+    /// one that was never asked for. Its age stays.
+    fn begin_anew(&mut self) {
+        self.asked.clear();
+        self.pass = 0;
+        self.busy = 0;
+        self.reported = false;
+        self.hint = None;
+        self.attempt = Attempt::Idle;
+    }
+
+    /// `peer` was asked and brought nothing.
+    fn nothing_from(&mut self, peer: &PeerId) {
+        self.asked.insert(peer.clone());
+        self.pass = self.pass.saturating_add(1);
+        if self.hint.as_ref() == Some(peer) {
+            self.hint = None;
+        }
+    }
+
+    /// The request to `peer` ended as `outcome` says.
+    fn take(&mut self, peer: &PeerId, outcome: RangeOutcome) {
+        self.attempt = Attempt::Idle;
+        match outcome {
+            RangeOutcome::Progress => {
+                self.asked.clear();
+                self.pass = 0;
+                self.busy = 0;
+                self.reported = false;
+                self.hint = Some(peer.clone());
+            }
+            RangeOutcome::Nothing | RangeOutcome::Failed(Lapse::TimedOut | Lapse::Refused) => {
+                self.nothing_from(peer);
+            }
+            RangeOutcome::Busy => {
+                self.busy = self.busy.saturating_add(1);
+                if self.busy > BUSY_RETRIES {
+                    self.busy = 0;
+                    self.nothing_from(peer);
+                }
+            }
+            RangeOutcome::Later => {}
+            // The peer is gone, or its link is: it said nothing of the
+            // range, and is not there to be asked first.
+            RangeOutcome::Failed(_) => {
+                if self.hint.as_ref() == Some(peer) {
+                    self.hint = None;
+                }
+            }
+        }
+    }
+}
+
+/// The highest sequence numbers of the range from `first` to `last`, as
+/// many as one request may name.
+fn top_chunk(first: u64, last: u64) -> Option<SeqRange> {
+    let lowest = last.saturating_sub(MAX_RANGE_LEN.saturating_sub(1));
+    SeqRange::new(first.max(lowest), last)
+}
+
+impl Requester {
+    /// The requests for ranges that failed since this was last asked, for
+    /// the operator's log.
+    pub(crate) fn take_range_lapses(&mut self) -> Vec<RangeLapse> {
+        std::mem::take(&mut self.range_lapses)
+    }
+
+    /// `peer` delivered the message that revealed the missing range of
+    /// `stream` which ends at `last`: it is the first to be asked for the
+    /// range. A stream keeps as many hints as it tracks ranges, the
+    /// highest.
+    pub(crate) fn hint(
+        &mut self,
+        stream: &StreamKey,
+        last: u64,
+        peer: &PeerId,
+        limits: &AskLimits,
+    ) {
+        let hints = self.hints.entry(stream.clone()).or_default();
+        hints.insert(last, peer.clone());
+        while hints.len() > limits.hints {
+            hints.pop_first();
+        }
+    }
+
+    /// `peer` sent a response that is what a response may be: it is asked
+    /// for ranges again, whatever it failed to answer before.
+    pub(crate) fn heard(&mut self, peer: &PeerId) {
+        self.excluded.remove(peer);
+    }
+
+    /// `peer` did not answer a request in time: it is asked for no range
+    /// for a while. The first time for as long as a request has, then
+    /// twice as long each time, and for `reask_ticks` at most. Requests
+    /// that run out at one tick count once.
+    fn exclude(&mut self, peer: &PeerId, now: Tick, limits: &AskLimits) {
+        let period = match self.excluded.get(peer) {
+            Some(before) if before.at == now => return,
+            Some(before) => before.period.saturating_mul(2),
+            None => limits.timeout_ticks,
+        }
+        .min(limits.reask_ticks);
+        self.excluded.insert(
+            peer.clone(),
+            Exclusion {
+                until: now.saturating_add(period),
+                period,
+                at: now,
+            },
+        );
+    }
+
+    /// Whether `peer` may be asked for a range at `now`, as far as the
+    /// peer goes: it is not struck, did not fail to answer a moment ago,
+    /// did not say `Busy` a moment ago, and has room for a request.
+    fn is_free(&self, peer: &PeerId, now: Tick, limits: &AskLimits) -> bool {
+        !self.struck.contains(peer)
+            && self
+                .excluded
+                .get(peer)
+                .is_none_or(|exclusion| exclusion.until <= now)
+            && self.busy_until.get(peer).is_none_or(|until| *until <= now)
+            && self.pending_at(peer) < limits.per_peer
+    }
+
+    /// Bring the hunts in line with the tracks: `sought` has every stream
+    /// with a missing range.
+    ///
+    /// A range is asked for once it is declared, and not while it is set
+    /// aside because its publisher may not publish. A range the hunts
+    /// knew, or a part of one, keeps what was known of it. A range they
+    /// did not know is the youngest, and takes the hint that was kept for
+    /// it. What the hunts knew of a range that is gone is let go, and a
+    /// request that was pending for it alone is pending no longer: its
+    /// answer answers nothing.
+    pub(crate) fn survey(&mut self, sought: &[Sought]) {
+        let mut before = std::mem::take(&mut self.hunts);
+        let mut waiting = std::mem::take(&mut self.hints);
+        self.ready.clear();
+        for stream in sought {
+            let known = before.remove(&stream.stream).unwrap_or_default();
+            let mut kept_hints = waiting.remove(&stream.stream).unwrap_or_default();
+            let mut hunts = BTreeMap::new();
+            // The higher range of two that are met at one look is the
+            // older: the newest positions are asked for first.
+            for gap in stream.gaps.iter().rev() {
+                let (first, last) = (gap.range.first(), gap.range.last());
+                let asked_for = gap.declared
+                    && gap.unrecoverable != Some(UnrecoverableReason::PublisherNotAcceptable);
+                if !asked_for {
+                    continue;
+                }
+                // A range is what is left of the range that held its
+                // first sequence number at the last look.
+                let inherited = known
+                    .range(..=first)
+                    .next_back()
+                    .filter(|(_, hunt)| hunt.last >= first)
+                    .map(|(_, hunt)| Hunt {
+                        last,
+                        ..hunt.clone()
+                    });
+                let hunt = inherited.unwrap_or_else(|| {
+                    let age = self.next_age;
+                    self.next_age = age.saturating_add(1);
+                    Hunt::new(last, age, kept_hints.remove(&last))
+                });
+                hunts.insert(first, hunt);
+            }
+            // A hint waits for a range that is not asked for yet.
+            kept_hints.retain(|last, _| {
+                stream
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.range.last() == *last && !hunts.contains_key(&gap.range.first()))
+            });
+            if !kept_hints.is_empty() {
+                self.hints.insert(stream.stream.clone(), kept_hints);
+            }
+            if !hunts.is_empty() {
+                if stream.ready {
+                    self.ready.insert(stream.stream.clone());
+                }
+                self.hunts.insert(stream.stream.clone(), hunts);
+            }
+        }
+        let in_flight: BTreeSet<u64> = self
+            .hunts
+            .values()
+            .flat_map(BTreeMap::values)
+            .filter_map(|hunt| match hunt.attempt {
+                Attempt::InFlight(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        self.asking.retain(|id, _| in_flight.contains(id));
+    }
+
+    /// Ask for the ranges that are to be asked for at `now`, in the epoch
+    /// `epoch`, the oldest first, while fewer requests for ranges are
+    /// pending than may be at once; and end the passes that have nobody
+    /// left to ask. The module's documentation has the rules.
+    pub(crate) fn ask_ranges(
+        &mut self,
+        now: Tick,
+        epoch: EpochIndex,
+        limits: &AskLimits,
+        peers: &dyn Neighbours,
+    ) -> Sweep {
+        let mut sweep = Sweep::default();
+        self.busy_until.retain(|_, until| *until > now);
+        let mut due: Vec<(u64, StreamKey, u64)> = Vec::new();
+        for (stream, hunts) in &mut self.hunts {
+            for (first, hunt) in hunts {
+                if let Attempt::Resting { until, anew } = hunt.attempt {
+                    if until > now {
+                        continue;
+                    }
+                    hunt.attempt = Attempt::Idle;
+                    hunt.pass = 0;
+                    if anew {
+                        hunt.asked.clear();
+                    }
+                }
+                if hunt.attempt == Attempt::Idle && self.ready.contains(stream) {
+                    due.push((hunt.age, stream.clone(), *first));
+                }
+            }
+        }
+        // By age, and among the parts of one range the highest first.
+        due.sort_by(|a, b| (a.0, &a.1, b.2).cmp(&(b.0, &b.1, a.2)));
+        let mut linked: BTreeMap<TopicId, Vec<PeerId>> = BTreeMap::new();
+        for (_, stream, first) in due {
+            if self.asking.len() >= limits.ranges_total {
+                break;
+            }
+            let linked = linked
+                .entry(stream.topic.clone())
+                .or_insert_with(|| peers.linked(&stream.topic));
+            self.pursue(&stream, first, linked, now, epoch, limits, &mut sweep);
+        }
+        sweep
+    }
+
+    /// Ask a peer for the range of `stream` that begins at `first`, or
+    /// end its pass, or leave it for the next look.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one step of the look at the ranges, which hands it what the look was handed"
+    )]
+    fn pursue(
+        &mut self,
+        stream: &StreamKey,
+        first: u64,
+        linked: &[PeerId],
+        now: Tick,
+        epoch: EpochIndex,
+        limits: &AskLimits,
+        sweep: &mut Sweep,
+    ) {
+        let Some(hunt) = self.hunts.get(stream).and_then(|hunts| hunts.get(&first)) else {
+            return;
+        };
+        let Some(range) = SeqRange::new(first, hunt.last) else {
+            return;
+        };
+        let may_be_asked = |peer: &&PeerId| !self.struck.contains(*peer);
+        let nobody = !linked.iter().any(|peer| may_be_asked(&peer));
+        let somebody_left = linked
+            .iter()
+            .filter(may_be_asked)
+            .any(|peer| !hunt.asked.contains(peer));
+        // Why the pass ends here, and for how long the range rests.
+        let ends = if nobody {
+            Some((UnrecoverableReason::NoPeers, limits.retry_ticks, false))
+        } else if !somebody_left {
+            Some((UnrecoverableReason::NoPeerHadIt, limits.reask_ticks, true))
+        } else if hunt.pass >= limits.pass_peers {
+            Some((UnrecoverableReason::NoPeerHadIt, limits.retry_ticks, false))
+        } else {
+            None
+        };
+        if let Some((reason, rest, anew)) = ends {
+            let told = hunt.reported;
+            if let Some(hunt) = self.hunt_mut(stream, first) {
+                hunt.attempt = Attempt::Resting {
+                    until: now.saturating_add(rest),
+                    anew,
+                };
+                hunt.reported = true;
+            }
+            sweep.ended.push(PassEnded {
+                stream: stream.clone(),
+                range,
+                reason,
+                first: !told,
+            });
+            return;
+        }
+        let free = |peer: &&PeerId| !hunt.asked.contains(*peer) && self.is_free(peer, now, limits);
+        let hinted = hunt
+            .hint
+            .as_ref()
+            .filter(|hint| linked.contains(hint) && free(hint))
+            .cloned();
+        // Without a hint the peers take turns, in the order of their
+        // keys: the next is the first after the one asked last.
+        let turn = self.turns.get(&stream.topic);
+        let next = hinted.clone().or_else(|| {
+            linked
+                .iter()
+                .filter(free)
+                .find(|peer| turn.is_none_or(|turn| *peer > turn))
+                .or_else(|| linked.iter().find(free))
+                .cloned()
+        });
+        // Somebody is left who cannot be asked at this tick: the range
+        // waits for the next look.
+        let Some(peer) = next else {
+            return;
+        };
+        let Some(chunk) = top_chunk(first, range.last()) else {
+            return;
+        };
+        if hinted.is_none() {
+            self.turns.insert(stream.topic.clone(), peer.clone());
+        }
+        let request_id = self.next_request_id;
+        self.next_request_id = request_id.wrapping_add(1).max(1);
+        self.asking.insert(
+            request_id,
+            RangeAsk {
+                peer: peer.clone(),
+                stream: stream.clone(),
+                range: chunk,
+                deadline: now.saturating_add(limits.timeout_ticks),
+            },
+        );
+        if let Some(hunt) = self.hunt_mut(stream, first) {
+            hunt.attempt = Attempt::InFlight(request_id);
+        }
+        sweep.asks.push((
+            peer,
+            RangeRequest {
+                request_id,
+                epoch,
+                topic: stream.topic.clone(),
+                publisher: stream.publisher.clone(),
+                first: chunk.first(),
+                last: chunk.last(),
+            },
+        ));
+    }
+
+    fn hunt_mut(&mut self, stream: &StreamKey, first: u64) -> Option<&mut Hunt> {
+        self.hunts.get_mut(stream)?.get_mut(&first)
+    }
+
+    /// The request for a range `request_id` if it is pending at `from`:
+    /// it is pending no longer, and the caller says how it ended
+    /// ([`range_ended`](Self::range_ended)). `None`, and nothing changes,
+    /// for an id that is not pending and for one that is pending at
+    /// another peer.
+    pub(crate) fn take_range(&mut self, from: &PeerId, request_id: u64) -> Option<RangeAsk> {
+        if self.asking.get(&request_id)?.peer != *from {
+            return None;
+        }
+        self.asking.remove(&request_id)
+    }
+
+    /// The request `request_id`, which was `ask`, ended as `outcome`
+    /// says: every range it was pending for takes it. Returns the ranges
+    /// that had been reported as not recovered and made progress now, as
+    /// they were at the last look.
+    pub(crate) fn range_ended(
+        &mut self,
+        request_id: u64,
+        ask: &RangeAsk,
+        outcome: RangeOutcome,
+    ) -> Vec<SeqRange> {
+        if let RangeOutcome::Failed(why) = outcome {
+            self.range_lapses.push(RangeLapse {
+                stream: ask.stream.clone(),
+                range: ask.range,
+                peer: ask.peer.clone(),
+                why,
+            });
+        }
+        let mut resumed = Vec::new();
+        let hunts = self.hunts.get_mut(&ask.stream).into_iter().flatten();
+        for (first, hunt) in hunts {
+            if hunt.attempt != Attempt::InFlight(request_id) {
+                continue;
+            }
+            if outcome == RangeOutcome::Progress && hunt.reported {
+                resumed.extend(SeqRange::new(*first, hunt.last));
+            }
+            hunt.take(&ask.peer, outcome);
+        }
+        resumed
+    }
+
+    /// The peer of `ask`, the request `request_id`, said `Busy` to it.
+    /// That is said of every request pending at the peer, of both kinds:
+    /// the peer is asked for no range until the wait is over, and the
+    /// requests of the rounds are sent again then.
+    pub(crate) fn range_busy(
+        &mut self,
+        request_id: u64,
+        ask: &RangeAsk,
+        now: Tick,
+        limits: &AskLimits,
+    ) {
+        self.range_ended(request_id, ask, RangeOutcome::Busy);
+        self.ranges_busy(&ask.peer, now, limits);
+        self.heads_busy(&ask.peer, None, now, limits);
+    }
+
+    /// `peer` said `Busy`: the requests for ranges pending at it are
+    /// answered no more, and it is asked for no range until the wait is
+    /// over.
+    fn ranges_busy(&mut self, peer: &PeerId, now: Tick, limits: &AskLimits) {
+        self.busy_until
+            .insert(peer.clone(), now.saturating_add(limits.busy_wait));
+        for (id, ask) in self.take_asks(|ask| ask.peer == *peer) {
+            self.range_ended(id, &ask, RangeOutcome::Busy);
+        }
+    }
+
+    /// The requests for ranges that `of` holds for: they are pending no
+    /// longer.
+    fn take_asks(&mut self, of: impl Fn(&RangeAsk) -> bool) -> Vec<(u64, RangeAsk)> {
+        let ids: Vec<u64> = self
+            .asking
+            .iter()
+            .filter(|(_, ask)| of(ask))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| Some((id, self.asking.remove(&id)?)))
+            .collect()
+    }
+
+    /// The requests for ranges that were not answered by `now` have
+    /// failed, and each excludes its peer for a while.
+    fn expire_ranges(&mut self, now: Tick, limits: &AskLimits) {
+        for (id, ask) in self.take_asks(|ask| ask.deadline <= now) {
+            self.range_ended(id, &ask, RangeOutcome::Failed(Lapse::TimedOut));
+            self.exclude(&ask.peer, now, limits);
+        }
+    }
+
+    /// The node's session with `peer` ended: the requests for ranges
+    /// pending at it have failed. The peer is not excluded for it.
+    fn ranges_gone(&mut self, peer: &PeerId) {
+        for (id, ask) in self.take_asks(|ask| ask.peer == *peer) {
+            self.range_ended(id, &ask, RangeOutcome::Failed(Lapse::SessionEnded));
+        }
+    }
+}
+
+/// Hold a range response against what a response to the request `ask` may
+/// be. `hash` is the hash of a message under the node's profile, `None`
+/// for one that has no form in it.
+///
+/// The rules, in the order they are checked:
+///
+/// 1. An empty or busy response carries no message.
+/// 2. Any other carries a run of at least one message and of at most as
+///    many as the request named sequence numbers, and at most one
+///    conflicting message for each of the run: both counted before a
+///    message is looked at. Together they are at most
+///    [`MAX_RESPONSE_BYTES`].
+/// 3. Every message is of the request's topic and publisher.
+/// 4. The run lies within the range the request named, and its sequence
+///    numbers ascend by one.
+/// 5. The response is complete exactly if the run covers the range.
+/// 6. Each message of the run names the one before it as its parent.
+/// 7. The sequence numbers of the conflicting messages ascend strictly;
+///    each is the sequence number of a message of the run, and another
+///    content than that message.
+///
+/// A response that came over a session has passed the counts and the
+/// bytes in the decoder; they are checked here because a response reaches
+/// the node's state as a value, whatever carried it.
+pub(crate) fn check_run(
+    ask: &RangeAsk,
+    response: &RangeResponse,
+    hash: &dyn Fn(&SignedMessage) -> Option<MessageHash>,
+) -> Result<(), Violation> {
+    let (run, conflicts) = (&response.run, &response.conflicts);
+    if !response.status.carries_messages() {
+        return if run.is_empty() && conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(Violation::CarriesMessages)
+        };
+    }
+    let (Some(lowest), Some(highest)) = (run.first(), run.last()) else {
+        return Err(Violation::NoRun);
+    };
+    let asked_for = usize::try_from(ask.range.len())
+        .unwrap_or(usize::MAX)
+        .min(MAX_RUN_MESSAGES);
+    if run.len() > asked_for || conflicts.len() > run.len() {
+        return Err(Violation::TooManyMessages);
+    }
+    let limit = u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = 0_u64;
+    for message in run.iter().chain(conflicts) {
+        bytes = bytes.saturating_add(embedded_size(message));
+        if bytes > limit {
+            return Err(Violation::TooManyBytes);
+        }
+    }
+    let of_stream = |message: &SignedMessage| {
+        message.plain.topic == ask.stream.topic
+            && message.plain.publisher_id == ask.stream.publisher
+    };
+    if !run.iter().chain(conflicts).all(of_stream) {
+        return Err(Violation::OtherStream);
+    }
+    let (lowest, highest) = (lowest.plain.sequence, highest.plain.sequence);
+    if !ask.range.contains(lowest) || !ask.range.contains(highest) {
+        return Err(Violation::OutOfRange);
+    }
+    let consecutive = run
+        .windows(2)
+        .all(|pair| pair[0].plain.sequence.checked_add(1) == Some(pair[1].plain.sequence));
+    if !consecutive {
+        return Err(Violation::NotConsecutive);
+    }
+    let covers = lowest == ask.range.first() && highest == ask.range.last();
+    if covers != (response.status == ResponseStatus::Complete) {
+        return Err(Violation::StatusMismatch);
+    }
+    // The hashes of the run are needed for the links between its
+    // messages, and for the conflicting messages if there are any.
+    let hashes: Vec<Option<MessageHash>> = if run.len() > 1 || !conflicts.is_empty() {
+        run.iter().map(hash).collect()
+    } else {
+        Vec::new()
+    };
+    let linked = run.iter().skip(1).zip(&hashes).all(|(message, before)| {
+        before.is_some() && message.plain.parent_hash.as_ref() == before.as_ref()
+    });
+    if !linked {
+        return Err(Violation::ParentBroken);
+    }
+    let mut above = None;
+    for conflict in conflicts {
+        let sequence = conflict.plain.sequence;
+        if above.is_some_and(|above| sequence <= above) {
+            return Err(Violation::BadConflict);
+        }
+        above = Some(sequence);
+        // The run is consecutive from `lowest`, so its member at this
+        // sequence number stands this far from its beginning.
+        let member = sequence
+            .checked_sub(lowest)
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| hashes.get(at))
+            .and_then(Option::as_ref);
+        let other = hash(conflict);
+        let another_content =
+            matches!((member, &other), (Some(member), Some(other)) if member != other);
+        if !another_content {
+            return Err(Violation::BadConflict);
+        }
+    }
+    Ok(())
+}
+
+/// Why a response is refused for its structure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Violation {
     /// An empty or busy response carries a message.
@@ -1326,6 +2215,27 @@ pub(crate) enum Violation {
     /// The next page begins below a publisher of this page, or not above
     /// where this page began.
     NextBehind,
+    /// A range response that is neither empty nor busy carries no run.
+    NoRun,
+    /// A run of more messages than the request named sequence numbers, or
+    /// more conflicting messages than the run has messages.
+    TooManyMessages,
+    /// A message of another topic or publisher than the request's.
+    OtherStream,
+    /// A run that reaches outside the range the request named.
+    OutOfRange,
+    /// A run whose sequence numbers do not ascend by one.
+    NotConsecutive,
+    /// A response that says it is complete and does not cover the range,
+    /// or covers it and says it is partial.
+    StatusMismatch,
+    /// A message of a run that does not name the one before it as its
+    /// parent, or follows one that has no form in the node's profile.
+    ParentBroken,
+    /// The conflicting messages are not in ascending order of their
+    /// sequence numbers, or one stands beside no message of the run, or
+    /// is the same content as that message.
+    BadConflict,
 }
 
 impl Violation {
@@ -1340,6 +2250,14 @@ impl Violation {
             Self::NotAscending => "not_ascending",
             Self::BadGroup => "bad_group",
             Self::NextBehind => "next_behind",
+            Self::NoRun => "no_run",
+            Self::TooManyMessages => "too_many_messages",
+            Self::OtherStream => "other_stream",
+            Self::OutOfRange => "out_of_range",
+            Self::NotConsecutive => "not_consecutive",
+            Self::StatusMismatch => "status_mismatch",
+            Self::ParentBroken => "parent_broken",
+            Self::BadConflict => "bad_conflict",
         }
     }
 }
@@ -1452,8 +2370,9 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        bound_below, check_heads, pages_ahead, AskLimits, Completed, Gate, GivenUp, Lapse,
-        Neighbours, OwnKeys, PageEnd, Requester, Settled, Violation,
+        bound_below, check_heads, check_run, pages_ahead, top_chunk, AskLimits, Completed, Gate,
+        GivenUp, Lapse, Neighbours, OwnKeys, PageEnd, RangeAsk, RangeOutcome, Requester, Settled,
+        Sought, Sweep, Violation,
     };
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
@@ -1461,11 +2380,13 @@ mod tests {
     use crate::peer::PeerId;
     use crate::profile::{CipProfile, DeploymentId, Profile};
     use crate::recovery::config::RecoveryConfig;
-    use crate::recovery::serve::serve_heads;
+    use crate::recovery::serve::{serve_heads, serve_range};
     use crate::recovery::store::MessageStore;
-    use crate::recovery::types::StreamKey;
-    use crate::recovery::wire::{CatchUpRequest, CatchUpResponse, ResponseStatus};
-    use crate::recovery::{MAX_HEAD_MESSAGES, MAX_RESPONSE_BYTES};
+    use crate::recovery::types::{GapEntry, SeqRange, StreamKey, UnrecoverableReason};
+    use crate::recovery::wire::{
+        CatchUpRequest, CatchUpResponse, RangeRequest, RangeResponse, ResponseStatus,
+    };
+    use crate::recovery::{MAX_HEAD_MESSAGES, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES};
     use crate::topic::TopicId;
 
     // ---- fixtures ----------------------------------------------------------
@@ -1947,6 +2868,10 @@ mod tests {
                 max_pages: 256,
                 per_peer: 2,
                 busy_wait: 2,
+                pass_peers: 3,
+                ranges_total: 8,
+                reask_ticks: 1800,
+                hints: 64,
             }
         );
     }
@@ -2408,5 +3333,788 @@ mod tests {
             }]
         );
         assert!(requester.take_lapses().is_empty(), "each is taken once");
+    }
+
+    // ---- what a range response may be --------------------------------------
+
+    fn peer_of(n: u8) -> PeerId {
+        PeerId::new(PublicKey::new(vec![n; 32]))
+    }
+
+    /// The stream of publisher 4 on topic 1.
+    fn stream() -> StreamKey {
+        StreamKey {
+            topic: topic(1),
+            publisher: publisher(4),
+        }
+    }
+
+    fn span(first: u64, last: u64) -> SeqRange {
+        SeqRange::new(first, last).expect("a range")
+    }
+
+    /// The stream of publisher 4 on topic 1 from sequence number 0, each
+    /// message naming the one before it.
+    fn chain(count: u64) -> Vec<SignedMessage> {
+        let mut chain: Vec<SignedMessage> = Vec::new();
+        for sequence in 0..count {
+            let mut next = message_of(1, 4, sequence, b"of the chain");
+            next.plain.parent_hash = chain.last().and_then(hash_of);
+            chain.push(next);
+        }
+        chain
+    }
+
+    /// Another content of the stream at `sequence` than the chain's.
+    fn other(sequence: u64) -> SignedMessage {
+        message_of(1, 4, sequence, b"another content")
+    }
+
+    /// The request for the positions `first` to `last` of the stream, as
+    /// it is pending at a peer.
+    fn ask(first: u64, last: u64) -> RangeAsk {
+        RangeAsk {
+            peer: peer_of(0xee),
+            stream: stream(),
+            range: span(first, last),
+            deadline: 100,
+        }
+    }
+
+    fn run(
+        status: ResponseStatus,
+        run: &[SignedMessage],
+        conflicts: &[SignedMessage],
+    ) -> RangeResponse {
+        RangeResponse {
+            request_id: 9,
+            status,
+            run: run.to_vec(),
+            conflicts: conflicts.to_vec(),
+        }
+    }
+
+    /// [`check_run`] for a response to the request for the positions 2
+    /// to 8 of the stream.
+    fn check_range(response: &RangeResponse) -> Result<(), Violation> {
+        check_run(&ask(2, 8), response, &hash_of)
+    }
+
+    #[test]
+    fn a_run_a_peer_may_send_passes() {
+        let chain = chain(10);
+        let cases = [
+            ("nothing", run(Empty, &[], &[])),
+            ("busy", run(Busy, &[], &[])),
+            ("the whole range", run(Complete, &chain[2..=8], &[])),
+            ("the top of the range", run(Partial, &chain[5..=8], &[])),
+            ("the bottom of the range", run(Partial, &chain[2..=5], &[])),
+            (
+                "one message inside the range",
+                run(Partial, &chain[4..=4], &[]),
+            ),
+            (
+                "a second content beside the lowest and the highest of a run",
+                run(Partial, &chain[6..=8], &[other(6), other(8)]),
+            ),
+            (
+                "a second content beside every message of a run",
+                run(Partial, &chain[7..=8], &[other(7), other(8)]),
+            ),
+        ];
+        for (what, response) in cases {
+            assert_eq!(check_range(&response), Ok(()), "{what}");
+        }
+        // A range of one position is covered by one message.
+        assert_eq!(
+            check_run(&ask(3, 3), &run(Complete, &chain[3..=3], &[]), &hash_of),
+            Ok(())
+        );
+    }
+
+    /// Assert that [`check_run`] refuses each response for the reason
+    /// beside it.
+    fn assert_each_run(cases: Vec<(&'static str, RangeResponse, Violation)>) {
+        for (what, response, violation) in cases {
+            assert_eq!(check_range(&response), Err(violation), "{what}");
+        }
+    }
+
+    #[test]
+    fn the_status_of_a_range_response_is_held_against_its_run() {
+        let chain = chain(10);
+        assert_each_run(vec![
+            (
+                "an empty response with a run",
+                run(Empty, &chain[8..=8], &[]),
+                Violation::CarriesMessages,
+            ),
+            (
+                "a busy response with a conflicting message",
+                run(Busy, &[], &[other(8)]),
+                Violation::CarriesMessages,
+            ),
+            (
+                "a partial response without a run",
+                run(Partial, &[], &[]),
+                Violation::NoRun,
+            ),
+            (
+                "a complete response without a run",
+                run(Complete, &[], &[]),
+                Violation::NoRun,
+            ),
+            (
+                "conflicting messages and no run",
+                run(Partial, &[], &[other(8)]),
+                Violation::NoRun,
+            ),
+            (
+                "a complete response that does not reach the top of the range",
+                run(Complete, &chain[2..=7], &[]),
+                Violation::StatusMismatch,
+            ),
+            (
+                "a complete response that does not reach the bottom of the range",
+                run(Complete, &chain[3..=8], &[]),
+                Violation::StatusMismatch,
+            ),
+            (
+                "a partial response that covers the range",
+                run(Partial, &chain[2..=8], &[]),
+                Violation::StatusMismatch,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_run_holds_no_more_than_was_asked_for_and_a_response_may_carry() {
+        let chain = chain(10);
+        let large = |sequence: u64| message_of(1, 4, sequence, &vec![0x5a; 65_536]);
+        assert_each_run(vec![
+            (
+                "one message more than the request named sequence numbers",
+                run(Partial, &chain[2..=9], &[]),
+                Violation::TooManyMessages,
+            ),
+            (
+                "more conflicting messages than the run has messages",
+                run(Partial, &chain[8..=8], &[other(7), other(8)]),
+                Violation::TooManyMessages,
+            ),
+            (
+                "more bytes than a response may carry",
+                run(Partial, &[large(4), large(5), large(6), large(7)], &[]),
+                Violation::TooManyBytes,
+            ),
+            (
+                "more bytes than a response may carry, with the conflicting messages",
+                run(Partial, &[large(7), large(8)], &[large(7), large(8)]),
+                Violation::TooManyBytes,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_run_is_a_stretch_of_the_stream_within_the_range_asked_for() {
+        let chain = chain(10);
+        let unlinked = |sequence: u64| message_of(1, 4, sequence, b"names no parent");
+        assert_each_run(vec![
+            (
+                "a message of another publisher",
+                run(Partial, &[message_of(1, 5, 8, b"of another")], &[]),
+                Violation::OtherStream,
+            ),
+            (
+                "a message of another topic",
+                run(Partial, &[message_of(2, 4, 8, b"elsewhere")], &[]),
+                Violation::OtherStream,
+            ),
+            (
+                "a conflicting message of another publisher",
+                run(
+                    Partial,
+                    &chain[8..=8],
+                    &[message_of(1, 5, 8, b"of another")],
+                ),
+                Violation::OtherStream,
+            ),
+            (
+                "a run above the range",
+                run(Partial, &chain[9..=9], &[]),
+                Violation::OutOfRange,
+            ),
+            (
+                "a run that begins below the range",
+                run(Partial, &chain[1..=3], &[]),
+                Violation::OutOfRange,
+            ),
+            (
+                "a run that ends above the range",
+                run(Partial, &chain[7..=9], &[]),
+                Violation::OutOfRange,
+            ),
+            (
+                "a run with a hole",
+                run(Partial, &[chain[5].clone(), chain[7].clone()], &[]),
+                Violation::NotConsecutive,
+            ),
+            (
+                "a run in descending order",
+                run(Partial, &[chain[7].clone(), chain[6].clone()], &[]),
+                Violation::NotConsecutive,
+            ),
+            (
+                "one message twice",
+                run(Partial, &[chain[7].clone(), chain[7].clone()], &[]),
+                Violation::NotConsecutive,
+            ),
+            (
+                "a message that names another parent than the one before it",
+                run(Partial, &[other(7), chain[8].clone()], &[]),
+                Violation::ParentBroken,
+            ),
+            (
+                "a message that names no parent",
+                run(Partial, &[chain[6].clone(), unlinked(7)], &[]),
+                Violation::ParentBroken,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_conflicting_message_stands_beside_a_message_of_the_run() {
+        let chain = chain(10);
+        assert_each_run(vec![
+            (
+                "a conflicting message beside no message of the run",
+                run(Partial, &chain[7..=8], &[other(6)]),
+                Violation::BadConflict,
+            ),
+            (
+                "a conflicting message above the run",
+                run(Partial, &chain[6..=7], &[other(8)]),
+                Violation::BadConflict,
+            ),
+            (
+                "conflicting messages in descending order",
+                run(Partial, &chain[7..=8], &[other(8), other(7)]),
+                Violation::BadConflict,
+            ),
+            (
+                "two conflicting messages at one sequence number",
+                run(
+                    Partial,
+                    &chain[7..=8],
+                    &[other(8), message_of(1, 4, 8, b"a third content")],
+                ),
+                Violation::BadConflict,
+            ),
+            (
+                "a conflicting message that is the message of the run",
+                run(Partial, &chain[8..=8], &chain[8..=8]),
+                Violation::BadConflict,
+            ),
+        ]);
+    }
+
+    // The counts and the bytes are checked before a message is hashed: a
+    // response that is too large costs the node no hash, whatever the
+    // request named.
+    #[test]
+    fn the_size_of_a_run_is_checked_before_a_message_is_hashed() {
+        let hashed = std::cell::Cell::new(0_u32);
+        let counting = |message: &SignedMessage| {
+            hashed.set(hashed.get() + 1);
+            hash_of(message)
+        };
+        let filler = message_of(2, 7, 0, b"of another stream, and all alike");
+        let large = message_of(1, 4, 0, &vec![0x5a; 65_536]);
+        // A request names 64 sequence numbers at the most, and a range
+        // may be any: the bound on a run is the lower of the two.
+        let widest = ask(0, u64::MAX);
+        let cases = [
+            (
+                ask(0, 99),
+                vec![filler.clone(); MAX_RUN_MESSAGES + 1],
+                vec![],
+            ),
+            (
+                widest.clone(),
+                vec![filler.clone(); MAX_RUN_MESSAGES + 1],
+                vec![],
+            ),
+            (ask(2, 4), vec![filler.clone(); 4], vec![]),
+            (ask(2, 4), vec![filler.clone(); 2], vec![filler.clone(); 3]),
+        ];
+        for (ask, members, conflicts) in cases {
+            let response = run(Partial, &members, &conflicts);
+            assert_eq!(
+                check_run(&ask, &response, &counting),
+                Err(Violation::TooManyMessages)
+            );
+        }
+        let at_the_limit = run(Partial, &vec![filler; MAX_RUN_MESSAGES], &[]);
+        assert_eq!(
+            check_run(&widest, &at_the_limit, &counting),
+            Err(Violation::OtherStream)
+        );
+        assert_eq!(
+            check_run(&widest, &run(Partial, &vec![large; 4], &[]), &counting),
+            Err(Violation::TooManyBytes)
+        );
+        assert_eq!(hashed.get(), 0);
+    }
+
+    proptest! {
+        // Whatever a node that serves holds of a stream, with whatever
+        // holes and second contents, and whatever the request and the
+        // allowance of the response: what it answers is a response a
+        // peer may send. And when the allowance is that of a whole
+        // response, the answer carries the highest message the node
+        // holds of the range.
+        #[test]
+        fn what_a_node_serves_for_a_range_is_a_run_a_peer_may_send(
+            held in proptest::collection::btree_map(0_u64..40, any::<bool>(), 0..40),
+            first in 0_u64..44,
+            length in 1_u64..70,
+            allowance in prop_oneof![0_u64..2_000, Just(u64::MAX)],
+        ) {
+            let chain = chain(40);
+            let mut store = MessageStore::new(1 << 40, 1 << 40);
+            for (sequence, forked) in &held {
+                let member = &chain[usize::try_from(*sequence).expect("below 40")];
+                let mut contents = vec![member.clone()];
+                if *forked {
+                    contents.push(other(*sequence));
+                }
+                for content in contents {
+                    let hash = hash_of(&content).expect("a CIP form");
+                    store.insert(hash, content, EpochIndex::new(7), 2);
+                }
+            }
+            let last = first + length - 1;
+            let request = RangeRequest {
+                request_id: 9,
+                epoch: EpochIndex::new(7),
+                topic: topic(1),
+                publisher: publisher(4),
+                first,
+                last,
+            };
+
+            let response = serve_range(&store, &request, allowance);
+
+            prop_assert_eq!(check_run(&ask(first, last), &response, &hash_of), Ok(()));
+            let highest = held.range(first..=last).next_back().map(|(sequence, _)| *sequence);
+            if allowance == u64::MAX {
+                prop_assert_eq!(
+                    response.run.last().map(|message| message.plain.sequence),
+                    highest
+                );
+            }
+        }
+    }
+
+    // ---- the requests for ranges -------------------------------------------
+
+    /// The stream of publisher `n` on topic 1.
+    fn stream_of(n: u8) -> StreamKey {
+        StreamKey {
+            topic: topic(1),
+            publisher: publisher(n),
+        }
+    }
+
+    /// What the tracks say of a stream whose declared missing ranges are
+    /// `gaps`.
+    fn sought(stream: StreamKey, gaps: &[(u64, u64)]) -> Sought {
+        Sought {
+            stream,
+            gaps: gaps
+                .iter()
+                .map(|(first, last)| GapEntry {
+                    range: span(*first, *last),
+                    declared: true,
+                    unrecoverable: None,
+                })
+                .collect(),
+            ready: true,
+        }
+    }
+
+    /// Settings with short times: a request has two ticks, a range rests
+    /// three after a pass and five once every peer was asked, and no peer
+    /// is left alone for longer than five.
+    fn short() -> AskLimits {
+        AskLimits::of(&RecoveryConfig {
+            request_timeout_ticks: 2,
+            retry_ticks: 3,
+            reask_ticks: 5,
+            ..RecoveryConfig::default()
+        })
+    }
+
+    /// One look at the ranges `sought` at `now`.
+    fn look(
+        requester: &mut Requester,
+        sought: &[Sought],
+        now: u64,
+        limits: &AskLimits,
+        peers: &Picks,
+    ) -> Sweep {
+        requester.survey(sought);
+        requester.ask_ranges(now, EpochIndex::new(7), limits, peers)
+    }
+
+    /// The requests of `sweep` as `(peer, first, last)`.
+    fn asks_of(sweep: &Sweep) -> Vec<(PeerId, u64, u64)> {
+        sweep
+            .asks
+            .iter()
+            .map(|(peer, request)| (peer.clone(), request.first, request.last))
+            .collect()
+    }
+
+    /// Each request of `sweep` ends as `outcome` says.
+    fn end_each(requester: &mut Requester, sweep: &Sweep, outcome: RangeOutcome) {
+        for (peer, request) in &sweep.asks {
+            let ask = requester
+                .take_range(peer, request.request_id)
+                .expect("pending at its peer");
+            requester.range_ended(request.request_id, &ask, outcome);
+        }
+    }
+
+    #[test]
+    fn a_request_names_the_highest_sequence_numbers_of_its_range() {
+        let chunk = |first, last| top_chunk(first, last).map(|chunk| (chunk.first(), chunk.last()));
+        assert_eq!(chunk(0, 149), Some((86, 149)));
+        assert_eq!(chunk(0, 63), Some((0, 63)));
+        assert_eq!(chunk(0, 64), Some((1, 64)));
+        assert_eq!(chunk(7, 7), Some((7, 7)));
+        assert_eq!(chunk(0, u64::MAX), Some((u64::MAX - 63, u64::MAX)));
+        assert_eq!(chunk(u64::MAX, u64::MAX), Some((u64::MAX, u64::MAX)));
+        assert_eq!(chunk(9, 8), None);
+    }
+
+    // What the node knows of a range, it knows of every part of it: the
+    // peers that had nothing of the range are not asked for a part, and
+    // a part is as old as the range. The higher part is asked for first.
+    #[test]
+    fn a_part_of_a_range_keeps_what_was_known_of_the_range() {
+        let [a, b, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let peers = Picks(vec![a.clone(), b.clone(), c.clone()]);
+        let limits = short();
+        let mut requester = Requester::default();
+
+        let whole = [sought(stream(), &[(0, 9)])];
+        let first = look(&mut requester, &whole, 1, &limits, &peers);
+        assert_eq!(asks_of(&first), [(a.clone(), 0, 9)]);
+        end_each(&mut requester, &first, RangeOutcome::Nothing);
+        // A younger range on another stream.
+        let both = [
+            sought(stream(), &[(0, 3), (5, 9)]),
+            sought(stream_of(2), &[(0, 0)]),
+        ];
+        let second = look(&mut requester, &both, 1, &limits, &peers);
+        assert_eq!(
+            asks_of(&second),
+            [(b.clone(), 5, 9), (c.clone(), 0, 3), (a.clone(), 0, 0)],
+            "the parts first, the higher before the lower, and neither of the peer that had nothing"
+        );
+        end_each(&mut requester, &second, RangeOutcome::Nothing);
+        let third = look(&mut requester, &both, 1, &limits, &peers);
+        assert_eq!(
+            asks_of(&third),
+            [(c.clone(), 5, 9), (b.clone(), 0, 3), (c.clone(), 0, 0)]
+        );
+        end_each(&mut requester, &third, RangeOutcome::Nothing);
+
+        // Each part has had three peers with the one the range had: its
+        // pass ends, and it is the first that did.
+        let fourth = look(&mut requester, &both, 1, &limits, &peers);
+        assert_eq!(asks_of(&fourth), [(b.clone(), 0, 0)]);
+        let ended: Vec<(u64, u64, bool)> = fourth
+            .ended
+            .iter()
+            .map(|ended| {
+                assert_eq!(ended.stream, stream());
+                assert_eq!(ended.reason, UnrecoverableReason::NoPeerHadIt);
+                (ended.range.first(), ended.range.last(), ended.first)
+            })
+            .collect();
+        assert_eq!(ended, [(5, 9, true), (0, 3, true)]);
+    }
+
+    // A request is pending for a range. When the range is gone, filled by
+    // what a link brought or given up, the request is pending no longer,
+    // and its answer answers nothing.
+    #[test]
+    fn a_request_for_a_range_that_is_gone_is_pending_no_longer() {
+        let a = peer_of(1);
+        let peers = Picks(vec![a.clone()]);
+        let limits = short();
+        let mut requester = Requester::default();
+        let sweep = look(
+            &mut requester,
+            &[sought(stream(), &[(0, 9)])],
+            1,
+            &limits,
+            &peers,
+        );
+        let id = sweep.asks[0].1.request_id;
+        assert_eq!(requester.outstanding(), 1);
+        assert!(
+            requester.take_range(&peer_of(2), id).is_none(),
+            "another peer"
+        );
+        assert_eq!(requester.outstanding(), 1);
+
+        // A part of the range is left: the request is pending for it.
+        requester.survey(&[sought(stream(), &[(0, 4)])]);
+        assert_eq!(requester.outstanding(), 1);
+        requester.survey(&[]);
+        assert_eq!(requester.outstanding(), 0);
+        assert!(requester.take_range(&a, id).is_none());
+        assert!(requester.take_range_lapses().is_empty());
+    }
+
+    // A range is asked for once the application was told of it, and not
+    // while it is set aside because its publisher may not publish, nor
+    // while the stream's acceptance allowance covers no recovered message.
+    #[test]
+    fn a_range_is_asked_for_when_it_is_declared_and_may_be_filled() {
+        let peers = Picks(vec![peer_of(1)]);
+        let limits = short();
+        let entry = |declared, unrecoverable| GapEntry {
+            range: span(0, 9),
+            declared,
+            unrecoverable,
+        };
+        let of = |gap: GapEntry, ready| Sought {
+            stream: stream(),
+            gaps: vec![gap],
+            ready,
+        };
+        let refused = Some(UnrecoverableReason::PublisherNotAcceptable);
+        for (what, sought, asked) in [
+            ("suspected", of(entry(false, None), true), false),
+            ("set aside", of(entry(true, refused), true), false),
+            ("no allowance", of(entry(true, None), false), false),
+            ("declared", of(entry(true, None), true), true),
+            (
+                "declared, and a pass failed before",
+                of(entry(true, Some(UnrecoverableReason::NoPeerHadIt)), true),
+                true,
+            ),
+        ] {
+            let mut requester = Requester::default();
+            let sweep = look(&mut requester, &[sought], 1, &limits, &peers);
+            assert_eq!(sweep.asks.len(), usize::from(asked), "{what}");
+            assert!(sweep.ended.is_empty(), "{what}");
+        }
+    }
+
+    // A peer that did not answer in time is asked for no range for as
+    // long as a request has; for twice as long each time it happens
+    // again, and for `reask_ticks` at the most. Requests that run out at
+    // one tick are one failure to answer. A valid answer ends it.
+    #[test]
+    fn a_peer_that_does_not_answer_is_left_alone_for_twice_as_long_each_time() {
+        let a = peer_of(1);
+        let limits = short();
+        let mut requester = Requester::default();
+        let free = |requester: &Requester, now| requester.is_free(&a, now, &limits);
+        assert!(free(&requester, 10));
+
+        requester.exclude(&a, 10, &limits);
+        requester.exclude(&a, 10, &limits);
+        assert!(!free(&requester, 11), "two ticks, and not four");
+        assert!(free(&requester, 12));
+        requester.exclude(&a, 12, &limits);
+        assert!(!free(&requester, 15));
+        assert!(free(&requester, 16), "four ticks");
+        requester.exclude(&a, 16, &limits);
+        assert!(!free(&requester, 20));
+        assert!(
+            free(&requester, 21),
+            "five ticks: no longer than a range rests"
+        );
+        requester.exclude(&a, 21, &limits);
+        assert!(!free(&requester, 25));
+        assert!(free(&requester, 26));
+
+        requester.exclude(&a, 26, &limits);
+        requester.heard(&a);
+        assert!(free(&requester, 26), "it answered");
+        requester.exclude(&a, 27, &limits);
+        assert!(free(&requester, 29), "the first period again");
+        // Another peer is not held to it.
+        assert!(requester.is_free(&peer_of(2), 28, &limits));
+    }
+
+    // The requests that run out at a tick fail there, and the tick is what
+    // excludes their peer.
+    #[test]
+    fn a_request_for_a_range_that_is_not_answered_in_time_fails_and_excludes_its_peer() {
+        let [a, b] = [peer_of(1), peer_of(2)];
+        let peers = Picks(vec![a.clone(), b.clone()]);
+        let limits = short();
+        let own = OwnKeys {
+            bound: None,
+            keys: Vec::new(),
+        };
+        let epoch = EpochIndex::new(7);
+        let mut requester = Requester::default();
+        let ranges = [sought(stream(), &[(0, 9)]), sought(stream_of(2), &[(3, 4)])];
+        let sweep = look(&mut requester, &ranges, 1, &limits, &peers);
+        assert_eq!(asks_of(&sweep), [(a.clone(), 0, 9), (b.clone(), 3, 4)]);
+
+        requester.tick(2, epoch, &limits, &own, &peers);
+        assert_eq!(requester.outstanding(), 2, "a request has two ticks");
+        requester.tick(3, epoch, &limits, &own, &peers);
+        assert_eq!(requester.outstanding(), 0);
+        let lapses: Vec<(PeerId, Lapse)> = requester
+            .take_range_lapses()
+            .into_iter()
+            .map(|lapse| (lapse.peer, lapse.why))
+            .collect();
+        assert_eq!(
+            lapses,
+            [(a.clone(), Lapse::TimedOut), (b.clone(), Lapse::TimedOut)]
+        );
+        // Each range turns to the other peer, which is excluded: nothing
+        // is asked until the two ticks are over.
+        assert!(look(&mut requester, &ranges, 4, &limits, &peers)
+            .asks
+            .is_empty());
+        let again = look(&mut requester, &ranges, 5, &limits, &peers);
+        assert_eq!(asks_of(&again), [(b, 0, 9), (a, 3, 4)]);
+    }
+
+    // A stream keeps a hint for each range it may track, and no more: the
+    // highest stay. A hint for a range that is not missing is let go at
+    // the next look.
+    #[test]
+    fn a_stream_keeps_as_many_hints_as_it_tracks_ranges() {
+        let limits = short();
+        let mut requester = Requester::default();
+        for last in 0..100_u64 {
+            requester.hint(&stream(), last, &peer_of(1), &limits);
+        }
+        let kept: Vec<u64> = requester.hints[&stream()].keys().copied().collect();
+        assert_eq!(kept.len(), 64);
+        assert_eq!((kept[0], kept[63]), (36, 99));
+
+        // The range that ends at 99 is suspected, and no other is missing.
+        let suspected = Sought {
+            stream: stream(),
+            gaps: vec![GapEntry {
+                range: span(90, 99),
+                declared: false,
+                unrecoverable: None,
+            }],
+            ready: true,
+        };
+        requester.survey(&[suspected]);
+        let kept: Vec<u64> = requester.hints[&stream()].keys().copied().collect();
+        assert_eq!(kept, [99]);
+        requester.survey(&[]);
+        assert!(requester.hints.is_empty());
+    }
+
+    // The peer whose delivery revealed a range is asked first when the
+    // range is declared, and the turns of the others are not moved by it.
+    #[test]
+    fn a_hint_waits_for_its_range_and_is_used_once() {
+        let [a, b, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let peers = Picks(vec![a.clone(), b.clone(), c.clone()]);
+        let limits = short();
+        let mut requester = Requester::default();
+        requester.hint(&stream(), 9, &c, &limits);
+        let suspected = Sought {
+            gaps: vec![GapEntry {
+                range: span(0, 9),
+                declared: false,
+                unrecoverable: None,
+            }],
+            ..sought(stream(), &[])
+        };
+        assert!(look(&mut requester, &[suspected], 1, &limits, &peers)
+            .asks
+            .is_empty());
+
+        let declared = [sought(stream(), &[(0, 9)]), sought(stream_of(2), &[(0, 0)])];
+        let first = look(&mut requester, &declared, 2, &limits, &peers);
+        assert_eq!(
+            asks_of(&first),
+            [(c.clone(), 0, 9), (a.clone(), 0, 0)],
+            "the hint, and the first in turn for the range without one"
+        );
+        assert!(requester.hints.is_empty(), "the range took it");
+        end_each(&mut requester, &first, RangeOutcome::Nothing);
+        let second = look(&mut requester, &declared, 2, &limits, &peers);
+        assert_eq!(asks_of(&second), [(b.clone(), 0, 9), (c.clone(), 0, 0)]);
+    }
+
+    // The peer whose answer brought a message is the one asked for what
+    // is left, and every peer may be asked again.
+    #[test]
+    fn the_peer_that_brought_a_message_is_asked_for_what_is_left() {
+        let [a, b, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let peers = Picks(vec![a.clone(), b.clone(), c.clone()]);
+        let limits = short();
+        let mut requester = Requester::default();
+        let whole = [sought(stream(), &[(0, 9)])];
+        let first = look(&mut requester, &whole, 1, &limits, &peers);
+        end_each(&mut requester, &first, RangeOutcome::Nothing);
+        let second = look(&mut requester, &whole, 1, &limits, &peers);
+        assert_eq!(asks_of(&second), [(b.clone(), 0, 9)]);
+        end_each(&mut requester, &second, RangeOutcome::Progress);
+
+        let rest = [sought(stream(), &[(0, 4)])];
+        let third = look(&mut requester, &rest, 1, &limits, &peers);
+        assert_eq!(asks_of(&third), [(b.clone(), 0, 4)]);
+        end_each(&mut requester, &third, RangeOutcome::Nothing);
+        // The turns go on from where they were, and come to the peer that
+        // had nothing before the range made progress.
+        let fourth = look(&mut requester, &rest, 1, &limits, &peers);
+        assert_eq!(asks_of(&fourth), [(c.clone(), 0, 4)]);
+        end_each(&mut requester, &fourth, RangeOutcome::Nothing);
+        let fifth = look(&mut requester, &rest, 1, &limits, &peers);
+        assert_eq!(asks_of(&fifth), [(a, 0, 4)]);
+    }
+
+    // The requests of both kinds that are pending at a peer count against
+    // what it may be asked at once, and the bound on all requests for
+    // ranges is on those alone.
+    #[test]
+    fn the_requests_of_both_kinds_count_at_a_peer() {
+        let a = peer_of(1);
+        let peers = Picks(vec![a.clone()]);
+        let limits = AskLimits::of(&RecoveryConfig::default());
+        let epoch = EpochIndex::new(7);
+        let own = OwnKeys {
+            bound: None,
+            keys: Vec::new(),
+        };
+        let mut requester = Requester::default();
+        requester.begin_epoch(&BTreeSet::from([topic(1)]), 10, &own);
+        let tock = requester.tick(11, epoch, &limits, &own, &peers);
+        assert_eq!(tock.asks.len(), 1, "the round asks the peer for heads");
+
+        let ranges = [sought(stream(), &[(0, 9)]), sought(stream_of(2), &[(3, 4)])];
+        let sweep = look(&mut requester, &ranges, 11, &limits, &peers);
+        assert_eq!(asks_of(&sweep), [(a.clone(), 0, 9)], "two at one peer");
+        assert_eq!(requester.outstanding(), 2);
+        assert!(sweep.ended.is_empty(), "the other range waits for room");
+
+        // The node leaves its epoch: nothing is pending, and the ranges
+        // are there to be asked for when it is in one again.
+        requester.stop();
+        assert_eq!(requester.outstanding(), 0);
+        let sweep = look(&mut requester, &ranges, 12, &limits, &peers);
+        assert_eq!(asks_of(&sweep), [(a.clone(), 0, 9), (a, 3, 4)]);
     }
 }

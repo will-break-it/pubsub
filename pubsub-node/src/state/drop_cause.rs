@@ -85,11 +85,12 @@ pub enum DropCause {
 }
 
 impl DropCause {
-    /// The cause as the operator's log shows it. Three of the tags also
+    /// The cause as the operator's log shows it. Four of the tags also
     /// leave the node as the cause of a report of misbehaviour: those of
     /// [`InvalidSignature`](Self::InvalidSignature),
-    /// [`EmitterNotSender`](Self::EmitterNotSender) and
-    /// [`InvalidLinkSignature`](Self::InvalidLinkSignature).
+    /// [`EmitterNotSender`](Self::EmitterNotSender),
+    /// [`InvalidLinkSignature`](Self::InvalidLinkSignature) and
+    /// [`MalformedResponse`](Self::MalformedResponse).
     #[must_use]
     pub const fn log_tag(self) -> &'static str {
         match self {
@@ -137,6 +138,13 @@ impl DropCause {
         [Self::EmitterNotSender, Self::InvalidLinkSignature]
             .into_iter()
             .any(|cause| cause.log_tag() == tag)
+    }
+
+    /// Whether `tag` is the tag of the cause a response of the recovery
+    /// exchange is reported with that is not one a response to its
+    /// request may be, and so not the tag of a severed link.
+    pub(crate) fn tags_response_violation(tag: &str) -> bool {
+        Self::MalformedResponse.log_tag() == tag
     }
 }
 
@@ -258,5 +266,17 @@ mod tests {
         }
         assert!(!DropCause::tags_handshake_violation(""));
         assert!(!DropCause::tags_handshake_violation("emitter_not_sende"));
+    }
+
+    #[test]
+    fn exactly_one_cause_reports_a_response_that_no_response_may_be() {
+        for cause in ALL {
+            assert_eq!(
+                DropCause::tags_response_violation(cause.log_tag()),
+                cause == DropCause::MalformedResponse,
+                "{cause:?}"
+            );
+        }
+        assert!(!DropCause::tags_response_violation(""));
     }
 }

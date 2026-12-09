@@ -1137,6 +1137,12 @@ fn verifies_ed25519(verifier: &dyn Verifier) -> bool {
 /// faith a message it could not have known to be forged, and giving up the
 /// link is all the node does about it.
 ///
+/// A `Misbehaved` that reports a response of the recovery exchange which
+/// is not one a response may be severed nothing either, and is a third
+/// warn event, `recovery_violation`, with the topic: the topic is the one
+/// the node's own request named. The network is not told of it. The node
+/// asks such a peer nothing more in the epoch, and that is all it does.
+///
 /// `Notify` hands its notification to `notifications`, the node's sink.
 /// The effects of a batch are executed one after the other, so the sink
 /// receives a delivery before the forwards of the same message are sent.
@@ -1154,6 +1160,7 @@ async fn execute_effect(
     effect: Effect,
 ) {
     let handshake_violation = effect.is_handshake_violation();
+    let response_violation = effect.is_response_violation();
     match effect {
         Effect::Notify(notification) => notifications.notify(notification),
         Effect::PublishOutcome {
@@ -1189,6 +1196,18 @@ async fn execute_effect(
                 "link handshake violation",
             );
             sender.report_violation(&peer);
+        }
+        Effect::Misbehaved {
+            peer, topic, cause, ..
+        } if response_violation => {
+            tracing::warn!(
+                target: "pubsub_node::node",
+                event = "recovery_violation",
+                peer = %peer,
+                topic = %topic,
+                cause,
+                "response of the recovery exchange refused",
+            );
         }
         Effect::Misbehaved {
             peer,
@@ -1528,6 +1547,10 @@ mod tests {
             (report(4, DropCause::InvalidSignature), vec![2, 3, 2]),
             (report(5, DropCause::EpochMismatch), vec![2, 3, 2]),
             (report(6, DropCause::SelfEmitter), vec![2, 3, 2]),
+            // A response of the recovery exchange that no response may
+            // be: the node asks its peer no more, and the network is not
+            // told.
+            (report(8, DropCause::MalformedResponse), vec![2, 3, 2]),
             (Effect::Notify(delivered(1)), vec![2, 3, 2]),
             (
                 Effect::Send {

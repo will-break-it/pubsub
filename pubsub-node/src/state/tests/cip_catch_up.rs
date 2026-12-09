@@ -413,17 +413,17 @@ fn accepted((outcome, effects): (PublishOutcome, Vec<Effect>)) -> (u64, SignedMe
 /// nothing is left to deliver. A message to a node that is not in the mesh
 /// is lost: that node is silent. The messages of the link handshake are
 /// not delivered; the fixtures wrote the links.
-struct Mesh {
+pub(super) struct Mesh {
     nodes: BTreeMap<u16, NodeState>,
     /// Every message of the recovery exchange a node of the mesh sent, as
     /// `(from, to, message)`, in the order they were sent.
-    exchanged: Vec<(u16, u16, RecoveryMessage)>,
+    pub(super) exchanged: Vec<(u16, u16, RecoveryMessage)>,
     /// What each node told its application.
     told: BTreeMap<u16, Vec<AppNotification>>,
 }
 
 impl Mesh {
-    fn of(nodes: impl IntoIterator<Item = (u16, NodeState)>) -> Self {
+    pub(super) fn of(nodes: impl IntoIterator<Item = (u16, NodeState)>) -> Self {
         Self {
             nodes: nodes.into_iter().collect(),
             exchanged: Vec::new(),
@@ -431,12 +431,12 @@ impl Mesh {
         }
     }
 
-    fn node(&mut self, n: u16) -> &mut NodeState {
+    pub(super) fn node(&mut self, n: u16) -> &mut NodeState {
         self.nodes.get_mut(&n).expect("a node of the mesh")
     }
 
     /// Carry `effects` of node `from` out, and what follows from them.
-    fn carry(&mut self, from: u16, effects: Vec<Effect>) {
+    pub(super) fn carry(&mut self, from: u16, effects: Vec<Effect>) {
         let mut queue: VecDeque<(u16, Effect)> =
             effects.into_iter().map(|effect| (from, effect)).collect();
         while let Some((from, effect)) = queue.pop_front() {
@@ -471,7 +471,7 @@ impl Mesh {
 
     /// The slot clock tells every node the slot `slot`, in the order of
     /// their numbers.
-    fn tick(&mut self, slot: u64) {
+    pub(super) fn tick(&mut self, slot: u64) {
         let numbers: Vec<u16> = self.nodes.keys().copied().collect();
         for n in numbers {
             let effects = at(self.node(n), slot);
@@ -548,7 +548,7 @@ impl Mesh {
     }
 
     /// The deliveries node `n` told its application of.
-    fn deliveries(&self, n: u16) -> Vec<Delivery> {
+    pub(super) fn deliveries(&self, n: u16) -> Vec<Delivery> {
         self.told_to(n)
             .iter()
             .filter_map(|notification| match notification {
@@ -558,7 +558,7 @@ impl Mesh {
             .collect()
     }
 
-    fn told_to(&self, n: u16) -> &[AppNotification] {
+    pub(super) fn told_to(&self, n: u16) -> &[AppNotification] {
         self.told.get(&n).map_or(&[], Vec::as_slice)
     }
 }
@@ -1699,13 +1699,17 @@ fn asked_above(after: &PublisherId) -> (NodeState, CatchUpRequest) {
 }
 
 /// Assert that `response` of node 1 is refused for its structure: the
-/// response is dropped whole, the peer is struck and keeps its link, and
-/// nobody is reported.
+/// response is dropped whole, and the peer is struck, keeps its link, and
+/// is reported as one that sent what no response may be.
 fn assert_refused(mut state: NodeState, response: CatchUpResponse, what: &str) {
     let held = store(&state).len();
     let (outcome, effects) = outcome_of(&mut state, 1, response);
     assert_eq!(outcome, Err(DropCause::MalformedResponse), "{what}");
-    assert!(effects.is_empty(), "{what}");
+    let [report @ Effect::Misbehaved { peer, topic, .. }] = effects.as_slice() else {
+        panic!("{what}: one report and nothing else");
+    };
+    assert_eq!((peer, topic), (&id(1), &topic_t()), "{what}");
+    assert!(report.is_response_violation(), "{what}");
     assert_eq!(store(&state).len(), held, "{what}");
     assert_eq!(pending_and_struck(&state), (0, 1), "{what}");
     assert!(

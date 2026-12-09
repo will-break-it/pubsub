@@ -768,8 +768,9 @@ pub(crate) enum Effect {
         /// The message to send.
         message: Message,
     },
-    /// The semantic misbehavior signal, with one of two meanings that
-    /// [`Effect::is_handshake_violation`] tells apart.
+    /// The semantic misbehavior signal, with one of three meanings that
+    /// [`Effect::is_handshake_violation`] and
+    /// [`Effect::is_response_violation`] tell apart.
     ///
     /// **A severed link**: an `Active` upstream forwarded a payload that
     /// failed signature verification after passing every earlier check
@@ -788,6 +789,17 @@ pub(crate) enum Effect {
     /// (`link_violation`, warn) and tells the network, which ends the
     /// peer's session if it holds one.
     ///
+    /// **A response no response may be** (CIP profile): the peer answered
+    /// a request of the recovery exchange the node had pending at it with
+    /// a response that is not one a response to that request may be: it
+    /// holds more than a response may, messages of another stream or
+    /// outside the range asked for, a run that is not consecutive or
+    /// whose messages do not name one another, and the like. No message
+    /// of it was looked at, nothing is severed, and the node asks the
+    /// peer nothing more in this epoch. The executor logs it
+    /// (`recovery_violation`, warn). The network is not told: the
+    /// consequence is the node's own, to ask this peer no more.
+    ///
     /// A future blacklist consumes this variant without reshaping the
     /// transition's output.
     Misbehaved {
@@ -796,11 +808,12 @@ pub(crate) enum Effect {
         /// The topic the severed link was for. In a handshake violation,
         /// the topic the message names: **unverified**, and for a topic
         /// given by name text of the peer's choosing, which an executor
-        /// does not show to the operator.
+        /// does not show to the operator. For a response no response may
+        /// be, the topic of the node's request, which is the node's own.
         topic: TopicId,
         /// Which link class was severed (the admitting link's kind). In a
-        /// handshake violation, `Relay`: the one link class of the CIP
-        /// profile.
+        /// handshake violation and for a response no response may be,
+        /// `Relay`: the one link class of the CIP profile.
         kind: LinkKind,
         /// A static cause tag for the operator log.
         cause: &'static str,
@@ -830,6 +843,15 @@ impl Effect {
     /// unverified. `false` for a severed link and for every other effect.
     pub(crate) fn is_handshake_violation(&self) -> bool {
         matches!(self, Self::Misbehaved { cause, .. } if DropCause::tags_handshake_violation(cause))
+    }
+
+    /// Whether this is the report of a response of the recovery exchange
+    /// that is not one a response to its request may be: a
+    /// [`Effect::Misbehaved`] that severs nothing and whose topic is the
+    /// one the node asked about. `false` for a severed link, for a
+    /// handshake violation and for every other effect.
+    pub(crate) fn is_response_violation(&self) -> bool {
+        matches!(self, Self::Misbehaved { cause, .. } if DropCause::tags_response_violation(cause))
     }
 }
 

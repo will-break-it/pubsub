@@ -132,9 +132,10 @@
 //! topic: the response of a peer that gave the link up since is dropped
 //! as well, and the peer has not answered. One that is taken is held
 //! against what a response to its request may be before a message of it
-//! is looked at: a response that is not is dropped whole and its peer
-//! struck, which is asked nothing more in this epoch. A `Busy` is no
-//! answer: the node asks the peer again.
+//! is looked at: a response that is not is dropped whole, and its peer
+//! is struck, which is asked nothing more in this epoch, and reported as
+//! one that sent what no response may be (`Effect::Misbehaved`; its link
+//! stays). A `Busy` is no answer: the node asks the peer again.
 //!
 //! The messages of a response then take the message path, each from the
 //! check of its topic on: in place of the link a delivery arrives on
@@ -156,8 +157,38 @@
 //! of the node whose place a round moved are written to the operator's
 //! log.
 //!
-//! The node sends no range request yet, so a range response answers
-//! nothing and is dropped.
+//! # Asking for ranges
+//!
+//! The node asks for the ranges it misses, too: at every tick, and after
+//! every answer to such a request, it looks at the missing ranges the
+//! application was told of and asks a peer for the highest positions of
+//! each, the range it has known longest first (`recovery::requester` says
+//! whom, how many at once, and what follows an answer that brought
+//! nothing). A stream whose acceptance allowance would not cover a
+//! recovered message now is passed over until it does.
+//!
+//! A range response is taken as a catch-up response is: only as the
+//! answer to a request pending at its peer, only from a peer the node
+//! still holds a link with on the topic, and only if it is what a
+//! response to its request may be. One that is not is dropped whole, its
+//! peer struck and reported. The messages of a run then go to the
+//! acceptance point as ones a range request brought, each followed by the
+//! second content at its sequence number if the response carries one.
+//! They are taken from the run's highest message down, or from its lowest
+//! up where only that one lies at an end of its missing range: a stream
+//! that tracks as many ranges as it may takes a message only there. A
+//! message the stream's allowance does not cover ends the run for now,
+//! which is neither a strike nor an answer that the peer lacks the range.
+//! A message whose signature does not verify ends it as in a catch-up
+//! response; what was taken before it stays.
+//!
+//! The application is told once for a response what became of each
+//! missing range it filled positions of: the range as it was, what is
+//! left of it, and the state of the parent-hash checks over what was
+//! filled. It is told once, too, of a range that a pass of requests did
+//! not bring; the range stays missing and is asked for again, and the gap
+//! report shows how its last pass ended until it makes progress. A request
+//! for a range that failed is written to the operator's log.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -172,12 +203,13 @@ use crate::message::{Message, PublisherId, SignedMessage};
 use crate::peer::PeerId;
 use crate::received::{Origin, ReceivedDelivery};
 use crate::recovery::{
-    accounted_size, bound_below, catch_up_response_bytes, check_edges, check_heads,
+    accounted_size, bound_below, catch_up_response_bytes, check_edges, check_heads, check_run,
     range_response_bytes, serve_heads, serve_range, AppNotification, AskLimits, CatchUpRequest,
     CatchUpResponse, ChainCheck, Charge, Completed, Contents, Delivery, DeliveryRecord,
-    DeliverySource, Lapse, Neighbours, OwnKeys, PageEnd, PeerClass, RangeRequest, RangeResponse,
-    Recovery, RecoveryMessage, ResponseStatus, SeqRange, SlotClass, StreamKey, StreamTrack, Tick,
-    TrackEvent, TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY, ACCEPT_HEAD_RESERVE,
+    DeliverySource, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd, PeerClass, RangeAsk,
+    RangeOutcome, RangeRequest, RangeResponse, Recovery, RecoveryMessage, ResponseStatus, SeqRange,
+    SlotClass, Sought, StreamKey, StreamTrack, Tick, TrackEvent, TrackLimits, UnrecoverableReason,
+    ACCEPT_BUCKET_CAPACITY, ACCEPT_BUCKET_REFILL, ACCEPT_HEAD_RESERVE,
 };
 use crate::state::DropCause;
 use crate::topic::TopicId;
@@ -339,6 +371,20 @@ pub(crate) fn accept(
         retention,
     );
     let edges = check_edges(&mut recovery.store, message, &hash);
+    // A peer that brought a message which left the positions before it
+    // missing is the first to be asked for them.
+    if let (Origin::Peer(peer), SlotClass::New | SlotClass::Ahead, Some(below)) =
+        (&origin, decision.class, sequence.checked_sub(1))
+    {
+        let revealed = matches!(
+            StreamTrack::classify(recovery.tracks.get(&stream), below),
+            SlotClass::Missing { .. }
+        );
+        if revealed {
+            let limits = AskLimits::of(&recovery.config);
+            recovery.requester.hint(&stream, below, peer, &limits);
+        }
+    }
     if own && source == DeliverySource::Publish {
         recovery.note_publication(&stream, sequence, hash.clone());
     }
@@ -616,6 +662,11 @@ fn gap_effects(stream: &StreamKey, events: Vec<TrackEvent>) -> impl Iterator<Ite
 ///    stream of its own whose head it found further on
 ///    ([`Recovery::follow_heads`]), and the application is told of each
 ///    round that ended.
+/// 4. The requests for ranges that were not answered in time have failed
+///    with those of the rounds. The missing ranges are looked at
+///    ([`pursue_ranges`]): the requests for them that may be sent now are
+///    sent, and the application is told of each range that a pass of
+///    requests did not bring.
 ///
 /// A node that is in no epoch asks nobody and waits for no answer. A
 /// state that keeps no recovery state does nothing.
@@ -650,6 +701,7 @@ pub(super) fn on_tick(state: &mut NodeState, now: Tick) -> Vec<Effect> {
                     .into_iter()
                     .map(|round| conclude(epoch, round)),
             );
+            effects.extend(pursue_ranges(state, &mut recovery, epoch));
         }
         None => recovery.requester.stop(),
     }
@@ -719,6 +771,70 @@ fn ask((to, request): (PeerId, CatchUpRequest)) -> Effect {
     }
 }
 
+/// The effect that sends a request for a range to its peer.
+fn ask_range((to, request): (PeerId, RangeRequest)) -> Effect {
+    Effect::Send {
+        to,
+        message: Message::Recovery(RecoveryMessage::RangeRequest(request)),
+    }
+}
+
+/// The streams that have a missing range, as the node's requests for
+/// ranges read them from the tracks.
+///
+/// A recovered message is for a gap the application was told of, so the
+/// acceptance point takes it only while the reserve of its stream's
+/// allowance is left after it. A stream is ready to be asked about when
+/// its allowance covers the reserve and one message of the largest
+/// payload: the first message of an answer is then accepted, whatever its
+/// size.
+fn sought(recovery: &Recovery) -> Vec<Sought> {
+    let needed = ACCEPT_HEAD_RESERVE.saturating_add(ACCEPT_BUCKET_REFILL);
+    recovery
+        .tracks
+        .gapped()
+        .map(|(stream, track)| Sought {
+            stream,
+            gaps: track.report(),
+            ready: track.allows(recovery.now, needed),
+        })
+        .collect()
+}
+
+/// Look at the node's missing ranges in the epoch `epoch`: the requests
+/// for ranges that are to be made now are sent, and the application is
+/// told of each range whose pass of requests ended without it. The track
+/// of such a range keeps the reason for the gap report.
+fn pursue_ranges(state: &NodeState, recovery: &mut Recovery, epoch: EpochIndex) -> Vec<Effect> {
+    let found = sought(recovery);
+    recovery.requester.survey(&found);
+    let sweep = recovery.requester.ask_ranges(
+        recovery.now,
+        epoch,
+        &AskLimits::of(&recovery.config),
+        &Links { state, epoch },
+    );
+    let mut effects = Vec::new();
+    for ended in sweep.ended {
+        recovery.tracks.note_on(&ended.stream, |track| {
+            track.set_outcome(ended.range, Some(ended.reason));
+        });
+        // The application is told once of a range that is not recovered,
+        // until the range makes progress; the gap report has how its
+        // last pass ended.
+        if ended.first {
+            effects.push(Effect::Notify(gap_unrecoverable(
+                ended.stream,
+                ended.range,
+                ended.reason,
+                false,
+            )));
+        }
+    }
+    effects.extend(sweep.asks.into_iter().map(ask_range));
+    effects
+}
+
 /// A round ended in the epoch `epoch`: what the application is told.
 fn conclude(epoch: EpochIndex, round: Completed) -> Effect {
     Effect::Notify(AppNotification::CatchUpCompleted {
@@ -759,6 +875,19 @@ fn log_lapses(self_id: &crate::peer::PeerId, recovery: &mut Recovery) {
             topic = %lapse.topic,
         );
     }
+    for lapse in recovery.requester.take_range_lapses() {
+        tracing::info!(
+            target: "pubsub_node::node",
+            event = "range_request_failed",
+            cause = lapse.why.log_tag(),
+            self_id = %self_id,
+            peer = %lapse.peer,
+            topic = %lapse.stream.topic,
+            publisher_id = %lapse.stream.publisher,
+            first = lapse.range.first(),
+            last = lapse.range.last(),
+        );
+    }
 }
 
 /// Write to the operator's log that the node asks `peer` nothing more in
@@ -776,8 +905,10 @@ fn log_strike(self_id: &crate::peer::PeerId, peer: &PeerId, topic: &TopicId, cau
 }
 
 /// The network's session with `peer` ended: what the node asked the peer
-/// is answered no more. The rounds that waited for it ask another peer at
-/// the next tick. A state that keeps no recovery state does nothing.
+/// is answered no more. The rounds and the missing ranges that waited for
+/// it ask another peer at the next tick; the peer is not counted as one
+/// that was asked for a range, and is not left alone as one that let a
+/// request run out. A state that keeps no recovery state does nothing.
 pub(super) fn on_peer_disconnected(state: &mut NodeState, peer: &PeerId) {
     if let Some(recovery) = state.recovery.as_mut() {
         recovery.requester.peer_gone(peer);
@@ -847,6 +978,9 @@ fn review_standings(state: &NodeState, recovery: &mut Recovery) -> Vec<Effect> {
 ///    round begins on every topic the node subscribes to; its first
 ///    requests go out when the slot clock next ticks and a link is there
 ///    to ask on. A node the install stopped begins none.
+/// 7. Every missing range is asked for among the links of the new epoch
+///    as one nobody was asked for, and the gap report no longer shows how
+///    a pass of the epoch before ended.
 ///
 /// The effects are the notifications. A state that keeps no recovery
 /// state does nothing.
@@ -914,6 +1048,10 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
             stream,
             track.on_epoch(current, horizon, &limits),
         ));
+        // How a pass of requests ended was said of the links of the epoch
+        // before: every range is asked for anew.
+        track.unpark(UnrecoverableReason::NoPeerHadIt);
+        track.unpark(UnrecoverableReason::NoPeers);
     });
     tracks.mark_displaceable(|stream| {
         is_own(&state.self_id, &state.local_signers, stream)
@@ -970,6 +1108,9 @@ pub(crate) fn receive_recovery(
     let message = match message {
         RecoveryMessage::CatchUpResponse(response) => {
             return take_catch_up_response(state, from, response);
+        }
+        RecoveryMessage::RangeResponse(response) => {
+            return take_range_response(state, from, &response);
         }
         other => other,
     };
@@ -1148,9 +1289,11 @@ fn answer_catch_up(
 
 /// What became of one message of a response.
 enum Recovered {
-    /// It went to the acceptance point, which took or refused it; or it
-    /// has no form in the node's profile. The response goes on.
-    Taken,
+    /// The acceptance point took it.
+    Accepted,
+    /// The acceptance point refused it, or it has no form in the node's
+    /// profile: for this cause. The response goes on.
+    Refused(DropCause),
     /// Its publisher may not publish on the topic, or the topic is not one
     /// the node takes messages on: what else the response holds of the
     /// publisher is passed over.
@@ -1176,7 +1319,7 @@ fn take_recovered(
             let what = if cause == DropCause::InvalidSignature {
                 Recovered::Forged
             } else {
-                Recovered::Taken
+                Recovered::Refused(cause)
             };
             (cause, what)
         }),
@@ -1184,11 +1327,12 @@ fn take_recovered(
     match checked {
         Ok(hash) => {
             let origin = Origin::Peer(from.clone());
-            let (_, accepted) = accept_and_fanout(state, signed, hash, &origin, source, Some(from));
+            let (outcome, accepted) =
+                accept_and_fanout(state, signed, hash, &origin, source, Some(from));
             effects.extend(accepted);
-            Recovered::Taken
+            outcome.map_or_else(Recovered::Refused, |()| Recovered::Accepted)
         }
-        // A head the node holds is what a round finds for most
+        // A message the node holds is what a round finds for most
         // publishers, and is no event for the operator.
         Err((DropCause::Duplicate, what)) => what,
         Err((cause, what)) => {
@@ -1204,6 +1348,55 @@ fn take_recovered(
             what
         }
     }
+}
+
+/// The report of a peer whose response is not one a response to its
+/// request may be: nothing is severed, and the topic is the one the node
+/// asked about.
+fn response_violation(peer: &PeerId, topic: &TopicId) -> Effect {
+    Effect::Misbehaved {
+        peer: peer.clone(),
+        topic: topic.clone(),
+        kind: LinkKind::Relay,
+        cause: DropCause::MalformedResponse.log_tag(),
+    }
+}
+
+/// A response of `from` to a request on `topic` carries a message whose
+/// signature does not verify. As on a link, what admitted the message is
+/// given up and the peer reported: the node asked the peer because it
+/// holds a link with it on the topic, whichever, so every link with the
+/// peer on the topic goes. Beyond that the peer is asked nothing more in
+/// this epoch.
+fn sever_forger(state: &mut NodeState, from: &PeerId, topic: &TopicId, effects: &mut Vec<Effect>) {
+    let mut severed = None;
+    for kind in [LinkKind::Publisher, LinkKind::Relay] {
+        let key = LinkKey::new(topic.clone(), from.clone(), kind);
+        let up = state.upstream.remove(&key).is_some();
+        let down = state.downstream.remove(&key).is_some();
+        if up || down {
+            severed = Some(kind);
+        }
+    }
+    // The report says that a link was severed, and names its kind: it is
+    // made of a link that was.
+    if let Some(kind) = severed {
+        effects.push(Effect::Misbehaved {
+            peer: from.clone(),
+            topic: topic.clone(),
+            kind,
+            cause: DropCause::InvalidSignature.log_tag(),
+        });
+    }
+    if let Some(recovery) = state.recovery.as_mut() {
+        recovery.requester.strike(from);
+    }
+    log_strike(
+        &state.self_id,
+        from,
+        topic,
+        DropCause::InvalidSignature.log_tag(),
+    );
 }
 
 /// Take a catch-up response that `from` delivered, as the module states.
@@ -1265,8 +1458,13 @@ fn catch_up_response(
             .requester
             .failed(&request.topic, from, Lapse::Refused);
         log_strike(&state.self_id, from, &request.topic, violation.log_tag());
-        return (Err(DropCause::MalformedResponse), Vec::new());
+        return (
+            Err(DropCause::MalformedResponse),
+            vec![response_violation(from, &request.topic)],
+        );
     }
+    // The peer answers: whatever it failed to answer before is let go.
+    recovery.requester.heard(from);
     if response.status == ResponseStatus::Busy {
         recovery.requester.busy(request, now, &limits);
         return (Ok(()), Vec::new());
@@ -1279,45 +1477,15 @@ fn catch_up_response(
             continue;
         }
         match take_recovered(state, from, head, DeliverySource::CatchUp, &mut effects) {
-            Recovered::Taken => {}
+            Recovered::Accepted | Recovered::Refused(_) => {}
             Recovered::PublisherRefused => passed_over = Some(&head.plain.publisher_id),
             Recovered::Forged => {
-                // As on a link: what admitted the message is given up and
-                // the peer reported. The node asked the peer because it
-                // holds a link with it on the topic, whichever; every
-                // link with the peer on the topic goes. Beyond that the
-                // peer is asked nothing more in this epoch.
-                let mut severed = None;
-                for kind in [LinkKind::Publisher, LinkKind::Relay] {
-                    let key = LinkKey::new(request.topic.clone(), from.clone(), kind);
-                    let up = state.upstream.remove(&key).is_some();
-                    let down = state.downstream.remove(&key).is_some();
-                    if up || down {
-                        severed = Some(kind);
-                    }
-                }
-                // The report says that a link was severed, and names its
-                // kind: it is made of a link that was.
-                if let Some(kind) = severed {
-                    effects.push(Effect::Misbehaved {
-                        peer: from.clone(),
-                        topic: request.topic.clone(),
-                        kind,
-                        cause: DropCause::InvalidSignature.log_tag(),
-                    });
-                }
+                sever_forger(state, from, &request.topic, &mut effects);
                 if let Some(recovery) = state.recovery.as_mut() {
-                    recovery.requester.strike(from);
                     recovery
                         .requester
                         .failed(&request.topic, from, Lapse::Refused);
                 }
-                log_strike(
-                    &state.self_id,
-                    from,
-                    &request.topic,
-                    DropCause::InvalidSignature.log_tag(),
-                );
                 return (Err(DropCause::InvalidSignature), effects);
             }
         }
@@ -1338,4 +1506,272 @@ fn catch_up_response(
     effects.extend(settled.completed.map(|round| conclude(epoch, round)));
     state.recovery = Some(recovery);
     (Ok(()), effects)
+}
+
+/// Take a range response that `from` delivered, as the module states. The
+/// outcome is what became of the response; the messages it carries have
+/// each their own, which the operator's log has.
+fn take_range_response(
+    state: &mut NodeState,
+    from: &PeerId,
+    response: &RangeResponse,
+) -> (MessageOutcome, Vec<Effect>) {
+    let (outcome, effects) = range_response(state, from, response);
+    if let Some(recovery) = state.recovery.as_mut() {
+        log_lapses(&state.self_id, recovery);
+    }
+    (outcome, effects)
+}
+
+/// [`take_range_response`], without the log of the requests that failed.
+fn range_response(
+    state: &mut NodeState,
+    from: &PeerId,
+    response: &RangeResponse,
+) -> (MessageOutcome, Vec<Effect>) {
+    let Some(epoch) = state.epoch_context().map(|context| context.index) else {
+        return (Err(DropCause::NotParticipating), Vec::new());
+    };
+    let Some(recovery) = state.recovery.as_mut() else {
+        return (Err(DropCause::RecoveryDisabled), Vec::new());
+    };
+    // The ranges as they are now: a request whose range is gone since it
+    // was sent, or set aside, is pending no longer.
+    let found = sought(recovery);
+    recovery.requester.survey(&found);
+    let request_id = response.request_id;
+    let Some(ask) = recovery.requester.take_range(from, request_id) else {
+        return (Err(DropCause::UnsolicitedResponse), Vec::new());
+    };
+    let (dropped, ended, mut effects) = answer_to_range(state, from, &ask, response);
+
+    // The request has ended, and the ranges it was pending for take how.
+    let Some(mut recovery) = state.recovery.take() else {
+        return (Err(DropCause::RecoveryDisabled), effects);
+    };
+    if ended == RangeOutcome::Busy {
+        let limits = AskLimits::of(&recovery.config);
+        recovery
+            .requester
+            .range_busy(request_id, &ask, recovery.now, &limits);
+    } else {
+        // A range that was reported as not recovered and has made
+        // progress is no longer shown as such.
+        for span in recovery.requester.range_ended(request_id, &ask, ended) {
+            recovery
+                .tracks
+                .note_on(&ask.stream, |track| track.set_outcome(span, None));
+        }
+    }
+    effects.extend(pursue_ranges(state, &mut recovery, epoch));
+    state.recovery = Some(recovery);
+    (dropped, effects)
+}
+
+/// What a range response of `from` to the request `ask`, which the node
+/// had pending at it, comes to: what became of the response, how the
+/// request ended for its range, and the effects of the messages that
+/// were taken.
+fn answer_to_range(
+    state: &mut NodeState,
+    from: &PeerId,
+    ask: &RangeAsk,
+    response: &RangeResponse,
+) -> (MessageOutcome, RangeOutcome, Vec<Effect>) {
+    let topic = &ask.stream.topic;
+    // As for a catch-up response: a peer that gave its link up since it
+    // was asked is not heard.
+    if !is_linked(state, topic, from) {
+        let ended = RangeOutcome::Failed(Lapse::LinkGone);
+        return (Err(DropCause::NotLinked), ended, Vec::new());
+    }
+    let profile = state.profile;
+    let well_formed = check_run(ask, response, &|message| {
+        profile.message_hash(&message.plain)
+    });
+    let Some(recovery) = state.recovery.as_mut() else {
+        let ended = RangeOutcome::Failed(Lapse::Refused);
+        return (Err(DropCause::RecoveryDisabled), ended, Vec::new());
+    };
+    if let Err(violation) = well_formed {
+        recovery.requester.strike(from);
+        log_strike(&state.self_id, from, topic, violation.log_tag());
+        return (
+            Err(DropCause::MalformedResponse),
+            RangeOutcome::Failed(Lapse::Refused),
+            vec![response_violation(from, topic)],
+        );
+    }
+    // The peer answers: whatever it failed to answer before is let go.
+    recovery.requester.heard(from);
+    match response.status {
+        ResponseStatus::Busy => return (Ok(()), RangeOutcome::Busy, Vec::new()),
+        ResponseStatus::Empty => return (Ok(()), RangeOutcome::Nothing, Vec::new()),
+        ResponseStatus::Complete | ResponseStatus::Partial => {}
+    }
+
+    // A stream that tracks as many ranges as it may takes a message only
+    // at an end of a range. The run is consecutive, so it is taken from
+    // the end at which it meets its range: from its highest message
+    // down, which is where the highest positions of a range are asked
+    // for, unless only its lowest message lies at an end.
+    let limits = TrackLimits::of(&recovery.config);
+    let track = recovery.tracks.get(&ask.stream);
+    let fits = |message: Option<&SignedMessage>| {
+        message.is_some_and(|message| {
+            track.is_none_or(|track| track.fill_fits(message.plain.sequence, &limits))
+        })
+    };
+    let from_the_top = fits(response.run.last()) || !fits(response.run.first());
+    let mut run: Vec<&SignedMessage> = response.run.iter().collect();
+    if from_the_top {
+        run.reverse();
+    }
+    let conflicts: BTreeMap<u64, &SignedMessage> = response
+        .conflicts
+        .iter()
+        .map(|conflict| (conflict.plain.sequence, conflict))
+        .collect();
+
+    let mut effects = Vec::new();
+    let mut filled: Vec<u64> = Vec::new();
+    let mut held_back = false;
+    let mut forged = false;
+    'run: for member in run {
+        let sequence = member.plain.sequence;
+        // Each message of the run is followed by the second content at
+        // its sequence number, if the peer holds one.
+        for message in std::iter::once(member).chain(conflicts.get(&sequence).copied()) {
+            match take_recovered(state, from, message, DeliverySource::Recovery, &mut effects) {
+                Recovered::Accepted => filled.push(sequence),
+                // The stream's allowance is used up for now: what is left
+                // of the run would be refused as well, and is asked for
+                // again when the allowance covers it.
+                Recovered::Refused(DropCause::RateLimited) => {
+                    held_back = true;
+                    break 'run;
+                }
+                Recovered::Refused(_) => {}
+                Recovered::PublisherRefused => break 'run,
+                Recovered::Forged => {
+                    forged = true;
+                    break 'run;
+                }
+            }
+        }
+    }
+    if forged {
+        sever_forger(state, from, topic, &mut effects);
+    }
+    if let Some(recovery) = state.recovery.as_ref() {
+        effects = coalesce_updates(effects, &ask.stream, &filled, &recovery.store);
+    }
+    let ended = if !filled.is_empty() {
+        RangeOutcome::Progress
+    } else if forged {
+        RangeOutcome::Failed(Lapse::Refused)
+    } else if held_back {
+        RangeOutcome::Later
+    } else {
+        RangeOutcome::Nothing
+    };
+    let dropped = if forged {
+        Err(DropCause::InvalidSignature)
+    } else {
+        Ok(())
+    };
+    (dropped, ended, effects)
+}
+
+/// A range as it was reported missing before a response, with what the
+/// response left of it.
+struct Mended {
+    before: SeqRange,
+    after: Vec<SeqRange>,
+    /// Whether a parent-hash check of a message that filled it failed.
+    conflict: bool,
+}
+
+/// Of the effects of one range response, make one `GapUpdated` of the
+/// several that tell of one range: the range as it was before the
+/// response, and what the response left of it. They follow everything
+/// else the response had the node tell and send.
+///
+/// Each message of a response fills a position and is told with what is
+/// left of its range; the next fills a position of what was left. An
+/// update whose range is one a former update left takes the place of
+/// that range there. `filled` are the sequence numbers the response
+/// filled, and `store` the store after it.
+///
+/// The state of the parent-hash checks is that of the whole of what was
+/// filled: a conflict if a check of any of its messages failed; verified
+/// if every position of it is held with a content recorded before it and
+/// a body after it, so that every edge was checked when its second end
+/// arrived; incomplete otherwise.
+fn coalesce_updates(
+    effects: Vec<Effect>,
+    stream: &StreamKey,
+    filled: &[u64],
+    store: &MessageStore,
+) -> Vec<Effect> {
+    let mut mended: Vec<Mended> = Vec::new();
+    let mut rest = Vec::with_capacity(effects.len());
+    for effect in effects {
+        match effect {
+            Effect::Notify(AppNotification::GapUpdated {
+                stream: of,
+                before,
+                after,
+                chain,
+            }) if of == *stream => {
+                let conflict = chain == ChainCheck::Conflict;
+                let earlier = mended.iter_mut().find_map(|range| {
+                    let at = range.after.iter().position(|left| *left == before)?;
+                    Some((range, at))
+                });
+                match earlier {
+                    Some((range, at)) => {
+                        range.after.splice(at..=at, after);
+                        range.conflict |= conflict;
+                    }
+                    None => mended.push(Mended {
+                        before,
+                        after,
+                        conflict,
+                    }),
+                }
+            }
+            other => rest.push(other),
+        }
+    }
+    let checked = |sequence: u64| {
+        let recorded = |at: u64| !store.slot_hashes(stream, at).is_empty();
+        let below = sequence.checked_sub(1).is_none_or(recorded);
+        let above = sequence
+            .checked_add(1)
+            .is_none_or(|after| !store.slot_bodies(stream, after).is_empty());
+        recorded(sequence) && below && above
+    };
+    rest.extend(mended.into_iter().map(|range| {
+        let chain = if range.conflict {
+            ChainCheck::Conflict
+        } else if filled
+            .iter()
+            .filter(|at| {
+                range.before.contains(**at) && !range.after.iter().any(|left| left.contains(**at))
+            })
+            .all(|at| checked(*at))
+        {
+            ChainCheck::Verified
+        } else {
+            ChainCheck::Incomplete
+        };
+        Effect::Notify(AppNotification::GapUpdated {
+            stream: stream.clone(),
+            before: range.before,
+            after: range.after,
+            chain,
+        })
+    }));
+    rest
 }

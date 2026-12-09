@@ -13,6 +13,7 @@ mod cip_epoch;
 mod cip_link;
 mod cip_message;
 mod cip_publish;
+mod cip_range_recovery;
 mod cip_recovery;
 mod cip_serving;
 mod cip_session_loss;

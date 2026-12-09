@@ -38,10 +38,12 @@ pub struct RecoveryConfig {
     /// once.
     pub gap_grace_ticks: u64,
     /// How long a peer has to answer a request, in ticks. A busy peer is
-    /// asked again after two ticks at the least, whatever this is.
+    /// asked again after two ticks at the least, whatever this is. A peer
+    /// that lets a request run out is asked for no missing range for this
+    /// long, and for twice as long each time it happens again.
     pub request_timeout_ticks: u64,
-    /// How many peers are asked for a missing range before the range is
-    /// reported as not recovered.
+    /// How many peers are asked for a missing range, one after the other,
+    /// before the range is reported as not recovered and rests.
     pub range_peers_per_pass: u8,
     /// How long a range reported as not recovered rests before it is asked
     /// for again, and how long a catch-up round that did not open the
@@ -50,7 +52,8 @@ pub struct RecoveryConfig {
     /// peer is there.
     pub retry_ticks: u64,
     /// The longest a peer or a range is left alone after repeated failures,
-    /// in ticks.
+    /// in ticks: a peer that keeps letting requests run out, and a range
+    /// that every linked peer was asked for.
     pub reask_ticks: u64,
     /// How many peers a catch-up round asks.
     pub catchup_peers: u8,
@@ -90,9 +93,12 @@ pub struct RecoveryConfig {
     /// needs a higher setting here and a larger serving allowance at its
     /// peers.
     pub catchup_max_pages: u16,
-    /// How many requests may be unanswered at once.
+    /// How many requests for missing ranges may be unanswered at once. The
+    /// requests of the catch-up rounds are not counted: a round has its
+    /// own bound in `catchup_peers_max`.
     pub max_inflight_total: u8,
-    /// How many requests to one peer may be unanswered at once.
+    /// How many requests to one peer may be unanswered at once, those for
+    /// missing ranges and those of the catch-up rounds together.
     pub max_inflight_per_peer: u8,
     /// How far below a stream's head missing positions are asked for, in
     /// sequence numbers.
