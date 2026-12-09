@@ -2857,7 +2857,7 @@ What a partial page names may be the key of a publisher the responder
 does not serve; ADR 0059 has to record that serving discloses it
 (`deviations.md`, W32-6).
 
-- [ ] T117 [US7] Tests first (through `apply`, several states exchanging
+- [x] T117 [US7] Tests first (through `apply`, several states exchanging
       effects), failing for the right reason before T118: a round starts at
       every install; the peer order differs between secrets and is stable for
       one; the first page starts just below the node's own key; `Busy` re-asks
@@ -2869,21 +2869,52 @@ does not serve; ADR 0059 has to record that serving discloses it
       0; a known head gives head plus one with its hash as parent; two heads
       give `OwnEquivocation`; a state restarted without a cursor learns its
       own head and continues the sequence.
-- [ ] T118 [US7] Implement. Scope: DESIGN 14.6; App D 2.8 and the catch-up
+      Done, and not in the order this task names: the tests were written
+      after the code (`deviations.md`, W33-14). Every item has its test in
+      `src/state/tests/cip_catch_up.rs` (44 tests; the last item between
+      two states that ask each other), with 11 more beside
+      `src/recovery/requester.rs` and 3 beside the selection policy. What
+      shows that they can fail is the table of 35 single changes to the
+      code in W33-14, each of which fails the tests it names.
+- [x] T118 [US7] Implement. Scope: DESIGN 14.6; App D 2.8 and the catch-up
       algorithm of its section 3. Files: `src/recovery/{requester,mod}.rs`,
       `src/state/recovery.rs`, `src/state/publish.rs`,
       `docs/decisions/0059-catch-up-range-recovery-serving-persistence.md`.
-- [ ] T119 [US7] Write ADR 0059 (Catch-up, range recovery, serving budgets and
+      Done. Found, each with its reason in `deviations.md`, WP33: the
+      secret reaches a round through the selection policy (W33-2); the
+      tick asks, and the node's own selections come first (W33-3); "the
+      first round" is every round until one was answered, and the walk
+      comes round (W33-4); what `Busy` leaves open, with one tick more
+      than the refill of the cost (W33-5); a peer whose pages ran out has
+      not answered, and `catchup_max_pages` stays 256 (W33-6); a timeout
+      fails a peer for its round and nothing more (W33-7); check C6, no
+      strike for a response nobody asked for, and no report of a response
+      that is refused (W33-8); a forged head gives up every link with its
+      peer on the topic (W33-9); a round nobody answered is begun again
+      after `retry_ticks` (W33-10); `fresh_start` is read once a round has
+      ended, and a cursor that is behind follows the head an answered
+      round found, which ends the block of F170 (W33-11). Files beyond the
+      plan's list: W33-1; what changed in the tests of other packages:
+      W33-13. No dependency, `Cargo.lock` unchanged.
+- [x] T119 [US7] Write ADR 0059 (Catch-up, range recovery, serving budgets and
       persistence) in
       `docs/decisions/0059-catch-up-range-recovery-serving-persistence.md`, in
       the existing ADR format, with the decision summarised in DESIGN 19, and
-      add it to `docs/decisions/README.md`.
-- [ ] T120 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      add it to `docs/decisions/README.md`. Done: the record also takes up
+      what WP32 left for it (the two halves of the allowance, what serving
+      discloses, the pages a round may take), and says what WP34 and WP35
+      build under it and find in the requester.
+- [x] T120 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: CIP-only code. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
       it has none; `git status` clean.
+      Done: all three pass at each of the package's commits; 2046 tests in
+      the library with all features (1988 before), and the six pin tests
+      with their recorded digests. A prototype state has no recovery state,
+      asks nobody and drops a response as `recovery_disabled`
+      (`a_prototype_state_takes_no_response`).
 
 ---
 
@@ -2900,6 +2931,30 @@ handler, so `src/state/link.rs` joins the files of T122, which the plan's
 list for the package does not have. The test "a disconnect fails pending
 requests without exclusion" is the one to drive through `apply` with
 `Event::PeerDisconnected`.
+
+**Note (from WP33)**: the requester exists, for the catch-up rounds
+alone (`src/recovery/requester.rs`; ADR 0059; `deviations.md`, WP33),
+and this package finds five things in it. `on_peer_disconnected` is
+there and is called from `handle_peer_disconnected`: it fails what a
+round asked the peer, without a strike, and has the ranges to add. The
+catch-up rounds know no exclusion: a request that timed out fails its
+peer for the round, and whether a peer this package excludes is also
+kept out of a round is this package's to say (W33-7).
+`max_inflight_total` is not held against the requests of a round, and
+`max_inflight_per_peer` is, over all topics (`Requester::pending_at`);
+whether a peer's requests of both kinds are counted together is this
+package's to say when it keeps the ranges' requests. A
+response the checks refuse strikes its peer and is dropped as
+`malformed_response`, and is not reported; the report DESIGN 14.7 asks
+for is a meaning of `Effect::Misbehaved` this package introduces, for
+both kinds of response (W33-8). A response that answers no pending
+request of its peer is dropped and strikes nobody, where DESIGN 14.7
+lists "an unknown or reused request id" among what strikes: a response
+that comes a tick after its request's time is one, and this package
+decides for the range response with that before it. A range response is
+dropped as unsolicited until this package asks for ranges. `Busy` is
+handled for a round as W33-5 says (the wait, the eight attempts); the
+ranges have their own rule in DESIGN 14.7.
 
 **Note (from the review of WP31)**: two rules of the acceptance point
 bear on a recovered run (`deviations.md`, W31-5 and W31-9). A message
@@ -2959,6 +3014,19 @@ ones without queueing them.
 **Note (from WP16)**: `Durability` is defined in `src/chain/devnet.rs` and
 public as `pubsub_node::chain::Durability` (`deviations.md`, W16-8). This
 package uses it from there or moves it to where both can reach it.
+
+**Note (from WP33)**: the gate of the node's numbering is built
+(`Recovery::next_publication`; `deviations.md`, W33-11). A stream with a
+cursor does not wait for a round, so a cursor read from a file has the
+node publish at once. When a round on the topic ends with a peer's
+answer and the node holds one message under its key above the cursor,
+the cursor moves to that message (`Recovery::follow_heads`); until then
+the node refuses with `OwnEquivocation`, as F170 has it. `follow_heads`
+writes nothing: it is not a publication, and the cursor is written when
+the node's next publication is accepted. If this package wants the moved
+cursor on disk before that, `follow_heads` is where the effect starts.
+What a round said of a topic (`Gate`) is in memory only and is not part
+of what this package persists: a restarted node asks again.
 
 - [ ] T124 [US7] Tests first, failing for the right reason before T125: the
       48-byte cursor vector; a torn segment tail is truncated; a corrupt

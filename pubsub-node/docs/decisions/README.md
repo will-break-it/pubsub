@@ -65,5 +65,6 @@ its package.
 | [0055](0055-wire-codec-envelope-and-kinds.md) | Wire codec: deterministic CBOR envelope and message kinds | Accepted |
 | [0057](0057-session-authentication-and-frame-integrity.md) | Session authentication and frame integrity | Accepted |
 | [0058](0058-message-store-stream-tracking-equivocation-ceiling.md) | Message store, stream tracking and the equivocation ceiling | Accepted |
+| [0059](0059-catch-up-range-recovery-serving-persistence.md) | Catch-up, range recovery, serving budgets and persistence | Accepted |
 | [0062](0062-cip-profile-construction-and-core-accessors.md) | CIP-profile construction and core accessors | Accepted |
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |
