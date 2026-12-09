@@ -3003,3 +3003,52 @@ Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 2,018 tests pass in the library (2,005 before), the
 twelve of `tests/tcp_transport.rs`, and the six of the pin with their
 recorded digests.
+
+## Addendum 30 — 2026-12-09 (the check of the WP22 fixes: F182–F183)
+
+Numbered in the lane that built WP22, like addendum 29.
+
+The check of the fixes for F168–F181 (`ab58f2f` to `bccffde`) made two
+findings, one minor and one a trade-off to be recorded. Each was checked
+against the code and `deviations.md`, W22-6 and W22-13. Both are
+confirmed. One log level was changed; nothing else a node does.
+
+- **F182 (MINOR; a registered peer sets the rate of `dial.failed`, at
+  info)** — `03247ee` put the event at info, and its comment and W22-13
+  said that a dial is started by a message of the node's own. The node
+  answers a peer's requests (`accepted_reply` and `reject_over_capacity`
+  in `src/state/handlers/mod.rs` send to the emitter). A peer registered
+  with no endpoint, or with one the address policy refuses, opens a
+  session, sends requests and closes; each answer finds no session and
+  starts a dial, `reach` returns at its first poll, and one line is
+  written. Two lines at info for a session before `03247ee`, one for a
+  request after it, and nothing limits requests until WP24: F179 half
+  undone. Checked: confirmed by reading `offer`, `dial_failed`, `reach`
+  and `accept_session`, which asks only whether the peer is registered;
+  `a_peer_with_no_endpoint_is_a_peer_that_does_not_answer` shows one
+  failed dial for each message sent. Nothing runs a node on
+  `TcpNetwork` yet. **Resolution**: `dial.failed` at debug, with the
+  reason beside it, until WP24 has a backoff; `dials_failed` counts as
+  before. The other event at info, `dial.frames_dropped`, was looked
+  at: with the limits as they are a peer cannot bring it about (W22-13).
+  No test: the constitution keeps tests from reading the log, and the
+  count already has its test.
+- **F183 (a trade-off, recorded; eight lookups where there were 512)**
+  — F170 and F178 bounded the name lookups in flight to eight places.
+  Stalled lookups had to take the whole blocking pool before; now
+  about eight leave every other named endpoint unresolved
+  (`not_in_time`). One dial holds up to three places, and the next
+  message starts another dial, so two or three registry entries with
+  such names, to which the node keeps sending, are enough. Checked:
+  confirmed; four endpoints, 5 s for a name and 15 s for a dial give
+  three lookups, and a place is held until the system's resolver
+  returns. The bound is still the better side: without it the same
+  entries held the threads every blocking call of the process needs.
+  **Not changed, and recorded**: W22-6 has the numbers, and the note
+  at WP24 says what the backoff has to cover. Literal addresses are
+  not affected.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 2,235 tests pass, 2,018 of them in the library and
+the twelve of `tests/tcp_transport.rs` among the rest, as before, and
+the six of the pin with their recorded digests.

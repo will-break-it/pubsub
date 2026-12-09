@@ -4811,6 +4811,17 @@ part of it, and the rest is for ADR 0056 to record.
   name then does not resolve in time. A literal address is not
   affected, and the backoff of WP24 has to keep a name that did not
   resolve from being asked again at once.
+- **What the bound costs** (F183, W22-13). Before it, lookups that
+  never return had to take all 512 threads of the pool before a name
+  went unresolved, and by then every other blocking call of the
+  process waited too. Now eight of them in flight are enough, and only
+  names are affected. One dial can hold three places: three names
+  within the 15 s of its budget, each held until the system's resolver
+  gives up. Nothing yet keeps the next message from starting another
+  dial, so two or three registry entries with such names, to which the
+  node keeps sending, leave every other named endpoint unresolved.
+  Accepted until WP24 has the backoff; the number is here so that
+  nobody reads eight as a comfortable margin.
 - **The address policy** is applied to every socket address a dial
   would open, after resolution, of a literal and of a name alike (the
   note at WP22 in `tasks.md`). Beyond the classes App C 2.6 lists it
@@ -5203,7 +5214,9 @@ in `tasks.md`. In one place:
   looked up again while its last lookup may still hold a place
   (W22-6). And `session.established` and `session.closed` are logged
   at debug until a peer is limited in how often it opens a session;
-  with those limits they can be at info (W22-13).
+  with those limits they can be at info (W22-13). `dial.failed` is at
+  debug for as long as a failed dial is not remembered; said once for a
+  backoff period it can be at info (F182, W22-13).
 - **Until both are in**, nothing should run a node on `TcpNetwork`
   outside a test: a registered peer is not limited in what it sends,
   two nodes that dial each other at once can keep replacing each
@@ -5235,13 +5248,11 @@ which this lane does not rewrite.
 - **What was not observable.** A failed dial, the frames dropped with
   it or for want of room, a connection refused for want of a handshake
   place and a failed accept left no event, and the last no count
-  either (F175). Each has an event now, at debug where whoever opens
-  connections or reads slowly can cause it at will, at info for a
-  failed dial and for the frames a new session could not take, at warn
-  for a failure of the listener's own. A dial is started by a message
-  of the node's own, so `dial.failed` is said no more often than the
-  node sends to a peer it cannot reach; until WP24 has a backoff that
-  can be once for every message. No test reads an event.
+  either (F175). Each has an event now, at debug where a peer or
+  whoever opens connections can cause it at will, at info for the
+  frames a new session could not take, at warn for a failure of the
+  listener's own. `dial.failed` was at info at first and is at debug
+  since the check of the fixes, below. No test reads an event.
 - **The tests.** Four rules had no test that failed when they were
   broken (F173): a Hello deadline above the handshake's; the entry of
   a peer removed from the table when its session ends and when a dial
@@ -5281,3 +5292,26 @@ which this lane does not rewrite.
   of the branch uses. Neither is rewritten here: this lane does not
   amend or rebase. Both are local only, so a reword before the push
   rewrites nothing published; after it they stay as they are.
+- **The check of the fixes** (`analysis.md`, addendum 30, F182 and
+  F183). Two findings, both confirmed. `dial.failed` was put at info
+  on the ground that a dial is started by a message of the node's own.
+  That is so, and the node answers what a peer asks of it: `Accepted`
+  or `Rejected` to the emitter of a request. A peer registered with no
+  endpoint, or with one the address policy refuses, can open a
+  session, send requests and close; each answer then finds no session
+  and starts a dial that fails at once, and one line was written for
+  each. Before `03247ee` that peer had two lines at info for a
+  session; after it, one for a request, and nothing limits requests
+  until WP24. The event is at debug now, like the two of a session,
+  and the count `dials_failed` is as it was (F182). No test goes with
+  it: a level is nothing a test may read, and that a peer without an
+  endpoint costs one failed dial for each message sent to it is held
+  by `a_peer_with_no_endpoint_is_a_peer_that_does_not_answer`.
+  `dial.frames_dropped` stays at info: it is said when frames waited
+  longer than `dial_queue_age` (30 s) for a dial that has 15 s, or
+  when a new session's queue could not take what the smaller dial
+  queue held, and with the limits as they are a peer can bring about
+  neither; `effective()` does not hold the limits to that order, so
+  whoever changes them looks at this event again. The second finding
+  is the price of bounding the lookups, in W22-6 with its numbers
+  (F183); nothing was changed for it.

@@ -2045,6 +2045,15 @@ subject line of `3e64c7b`, left to the lead with the trailer of
 `ab58f2f`. 106 tests of the package where there were 93; 2,235 pass in
 all.
 
+**Note (after the check of those fixes)**: two findings, F182 and F183
+(`analysis.md`, addendum 30; `deviations.md`, W22-13 and W22-6).
+`dial.failed` is at debug: the node answers a peer's requests, so a peer
+that cannot be dialled had the event said once for each request it sent.
+And the bound on name lookups lowered what it takes to leave names
+unresolved from 512 lookups that never return to eight, which two or
+three registry entries can hold; recorded, and left to the backoff of
+WP24. No test added or changed.
+
 - [x] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
       link and dissemination messages; a different deployment yields no
@@ -2314,9 +2323,14 @@ has to record of it (`deviations.md`, W22-2, W22-5, W22-6, W22-10).
   endpoint, there being no address), so that it is not looked up again
   at once. `session.established` and `session.closed` are at debug
   because nothing limits how often a registered peer opens a session;
-  with the limits of this package they can be at info, and
-  `dial.failed`, at info now, is then said once for a backoff period
-  and not once for a message.
+  with the limits of this package they can be at info. `dial.failed`
+  is at debug for the same reason: the node answers a peer's requests,
+  so a peer that cannot be dialled has it said once for each request
+  (F182). With the backoff it is said once for a backoff period and
+  can be at info. Until the backoff exists, two or three registry
+  entries with names that never resolve can hold all eight places
+  (one dial holds up to three), where it took 512 such lookups before
+  the bound (F183, W22-6).
 - The tokio dev feature `test-util` is already in `Cargo.toml`.
 
 - [ ] T087 [US5] Tests first, failing for the right reason before T088: a full

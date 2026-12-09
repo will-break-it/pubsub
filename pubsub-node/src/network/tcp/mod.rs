@@ -578,9 +578,12 @@ impl Shared {
         }
         drop(table);
         self.stats.dropped_outbound_dial_failed.add_many(dropped);
-        // A dial is started by a message of the node's own, so a peer
-        // cannot have this said more often than the node sends to it.
-        tracing::info!(
+        // At debug: a dial is started by a message of the node's own, and
+        // the node answers what a peer asks of it. A registered peer that
+        // cannot be dialled, and that closes its session before the
+        // answer, has this said once for each request it sends. Counted
+        // in `dials_failed` whatever the level.
+        tracing::debug!(
             target: "pubsub_node::network::tcp",
             peer = %peer,
             why,
