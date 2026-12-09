@@ -1094,6 +1094,71 @@ async fn a_finish_slower_than_the_handshake_deadline_is_closed() {
     assert_eq!(a.stats().sessions_established, 0);
 }
 
+// The Hello has no more time than the handshake as a whole: with a Hello
+// deadline set beyond the handshake's, a connection that says nothing is
+// closed at the handshake's.
+#[tokio::test(start_paused = true)]
+async fn a_hello_has_no_more_time_than_the_handshake() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        settings.limits.hello_timeout = Duration::from_secs(10);
+    });
+
+    let mut mute = world.open_to(1).await;
+    let opened = Instant::now();
+    let mut byte = [0; 1];
+    assert_eq!(within(mute.read(&mut byte)).await.expect("closed"), 0);
+    assert!(about(opened.elapsed(), Duration::from_secs(5)));
+    assert_eq!(a.stats().handshakes_failed_inbound, 1);
+}
+
+// A deadline longer than the clock can count to is no deadline: the
+// largest duration there is, the usual way to ask for none, refuses
+// nothing. A day passes before the Hello and another before the Finish,
+// and the handshake completes. The Hello's own deadline holds beside a
+// handshake that has none.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_beyond_the_clock_is_no_deadline() {
+    let day = Duration::from_secs(86_400);
+    for hello_timeout in [Duration::from_secs(1), Duration::MAX] {
+        let world = World::new();
+        let mut a = world.start_with(1, |settings| {
+            settings.limits.hello_timeout = hello_timeout;
+            settings.limits.handshake_timeout = Duration::MAX;
+        });
+        world.registry.set(2, Vec::new());
+
+        let mut stream = world.open_to(1).await;
+        if hello_timeout == Duration::MAX {
+            tokio::time::sleep(day).await;
+        }
+        let (initiator, hello) = hello(2, 1);
+        stream.write_all(&hello).await.expect("still open");
+        let mut reply = [0; REPLY_LEN];
+        within(stream.read_exact(&mut reply))
+            .await
+            .expect("a Reply");
+        let (finish, keys) = initiator
+            .on_reply(&reply, signer(2).as_ref(), &Ed25519Verifier)
+            .expect("the reply verifies");
+        tokio::time::sleep(day).await;
+        stream.write_all(&finish).await.expect("still open");
+        let mut raw = Raw::new(stream, &keys);
+        let message = published(2, 0, b"after two days");
+        raw.send_message(&message).await;
+        assert_eq!(a.next().await, (identity(2), message));
+        assert_eq!(a.stats().handshakes_failed_inbound, 0);
+
+        if hello_timeout != Duration::MAX {
+            let mut mute = world.open_to(1).await;
+            let opened = Instant::now();
+            let mut byte = [0; 1];
+            assert_eq!(within(mute.read(&mut byte)).await.expect("closed"), 0);
+            assert!(about(opened.elapsed(), hello_timeout));
+        }
+    }
+}
+
 // A Hello that names a registered identity, finished by another key, gets
 // no session: the claim was never proven. The node's Reply to it is all
 // the claim obtained.

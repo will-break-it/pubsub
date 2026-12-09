@@ -46,6 +46,7 @@
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc::error::TrySendError;
@@ -575,6 +576,22 @@ pub(super) async fn run_session<S>(
     );
 }
 
+/// As long as a deadline is when it was set too long for the clock to
+/// count to: thirty years, which no connection waits.
+const NO_DEADLINE: Duration = Duration::from_secs(30 * 365 * 86_400);
+
+/// The moment `after` has passed since `from`.
+///
+/// A time too long to be a moment of the clock is no deadline, and is
+/// read as [`NO_DEADLINE`]: the largest duration there is asks for none,
+/// here as where the runtime's own timeout takes a duration.
+fn deadline(from: Instant, after: Duration) -> Instant {
+    from.checked_add(after)
+        .or_else(|| from.checked_add(NO_DEADLINE))
+        // A clock that cannot count thirty years on: no time is given.
+        .unwrap_or(from)
+}
+
 /// Why an accepted connection got no session. Nothing was said to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Refused {
@@ -621,13 +638,8 @@ pub(super) async fn accept_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let finish_by = accepted
-        .checked_add(shared.limits.handshake_timeout)
-        .unwrap_or(accepted);
-    let hello_by = accepted
-        .checked_add(shared.limits.hello_timeout)
-        .unwrap_or(accepted)
-        .min(finish_by);
+    let finish_by = deadline(accepted, shared.limits.handshake_timeout);
+    let hello_by = deadline(accepted, shared.limits.hello_timeout).min(finish_by);
 
     let mut hello = [0; HELLO_LEN];
     let Ok(Ok(_)) = timeout_at(hello_by, stream.read_exact(&mut hello)).await else {
@@ -673,7 +685,6 @@ mod tests {
 
     use proptest::prelude::*;
     use tokio::io::{duplex, AsyncWriteExt};
-    use tokio::time::Duration;
 
     use super::super::frame::{ping_payload, pong_payload, protocol_payload, TAG_LEN};
     use super::super::tests::{link_message, payload_of, published, shared_of_no_transport};
@@ -916,6 +927,21 @@ mod tests {
             let turn = poll_fn(|cx| Poll::Ready(outbound.as_mut().poll(cx))).await;
             assert_eq!(turn, Poll::Pending);
             assert_eq!(written(), after);
+        }
+    }
+
+    // A deadline is the time it was set to after the moment it counts
+    // from, and one the clock cannot count to is thirty years after it,
+    // not the moment itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_the_clock_cannot_count_to_is_far_off() {
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        assert_eq!(deadline(now, Duration::ZERO), now);
+        assert_eq!(deadline(now, second), now + second);
+        assert_eq!(deadline(now, NO_DEADLINE), now + NO_DEADLINE);
+        for beyond in [Duration::MAX, Duration::from_secs(u64::MAX / 2)] {
+            assert_eq!(deadline(now, beyond), now + NO_DEADLINE);
         }
     }
 

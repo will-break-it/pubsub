@@ -118,7 +118,9 @@ impl TransportLimits {
     /// - Each queue has room, in bytes, for one frame of the largest size.
     ///
     /// Every other value is taken as it is. A deadline of no time refuses
-    /// what it bounds; a count of none admits none.
+    /// what it bounds, and one too long for the clock to count to
+    /// ([`Duration::MAX`], say) is no deadline; a count of none admits
+    /// none.
     #[must_use]
     pub fn effective(mut self) -> Self {
         self.max_frame_payload = self.max_frame_payload.clamp(1, MAX_FRAME_PAYLOAD);
