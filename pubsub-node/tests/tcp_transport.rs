@@ -8,12 +8,14 @@
 //! delivered frame says is the node's to read, and the tests inside the
 //! crate read it.
 //!
-//! Nothing here waits for an amount of time. A test waits until the
-//! networks are in the state it expects, asking every few milliseconds, and
-//! fails when that state has not come after a time no run needs. The rules
-//! about time (the deadlines of a handshake and of a dial, the age of what
-//! waits) are tested inside the crate, over pipes in memory and a clock the
-//! test moves.
+//! Nothing here waits for an amount of time, and nothing asserts on how
+//! long something took. A test waits until the networks are in the state
+//! it expects, asking every few milliseconds, and fails when that state
+//! has not come after a time no run needs. One test sets a deadline of
+//! its own, short enough to pass in a run, and waits for the state the
+//! deadline brings. The rules about time (when each deadline of a
+//! handshake and of a dial falls, the age of what waits) are tested
+//! inside the crate, over pipes in memory and a clock the test moves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -413,18 +415,19 @@ async fn a_connection_that_speaks_no_handshake_is_closed_with_nothing_said() {
     assert!(b.connected().is_empty());
 }
 
-// A connection that says nothing is closed when the time for its Hello is
-// over, and not before.
+// A connection that says nothing is closed by the deadline of its Hello,
+// with nothing said: the deadline of the whole handshake is set beyond
+// this test's patience, so a node that waited for that one would not have
+// closed the connection when the test gives up. That the deadline is not
+// early is held on the clock the tests inside the crate move.
 #[tokio::test]
 async fn a_connection_that_says_nothing_is_closed_at_the_hello_deadline() {
-    let wait = Duration::from_millis(300);
     let b = Member::start_with(2, |settings| {
-        settings.limits.hello_timeout = wait;
+        settings.limits.hello_timeout = Duration::from_millis(300);
         // The time a whole handshake is given is not the time for a Hello.
         settings.limits.handshake_timeout = NEVER * 10;
     })
     .await;
-    let opened = Instant::now();
     let mut stream = TcpStream::connect(loopback(b.port()))
         .await
         .expect("the node listens");
@@ -432,11 +435,11 @@ async fn a_connection_that_says_nothing_is_closed_at_the_hello_deadline() {
     let mut answer = Vec::new();
     let read = tokio::time::timeout(NEVER, stream.read_to_end(&mut answer)).await;
     assert!(matches!(read, Ok(Ok(0))), "{read:?}");
-    assert!(opened.elapsed() >= wait, "{:?}", opened.elapsed());
     until("the node has counted it", || {
         b.network.stats().handshakes_failed_inbound == 1
     })
     .await;
+    assert!(b.connected().is_empty());
 }
 
 // An endpoint that names a host is resolved, and the peer is reached at

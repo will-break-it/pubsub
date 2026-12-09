@@ -1548,8 +1548,10 @@ async fn a_peer_with_no_endpoint_is_a_peer_that_does_not_answer() {
 
     for sent in 1..=2 {
         a.send(&identity(2), &link_message(1, 2)).await;
+        assert_eq!(world.held_by(1), 1, "the frame that waits");
         until("the dial has failed", || a.stats().dials_failed == sent).await;
         assert_eq!(a.stats().dropped_outbound_dial_failed, sent);
+        assert_eq!(world.held_by(1), 0, "nothing remains");
     }
     assert!(a.connected().is_empty());
     assert!(world.net.connects().is_empty());
@@ -1908,11 +1910,13 @@ async fn the_peers_close_ends_the_session() {
     {
         let mut raw = world.session_as(2, 1).await;
         assert_eq!(a.connected(), [identity(2)]);
+        assert_eq!(world.held_by(1), 1);
         raw.send(&close_payload(reason)).await;
         assert_eq!(raw.rest().await, Vec::<u8>::new());
         let closed = u64::try_from(n).expect("few") + 1;
         until("closed", || a.stats().sessions_closed == closed).await;
         assert!(a.connected().is_empty());
+        assert_eq!(world.held_by(1), 0, "nothing is kept of a peer once met");
     }
     assert_eq!(a.stats().violations, 0);
 }
@@ -2160,23 +2164,28 @@ async fn a_sessions_queue_is_bounded_in_bytes() {
 }
 
 // A message larger than the frame limit of this transport is refused
-// where it is sent, and the session is not ended over it.
+// where it is sent, and the session is not ended over it: by one byte,
+// while a message whose frame is exactly the limit is sent and arrives.
 #[tokio::test(start_paused = true)]
 async fn a_message_above_the_frame_limit_is_refused_where_it_is_sent() {
+    let at_the_limit = published(1, 0, &[0x33; 500]);
+    let one_byte_more = published(1, 1, &[0x33; 501]);
+    let limit = payload_of(&at_the_limit).len();
+    assert_eq!(payload_of(&one_byte_more).len(), limit + 1);
+
     let world = World::new();
-    let a = world.start_with(1, |settings| settings.limits.max_frame_payload = 1_000);
+    let a = world.start_with(1, |settings| settings.limits.max_frame_payload = limit);
     world.registry.set(2, Vec::new());
     let mut raw = world.session_as(2, 1).await;
 
-    let too_large = a
-        .handle
-        .send(&identity(2), published(1, 0, &[0; 2_000]))
-        .await;
-    assert!(matches!(too_large, Err(NetworkError::NotEncodable(_))));
-    let fits = published(1, 1, b"fits");
-    a.send(&identity(2), &fits).await;
-    assert_eq!(raw.next_message().await, fits);
+    for too_large in [one_byte_more, published(1, 2, &[0; 2_000])] {
+        let refused = a.handle.send(&identity(2), too_large).await;
+        assert!(matches!(refused, Err(NetworkError::NotEncodable(_))));
+    }
+    a.send(&identity(2), &at_the_limit).await;
+    assert_eq!(raw.next_message().await, at_the_limit);
     assert_eq!(a.stats().sessions_closed, 0);
+    assert_eq!(a.stats().frames_out, 1);
 }
 
 // When the network and every handle of it are dropped, its tasks end: the

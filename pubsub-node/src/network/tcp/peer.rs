@@ -1203,8 +1203,9 @@ mod tests {
         }
 
         // Whatever bytes arrive from somebody without the session's key,
-        // no payload comes out of them, and no more is held for them than
-        // a frame may be.
+        // no payload comes out of them. (How much is held for them is
+        // held by `a_length_above_the_limit_is_refused_at_the_length` and
+        // `the_buffer_follows_what_arrives`.)
         #[test]
         fn bytes_without_the_key_give_no_payload(
             bytes in proptest::collection::vec(any::<u8>(), 0..2048),
