@@ -97,7 +97,10 @@ pub struct Node {
     publish_waiters: Arc<Mutex<PublishWaiters>>,
     // What the node last reported of itself to those who watch it. The
     // event loop refreshes it after a transition while somebody watches.
-    status: watch::Sender<Arc<CoreStatus>>,
+    status: Arc<StatusFeed>,
+    // Whether the event loop has stopped by itself. Written once, by the
+    // loop's task as it ends.
+    stopped: watch::Sender<bool>,
 }
 
 /// The requests to publish that wait for their answer, by request id.
@@ -109,20 +112,100 @@ struct PublishWaiters {
     pending: BTreeMap<u64, oneshot::Sender<PublishOutcome>>,
 }
 
-/// Held by the event loop's task for as long as it runs. When the task
-/// ends, by itself or because the node was dropped, the list of waiters is
-/// closed and every request still waiting learns that the node stopped.
-struct CloseWaitersOnDrop(Arc<Mutex<PublishWaiters>>);
+/// Held by the event loop's task for as long as it runs, and dropped when
+/// the task ends, however it ends.
+///
+/// The list of waiters is closed then, and every request still waiting
+/// learns that the node stopped. If the task ends because the loop
+/// panicked, the node stopped by itself, and whoever awaits
+/// [`Node::stopped`] is told. A loop that ends because it was asked to
+/// (the shutdown event) or because its task was cancelled (the node was
+/// dropped, or the runtime ended) did not.
+struct EndOfLoop {
+    waiters: Arc<Mutex<PublishWaiters>>,
+    stopped: watch::Sender<bool>,
+}
 
-impl Drop for CloseWaitersOnDrop {
+impl Drop for EndOfLoop {
     fn drop(&mut self) {
-        // A poisoned list is closed all the same: its waiters are let go.
-        let mut waiters = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        waiters.stopped = true;
-        waiters.pending.clear();
+        {
+            // A poisoned list is closed all the same: its waiters are let
+            // go.
+            let mut waiters = self
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            waiters.stopped = true;
+            waiters.pending.clear();
+        }
+        // This runs while the panic unwinds through the loop's task.
+        if std::thread::panicking() {
+            self.stopped.send_replace(true);
+        }
+    }
+}
+
+/// The status the node's watchers hold, and what keeps it in step with the
+/// state.
+///
+/// The value is never written while the state's lock is held: writing
+/// waits for every watcher that has borrowed the value, and a watcher that
+/// holds a borrow may be asking the node something, which takes the
+/// state's lock. So the status is read under the state's lock, with the
+/// number of events the state has applied, and offered to the watchers
+/// after the lock is released. Two readings can then arrive out of their
+/// order (the loop's and a new watcher's), and the count says which is the
+/// later: an older reading never replaces a newer one.
+struct StatusFeed {
+    /// What the watchers hold.
+    value: watch::Sender<Arc<CoreStatus>>,
+    /// How many events the loop has applied. Written by the loop and read
+    /// by everyone under the state's lock, so a reading of the state knows
+    /// how many events it follows.
+    applied: AtomicU64,
+    /// The count the value held was read at. Read and written only while
+    /// the value is being replaced, under the channel's own lock.
+    held_at: AtomicU64,
+}
+
+impl StatusFeed {
+    /// A feed whose watchers, when there are any, start from `status`.
+    fn new(status: CoreStatus) -> Self {
+        let (value, _) = watch::channel(Arc::new(status));
+        Self {
+            value,
+            applied: AtomicU64::new(0),
+            held_at: AtomicU64::new(0),
+        }
+    }
+
+    /// The loop applied one more event. Called under the state's lock.
+    fn count_event(&self) {
+        self.applied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What `state` reports, with the number of events it follows. Called
+    /// under the state's lock.
+    fn read(&self, state: &NodeState) -> (u64, CoreStatus) {
+        (self.applied.load(Ordering::Relaxed), state.status())
+    }
+
+    /// Make a reading the value the watchers hold, unless a later one is
+    /// held already. The watchers are marked changed only if the status
+    /// is another than the one held. Never called under the state's lock.
+    fn offer(&self, (at, now): (u64, CoreStatus)) {
+        self.value.send_if_modified(|held| {
+            if at < self.held_at.load(Ordering::Relaxed) {
+                return false;
+            }
+            self.held_at.store(at, Ordering::Relaxed);
+            if **held == now {
+                false
+            } else {
+                *held = Arc::new(now);
+                true
+            }
+        });
     }
 }
 
@@ -381,8 +464,10 @@ impl Node {
 
         // What the node reports of itself before its first event. Nobody
         // watches yet; `watch_status` refreshes the value as it subscribes.
-        let (status, _) = watch::channel(Arc::new(state.status()));
-        let status_for_task = status.clone();
+        let status = Arc::new(StatusFeed::new(state.status()));
+        let status_for_task = Arc::clone(&status);
+        let (stopped, _) = watch::channel(false);
+        let stopped_for_task = stopped.clone();
 
         let state: Arc<Mutex<NodeState>> = Arc::new(Mutex::new(state));
         let state_for_task = Arc::clone(&state);
@@ -402,7 +487,10 @@ impl Node {
             // Dropped when this task ends, however it ends: from then on
             // nothing answers a request to publish, and the requests that
             // wait are told so.
-            let _close_waiters = CloseWaitersOnDrop(Arc::clone(&waiters_for_task));
+            let _end_of_loop = EndOfLoop {
+                waiters: Arc::clone(&waiters_for_task),
+                stopped: stopped_for_task,
+            };
             while let Some(queued) = event_rx.recv().await {
                 // A resource of the shell, read off the queue's own mark
                 // and not off the event: a frame the network delivered
@@ -418,20 +506,25 @@ impl Node {
                 // that termination is the signal `shutdown` awaits, guaranteeing
                 // the notices were handed to the network first.
                 let is_shutdown = matches!(event, Event::Shutdown);
-                let effects = {
+                let (effects, reading) = {
                     let mut guard = state_for_task
                         .lock()
                         .expect("event loop: state mutex poisoned");
                     let effects = apply(&mut guard, event);
-                    // Under the lock, so that what a watcher sees is the
-                    // state some transition left and the order is the
-                    // transitions'. Nothing is computed while nobody
-                    // watches.
-                    if status_for_task.receiver_count() > 0 {
-                        publish_status(&status_for_task, &guard);
-                    }
-                    effects
+                    status_for_task.count_event();
+                    // Read under the lock, so that what a watcher sees is
+                    // the state some transition left. Nothing is computed
+                    // while nobody watches.
+                    let reading = (status_for_task.value.receiver_count() > 0)
+                        .then(|| status_for_task.read(&guard));
+                    (effects, reading)
                 };
+                // Offered with the lock released: a watcher that holds
+                // the value it borrowed delays this, and nothing that
+                // asks the node meanwhile.
+                if let Some(reading) = reading {
+                    status_for_task.offer(reading);
+                }
                 // Once for each delivered frame, after the transition and
                 // before its effects: the frame held its place while it
                 // was applied.
@@ -465,6 +558,7 @@ impl Node {
             next_request_id: AtomicU64::new(0),
             publish_waiters,
             status,
+            stopped,
         };
         // The first node-owned producer, a named async fn handed to
         // `spawn_producer` and aborted on drop: the network mailbox.
@@ -653,18 +747,50 @@ impl Node {
     ///
     /// The status is computed after each event for as long as a receiver
     /// exists, and not otherwise.
+    ///
+    /// A watcher keeps what it borrows from the receiver for a moment
+    /// only, or clones it out. While a borrow is held the node cannot
+    /// hand its watchers a new status: its event loop waits with the next
+    /// one, and applies no further event until the borrow is dropped. The
+    /// node's getters answer all the same. This method is the exception:
+    /// called while the caller itself holds a borrow, it never returns.
     #[must_use]
     pub fn watch_status(&self) -> watch::Receiver<Arc<CoreStatus>> {
-        // Under the state lock, as the event loop refreshes the value: no
-        // transition falls between the refresh and the subscription, so
-        // the receiver starts from the current status and misses no
-        // change after it.
-        let state = self
-            .state
-            .lock()
-            .expect("watch_status: state mutex poisoned");
-        publish_status(&self.status, &state);
-        self.status.subscribe()
+        // The receiver first: from here on the loop refreshes the value
+        // after every event, so no change after the reading below is
+        // missed. Then the status of this moment, read under the state's
+        // lock and offered with the lock released, as the loop does.
+        let mut receiver = self.status.value.subscribe();
+        let reading = {
+            let state = self
+                .state
+                .lock()
+                .expect("watch_status: state mutex poisoned");
+            self.status.read(&state)
+        };
+        self.status.offer(reading);
+        // What the receiver holds now is where it starts from.
+        receiver.mark_unchanged();
+        receiver
+    }
+
+    /// Resolves when the node's event loop has stopped by itself: it was
+    /// not asked to, and the node no longer applies an event or answers a
+    /// request. Whoever runs the node ends the process then.
+    ///
+    /// The one way a loop stops by itself is a panic in it. A node that
+    /// was shut down ([`shutdown`](Self::shutdown)) or dropped did not
+    /// stop by itself, and the future of such a node never resolves.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stopped = self.stopped.subscribe();
+        async move {
+            // An error says that the node and its loop are gone and the
+            // loop never stopped by itself: nothing is left to wait for.
+            let gone = stopped.wait_for(|stopped| *stopped).await.is_err();
+            if gone {
+                std::future::pending::<()>().await;
+            }
+        }
     }
 
     /// Return this node's identifier.
@@ -937,20 +1063,6 @@ pub struct NodeParts<N: Network> {
     /// of a valid key. A signer of the identity key itself adds nothing,
     /// and of two signers of one key the first is kept.
     pub local_signers: Vec<Arc<dyn Signer>>,
-}
-
-/// Make `state`'s status the value `status` holds, if it is another than
-/// the one held. A receiver is marked changed only then.
-fn publish_status(status: &watch::Sender<Arc<CoreStatus>>, state: &NodeState) {
-    let now = state.status();
-    status.send_if_modified(|held| {
-        if **held == now {
-            false
-        } else {
-            *held = Arc::new(now);
-            true
-        }
-    });
 }
 
 /// Whether `signer` signs with the Ed25519 key `self_id` is.
@@ -1571,7 +1683,8 @@ mod tests {
         use std::time::Duration;
 
         use super::super::{
-            signs_ed25519, verifies_ed25519, Node, NodeParts, PublishOutcome, PublishRejection,
+            signs_ed25519, verifies_ed25519, CoreStatus, Node, NodeParts, PublishOutcome,
+            PublishRejection, StatusFeed,
         };
         use super::Collected;
         use crate::chain::follower::EPOCHS_KEPT_BEHIND;
@@ -1595,7 +1708,7 @@ mod tests {
         use crate::peer::PeerId;
         use crate::profile::{CipProfile, DeploymentId, Profile, ProfileError};
         use crate::received::Origin;
-        use crate::recovery::{AppNotification, RecoveryConfig};
+        use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig};
         use crate::state::{EpochConfig, EpochPhase, LinkStatus, PopulationRange};
         use crate::strategies::acceptance::UnifiedAcceptance;
         use crate::strategies::config::{CipStrategyParams, NodeStrategies};
@@ -3098,6 +3211,68 @@ mod tests {
             );
         }
 
+        /// The sink of an application that fails: it panics at the first
+        /// thing it is told.
+        struct Failing;
+
+        impl NotificationSink for Failing {
+            fn notify(&self, _notification: AppNotification) {
+                panic!("the sink of this test fails");
+            }
+        }
+
+        /// Whether `stopped` resolves. The runtime's clock is paused, so
+        /// the limit is reached as soon as nothing else can happen.
+        async fn resolves(stopped: impl Future<Output = ()>) -> bool {
+            tokio::time::timeout(Duration::from_secs(3600), stopped)
+                .await
+                .is_ok()
+        }
+
+        // A node whose event loop panics has stopped by itself: whoever
+        // awaits that is told, whether they began to wait before or
+        // after, and a request that was waiting is answered that the node
+        // stopped. A node that is shut down did not stop by itself, and
+        // neither did one that is dropped.
+        #[tokio::test(start_paused = true)]
+        async fn a_loop_that_ends_by_itself_is_told_to_whoever_awaits_it() {
+            let (mut nodes, _) = pair_of(&[1, 2], |n, parts| {
+                if n == 1 {
+                    parts.notifications = Arc::new(Failing);
+                }
+            })
+            .await;
+            let failing = nodes.remove(0);
+            let before = failing.stopped();
+            assert!(!resolves(failing.stopped()).await, "the loop runs");
+
+            // The node tells its application of the publication first,
+            // and the sink panics in the loop.
+            let request = failing.publish_local(topic(), None, payload(b"x"));
+            assert_eq!(
+                answered(request).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+            assert!(resolves(before).await);
+            assert!(resolves(failing.stopped()).await);
+            // The getters of a node that stopped still answer.
+            assert_eq!(failing.status().node_id, identity(1));
+
+            // The loop of a node that is asked to shut down ends as well,
+            // and not by itself.
+            let asked = nodes.remove(0);
+            let early = asked.stopped();
+            asked.events().push(Event::Shutdown);
+            assert_eq!(
+                answered(asked.publish_local(topic(), None, payload(b"x"))).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+            assert!(!resolves(asked.stopped()).await);
+            // Nor does a node that is dropped tell anyone that it stopped.
+            drop(asked);
+            assert!(!resolves(early).await);
+        }
+
         // A node of the prototype profile answers that it does not take
         // these requests.
         #[tokio::test(start_paused = true)]
@@ -3165,8 +3340,11 @@ mod tests {
             let node = &nodes[0];
 
             // What happened before anyone watched is in the first value.
+            // (The value is taken out of the receiver before the node is
+            // asked: a borrow is not held across a call to the node.)
             let mut watcher = node.watch_status();
-            assert_eq!(**watcher.borrow_and_update(), node.status());
+            let first = Arc::clone(&watcher.borrow_and_update());
+            assert_eq!(*first, node.status());
             assert!(!watcher.has_changed().expect("the node lives"));
 
             // Events that leave the status as it is: the slot the node is
@@ -3244,6 +3422,86 @@ mod tests {
             settle().await;
             assert!(late.has_changed().expect("the node lives"));
             assert!(second.has_changed().expect("the node lives"));
+        }
+
+        // The loop and a new watcher each read the status under the
+        // state's lock and hand it over after: the two can arrive out of
+        // their order. The reading of the earlier state then changes
+        // nothing, and wakes nobody.
+        #[tokio::test(start_paused = true)]
+        async fn an_older_reading_of_the_status_never_replaces_a_newer_one() {
+            let network = Arc::new(InMemoryNetwork::new());
+            let node = Node::from_parts(parts(1, &network)).await.expect("a node");
+            let at = |slot: u64| CoreStatus {
+                now_slot: Slot(slot),
+                ..node.status()
+            };
+            let feed = StatusFeed::new(at(0));
+            let mut watcher = feed.value.subscribe();
+
+            feed.offer((2, at(20)));
+            assert!(watcher.has_changed().expect("the feed lives"));
+            assert_eq!(watcher.borrow_and_update().now_slot, Slot(20));
+
+            // Read after one event, handed over after the reading that
+            // followed two.
+            feed.offer((1, at(10)));
+            assert!(!watcher.has_changed().expect("the feed lives"));
+            assert_eq!(watcher.borrow().now_slot, Slot(20));
+
+            // A reading of the same state says the same and wakes nobody;
+            // a later one is taken.
+            feed.offer((2, at(20)));
+            assert!(!watcher.has_changed().expect("the feed lives"));
+            feed.offer((3, at(30)));
+            assert!(watcher.has_changed().expect("the feed lives"));
+            assert_eq!(watcher.borrow_and_update().now_slot, Slot(30));
+        }
+
+        // A watcher that holds the value it borrowed keeps nobody from
+        // asking the node: the getters answer, with the state the events
+        // left, while the borrow is held, and the watcher is handed the
+        // new status once it lets go. On a runtime of several threads, as
+        // the binary's is: on one thread the loop and the caller never
+        // run at once and the test could not fail.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_getter_is_answered_while_a_watcher_holds_the_status() {
+            let network = Arc::new(InMemoryNetwork::new());
+            let node = Node::from_parts(parts(1, &network)).await.expect("a node");
+            let mut watcher = node.watch_status();
+            assert_eq!(watcher.borrow().now_slot, Slot(0));
+
+            let held = watcher.borrow();
+            node.events().push(Event::SlotTick { slot: Slot(9) });
+            // From another thread, as an application's is: the getter is
+            // asked until it shows the event applied.
+            let (answered, held_slot) = std::thread::scope(|scope| {
+                let (tell, told) = std::sync::mpsc::channel();
+                let node = &node;
+                scope.spawn(move || {
+                    while node.status().now_slot != Slot(9) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let _ = tell.send(());
+                });
+                let answered = told.recv_timeout(Duration::from_secs(5)).is_ok();
+                let held_slot = held.now_slot;
+                // Let go before the thread is joined: a getter that waits
+                // for the borrow would otherwise never return.
+                drop(held);
+                (answered, held_slot)
+            });
+            assert!(
+                answered,
+                "the getter was not answered while the status was borrowed"
+            );
+            assert_eq!(held_slot, Slot(0), "the value borrowed is the one held");
+
+            tokio::time::timeout(Duration::from_secs(5), watcher.changed())
+                .await
+                .expect("the watcher is woken once it has let go")
+                .expect("the node lives");
+            assert_eq!(watcher.borrow_and_update().now_slot, Slot(9));
         }
     }
 }
