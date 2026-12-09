@@ -16,7 +16,7 @@
 //! equal byte for byte or the test fails.
 //!
 //! "Nothing changed" is asserted on the [`fingerprint`] of `cip_message`,
-//! which holds the publication cursor and the allowances of the streams
+//! which holds the publication cursor and the allowance of the streams
 //! named, and on the node's status.
 
 use proptest::prelude::*;
@@ -828,37 +828,38 @@ fn a_local_publication_the_store_does_not_record_is_answered_with_its_links() {
 
 // ---- the limits of a publication -------------------------------------------
 
-// A stream's publication allowance is 1,048,576 bytes: fifteen
-// publications of the greatest payload and not sixteen. The sixteenth is
-// refused, nothing of it is kept, and its sequence number is not taken: a
-// tick later the same request is accepted at that number.
+// A publication made at the node is exempt from its stream's acceptance
+// allowance, which covers fifteen messages of the greatest payload and
+// not sixteen: twenty are published in one slot, each sent on every link,
+// and they take nothing from the allowance, which what the node's peers
+// bring of the stream still has whole.
 #[test]
-fn a_publication_the_allowance_does_not_cover_is_refused_and_keeps_its_number() {
+fn a_local_publication_is_exempt_from_the_acceptance_allowance() {
     let (mut state, _) = ready();
     let payload = greatest_payload();
     let mut parent = None;
-    for sequence in 0..15 {
+    for sequence in 0..20 {
         let next = built(NODE, sequence, parent.take(), &payload);
         assert_accepted(&mut state, local(&payload), &next, &[1, 2, 3]);
         parent = Some(hash_of(&next));
     }
-    let refusal = PublishRejection::Check(DropCause::RateLimited);
-    assert_eq!(refusal.code(), "rate_limited");
-    assert_refused(&mut state, local(&payload), refusal.clone());
-    // A small one fits what is left.
-    let small = built(NODE, 15, parent.clone(), b"small");
-    assert_accepted(&mut state, local(b"small"), &small, &[1, 2, 3]);
-    assert_refused(&mut state, local(&payload), refusal);
-
-    apply(&mut state, tick(START + 1));
-    let sixteenth = built(NODE, 16, Some(hash_of(&small)), &payload);
-    assert_accepted(&mut state, local(&payload), &sixteenth, &[1, 2, 3]);
+    for sequence in 20..35 {
+        assert_eq!(
+            receive(&mut state, 1, &largest(NODE, sequence)).0,
+            Ok(()),
+            "sequence number {sequence}"
+        );
+    }
+    assert_eq!(
+        receive(&mut state, 1, &largest(NODE, 35)).0,
+        Err(DropCause::RateLimited)
+    );
 }
 
-// What the node's peers bring of a stream takes nothing from what the
-// node may publish on it: the two allowances are apart.
+// An allowance that what the node's peers brought has spent does not keep
+// the node from publishing on the stream.
 #[test]
-fn what_peers_bring_of_a_stream_takes_nothing_from_its_publication_allowance() {
+fn a_spent_acceptance_allowance_does_not_keep_the_node_from_publishing() {
     let (mut state, _) = ready();
     for sequence in 0..15 {
         assert_eq!(
@@ -874,38 +875,33 @@ fn what_peers_bring_of_a_stream_takes_nothing_from_its_publication_allowance() {
 
     let payload = greatest_payload();
     let mut parent = Some(hash_of(&largest(NODE, 14)));
-    for sequence in 15..30 {
+    for sequence in 15..35 {
         let next = built(NODE, sequence, parent.take(), &payload);
         assert_accepted(&mut state, local(&payload), &next, &[1, 2, 3]);
         parent = Some(hash_of(&next));
     }
-    assert_refused(
-        &mut state,
-        local(&payload),
-        PublishRejection::Check(DropCause::RateLimited),
-    );
 }
 
-// A signed message handed in is a publication, and is held to the
-// publication allowance of its stream, whoever signed it.
+// A signed message handed in is a publication made at the node, and is
+// exempt as well, whoever signed it.
 #[test]
-fn a_signed_publication_is_held_to_the_publication_allowance_of_its_stream() {
+fn a_signed_publication_is_exempt_from_the_acceptance_allowance() {
     let (mut state, _) = ready();
     let payload = greatest_payload();
     let mut parent = None;
-    for sequence in 0..15 {
+    for sequence in 0..20 {
         let theirs = built(4, sequence, parent.take(), &payload);
         assert_accepted(&mut state, signed(&theirs), &theirs, &[1, 2, 3]);
         parent = Some(hash_of(&theirs));
     }
-    assert_refused(
-        &mut state,
-        signed(&built(4, 15, parent, &payload)),
-        PublishRejection::Check(DropCause::RateLimited),
+    // What a peer brings of that stream has the whole allowance still.
+    for sequence in 20..35 {
+        assert_eq!(receive(&mut state, 1, &largest(4, sequence)).0, Ok(()));
+    }
+    assert_eq!(
+        receive(&mut state, 1, &largest(4, 35)).0,
+        Err(DropCause::RateLimited)
     );
-    // Another stream has its own.
-    let other = built(5, 0, None, &payload);
-    assert_accepted(&mut state, signed(&other), &other, &[1, 2, 3]);
 }
 
 // The streams of the keys a node signs with are not held to the number of

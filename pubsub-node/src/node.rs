@@ -644,8 +644,8 @@ impl Node {
     /// holds a link with on the topic. A request that is refused changes
     /// nothing, and the answer says why ([`PublishRejection`]): the
     /// payload is above the limit, the node is in no dissemination epoch,
-    /// the key may not publish on the topic, the stream's publication
-    /// allowance is spent for now, and so on. A node of the prototype
+    /// the key may not publish on the topic, and so on. A node of the
+    /// prototype
     /// profile refuses every request
     /// ([`PublishRejection::UnsupportedProfile`]); its way to publish is
     /// [`publish`](Self::publish).

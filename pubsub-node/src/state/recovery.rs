@@ -35,14 +35,9 @@
 //!    of it, so that what a peer brings of a stream's past does not hold
 //!    up what the stream publishes now. The node knows a stream's past
 //!    only below the head it has: a message above it is taken for a new
-//!    one, whatever its age. A publication made at the node takes
-//!    nothing from this allowance and is not held to it. It is held to
-//!    the stream's publication allowance, of the same capacity and
-//!    refill, which only publications draw on: the node publishes on a
-//!    stream no faster than its peers accept of it, and a publication
-//!    beyond that is refused here, before a peer would refuse it. The two
-//!    allowances are apart, so that what peers bring of a stream does not
-//!    keep the node from publishing on it.
+//!    one, whatever its age. A publication made at the node is exempt:
+//!    it is not held to the allowance and takes nothing from it, whoever
+//!    signed the message.
 //! 5. **Room.** The message is the first of a stream and its topic tracks
 //!    as many streams as the node tracks, none of which may go: refused.
 //!    A stream of a key the node signs with, its identity key or a
@@ -216,8 +211,7 @@ pub(crate) enum AcceptRefusal {
     /// The message is the first of its stream, and its topic has as many
     /// streams as the node tracks.
     StreamLimit,
-    /// The stream's acceptance allowance does not cover the message now,
-    /// or, for a publication made at the node, its publication allowance.
+    /// The stream's acceptance allowance does not cover the message now.
     RateLimited,
     /// The node has no acceptance point now: it is in no dissemination
     /// epoch, so there is no epoch to count the retention from, or it
@@ -410,15 +404,9 @@ fn decide(
         return Err(AcceptRefusal::GapLimit);
     }
 
-    let size = accounted_size(message);
-    let covered = if source == DeliverySource::Publish {
-        // A publication draws on the stream's publication allowance and
-        // on nothing else. A stream the node does not track yet has the
-        // whole of it.
-        track.map_or(size <= ACCEPT_BUCKET_CAPACITY, |track| {
-            track.allows_publication(recovery.now, size)
-        })
-    } else {
+    // A publication made at the node is exempt from the allowance.
+    if source != DeliverySource::Publish {
+        let size = accounted_size(message);
         // What may be the stream's present uses the whole allowance: a
         // message above the head, and one for a gap still in its grace
         // period. What the node knows to be the stream's past leaves the
@@ -433,12 +421,12 @@ fn decide(
             size.saturating_add(ACCEPT_HEAD_RESERVE)
         };
         // A stream the node does not track yet has its whole allowance.
-        track.map_or(needed <= ACCEPT_BUCKET_CAPACITY, |track| {
+        let covered = track.map_or(needed <= ACCEPT_BUCKET_CAPACITY, |track| {
             track.allows(recovery.now, needed)
-        })
-    };
-    if !covered {
-        return Err(AcceptRefusal::RateLimited);
+        });
+        if !covered {
+            return Err(AcceptRefusal::RateLimited);
+        }
     }
 
     let stored = first.as_ref().is_none_or(|first| slot.contains(first));
@@ -522,9 +510,7 @@ fn record(
             // second content arrives at a position that is taken.
             SlotClass::New | SlotClass::Accepted | SlotClass::Settled => {}
         }
-        if source == DeliverySource::Publish {
-            track.charge_publication(now, accounted_size(message));
-        } else {
+        if source != DeliverySource::Publish {
             track.charge(now, accounted_size(message));
         }
         track.accepted_until(EpochIndex::new(own_expiry));

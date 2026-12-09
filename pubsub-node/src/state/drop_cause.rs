@@ -48,8 +48,7 @@ pub enum DropCause {
     /// streams as the node tracks, none of which may go.
     StreamLimit,
     /// The acceptance allowance of the publisher's stream does not cover
-    /// the message now; for a publication made at the node, the stream's
-    /// publication allowance does not.
+    /// the message now.
     RateLimited,
     /// A link message reached a node in the prototype profile, which does
     /// not speak the link vocabulary.

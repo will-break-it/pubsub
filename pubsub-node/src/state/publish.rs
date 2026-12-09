@@ -44,12 +44,16 @@
 //! # What limits a publication
 //!
 //! The application is the operator's own, and what it hands in is not
-//! held to what a peer's bytes are held to. Two limits apply to it all
-//! the same, since every node that receives the publication applies them:
-//! the size of a payload, checked here, and the rate of a stream, which is
-//! the publication allowance of the acceptance point. A publication above
-//! either would be dropped by the node's peers; it is refused here
-//! instead, and the application is told.
+//! held to what a peer's bytes are held to. The size of a payload is
+//! checked here all the same: every node that receives the publication
+//! refuses a larger one. The rate is not. A stream's acceptance allowance
+//! is for what peers bring, and a publication made at the node is exempt
+//! from it. An application that publishes on a stream faster than the
+//! node's peers accept of it (the allowance is the same at every node of
+//! this implementation: a burst of 1,048,576 bytes, then one message of
+//! the greatest payload a slot) is answered `Accepted` each time, and its
+//! peers drop what is beyond their allowance, find the gap, and recover
+//! the messages at the rate the allowance permits.
 
 use std::sync::Arc;
 
@@ -109,8 +113,7 @@ pub enum PublishRejection {
     /// The request names a publisher key the node has no signer for.
     NoLocalKey,
     /// The message path dropped the message, for this cause: the topic is
-    /// not one the node subscribes to, the key may not publish on it, the
-    /// stream's publication allowance does not cover the message now, and
+    /// not one the node subscribes to, the key may not publish on it, and
     /// so on. Never one of the causes that have a variant of their own.
     Check(DropCause),
     /// The node cannot number the publication.

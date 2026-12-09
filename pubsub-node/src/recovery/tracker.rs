@@ -28,10 +28,7 @@
 //!   position with two contents, and a first content whose body the store
 //!   did not keep. With it a second content is known for what it is and a
 //!   third is refused after the bodies are gone.
-//! - The stream's **acceptance allowance**, in bytes, refilled per tick,
-//!   and beside it the stream's **publication allowance**, of the same
-//!   capacity and refill, for what the node publishes on the stream
-//!   itself.
+//! - The stream's **acceptance allowance**, in bytes, refilled per tick.
 //! - The head the stream had at the start of each recent epoch, for the
 //!   horizon rule.
 //!
@@ -203,8 +200,8 @@ impl Contents {
     }
 }
 
-/// An allowance of a stream: bytes it may still have accepted, or the
-/// node may still publish on it, regained per tick up to a capacity.
+/// A stream's acceptance allowance: bytes it may still have accepted,
+/// regained per tick up to a capacity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RateBucket {
     /// The bytes left at tick `at`.
@@ -254,11 +251,6 @@ pub(crate) struct StreamTrack {
     /// By sequence number, at or above the floor.
     contents: BTreeMap<u64, Contents>,
     bucket: RateBucket,
-    /// The stream's publication allowance: what the node may still
-    /// publish on the stream itself. Kept apart from the acceptance
-    /// allowance, so that what peers bring of a stream takes nothing from
-    /// what the node may publish on it, and the other way round.
-    published: RateBucket,
     /// The epoch at whose install the last of the messages accepted on
     /// the stream expires, or would have, had the store kept it.
     held_until: EpochIndex,
@@ -311,7 +303,6 @@ impl StreamTrack {
             epoch_heads: VecDeque::new(),
             contents: BTreeMap::new(),
             bucket: RateBucket::full(now),
-            published: RateBucket::full(now),
             held_until: EpochIndex::ZERO,
         };
         let revealed = sequence.checked_sub(1).map(|last| (0, last));
@@ -753,17 +744,6 @@ impl StreamTrack {
     /// Take `bytes` from the stream's allowance.
     pub(crate) fn charge(&mut self, now: Tick, bytes: u64) {
         self.bucket.take(now, bytes);
-    }
-
-    /// Whether the stream's publication allowance at `now` covers a
-    /// publication of the node's accounted at `bytes`.
-    pub(crate) fn allows_publication(&self, now: Tick, bytes: u64) -> bool {
-        self.published.available(now) >= bytes
-    }
-
-    /// Take `bytes` from the stream's publication allowance.
-    pub(crate) fn charge_publication(&mut self, now: Tick, bytes: u64) {
-        self.published.take(now, bytes);
     }
 
     /// The highest sequence number accepted on the stream.

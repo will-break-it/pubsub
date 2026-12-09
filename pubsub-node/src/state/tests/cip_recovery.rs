@@ -22,10 +22,9 @@ use proptest::prelude::*;
 use super::super::recovery::{accept, Accepted};
 use super::super::*;
 use super::cip_message::{
-    assert_dropped_unchanged, bulk, clique_under, fingerprint, flood, forwarded, forwards, hash_of,
-    id, key, link, member, message, narrow_streams, notifications, plain, profile, publish,
-    receive, sign, sized, smallest_store, spread, store, strategies_of, topic_t, Entry, BULK, CAST,
-    EPOCH, NODE,
+    assert_dropped_unchanged, bulk, clique_under, flood, forwarded, forwards, hash_of, id, key,
+    link, member, message, narrow_streams, notifications, plain, profile, publish, receive, sign,
+    sized, smallest_store, spread, store, strategies_of, topic_t, Entry, BULK, CAST, EPOCH, NODE,
 };
 use super::*;
 use crate::chain::BlockRef;
@@ -1170,64 +1169,25 @@ fn a_stream_met_from_its_beginning_is_held_up_until_a_new_message_is_accepted() 
     }
 }
 
-// A publication takes nothing from the acceptance allowance of its
-// stream, and is held to an allowance of its own, of the same size: what
-// the node publishes and what its peers bring of one stream are counted
-// apart. Each regains one message of the largest payload in a tick.
+// The node's own publications are exempt, and take nothing from the
+// allowance of the node's stream.
 #[test]
-fn publications_have_an_allowance_apart_from_the_acceptance_allowance() {
+fn the_nodes_own_publications_are_exempt_from_the_allowance() {
     let mut state = node(RecoveryConfig::default());
-    for sequence in 0..15 {
+    for sequence in 0..20 {
         let own = largest(NODE, sequence);
         let (outcome, effects) = publish(&mut state, &own);
         assert_eq!(outcome, Ok(()), "sequence number {sequence}");
         assert_eq!(forwards(&effects), forwarded(&own, &[1, 2, 3]));
     }
-    // The sixteenth publication is refused, and nothing of it is kept.
-    let sixteenth = largest(NODE, 15);
-    let before = fingerprint(&state, &[&sixteenth]);
-    let (outcome, effects) = publish(&mut state, &sixteenth);
-    assert_eq!(outcome, Err(DropCause::RateLimited));
-    assert!(effects.is_empty());
-    assert_eq!(fingerprint(&state, &[&sixteenth]), before);
-
     // Messages of the same stream that a peer brings have the whole
-    // acceptance allowance, the sixteenth publication among them.
-    for sequence in 15..30 {
+    // allowance.
+    for sequence in 20..35 {
         assert_eq!(receive(&mut state, 1, &largest(NODE, sequence)).0, Ok(()));
     }
-    assert_dropped_unchanged(&mut state, 1, &largest(NODE, 30), DropCause::RateLimited);
-    // And what the peer brought took nothing from the publications.
-    assert_eq!(
-        publish(&mut state, &largest(NODE, 30)).0,
-        Err(DropCause::RateLimited)
-    );
-
-    // A tick gives each allowance one message back.
-    apply(&mut state, tick(START + 1));
-    assert_eq!(publish(&mut state, &largest(NODE, 30)).0, Ok(()));
-    assert_eq!(
-        publish(&mut state, &largest(NODE, 31)).0,
-        Err(DropCause::RateLimited)
-    );
-    assert_eq!(receive(&mut state, 1, &largest(NODE, 31)).0, Ok(()));
-    assert_dropped_unchanged(&mut state, 1, &largest(NODE, 32), DropCause::RateLimited);
-}
-
-// A publication of another publisher's message is held to the publication
-// allowance of that stream, as the node's own are.
-#[test]
-fn a_publication_of_another_publishers_message_is_held_to_the_same_allowance() {
-    let mut state = node(RecoveryConfig::default());
-    for sequence in 0..15 {
-        assert_eq!(publish(&mut state, &largest(4, sequence)).0, Ok(()));
-    }
-    assert_eq!(
-        publish(&mut state, &largest(4, 15)).0,
-        Err(DropCause::RateLimited)
-    );
-    // The stream of the node's own key has its own.
-    assert_eq!(publish(&mut state, &largest(NODE, 0)).0, Ok(()));
+    assert_dropped_unchanged(&mut state, 1, &largest(NODE, 35), DropCause::RateLimited);
+    // And a publication is still not held to it.
+    assert_eq!(publish(&mut state, &largest(NODE, 35)).0, Ok(()));
 }
 
 // ---- what the node remembers of the contents of a position -----------------
