@@ -152,20 +152,32 @@
 //!
 //! # Ranges
 //!
-//! The tracks say which ranges of which streams are missing, and the node
+//! The tracks say which ranges of which streams are missing. The node
 //! looks at them at every tick and after every answer to a request for a
-//! range ([`Requester::survey`], [`Requester::ask_ranges`]). A range is
-//! asked for once the application was told of it, and not while it is set
-//! aside because its publisher may not publish.
+//! range: it reads the tracks of the streams whose missing ranges changed
+//! since the last look ([`Requester::survey`]) and asks
+//! ([`Requester::ask_ranges`]). A range is asked for once the application
+//! was told of it, and not while it is set aside because its publisher may
+//! not publish.
 //!
 //! **What is asked.** One request names at most [`MAX_RANGE_LEN`] sequence
 //! numbers: the highest of the range, since the newest positions are the
 //! ones a peer is most likely to hold still. What an answer leaves is
 //! asked for next. At most one request is pending for a range.
 //!
-//! **In what order.** The range the node has known longest comes first.
-//! Of two ranges met at one look the higher is the older, and a part of a
-//! range that a message split is as old as the range was.
+//! **In what order.** The streams that have a range to ask for take
+//! turns, and a turn is one request. The stream whose turn came longest
+//! ago is the next; a stream the node begins to ask about comes after
+//! those that wait. A stream that cannot be asked about when its turn
+//! comes has had it: its allowance covers no recovered message, or no
+//! peer is free for any of its ranges. So one stream, whatever it has
+//! missing, takes one request in as many as there are streams that wait,
+//! and the ranges nobody can fill of some streams do not come before a
+//! range of another. Of the ranges of one stream the one the node has
+//! known longest comes first. Of two ranges met at one look the higher is
+//! the older, a part of a range that a message split is as old as the
+//! range was, and a range whose pass ended without it is from then on the
+//! youngest.
 //!
 //! **How many at once.** `max_inflight_total` requests for ranges may be
 //! pending at once, and `max_inflight_per_peer` requests at one peer,
@@ -173,25 +185,37 @@
 //! held to the first bound: what the node's numbering waits for is not
 //! kept waiting by ranges.
 //!
-//! **Whom.** The peer whose delivery revealed the range is asked first;
-//! after an answer that brought a message, the peer that sent it. Else
-//! the peers the node holds a link with on the topic take turns, in the
-//! order of their keys, the turn passing from range to range. A peer is
-//! asked if it is not struck, has not been asked for this range since the
-//! range last made progress, has room for a request, did not fail to
-//! answer a moment ago and did not say `Busy` a moment ago (below).
+//! **Whom.** The peer whose delivery revealed the range is asked first.
+//! After an answer that brought a message, the peer that sent it is asked
+//! for what is left, if its answer came within a tick of the request or
+//! brought every sequence number asked for. A peer that brought a part
+//! and brought it late is not preferred: without that rule a peer that
+//! answers every request at the last moment with one message, the
+//! highest or the lowest asked for, would be the only one asked. Else the peers the node holds a link with on
+//! the topic take turns, in the order of their keys, the turn passing
+//! from range to range. A peer is asked if it is not struck, has not been
+//! asked for this range since the range last made progress, has room for
+//! a request, did not fail to answer a moment ago and did not say `Busy`
+//! a moment ago (below).
 //!
 //! **A pass.** The peers asked for a range one after the other, without
 //! any bringing a message of it, are a *pass*. A pass ends when
-//! `range_peers_per_pass` peers were asked, when every linked peer that
-//! may be asked was, or when the node holds no link with a peer it may
-//! ask. The range is then left alone: for `retry_ticks`, after which the
-//! pass that follows asks the peers that were not asked yet; or, once
-//! every peer was asked, for `reask_ticks`, after which all of them may
-//! be asked again. The application is told of the first pass that ends
-//! so, and not again until the range has made progress
-//! ([`PassEnded::first`]). An answer that brings a message of the range
-//! makes it a range nobody was asked for.
+//! `range_peers_per_pass` peers were asked, or when every linked peer
+//! that may be asked was. The range is then left alone: for
+//! `retry_ticks`, after which the pass that follows asks the peers that
+//! were not asked yet; or, once every peer was asked, for `reask_ticks`,
+//! after which all of them may be asked again. The application is told of
+//! the first pass that ends so, and not again until the range has made
+//! progress ([`PassEnded::first`]). An answer that brings a message of
+//! the range makes it a range nobody was asked for.
+//!
+//! **Nobody to ask.** While the node holds no link on the topic with a
+//! peer it may ask, a range is not left alone: the first look that finds
+//! such a link asks. The application is told once that the range has
+//! nobody to ask, and not before `catchup_fallback_ticks` and
+//! `request_timeout_ticks` have passed since the epoch was installed, the
+//! time a round gives the links of an epoch to form. At the install
+//! itself no link has formed yet, and nobody is told so.
 //!
 //! **What counts as asked.** A peer that answered that it holds nothing
 //! of the range, that did not answer in time, or that sent a response the
@@ -205,8 +229,9 @@
 //! not asked as a pass counts it. It is asked for no range until the wait
 //! of a round's busy peer is over, and the range goes to another peer
 //! meanwhile. A range whose peers said `Busy` more than [`BUSY_RETRIES`]
-//! times in a row counts the last of them as asked, so that a range among
-//! busy peers has passes that end.
+//! times in a row, with no answer of another kind and no failure between
+//! them, counts the last of them as asked, so that a range among busy
+//! peers has passes that end.
 //!
 //! **A peer that does not answer.** A request has `request_timeout_ticks`.
 //! A peer that lets a request of either kind run out is asked for no
@@ -221,9 +246,19 @@
 //! load sends one: its answer arrives after the request's time, or after
 //! the range was filled by what a link brought.
 //!
-//! **An epoch install** lets go of the requests, the exclusions and the
-//! passes of the epoch before with its links: every range is asked for as
-//! one nobody was asked for. It keeps its age.
+//! **An epoch install** lets go of the requests, the exclusions, the
+//! waits for busy peers, the turns of the peers, the hints and the passes
+//! of the epoch before with its links: every range is one nobody was
+//! asked for, and is asked for at the first tick the node holds a link.
+//! It keeps its age, and its stream its turn.
+//!
+//! **What a look costs.** What the node does at a tick and for a response
+//! does not grow with what is missing. It reads the tracks that changed.
+//! It turns to one stream for each request it makes and to [`LOOK_SPAN`]
+//! streams more at the most, and a stream it turned to goes to the end of
+//! the line, so the looks that follow come to every stream. It wakes the
+//! ranges whose rest is over at this tick, and no other. An epoch install
+//! goes through every range once.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -757,16 +792,28 @@ pub(crate) struct Requester {
     /// The requests for ranges sent and not answered, by id: at most
     /// `max_inflight_total`, one for each range that is being asked for.
     asking: BTreeMap<u64, RangeAsk>,
-    /// What the node is doing about each missing range it asks for, by
-    /// stream and by the first sequence number of the range, as the
-    /// tracks had them at the last look ([`survey`](Self::survey)). As
-    /// many as the tracks have declared ranges.
-    hunts: BTreeMap<StreamKey, BTreeMap<u64, Hunt>>,
-    /// The streams whose acceptance allowance covers a recovered message
-    /// now, as the last look found.
-    ready: BTreeSet<StreamKey>,
+    /// What the node is doing about the missing ranges it asks for, by
+    /// stream, as the tracks had them when the stream was last looked at
+    /// ([`survey`](Self::survey)). As many ranges as the tracks have
+    /// declared.
+    hunts: BTreeMap<StreamKey, Chase>,
+    /// The streams that have a range nothing is being done about at the
+    /// moment, each under the number of its turn ([`Chase::turn`]): the
+    /// lowest is the next to be asked about. A look at the ranges reads
+    /// this and not every range.
+    queue: BTreeSet<(u64, StreamKey)>,
+    /// The streams that have a range left alone, each under the tick at
+    /// which one of its ranges is to be asked for again. An entry whose
+    /// stream has no such range any more is dropped when its tick comes.
+    wakes: BTreeSet<(Tick, StreamKey)>,
+    /// The number of the next turn a stream is given.
+    next_turn: u64,
     /// The age of the next range the node begins to ask for.
     next_age: u64,
+    /// The tick at which the epoch the node is in was installed. A range
+    /// nobody can be asked for is told to the application only once the
+    /// links of the epoch had the time a round gives them.
+    epoch_began: Tick,
     /// For ranges that are missing and not asked for yet: the peer whose
     /// delivery revealed the range, by stream and by the last sequence
     /// number of the range. At most as many per stream as it tracks
@@ -798,8 +845,11 @@ impl Default for Requester {
             lapses: Vec::new(),
             asking: BTreeMap::new(),
             hunts: BTreeMap::new(),
-            ready: BTreeSet::new(),
+            queue: BTreeSet::new(),
+            wakes: BTreeSet::new(),
+            next_turn: 0,
             next_age: 0,
+            epoch_began: 0,
             hints: BTreeMap::new(),
             turns: BTreeMap::new(),
             excluded: BTreeMap::new(),
@@ -852,8 +902,16 @@ impl Requester {
         self.excluded.clear();
         self.busy_until.clear();
         self.turns.clear();
-        for hunt in self.hunts.values_mut().flat_map(BTreeMap::values_mut) {
-            hunt.begin_anew();
+        // The peer whose delivery revealed a range that is not asked for
+        // yet was a peer of the epoch before, too.
+        self.hints.clear();
+        self.wakes.clear();
+        self.epoch_began = now;
+        for (stream, chase) in &mut self.hunts {
+            for hunt in chase.ranges.values_mut() {
+                hunt.begin_anew();
+            }
+            self.queue.insert((chase.turn, stream.clone()));
         }
         self.caught_up.retain(|topic, _| topics.contains(topic));
         self.rounds = topics
@@ -870,11 +928,14 @@ impl Requester {
     pub(crate) fn stop(&mut self) {
         self.pending.clear();
         self.rounds.clear();
-        self.asking.clear();
-        for hunt in self.hunts.values_mut().flat_map(BTreeMap::values_mut) {
-            if matches!(hunt.attempt, Attempt::InFlight(_)) {
-                hunt.attempt = Attempt::Idle;
+        for (id, ask) in std::mem::take(&mut self.asking) {
+            let hunts = self.hunts.get_mut(&ask.stream).into_iter();
+            for hunt in hunts.flat_map(|chase| chase.ranges.values_mut()) {
+                if hunt.attempt == Attempt::InFlight(id) {
+                    hunt.attempt = Attempt::Idle;
+                }
             }
+            self.requeue(&ask.stream);
         }
     }
 
@@ -1483,6 +1544,18 @@ impl Requester {
 
 // ---- ranges ----------------------------------------------------------------
 
+/// How many streams one look at the ranges turns to without a request to
+/// show for it, at the most. A stream that cannot be asked about at the
+/// moment passes its turn, and the look goes on with the next; this bounds
+/// what a look costs when many streams wait. A constant of the
+/// implementation, not a setting.
+const LOOK_SPAN: usize = 32;
+
+/// How many ticks after its request an answer is still a prompt one. The
+/// request can go out late in one tick and the answer come early in the
+/// next. A constant of the implementation, not a setting.
+const PROMPT_TICKS: u64 = 1;
+
 /// A request for a range the node sent and has no answer to yet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RangeAsk {
@@ -1492,6 +1565,8 @@ pub(crate) struct RangeAsk {
     pub(crate) stream: StreamKey,
     /// The sequence numbers it asks for.
     pub(crate) range: SeqRange,
+    /// The tick at which it was sent.
+    sent: Tick,
     /// The tick from which it is no longer waited for.
     deadline: Tick,
 }
@@ -1499,8 +1574,12 @@ pub(crate) struct RangeAsk {
 /// How a request for a range ended, as the range's hunt takes it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RangeOutcome {
-    /// The answer brought a message the node accepted.
-    Progress,
+    /// The answer brought a message the node accepted. `whole` says that
+    /// its run was every sequence number the request named: a peer that
+    /// held all of one request is likely to hold what is left below it.
+    /// A run that is a part says nothing of the kind: what a peer serves
+    /// ends where it holds no more, or where its allowance does.
+    Progress { whole: bool },
     /// The answer was one a peer may give and brought nothing the node
     /// accepted: it was empty, or held only what the node has or refuses.
     Nothing,
@@ -1523,26 +1602,26 @@ pub(crate) struct RangeLapse {
     pub(crate) why: Lapse,
 }
 
-/// What the tracks say of one stream that has a missing range.
+/// What the tracks say of one stream whose missing ranges may have
+/// changed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Sought {
     /// The stream.
     pub(crate) stream: StreamKey,
-    /// Its missing ranges, ascending, declared or not.
+    /// Its missing ranges, ascending, declared or not. None for a stream
+    /// that has none, or is tracked no longer.
     pub(crate) gaps: Vec<GapEntry>,
-    /// Whether the stream's acceptance allowance covers a recovered
-    /// message now.
-    pub(crate) ready: bool,
 }
 
-/// A pass of requests for a range that ended without the range.
+/// A pass of requests for a range that ended without the range, or a
+/// range the node has nobody to ask for.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PassEnded {
     pub(crate) stream: StreamKey,
     pub(crate) range: SeqRange,
     pub(crate) reason: UnrecoverableReason,
-    /// Whether this is the first pass that ended so since the range last
-    /// made progress: the one the application is told of.
+    /// Whether this is the first time since the range last made progress:
+    /// the one the application is told of.
     pub(crate) first: bool,
 }
 
@@ -1570,7 +1649,7 @@ struct Exclusion {
 /// What the node is doing about a range at the moment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Attempt {
-    /// Nothing: a peer is asked at the next look.
+    /// Nothing: a peer is asked when the stream's turn comes.
     Idle,
     /// The request with this id is pending.
     InFlight(u64),
@@ -1586,8 +1665,10 @@ struct Hunt {
     /// The last sequence number of the range, as the tracks had it at the
     /// last look.
     last: u64,
-    /// When the node began to ask for the range, among all ranges: the
-    /// lower was first. A part of a range is as old as the range was.
+    /// When the node began to ask for the range, among the ranges of its
+    /// stream: the lower was first. A part of a range is as old as the
+    /// range was, and a range whose pass ended without it is from then on
+    /// the youngest.
     age: u64,
     /// The peers asked since the range last made progress, without any.
     /// Each is one the node held a link with on the topic.
@@ -1596,12 +1677,16 @@ struct Hunt {
     pass: usize,
     /// How often in a row a peer said `Busy` when asked for the range.
     busy: u8,
-    /// Whether the application was told that a pass ended without the
-    /// range, since the range last made progress.
+    /// Whether the application was told that the range is not recovered,
+    /// since the range last made progress.
     reported: bool,
+    /// Whether the last look at the range found nobody to ask, and the
+    /// gap report says so.
+    alone: bool,
     /// The peer that is asked first: the one whose delivery revealed the
     /// range, until an answer of it brings nothing; then the one whose
-    /// answer last brought a message.
+    /// answer last brought a message, if that answer was prompt or
+    /// brought all it was asked for.
     hint: Option<PeerId>,
     attempt: Attempt,
 }
@@ -1615,8 +1700,17 @@ impl Hunt {
             pass: 0,
             busy: 0,
             reported: false,
+            alone: false,
             hint,
             attempt: Attempt::Idle,
+        }
+    }
+
+    /// The id of the request pending for the range, if one is.
+    fn in_flight(&self) -> Option<u64> {
+        match self.attempt {
+            Attempt::InFlight(id) => Some(id),
+            Attempt::Idle | Attempt::Resting { .. } => None,
         }
     }
 
@@ -1627,6 +1721,7 @@ impl Hunt {
         self.pass = 0;
         self.busy = 0;
         self.reported = false;
+        self.alone = false;
         self.hint = None;
         self.attempt = Attempt::Idle;
     }
@@ -1640,16 +1735,22 @@ impl Hunt {
         }
     }
 
-    /// The request to `peer` ended as `outcome` says.
-    fn take(&mut self, peer: &PeerId, outcome: RangeOutcome) {
+    /// The request to `peer` ended as `outcome` says. `prompt` says that
+    /// an answer came within a tick of the request.
+    fn take(&mut self, peer: &PeerId, outcome: RangeOutcome, prompt: bool) {
         self.attempt = Attempt::Idle;
+        // Whatever is not a `Busy` ends a row of them.
+        if outcome != RangeOutcome::Busy {
+            self.busy = 0;
+        }
         match outcome {
-            RangeOutcome::Progress => {
+            RangeOutcome::Progress { whole } => {
                 self.asked.clear();
                 self.pass = 0;
-                self.busy = 0;
                 self.reported = false;
-                self.hint = Some(peer.clone());
+                // A peer that brought little and late is not asked for
+                // the rest ahead of the others: the turn passes.
+                self.hint = (whole || prompt).then(|| peer.clone());
             }
             RangeOutcome::Nothing | RangeOutcome::Failed(Lapse::TimedOut | Lapse::Refused) => {
                 self.nothing_from(peer);
@@ -1671,6 +1772,29 @@ impl Hunt {
             }
         }
     }
+}
+
+/// What the node is doing about the missing ranges of one stream.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Chase {
+    /// By the first sequence number of the range. Never empty.
+    ranges: BTreeMap<u64, Hunt>,
+    /// The number of the stream's turn among the streams: the stream with
+    /// the lowest is asked about first. A stream is given the next number
+    /// when the node first asks for a range of it, and each time its turn
+    /// has come.
+    turn: u64,
+}
+
+/// What a look did about one range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Step {
+    /// A peer was asked for it.
+    Asked,
+    /// Its pass ended, and it is left alone for a while.
+    Rested,
+    /// Nobody can be asked for it at this look.
+    Waits,
 }
 
 /// The highest sequence numbers of the range from `first` to `last`, as
@@ -1745,8 +1869,10 @@ impl Requester {
             && self.pending_at(peer) < limits.per_peer
     }
 
-    /// Bring the hunts in line with the tracks: `sought` has every stream
-    /// with a missing range.
+    /// Bring the hunts in line with the tracks: `changed` has every
+    /// stream whose missing ranges may have changed since the last look,
+    /// each with its ranges as they are now. What the node is doing about
+    /// the ranges of any other stream stays as it is, and is not read.
     ///
     /// A range is asked for once it is declared, and not while it is set
     /// aside because its publisher may not publish. A range the hunts
@@ -1755,113 +1881,217 @@ impl Requester {
     /// it. What the hunts knew of a range that is gone is let go, and a
     /// request that was pending for it alone is pending no longer: its
     /// answer answers nothing.
-    pub(crate) fn survey(&mut self, sought: &[Sought]) {
-        let mut before = std::mem::take(&mut self.hunts);
-        let mut waiting = std::mem::take(&mut self.hints);
-        self.ready.clear();
-        for stream in sought {
-            let known = before.remove(&stream.stream).unwrap_or_default();
-            let mut kept_hints = waiting.remove(&stream.stream).unwrap_or_default();
-            let mut hunts = BTreeMap::new();
-            // The higher range of two that are met at one look is the
-            // older: the newest positions are asked for first.
-            for gap in stream.gaps.iter().rev() {
-                let (first, last) = (gap.range.first(), gap.range.last());
-                let asked_for = gap.declared
-                    && gap.unrecoverable != Some(UnrecoverableReason::PublisherNotAcceptable);
-                if !asked_for {
-                    continue;
-                }
-                // A range is what is left of the range that held its
-                // first sequence number at the last look.
-                let inherited = known
-                    .range(..=first)
-                    .next_back()
-                    .filter(|(_, hunt)| hunt.last >= first)
-                    .map(|(_, hunt)| Hunt {
-                        last,
-                        ..hunt.clone()
-                    });
-                let hunt = inherited.unwrap_or_else(|| {
-                    let age = self.next_age;
-                    self.next_age = age.saturating_add(1);
-                    Hunt::new(last, age, kept_hints.remove(&last))
-                });
-                hunts.insert(first, hunt);
-            }
-            // A hint waits for a range that is not asked for yet.
-            kept_hints.retain(|last, _| {
-                stream
-                    .gaps
-                    .iter()
-                    .any(|gap| gap.range.last() == *last && !hunts.contains_key(&gap.range.first()))
-            });
-            if !kept_hints.is_empty() {
-                self.hints.insert(stream.stream.clone(), kept_hints);
-            }
-            if !hunts.is_empty() {
-                if stream.ready {
-                    self.ready.insert(stream.stream.clone());
-                }
-                self.hunts.insert(stream.stream.clone(), hunts);
-            }
+    pub(crate) fn survey(&mut self, changed: &[Sought]) {
+        for sought in changed {
+            self.survey_stream(sought);
         }
-        let in_flight: BTreeSet<u64> = self
-            .hunts
+    }
+
+    /// [`survey`](Self::survey) for one stream.
+    fn survey_stream(&mut self, sought: &Sought) {
+        let stream = &sought.stream;
+        let mut kept_hints = self.hints.remove(stream).unwrap_or_default();
+        let (mut known, turn) = match self.hunts.remove(stream) {
+            Some(chase) => {
+                self.queue.remove(&(chase.turn, stream.clone()));
+                (chase.ranges, Some(chase.turn))
+            }
+            None => (BTreeMap::new(), None),
+        };
+        let was_pending: BTreeSet<u64> = known.values().filter_map(Hunt::in_flight).collect();
+        let mut ranges = BTreeMap::new();
+        // The higher range of two that are met at one look is the older:
+        // the newest positions are asked for first.
+        for gap in sought.gaps.iter().rev() {
+            let (first, last) = (gap.range.first(), gap.range.last());
+            let asked_for = gap.declared
+                && gap.unrecoverable != Some(UnrecoverableReason::PublisherNotAcceptable);
+            if !asked_for {
+                continue;
+            }
+            // A range is what is left of the range that held its first
+            // sequence number at the last look. The lowest part of that
+            // range is the last to take its record, and takes it whole.
+            let held_at = known
+                .range(..=first)
+                .next_back()
+                .filter(|(_, hunt)| hunt.last >= first)
+                .map(|(at, _)| *at);
+            let inherited = match held_at {
+                Some(at) if at == first => known.remove(&at),
+                Some(at) => known.get(&at).cloned(),
+                None => None,
+            };
+            let hunt = if let Some(hunt) = inherited {
+                Hunt { last, ..hunt }
+            } else {
+                let age = self.take_age();
+                Hunt::new(last, age, kept_hints.remove(&last))
+            };
+            ranges.insert(first, hunt);
+        }
+        // A hint waits for a range that is not asked for yet.
+        kept_hints.retain(|last, _| {
+            sought
+                .gaps
+                .iter()
+                .any(|gap| gap.range.last() == *last && !ranges.contains_key(&gap.range.first()))
+        });
+        if !kept_hints.is_empty() {
+            self.hints.insert(stream.clone(), kept_hints);
+        }
+        let pending: BTreeSet<u64> = ranges.values().filter_map(Hunt::in_flight).collect();
+        for id in was_pending.difference(&pending) {
+            self.asking.remove(id);
+        }
+        if ranges.is_empty() {
+            return;
+        }
+        // A stream the node begins to ask about comes after the streams
+        // that wait for their turn.
+        let turn = turn.unwrap_or_else(|| self.take_turn_number());
+        self.hunts.insert(stream.clone(), Chase { ranges, turn });
+        self.requeue(stream);
+    }
+
+    /// The age of a range the node begins to ask for now.
+    fn take_age(&mut self) -> u64 {
+        let age = self.next_age;
+        self.next_age = age.saturating_add(1);
+        age
+    }
+
+    /// The number of the next turn.
+    fn take_turn_number(&mut self) -> u64 {
+        let turn = self.next_turn;
+        self.next_turn = turn.saturating_add(1);
+        turn
+    }
+
+    /// Bring the record of the streams that have a range to ask for in
+    /// line with the ranges of `stream`.
+    fn requeue(&mut self, stream: &StreamKey) {
+        let Some(chase) = self.hunts.get(stream) else {
+            return;
+        };
+        let entry = (chase.turn, stream.clone());
+        let waiting = chase
+            .ranges
             .values()
-            .flat_map(BTreeMap::values)
-            .filter_map(|hunt| match hunt.attempt {
-                Attempt::InFlight(id) => Some(id),
-                _ => None,
-            })
-            .collect();
-        self.asking.retain(|id, _| in_flight.contains(id));
+            .any(|hunt| hunt.attempt == Attempt::Idle);
+        if waiting {
+            self.queue.insert(entry);
+        } else {
+            self.queue.remove(&entry);
+        }
+    }
+
+    /// The turn of `stream` has come: it is the last in line from here
+    /// on.
+    fn pass_turn(&mut self, stream: &StreamKey) {
+        let turn = self.take_turn_number();
+        if let Some(chase) = self.hunts.get_mut(stream) {
+            self.queue.remove(&(chase.turn, stream.clone()));
+            chase.turn = turn;
+        }
+        self.requeue(stream);
+    }
+
+    /// The ranges whose rest is over by `now` are ranges to ask for
+    /// again.
+    fn wake(&mut self, now: Tick) {
+        while self.wakes.first().is_some_and(|(until, _)| *until <= now) {
+            let Some((_, stream)) = self.wakes.pop_first() else {
+                return;
+            };
+            let hunts = self.hunts.get_mut(&stream).into_iter();
+            for hunt in hunts.flat_map(|chase| chase.ranges.values_mut()) {
+                if let Attempt::Resting { until, anew } = hunt.attempt {
+                    if until <= now {
+                        hunt.attempt = Attempt::Idle;
+                        hunt.pass = 0;
+                        if anew {
+                            hunt.asked.clear();
+                        }
+                    }
+                }
+            }
+            self.requeue(&stream);
+        }
     }
 
     /// Ask for the ranges that are to be asked for at `now`, in the epoch
-    /// `epoch`, the oldest first, while fewer requests for ranges are
-    /// pending than may be at once; and end the passes that have nobody
-    /// left to ask. The module's documentation has the rules.
+    /// `epoch`, while fewer requests for ranges are pending than may be
+    /// at once; and end the passes that have nobody left to ask. The
+    /// streams take turns, and a turn is one request. `ready` says
+    /// whether a stream's acceptance allowance covers a recovered message
+    /// now: a stream for which it does not passes its turn. The module's
+    /// documentation has the rules.
+    ///
+    /// A look turns to a stream for each request it makes, and to
+    /// [`LOOK_SPAN`] streams more at the most, however many wait.
     pub(crate) fn ask_ranges(
         &mut self,
         now: Tick,
         epoch: EpochIndex,
         limits: &AskLimits,
         peers: &dyn Neighbours,
+        ready: &dyn Fn(&StreamKey) -> bool,
     ) -> Sweep {
         let mut sweep = Sweep::default();
         self.busy_until.retain(|_, until| *until > now);
-        let mut due: Vec<(u64, StreamKey, u64)> = Vec::new();
-        for (stream, hunts) in &mut self.hunts {
-            for (first, hunt) in hunts {
-                if let Attempt::Resting { until, anew } = hunt.attempt {
-                    if until > now {
-                        continue;
-                    }
-                    hunt.attempt = Attempt::Idle;
-                    hunt.pass = 0;
-                    if anew {
-                        hunt.asked.clear();
-                    }
-                }
-                if hunt.attempt == Attempt::Idle && self.ready.contains(stream) {
-                    due.push((hunt.age, stream.clone(), *first));
-                }
-            }
-        }
-        // By age, and among the parts of one range the highest first.
-        due.sort_by(|a, b| (a.0, &a.1, b.2).cmp(&(b.0, &b.1, a.2)));
+        self.wake(now);
         let mut linked: BTreeMap<TopicId, Vec<PeerId>> = BTreeMap::new();
-        for (_, stream, first) in due {
-            if self.asking.len() >= limits.ranges_total {
+        // The turns that brought no request: in a row, and in all.
+        let (mut in_a_row, mut in_vain) = (0_usize, 0_usize);
+        while self.asking.len() < limits.ranges_total
+            && in_vain < LOOK_SPAN
+            && in_a_row < self.queue.len()
+        {
+            let Some((_, stream)) = self.queue.first().cloned() else {
                 break;
-            }
+            };
             let linked = linked
                 .entry(stream.topic.clone())
                 .or_insert_with(|| peers.linked(&stream.topic));
-            self.pursue(&stream, first, linked, now, epoch, limits, &mut sweep);
+            let asked =
+                ready(&stream) && self.take_turn(&stream, linked, now, epoch, limits, &mut sweep);
+            self.pass_turn(&stream);
+            if asked {
+                in_a_row = 0;
+            } else {
+                in_a_row = in_a_row.saturating_add(1);
+                in_vain = in_vain.saturating_add(1);
+            }
         }
         sweep
+    }
+
+    /// The turn of `stream`: ask a peer for one of its ranges, the one
+    /// the node has known longest first and among the parts of one range
+    /// the highest. Returns whether a request was made.
+    fn take_turn(
+        &mut self,
+        stream: &StreamKey,
+        linked: &[PeerId],
+        now: Tick,
+        epoch: EpochIndex,
+        limits: &AskLimits,
+        sweep: &mut Sweep,
+    ) -> bool {
+        let Some(chase) = self.hunts.get(stream) else {
+            return false;
+        };
+        let mut due: Vec<(u64, u64)> = chase
+            .ranges
+            .iter()
+            .filter(|(_, hunt)| hunt.attempt == Attempt::Idle)
+            .map(|(first, hunt)| (hunt.age, *first))
+            .collect();
+        due.sort_by(|a, b| (a.0, b.1).cmp(&(b.0, a.1)));
+        due.into_iter().any(|(_, first)| {
+            self.pursue(stream, first, linked, now, epoch, limits, sweep) == Step::Asked
+        })
     }
 
     /// Ask a peer for the range of `stream` that begins at `first`, or
@@ -1879,45 +2109,47 @@ impl Requester {
         epoch: EpochIndex,
         limits: &AskLimits,
         sweep: &mut Sweep,
-    ) {
-        let Some(hunt) = self.hunts.get(stream).and_then(|hunts| hunts.get(&first)) else {
-            return;
+    ) -> Step {
+        let Some(hunt) = self
+            .hunts
+            .get(stream)
+            .and_then(|chase| chase.ranges.get(&first))
+        else {
+            return Step::Waits;
         };
         let Some(range) = SeqRange::new(first, hunt.last) else {
-            return;
+            return Step::Waits;
         };
         let may_be_asked = |peer: &&PeerId| !self.struck.contains(*peer);
-        let nobody = !linked.iter().any(|peer| may_be_asked(&peer));
+        if !linked.iter().any(|peer| may_be_asked(&peer)) {
+            // The node holds no link with a peer it may ask. The range
+            // is not left alone for it: the first look that finds a link
+            // asks. The application is told once the links of the epoch
+            // had the time a round gives them, and not at the install,
+            // when no link has formed yet.
+            let patience = limits.fallback_ticks.saturating_add(limits.timeout_ticks);
+            if !hunt.alone && now >= self.epoch_began.saturating_add(patience) {
+                self.end_pass(stream, first, range, None, sweep);
+            }
+            return Step::Waits;
+        }
         let somebody_left = linked
             .iter()
             .filter(may_be_asked)
             .any(|peer| !hunt.asked.contains(peer));
-        // Why the pass ends here, and for how long the range rests.
-        let ends = if nobody {
-            Some((UnrecoverableReason::NoPeers, limits.retry_ticks, false))
-        } else if !somebody_left {
-            Some((UnrecoverableReason::NoPeerHadIt, limits.reask_ticks, true))
+        // Whether the pass ends here: for how long the range rests, and
+        // whether all peers may be asked after it.
+        let ends = if !somebody_left {
+            Some((limits.reask_ticks, true))
         } else if hunt.pass >= limits.pass_peers {
-            Some((UnrecoverableReason::NoPeerHadIt, limits.retry_ticks, false))
+            Some((limits.retry_ticks, false))
         } else {
             None
         };
-        if let Some((reason, rest, anew)) = ends {
-            let told = hunt.reported;
-            if let Some(hunt) = self.hunt_mut(stream, first) {
-                hunt.attempt = Attempt::Resting {
-                    until: now.saturating_add(rest),
-                    anew,
-                };
-                hunt.reported = true;
-            }
-            sweep.ended.push(PassEnded {
-                stream: stream.clone(),
-                range,
-                reason,
-                first: !told,
-            });
-            return;
+        if let Some((rest, anew)) = ends {
+            let until = now.saturating_add(rest);
+            self.end_pass(stream, first, range, Some((until, anew)), sweep);
+            return Step::Rested;
         }
         let free = |peer: &&PeerId| !hunt.asked.contains(*peer) && self.is_free(peer, now, limits);
         let hinted = hunt
@@ -1939,10 +2171,10 @@ impl Requester {
         // Somebody is left who cannot be asked at this tick: the range
         // waits for the next look.
         let Some(peer) = next else {
-            return;
+            return Step::Waits;
         };
         let Some(chunk) = top_chunk(first, range.last()) else {
-            return;
+            return Step::Waits;
         };
         if hinted.is_none() {
             self.turns.insert(stream.topic.clone(), peer.clone());
@@ -1955,11 +2187,13 @@ impl Requester {
                 peer: peer.clone(),
                 stream: stream.clone(),
                 range: chunk,
+                sent: now,
                 deadline: now.saturating_add(limits.timeout_ticks),
             },
         );
         if let Some(hunt) = self.hunt_mut(stream, first) {
             hunt.attempt = Attempt::InFlight(request_id);
+            hunt.alone = false;
         }
         sweep.asks.push((
             peer,
@@ -1972,10 +2206,52 @@ impl Requester {
                 last: chunk.last(),
             },
         ));
+        Step::Asked
+    }
+
+    /// A pass of requests for `range`, the range of `stream` that begins
+    /// at `first`, ends without it, and `sweep` has it for the gap
+    /// report and for the application.
+    ///
+    /// With `rest`, peers were asked and none had it: the range is left
+    /// alone until the tick given, after which all peers may be asked
+    /// again if the flag says so, and it is from here on the youngest
+    /// range of its stream, behind those nobody was asked for yet.
+    /// Without, the node holds no link with a peer it may ask: the range
+    /// is not left alone.
+    fn end_pass(
+        &mut self,
+        stream: &StreamKey,
+        first: u64,
+        range: SeqRange,
+        rest: Option<(Tick, bool)>,
+        sweep: &mut Sweep,
+    ) {
+        let age = rest.map(|_| self.take_age());
+        let Some(hunt) = self.hunt_mut(stream, first) else {
+            return;
+        };
+        let told = hunt.reported;
+        hunt.reported = true;
+        let reason = if let (Some((until, anew)), Some(age)) = (rest, age) {
+            hunt.attempt = Attempt::Resting { until, anew };
+            hunt.age = age;
+            self.wakes.insert((until, stream.clone()));
+            UnrecoverableReason::NoPeerHadIt
+        } else {
+            hunt.alone = true;
+            UnrecoverableReason::NoPeers
+        };
+        sweep.ended.push(PassEnded {
+            stream: stream.clone(),
+            range,
+            reason,
+            first: !told,
+        });
     }
 
     fn hunt_mut(&mut self, stream: &StreamKey, first: u64) -> Option<&mut Hunt> {
-        self.hunts.get_mut(stream)?.get_mut(&first)
+        self.hunts.get_mut(stream)?.ranges.get_mut(&first)
     }
 
     /// The request for a range `request_id` if it is pending at `from`:
@@ -1999,15 +2275,29 @@ impl Requester {
             .is_some_and(|ask| ask.peer == *from)
     }
 
-    /// The request `request_id`, which was `ask`, ended as `outcome`
-    /// says: every range it was pending for takes it. Returns the ranges
-    /// that had been reported as not recovered and made progress now, as
-    /// they were at the last look.
+    /// The request `request_id`, which was `ask`, ended at `now` as
+    /// `outcome` says: every range it was pending for takes it. Returns
+    /// the ranges that had been reported as not recovered and made
+    /// progress now, as they were at the last look.
     pub(crate) fn range_ended(
         &mut self,
         request_id: u64,
         ask: &RangeAsk,
         outcome: RangeOutcome,
+        now: Tick,
+    ) -> Vec<SeqRange> {
+        let prompt = now <= ask.sent.saturating_add(PROMPT_TICKS);
+        self.end_range(request_id, ask, outcome, prompt)
+    }
+
+    /// [`range_ended`](Self::range_ended), with whether the answer was a
+    /// prompt one.
+    fn end_range(
+        &mut self,
+        request_id: u64,
+        ask: &RangeAsk,
+        outcome: RangeOutcome,
+        prompt: bool,
     ) -> Vec<SeqRange> {
         if let RangeOutcome::Failed(why) = outcome {
             self.range_lapses.push(RangeLapse {
@@ -2018,16 +2308,17 @@ impl Requester {
             });
         }
         let mut resumed = Vec::new();
-        let hunts = self.hunts.get_mut(&ask.stream).into_iter().flatten();
-        for (first, hunt) in hunts {
+        let hunts = self.hunts.get_mut(&ask.stream).into_iter();
+        for (first, hunt) in hunts.flat_map(|chase| chase.ranges.iter_mut()) {
             if hunt.attempt != Attempt::InFlight(request_id) {
                 continue;
             }
-            if outcome == RangeOutcome::Progress && hunt.reported {
+            if matches!(outcome, RangeOutcome::Progress { .. }) && hunt.reported {
                 resumed.extend(SeqRange::new(*first, hunt.last));
             }
-            hunt.take(&ask.peer, outcome);
+            hunt.take(&ask.peer, outcome, prompt);
         }
+        self.requeue(&ask.stream);
         resumed
     }
 
@@ -2042,7 +2333,7 @@ impl Requester {
         now: Tick,
         limits: &AskLimits,
     ) {
-        self.range_ended(request_id, ask, RangeOutcome::Busy);
+        self.end_range(request_id, ask, RangeOutcome::Busy, false);
         self.ranges_busy(&ask.peer, now, limits);
         self.heads_busy(&ask.peer, None, now, limits);
     }
@@ -2054,7 +2345,7 @@ impl Requester {
         self.busy_until
             .insert(peer.clone(), now.saturating_add(limits.busy_wait));
         for (id, ask) in self.take_asks(|ask| ask.peer == *peer) {
-            self.range_ended(id, &ask, RangeOutcome::Busy);
+            self.end_range(id, &ask, RangeOutcome::Busy, false);
         }
     }
 
@@ -2076,7 +2367,7 @@ impl Requester {
     /// failed, and each excludes its peer for a while.
     fn expire_ranges(&mut self, now: Tick, limits: &AskLimits) {
         for (id, ask) in self.take_asks(|ask| ask.deadline <= now) {
-            self.range_ended(id, &ask, RangeOutcome::Failed(Lapse::TimedOut));
+            self.end_range(id, &ask, RangeOutcome::Failed(Lapse::TimedOut), false);
             self.exclude(&ask.peer, now, limits);
         }
     }
@@ -2085,7 +2376,7 @@ impl Requester {
     /// pending at it have failed. The peer is not excluded for it.
     fn ranges_gone(&mut self, peer: &PeerId) {
         for (id, ask) in self.take_asks(|ask| ask.peer == *peer) {
-            self.range_ended(id, &ask, RangeOutcome::Failed(Lapse::SessionEnded));
+            self.end_range(id, &ask, RangeOutcome::Failed(Lapse::SessionEnded), false);
         }
     }
 }
@@ -2380,8 +2671,8 @@ mod tests {
 
     use super::{
         bound_below, check_heads, check_run, pages_ahead, top_chunk, AskLimits, Completed, Gate,
-        GivenUp, Lapse, Neighbours, OwnKeys, PageEnd, RangeAsk, RangeOutcome, Requester, Settled,
-        Sought, Sweep, Violation,
+        GivenUp, Lapse, Neighbours, OwnKeys, PageEnd, PassEnded, RangeAsk, RangeOutcome, Requester,
+        Settled, Sought, Sweep, Violation, BUSY_RETRIES, LOOK_SPAN,
     };
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
@@ -3386,6 +3677,7 @@ mod tests {
             peer: peer_of(0xee),
             stream: stream(),
             range: span(first, last),
+            sent: 90,
             deadline: 100,
         }
     }
@@ -3748,7 +4040,6 @@ mod tests {
                     unrecoverable: None,
                 })
                 .collect(),
-            ready: true,
         }
     }
 
@@ -3773,7 +4064,7 @@ mod tests {
         peers: &Picks,
     ) -> Sweep {
         requester.survey(sought);
-        requester.ask_ranges(now, EpochIndex::new(7), limits, peers)
+        requester.ask_ranges(now, EpochIndex::new(7), limits, peers, &|_| true)
     }
 
     /// The requests of `sweep` as `(peer, first, last)`.
@@ -3785,13 +4076,19 @@ mod tests {
             .collect()
     }
 
-    /// Each request of `sweep` ends as `outcome` says.
+    /// Each request of `sweep` ends as `outcome` says, at the tick it was
+    /// sent.
     fn end_each(requester: &mut Requester, sweep: &Sweep, outcome: RangeOutcome) {
+        end_each_at(requester, sweep, outcome, 0);
+    }
+
+    /// Each request of `sweep` ends as `outcome` says, at `now`.
+    fn end_each_at(requester: &mut Requester, sweep: &Sweep, outcome: RangeOutcome, now: u64) {
         for (peer, request) in &sweep.asks {
             let ask = requester
                 .take_range(peer, request.request_id)
                 .expect("pending at its peer");
-            requester.range_ended(request.request_id, &ask, outcome);
+            requester.range_ended(request.request_id, &ask, outcome, now);
         }
     }
 
@@ -3821,29 +4118,27 @@ mod tests {
         let first = look(&mut requester, &whole, 1, &limits, &peers);
         assert_eq!(asks_of(&first), [(a.clone(), 0, 9)]);
         end_each(&mut requester, &first, RangeOutcome::Nothing);
-        // A younger range on another stream.
-        let both = [
-            sought(stream(), &[(0, 3), (5, 9)]),
-            sought(stream_of(2), &[(0, 0)]),
-        ];
-        let second = look(&mut requester, &both, 1, &limits, &peers);
+        // A message split the range, and a younger range of the stream
+        // lies above both parts.
+        let parts = [sought(stream(), &[(0, 3), (5, 9), (11, 11)])];
+        let second = look(&mut requester, &parts, 1, &limits, &peers);
         assert_eq!(
             asks_of(&second),
-            [(b.clone(), 5, 9), (c.clone(), 0, 3), (a.clone(), 0, 0)],
+            [(b.clone(), 5, 9), (c.clone(), 0, 3), (a.clone(), 11, 11)],
             "the parts first, the higher before the lower, and neither of the peer that had nothing"
         );
         end_each(&mut requester, &second, RangeOutcome::Nothing);
-        let third = look(&mut requester, &both, 1, &limits, &peers);
+        let third = look(&mut requester, &parts, 1, &limits, &peers);
         assert_eq!(
             asks_of(&third),
-            [(c.clone(), 5, 9), (b.clone(), 0, 3), (c.clone(), 0, 0)]
+            [(c.clone(), 5, 9), (b.clone(), 0, 3), (c.clone(), 11, 11)]
         );
         end_each(&mut requester, &third, RangeOutcome::Nothing);
 
         // Each part has had three peers with the one the range had: its
         // pass ends, and it is the first that did.
-        let fourth = look(&mut requester, &both, 1, &limits, &peers);
-        assert_eq!(asks_of(&fourth), [(b.clone(), 0, 0)]);
+        let fourth = look(&mut requester, &parts, 1, &limits, &peers);
+        assert_eq!(asks_of(&fourth), [(b.clone(), 11, 11)]);
         let ended: Vec<(u64, u64, bool)> = fourth
             .ended
             .iter()
@@ -3883,7 +4178,10 @@ mod tests {
         // A part of the range is left: the request is pending for it.
         requester.survey(&[sought(stream(), &[(0, 4)])]);
         assert_eq!(requester.outstanding(), 1);
+        // A look that says nothing of the stream changes nothing of it.
         requester.survey(&[]);
+        assert_eq!(requester.outstanding(), 1);
+        requester.survey(&[sought(stream(), &[])]);
         assert_eq!(requester.outstanding(), 0);
         assert!(requester.take_range(&a, id).is_none());
         assert!(requester.take_range_lapses().is_empty());
@@ -3901,25 +4199,26 @@ mod tests {
             declared,
             unrecoverable,
         };
-        let of = |gap: GapEntry, ready| Sought {
+        let of = |gap: GapEntry| Sought {
             stream: stream(),
             gaps: vec![gap],
-            ready,
         };
         let refused = Some(UnrecoverableReason::PublisherNotAcceptable);
-        for (what, sought, asked) in [
-            ("suspected", of(entry(false, None), true), false),
-            ("set aside", of(entry(true, refused), true), false),
-            ("no allowance", of(entry(true, None), false), false),
-            ("declared", of(entry(true, None), true), true),
+        for (what, sought, ready, asked) in [
+            ("suspected", of(entry(false, None)), true, false),
+            ("set aside", of(entry(true, refused)), true, false),
+            ("no allowance", of(entry(true, None)), false, false),
+            ("declared", of(entry(true, None)), true, true),
             (
                 "declared, and a pass failed before",
-                of(entry(true, Some(UnrecoverableReason::NoPeerHadIt)), true),
+                of(entry(true, Some(UnrecoverableReason::NoPeerHadIt))),
+                true,
                 true,
             ),
         ] {
             let mut requester = Requester::default();
-            let sweep = look(&mut requester, &[sought], 1, &limits, &peers);
+            requester.survey(&[sought]);
+            let sweep = requester.ask_ranges(1, EpochIndex::new(7), &limits, &peers, &|_| ready);
             assert_eq!(sweep.asks.len(), usize::from(asked), "{what}");
             assert!(sweep.ended.is_empty(), "{what}");
         }
@@ -4024,12 +4323,11 @@ mod tests {
                 declared: false,
                 unrecoverable: None,
             }],
-            ready: true,
         };
         requester.survey(&[suspected]);
         let kept: Vec<u64> = requester.hints[&stream()].keys().copied().collect();
         assert_eq!(kept, [99]);
-        requester.survey(&[]);
+        requester.survey(&[sought(stream(), &[])]);
         assert!(requester.hints.is_empty());
     }
 
@@ -4080,7 +4378,11 @@ mod tests {
         end_each(&mut requester, &first, RangeOutcome::Nothing);
         let second = look(&mut requester, &whole, 1, &limits, &peers);
         assert_eq!(asks_of(&second), [(b.clone(), 0, 9)]);
-        end_each(&mut requester, &second, RangeOutcome::Progress);
+        end_each(
+            &mut requester,
+            &second,
+            RangeOutcome::Progress { whole: false },
+        );
 
         let rest = [sought(stream(), &[(0, 4)])];
         let third = look(&mut requester, &rest, 1, &limits, &peers);
@@ -4125,5 +4427,290 @@ mod tests {
         assert_eq!(requester.outstanding(), 0);
         let sweep = look(&mut requester, &ranges, 12, &limits, &peers);
         assert_eq!(asks_of(&sweep), [(a.clone(), 0, 9), (a, 3, 4)]);
+    }
+
+    /// The request of `sweep`, which is one, is answered `Busy` at `now`.
+    fn busy_at(requester: &mut Requester, sweep: &Sweep, now: u64, limits: &AskLimits) {
+        let [(peer, request)] = sweep.asks.as_slice() else {
+            panic!("one request");
+        };
+        let ask = requester
+            .take_range(peer, request.request_id)
+            .expect("pending at its peer");
+        requester.range_busy(request.request_id, &ask, now, limits);
+    }
+
+    fn no_keys() -> OwnKeys {
+        OwnKeys {
+            bound: None,
+            keys: Vec::new(),
+        }
+    }
+
+    // A node that holds no link has nobody to ask. Its ranges are not
+    // left alone for that: the first look that finds a link asks. The
+    // application is told once, and only when the links of the epoch
+    // have had the time a round gives them.
+    #[test]
+    fn a_range_nobody_can_be_asked_for_waits_for_a_link_and_is_told_after_a_while() {
+        let a = peer_of(1);
+        let nobody = Picks(Vec::new());
+        let somebody = Picks(vec![a.clone()]);
+        // A request has two ticks, and a round asks only the node's own
+        // selections for five: seven ticks.
+        let limits = short();
+        let ranges = [sought(stream(), &[(0, 9)])];
+        let begun = |at| {
+            let mut requester = Requester::default();
+            requester.begin_epoch(&BTreeSet::from([topic(1)]), at, &no_keys());
+            requester
+        };
+
+        let mut requester = begun(100);
+        for now in 100..107 {
+            let sweep = look(&mut requester, &ranges, now, &limits, &nobody);
+            assert!(sweep.asks.is_empty(), "tick {now}");
+            assert!(sweep.ended.is_empty(), "tick {now}: not told yet");
+        }
+        let sweep = look(&mut requester, &ranges, 107, &limits, &nobody);
+        assert_eq!(
+            sweep.ended,
+            [PassEnded {
+                stream: stream(),
+                range: span(0, 9),
+                reason: UnrecoverableReason::NoPeers,
+                first: true,
+            }]
+        );
+        for now in 107..=120 {
+            let sweep = look(&mut requester, &ranges, now, &limits, &nobody);
+            assert!(sweep.ended.is_empty(), "tick {now}: told once");
+        }
+        // The range did not rest: a link is there, and it is asked for.
+        let sweep = look(&mut requester, &ranges, 120, &limits, &somebody);
+        assert_eq!(asks_of(&sweep), [(a.clone(), 0, 9)]);
+
+        // And at the tick after the install, long before anybody is told.
+        let mut requester = begun(100);
+        assert!(look(&mut requester, &ranges, 100, &limits, &nobody)
+            .ended
+            .is_empty());
+        let sweep = look(&mut requester, &ranges, 101, &limits, &somebody);
+        assert_eq!(asks_of(&sweep), [(a, 0, 9)]);
+        assert!(sweep.ended.is_empty());
+
+        // The one peer has nothing, and the application is told. When
+        // the rest is over the link is gone: the gap report has that
+        // once, and the application is not told a second time.
+        end_each(&mut requester, &sweep, RangeOutcome::Nothing);
+        let sweep = look(&mut requester, &ranges, 108, &limits, &somebody);
+        let ended = |sweep: &Sweep| -> Vec<(UnrecoverableReason, bool)> {
+            sweep
+                .ended
+                .iter()
+                .map(|ended| (ended.reason, ended.first))
+                .collect()
+        };
+        assert_eq!(ended(&sweep), [(UnrecoverableReason::NoPeerHadIt, true)]);
+        let sweep = look(&mut requester, &ranges, 113, &limits, &nobody);
+        assert_eq!(ended(&sweep), [(UnrecoverableReason::NoPeers, false)]);
+        let sweep = look(&mut requester, &ranges, 114, &limits, &nobody);
+        assert!(sweep.ended.is_empty());
+    }
+
+    // `Busy` answers count in a row. An answer of another kind between
+    // them begins the count anew, so the ninth `Busy` a range has seen
+    // does not count its peer as asked.
+    #[test]
+    fn a_row_of_busy_answers_ends_with_an_answer_of_another_kind() {
+        let [a, b] = [peer_of(1), peer_of(2)];
+        let peers = Picks(vec![a.clone(), b.clone()]);
+        let limits = short();
+        assert_eq!(limits.busy_wait, 2);
+        let ranges = [sought(stream(), &[(0, 9)])];
+        let mut requester = Requester::default();
+        let mut now = 1;
+        // Eight in a row, from the two peers in turn.
+        for round in 0..BUSY_RETRIES {
+            let sweep = look(&mut requester, &ranges, now, &limits, &peers);
+            assert_eq!(sweep.asks.len(), 1, "round {round}");
+            busy_at(&mut requester, &sweep, now, &limits);
+            now += 2;
+        }
+        // One of them has nothing of the range.
+        let sweep = look(&mut requester, &ranges, now, &limits, &peers);
+        let empty_handed = sweep.asks[0].0.clone();
+        end_each(&mut requester, &sweep, RangeOutcome::Nothing);
+        // The other says `Busy` once more: the first of a new row.
+        let sweep = look(&mut requester, &ranges, now, &limits, &peers);
+        let other = sweep.asks[0].0.clone();
+        assert_ne!(other, empty_handed);
+        busy_at(&mut requester, &sweep, now, &limits);
+
+        let sweep = look(&mut requester, &ranges, now, &limits, &peers);
+        assert!(sweep.asks.is_empty(), "the wait");
+        assert!(sweep.ended.is_empty(), "the busy peer was not asked");
+        let sweep = look(&mut requester, &ranges, now + 2, &limits, &peers);
+        assert_eq!(asks_of(&sweep), [(other, 0, 9)]);
+    }
+
+    // The peer whose answer brought a message is asked for what is left
+    // if the answer came at once or brought all that was asked for. A peer
+    // that brought a part of it, and late, is not: the turn passes.
+    #[test]
+    fn a_peer_that_brought_little_and_late_is_not_asked_for_the_rest_first() {
+        let [a, b, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let peers = Picks(vec![a.clone(), b.clone(), c.clone()]);
+        let limits = AskLimits::of(&RecoveryConfig::default());
+        let whole = [sought(stream(), &[(0, 9)])];
+        let rest = [sought(stream(), &[(0, 8)])];
+        // The request is sent at tick 1 and answered at `answered`.
+        let next_after = |progress: RangeOutcome, answered: u64| {
+            let mut requester = Requester::default();
+            let first = look(&mut requester, &whole, 1, &limits, &peers);
+            assert_eq!(asks_of(&first), [(a.clone(), 0, 9)]);
+            end_each_at(&mut requester, &first, progress, answered);
+            let second = look(&mut requester, &rest, answered, &limits, &peers);
+            asks_of(&second)
+        };
+        let part = RangeOutcome::Progress { whole: false };
+        let all = RangeOutcome::Progress { whole: true };
+
+        assert_eq!(next_after(part, 1), [(a.clone(), 0, 8)], "at once");
+        assert_eq!(next_after(part, 2), [(a.clone(), 0, 8)], "a tick later");
+        assert_eq!(next_after(part, 3), [(b.clone(), 0, 8)], "late");
+        assert_eq!(next_after(part, 10), [(b, 0, 8)], "at the last moment");
+        assert_eq!(next_after(all, 10), [(a, 0, 8)], "late, and all of it");
+    }
+
+    // A range whose pass ended without it is from then on the youngest of
+    // its stream: when it is asked for again, the ranges nobody was asked
+    // for yet come before it.
+    #[test]
+    fn a_range_whose_pass_ended_goes_behind_the_other_ranges_of_its_stream() {
+        let peers = Picks((1..=4).map(peer_of).collect());
+        let limits = AskLimits::of(&RecoveryConfig {
+            request_timeout_ticks: 2,
+            retry_ticks: 3,
+            reask_ticks: 5,
+            max_inflight_total: 1,
+            ..RecoveryConfig::default()
+        });
+        let ranges = [sought(stream(), &[(0, 3), (5, 5)])];
+        let mut requester = Requester::default();
+        // The higher range is the older, and has the one request there
+        // may be: three peers have nothing of it.
+        for _ in 0..3 {
+            let sweep = look(&mut requester, &ranges, 1, &limits, &peers);
+            assert_eq!(sweep.asks[0].1.first, 5);
+            end_each(&mut requester, &sweep, RangeOutcome::Nothing);
+        }
+        // Its pass ends, and the lower range is asked for: two peers have
+        // nothing of that one when the rest of the higher is over.
+        let sweep = look(&mut requester, &ranges, 1, &limits, &peers);
+        assert_eq!(sweep.ended.len(), 1);
+        assert_eq!(sweep.asks[0].1.first, 0);
+        end_each(&mut requester, &sweep, RangeOutcome::Nothing);
+        let sweep = look(&mut requester, &ranges, 1, &limits, &peers);
+        assert_eq!(sweep.asks[0].1.first, 0);
+        end_each(&mut requester, &sweep, RangeOutcome::Nothing);
+
+        // Both are to be asked for, and one request may be made.
+        let sweep = look(&mut requester, &ranges, 4, &limits, &peers);
+        assert_eq!(sweep.asks.len(), 1);
+        assert_eq!(sweep.asks[0].1.first, 0, "the range that had no pass");
+    }
+
+    // The streams take turns, a request each. A range that is revealed
+    // on a stream of its own behind a stock of older ranges nobody can
+    // fill is asked for when every stream that waited had one turn: the
+    // older ranges of those streams do not all come before it.
+    #[test]
+    fn a_new_stream_waits_for_one_turn_of_each_stream_and_not_for_every_older_range() {
+        let peers = Picks((1..=6).map(peer_of).collect());
+        let limits = AskLimits::of(&RecoveryConfig::default());
+        // Twenty streams, eight ranges of one position each.
+        let stock: Vec<(u64, u64)> = (0..8).map(|n| (2 * n, 2 * n)).collect();
+        let mut all: Vec<Sought> = (1..=20).map(|n| sought(stream_of(n), &stock)).collect();
+        let mut requester = Requester::default();
+        let mut sweep = look(&mut requester, &all, 1, &limits, &peers);
+        assert_eq!(sweep.asks.len(), 8);
+        let streams: BTreeSet<&PublisherId> = sweep
+            .asks
+            .iter()
+            .map(|(_, request)| &request.publisher)
+            .collect();
+        assert_eq!(streams.len(), 8, "a request for each of eight streams");
+
+        let fresh = stream_of(30);
+        all.push(sought(fresh.clone(), &[(0, 0)]));
+        let mut before = 0;
+        let mut place = None;
+        for _ in 0..160 {
+            end_each(&mut requester, &sweep, RangeOutcome::Nothing);
+            sweep = look(&mut requester, &all, 1, &limits, &peers);
+            let at = sweep
+                .asks
+                .iter()
+                .position(|(_, request)| request.publisher == fresh.publisher);
+            if let Some(at) = at {
+                place = Some(before + at);
+                break;
+            }
+            before += sweep.asks.len();
+        }
+        assert_eq!(
+            place,
+            Some(20),
+            "one turn of each of the twenty streams, and not behind every older range"
+        );
+    }
+
+    // A look at the ranges turns to a bounded number of streams that it
+    // cannot ask about, however many wait. The streams it turned to go
+    // to the end of the line, so the looks that follow come to every
+    // stream, and to one that can be asked about among them.
+    #[test]
+    fn a_look_turns_to_a_bounded_number_of_streams_and_comes_to_each() {
+        use std::cell::RefCell;
+
+        let peers = Picks(vec![peer_of(1)]);
+        let limits = AskLimits::of(&RecoveryConfig::default());
+        let epoch = EpochIndex::new(7);
+        let all: Vec<Sought> = (1..=200).map(|n| sought(stream_of(n), &[(0, 0)])).collect();
+        let mut requester = Requester::default();
+        requester.survey(&all);
+
+        // No stream's allowance covers a message.
+        let consulted = RefCell::new(Vec::new());
+        let none_ready = |stream: &StreamKey| {
+            consulted.borrow_mut().push(stream.clone());
+            false
+        };
+        let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &none_ready);
+        assert!(sweep.asks.is_empty());
+        assert_eq!(consulted.borrow().len(), LOOK_SPAN);
+        for _ in 0..6 {
+            requester.ask_ranges(1, epoch, &limits, &peers, &none_ready);
+        }
+        let consulted = consulted.into_inner();
+        assert_eq!(consulted.len(), 7 * LOOK_SPAN);
+        let each_once: BTreeSet<&StreamKey> = consulted[..200].iter().collect();
+        assert_eq!(
+            each_once.len(),
+            200,
+            "every stream before any a second time"
+        );
+
+        // One stream can be asked about, far down the line.
+        let wanted = consulted[150].clone();
+        let one_ready = |stream: &StreamKey| *stream == wanted;
+        let looks = (1..=7)
+            .find(|_| {
+                let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &one_ready);
+                !sweep.asks.is_empty()
+            })
+            .expect("asked within seven looks");
+        assert!(looks > 1, "not at the first look: it was far down the line");
     }
 }

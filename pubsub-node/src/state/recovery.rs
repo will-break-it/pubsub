@@ -162,10 +162,13 @@
 //! The node asks for the ranges it misses, too: at every tick, and after
 //! every answer to such a request, it looks at the missing ranges the
 //! application was told of and asks a peer for the highest positions of
-//! each, the range it has known longest first (`recovery::requester` says
-//! whom, how many at once, and what follows an answer that brought
+//! a range, the streams taking turns (`recovery::requester` says in what
+//! order, whom, how many at once, and what follows an answer that brought
 //! nothing). A stream whose acceptance allowance would not cover a
-//! recovered message now is passed over until it does.
+//! recovered message now is passed over until it does. A look reads the
+//! tracks of the streams whose missing ranges changed since the last, and
+//! of no other: what a tick or a response costs does not grow with how
+//! much is missing.
 //!
 //! A range response is taken as a catch-up response is: only as the
 //! answer to a request pending at its peer, only from a peer the node
@@ -186,9 +189,11 @@
 //! missing range it filled positions of: the range as it was, what is
 //! left of it, and the state of the parent-hash checks over what was
 //! filled. It is told once, too, of a range that a pass of requests did
-//! not bring; the range stays missing and is asked for again, and the gap
-//! report shows how its last pass ended until it makes progress. A request
-//! for a range that failed is written to the operator's log.
+//! not bring, or that the node has had nobody to ask for since the links
+//! of its epoch had time to form; the range stays missing and is asked
+//! for again, and the gap report shows how its last pass ended until it
+//! makes progress. A request for a range that failed is written to the
+//! operator's log.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -666,7 +671,7 @@ fn gap_effects(stream: &StreamKey, events: Vec<TrackEvent>) -> impl Iterator<Ite
 ///    with those of the rounds. The missing ranges are looked at
 ///    ([`pursue_ranges`]): the requests for them that may be sent now are
 ///    sent, and the application is told of each range that a pass of
-///    requests did not bring.
+///    requests did not bring, or that the node has nobody to ask for.
 ///
 /// A node that is in no epoch asks nobody and waits for no answer. A
 /// state that keeps no recovery state does nothing.
@@ -779,8 +784,34 @@ fn ask_range((to, request): (PeerId, RangeRequest)) -> Effect {
     }
 }
 
-/// The streams that have a missing range, as the node's requests for
-/// ranges read them from the tracks.
+/// Tell the node's requests for ranges of the streams whose missing
+/// ranges may have changed since this was last done, each with its ranges
+/// as the tracks have them now. The tracks of no other stream are read:
+/// what this costs follows what changed, and not how much is missing.
+fn survey_ranges(recovery: &mut Recovery) {
+    let changed = recovery.tracks.take_changed();
+    if changed.is_empty() {
+        return;
+    }
+    let found: Vec<Sought> = changed
+        .into_iter()
+        .map(|stream| {
+            let gaps = recovery
+                .tracks
+                .get(&stream)
+                .map(StreamTrack::report)
+                .unwrap_or_default();
+            Sought { stream, gaps }
+        })
+        .collect();
+    recovery.requester.survey(&found);
+}
+
+/// Look at the node's missing ranges in the epoch `epoch`: the requests
+/// for ranges that are to be made now are sent, and the application is
+/// told of each range whose pass of requests ended without it, or that
+/// the node has nobody to ask for. The track of such a range keeps the
+/// reason for the gap report.
 ///
 /// A recovered message is for a gap the application was told of, so the
 /// acceptance point takes it only while the reserve of its stream's
@@ -788,32 +819,23 @@ fn ask_range((to, request): (PeerId, RangeRequest)) -> Effect {
 /// its allowance covers the reserve and one message of the largest
 /// payload: the first message of an answer is then accepted, whatever its
 /// size.
-fn sought(recovery: &Recovery) -> Vec<Sought> {
-    let needed = ACCEPT_HEAD_RESERVE.saturating_add(ACCEPT_BUCKET_REFILL);
-    recovery
-        .tracks
-        .gapped()
-        .map(|(stream, track)| Sought {
-            stream,
-            gaps: track.report(),
-            ready: track.allows(recovery.now, needed),
-        })
-        .collect()
-}
-
-/// Look at the node's missing ranges in the epoch `epoch`: the requests
-/// for ranges that are to be made now are sent, and the application is
-/// told of each range whose pass of requests ended without it. The track
-/// of such a range keeps the reason for the gap report.
 fn pursue_ranges(state: &NodeState, recovery: &mut Recovery, epoch: EpochIndex) -> Vec<Effect> {
-    let found = sought(recovery);
-    recovery.requester.survey(&found);
-    let sweep = recovery.requester.ask_ranges(
-        recovery.now,
-        epoch,
-        &AskLimits::of(&recovery.config),
-        &Links { state, epoch },
-    );
+    survey_ranges(recovery);
+    let limits = AskLimits::of(&recovery.config);
+    let needed = ACCEPT_HEAD_RESERVE.saturating_add(ACCEPT_BUCKET_REFILL);
+    let Recovery {
+        requester,
+        tracks,
+        now,
+        ..
+    } = recovery;
+    let now = *now;
+    let ready = |stream: &StreamKey| {
+        tracks
+            .get(stream)
+            .is_some_and(|track| track.allows(now, needed))
+    };
+    let sweep = requester.ask_ranges(now, epoch, &limits, &Links { state, epoch }, &ready);
     let mut effects = Vec::new();
     for ended in sweep.ended {
         recovery.tracks.note_on(&ended.stream, |track| {
@@ -906,7 +928,8 @@ fn log_strike(self_id: &crate::peer::PeerId, peer: &PeerId, topic: &TopicId, cau
 
 /// The network's session with `peer` ended: what the node asked the peer
 /// is answered no more. The rounds and the missing ranges that waited for
-/// it ask another peer at the next tick; the peer is not counted as one
+/// it ask another peer at the next tick, or the same when its link is
+/// back; the peer is not counted as one
 /// that was asked for a range, and is not left alone as one that let a
 /// request run out. A state that keeps no recovery state does nothing.
 pub(super) fn on_peer_disconnected(state: &mut NodeState, peer: &PeerId) {
@@ -980,7 +1003,10 @@ fn review_standings(state: &NodeState, recovery: &mut Recovery) -> Vec<Effect> {
 ///    to ask on. A node the install stopped begins none.
 /// 7. Every missing range is asked for among the links of the new epoch
 ///    as one nobody was asked for, and the gap report no longer shows how
-///    a pass of the epoch before ended.
+///    a pass of the epoch before ended. No link of the new epoch has
+///    formed when it is installed: a range is asked for at the first tick
+///    at which one has, and the node does not tell the application that
+///    it has nobody to ask before the links had time to form.
 ///
 /// The effects are the notifications. A state that keeps no recovery
 /// state does nothing.
@@ -1543,8 +1569,7 @@ fn range_response(
     }
     // The ranges as they are now: a request whose range is gone since it
     // was sent, or set aside, is pending no longer.
-    let found = sought(recovery);
-    recovery.requester.survey(&found);
+    survey_ranges(recovery);
     let Some(ask) = recovery.requester.take_range(from, request_id) else {
         return (Err(DropCause::UnsolicitedResponse), Vec::new());
     };
@@ -1562,7 +1587,9 @@ fn range_response(
     } else {
         // A range that was reported as not recovered and has made
         // progress is no longer shown as such.
-        for span in recovery.requester.range_ended(request_id, &ask, ended) {
+        let now = recovery.now;
+        let resumed = recovery.requester.range_ended(request_id, &ask, ended, now);
+        for span in resumed {
             recovery
                 .tracks
                 .note_on(&ask.stream, |track| track.set_outcome(span, None));
@@ -1672,7 +1699,11 @@ fn answer_to_range(
         effects = coalesce_updates(effects, &ask.stream, &filled, &recovery.store);
     }
     let ended = if !filled.is_empty() {
-        RangeOutcome::Progress
+        // The run is every position the node asked for, which the
+        // checks held against the status: a part of it, from either
+        // end, is not.
+        let whole = response.status == ResponseStatus::Complete;
+        RangeOutcome::Progress { whole }
     } else if forged {
         RangeOutcome::Failed(Lapse::Refused)
     } else if held_back {

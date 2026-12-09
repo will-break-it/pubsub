@@ -124,7 +124,8 @@ pub enum UnrecoverableReason {
     /// The peers asked in one pass had none of it. An empty answer is not
     /// proof that the messages do not exist.
     NoPeerHadIt,
-    /// There was no linked peer to ask.
+    /// There was no linked peer to ask, and the links of the epoch had
+    /// had the time to form.
     NoPeers,
     /// The publisher is not authorised in the epoch's snapshot, or was
     /// revoked at the chain tip, so its messages would be refused.

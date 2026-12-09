@@ -786,24 +786,17 @@ struct TopicTracks {
     displaceable: BTreeSet<(u64, PublisherId)>,
     /// The streams with a suspected range.
     suspected: BTreeSet<PublisherId>,
-    /// The streams with a missing range, suspected or declared.
-    gapped: BTreeSet<PublisherId>,
 }
 
 impl TopicTracks {
-    /// Bring the two records of the streams with ranges in line with the
-    /// track of `publisher` after it changed: `suspected` says that it has
-    /// a suspected range, `complete` that it has no missing range.
-    fn index(&mut self, publisher: &PublisherId, suspected: bool, complete: bool) {
+    /// Bring the record of the streams with a suspected range in line
+    /// with the track of `publisher` after it changed: `suspected` says
+    /// that it has one.
+    fn index(&mut self, publisher: &PublisherId, suspected: bool) {
         if suspected {
             self.suspected.insert(publisher.clone());
         } else {
             self.suspected.remove(publisher);
-        }
-        if complete {
-            self.gapped.remove(publisher);
-        } else {
-            self.gapped.insert(publisher.clone());
         }
     }
 }
@@ -823,6 +816,12 @@ pub(crate) struct EndedStream {
 #[derive(Default)]
 pub(crate) struct Tracks {
     topics: BTreeMap<TopicId, TopicTracks>,
+    /// The streams whose missing ranges may have changed since they were
+    /// last taken ([`Tracks::take_changed`]): each had a missing range
+    /// before the change or has one after it. The node's requests for
+    /// ranges take them at every look, so that a look reads the tracks
+    /// that changed and no other. At most as many as there are tracks.
+    changed: BTreeSet<StreamKey>,
 }
 
 impl Tracks {
@@ -884,10 +883,11 @@ impl Tracks {
         }
         let mut removed = Vec::new();
         while removed.len() < excess {
+            // A track that may go has no missing range: nothing of it
+            // is being asked for, and it is not among the changed.
             let (head, publisher) = tracks.displaceable.pop_first()?;
             tracks.streams.remove(&publisher);
             tracks.suspected.remove(&publisher);
-            tracks.gapped.remove(&publisher);
             removed.push((publisher, head));
         }
         Some(removed)
@@ -896,11 +896,10 @@ impl Tracks {
     /// Track a stream that was not tracked. The caller made room for it.
     pub(crate) fn insert(&mut self, stream: &StreamKey, track: StreamTrack) {
         let tracks = self.topics.entry(stream.topic.clone()).or_default();
-        tracks.index(
-            &stream.publisher,
-            track.has_suspected(),
-            track.is_complete(),
-        );
+        tracks.index(&stream.publisher, track.has_suspected());
+        if !track.is_complete() {
+            self.changed.insert(stream.clone());
+        }
         tracks.streams.insert(stream.publisher.clone(), track);
     }
 
@@ -918,25 +917,23 @@ impl Tracks {
         tracks
             .displaceable
             .remove(&(track.head, stream.publisher.clone()));
+        let had_missing = !track.is_complete();
         let result = change(track);
-        let (suspected, complete) = (track.has_suspected(), track.is_complete());
-        tracks.index(&stream.publisher, suspected, complete);
+        let suspected = track.has_suspected();
+        if had_missing || !track.is_complete() {
+            self.changed.insert(stream.clone());
+        }
+        tracks.index(&stream.publisher, suspected);
         Some(result)
     }
 
-    /// The streams that have a missing range, suspected or declared, each
-    /// with its track, in the order of the streams. A node's requests for
-    /// ranges look at these and at no other track.
-    pub(crate) fn gapped(&self) -> impl Iterator<Item = (StreamKey, &StreamTrack)> {
-        self.topics.iter().flat_map(|(topic, tracks)| {
-            tracks.gapped.iter().filter_map(move |publisher| {
-                let stream = StreamKey {
-                    topic: topic.clone(),
-                    publisher: publisher.clone(),
-                };
-                Some((stream, tracks.streams.get(publisher)?))
-            })
-        })
+    /// The streams whose missing ranges may have changed since this was
+    /// last asked, in the order of the streams: each had a missing range,
+    /// suspected or declared, before a change or has one after it. A
+    /// stream that is named may be tracked no longer. A node's requests
+    /// for ranges read the tracks of these and of no other stream.
+    pub(crate) fn take_changed(&mut self) -> BTreeSet<StreamKey> {
+        std::mem::take(&mut self.changed)
     }
 
     /// Note on the track of `stream` what does not change which of its
@@ -956,6 +953,7 @@ impl Tracks {
     /// `now`, in the order of the streams.
     pub(crate) fn declare_due(&mut self, now: Tick) -> Vec<(StreamKey, TrackEvent)> {
         let mut events = Vec::new();
+        let changed = &mut self.changed;
         for (topic, tracks) in &mut self.topics {
             let TopicTracks {
                 streams, suspected, ..
@@ -968,12 +966,11 @@ impl Tracks {
                     topic: topic.clone(),
                     publisher: publisher.clone(),
                 };
-                events.extend(
-                    track
-                        .declare_due(now)
-                        .into_iter()
-                        .map(|event| (stream.clone(), event)),
-                );
+                let declared = track.declare_due(now);
+                if !declared.is_empty() {
+                    changed.insert(stream.clone());
+                }
+                events.extend(declared.into_iter().map(|event| (stream.clone(), event)));
                 track.has_suspected()
             });
         }
@@ -1008,12 +1005,16 @@ impl Tracks {
             return Vec::new();
         };
         let mut ended = Vec::new();
+        let changed = &mut self.changed;
         tracks.streams.retain(|publisher, track| {
-            let declared = track.end(limits);
             let stream = StreamKey {
                 topic: topic.clone(),
                 publisher: publisher.clone(),
             };
+            if !track.is_complete() {
+                changed.insert(stream.clone());
+            }
+            let declared = track.end(limits);
             let kept = track.within_retention(current) || holds_body(&stream);
             if !kept || !declared.is_empty() {
                 ended.push(EndedStream {
@@ -1025,7 +1026,6 @@ impl Tracks {
             kept
         });
         tracks.suspected.clear();
-        tracks.gapped.clear();
         tracks.displaceable.clear();
         if tracks.streams.is_empty() {
             self.topics.remove(topic);
@@ -1035,6 +1035,10 @@ impl Tracks {
 
     /// Visit every track, in the order of the streams, for a change that
     /// is not the acceptance of a message.
+    ///
+    /// Such a change gives a range up, sets one aside or takes one back,
+    /// and reveals none: a stream that has a missing range before the
+    /// visit is among the changed after it.
     pub(crate) fn for_each(&mut self, mut visit: impl FnMut(&StreamKey, &mut StreamTrack)) {
         for (topic, tracks) in &mut self.topics {
             for (publisher, track) in &mut tracks.streams {
@@ -1042,12 +1046,12 @@ impl Tracks {
                     topic: topic.clone(),
                     publisher: publisher.clone(),
                 };
+                if !track.is_complete() {
+                    self.changed.insert(stream.clone());
+                }
                 visit(&stream, track);
                 if !track.has_suspected() {
                     tracks.suspected.remove(publisher);
-                }
-                if track.is_complete() {
-                    tracks.gapped.remove(publisher);
                 }
             }
         }
@@ -2146,55 +2150,73 @@ mod tests {
         assert_eq!(tracks.accept_on(&stream(2, 1), |_| ()), None);
     }
 
-    /// The streams the tracks name as having a missing range.
-    fn gapped(tracks: &Tracks) -> Vec<StreamKey> {
-        tracks.gapped().map(|(stream, _)| stream).collect()
+    /// The streams the tracks name as changed since this was last asked.
+    fn changed(tracks: &mut Tracks) -> Vec<StreamKey> {
+        tracks.take_changed().into_iter().collect()
     }
 
-    // The streams with a missing range are known without a walk over
-    // every track, and the record follows each way a track changes.
+    // The streams whose missing ranges changed are known without a walk
+    // over every track: the record follows each way a track changes,
+    // names a stream that had a missing range or has one, and is empty
+    // once it was taken.
     #[test]
-    fn the_streams_with_a_missing_range_are_named_in_their_order() {
+    fn the_streams_whose_missing_ranges_changed_are_named_once() {
         let limits = limits();
         let mut tracks = Tracks::default();
-        assert!(gapped(&tracks).is_empty());
+        assert!(changed(&mut tracks).is_empty());
         track_from(&mut tracks, &stream(2, 1), 9);
         track_from(&mut tracks, &stream(1, 2), 2);
         track_from(&mut tracks, &stream(1, 1), 0);
-        assert_eq!(gapped(&tracks), [stream(1, 2), stream(2, 1)]);
-        let (_, track) = tracks.gapped().next().expect("two streams");
-        assert_eq!(gaps(track), [(0, 1, true)], "each with its track");
+        assert_eq!(changed(&mut tracks), [stream(1, 2), stream(2, 1)]);
+        assert!(changed(&mut tracks).is_empty(), "taken");
 
-        // A message that reveals a range, suspected or declared.
-        tracks.accept_on(&stream(1, 1), |track| track.advance(2, NOW, false, &limits));
-        assert_eq!(gapped(&tracks), [stream(1, 1), stream(1, 2), stream(2, 1)]);
+        // A message on a stream without a missing range that leaves it
+        // without one.
+        tracks.accept_on(&stream(1, 1), |track| track.advance(1, NOW, false, &limits));
+        assert!(changed(&mut tracks).is_empty());
+        // A message that reveals a range, which is suspected.
+        tracks.accept_on(&stream(1, 1), |track| track.advance(3, NOW, false, &limits));
+        assert_eq!(changed(&mut tracks), [stream(1, 1)]);
+        // The tick that declares it, and a tick that declares nothing.
+        assert_eq!(tracks.declare_due(NOW + 100).len(), 1);
+        assert_eq!(changed(&mut tracks), [stream(1, 1)]);
+        assert!(tracks.declare_due(NOW + 101).is_empty());
+        assert!(changed(&mut tracks).is_empty());
         // A message that fills a part of a range, and one that fills the
         // rest of it.
         tracks.accept_on(&stream(1, 2), |track| track.fill(0, &limits));
-        assert_eq!(gapped(&tracks).len(), 3);
+        assert_eq!(changed(&mut tracks), [stream(1, 2)]);
         tracks.accept_on(&stream(1, 2), |track| track.fill(1, &limits));
-        assert_eq!(gapped(&tracks), [stream(1, 1), stream(2, 1)]);
-        // A note on a track changes nothing of it.
+        assert_eq!(changed(&mut tracks), [stream(1, 2)]);
+        // From here on that stream has no missing range.
+        tracks.accept_on(&stream(1, 2), |track| track.advance(3, NOW, false, &limits));
+        assert!(changed(&mut tracks).is_empty());
+        // A note on a track changes nothing of its ranges.
         tracks.note_on(&stream(1, 1), |track| {
-            track.set_outcome(range(1, 1), Some(UnrecoverableReason::NoPeers));
+            track.set_outcome(range(2, 2), Some(UnrecoverableReason::NoPeers));
         });
         tracks.note_on(&stream(3, 3), |_| panic!("not tracked"));
-        assert_eq!(gapped(&tracks), [stream(1, 1), stream(2, 1)]);
+        assert!(changed(&mut tracks).is_empty());
         assert_eq!(
             tracks.get(&stream(1, 1)).expect("tracked").report()[0].unrecoverable,
             Some(UnrecoverableReason::NoPeers)
         );
-        // A change that is not an acceptance, which gives a range up.
+        // A change that is not an acceptance names every stream that had
+        // a missing range, whatever became of it.
         tracks.for_each(|key, track| {
             if *key == stream(1, 1) {
                 track.end(&limits);
             }
         });
-        assert_eq!(gapped(&tracks), [stream(2, 1)]);
+        assert_eq!(changed(&mut tracks), [stream(1, 1), stream(2, 1)]);
+        tracks.for_each(|_, _| ());
+        assert_eq!(changed(&mut tracks), [stream(2, 1)]);
         // A topic that ends.
         tracks.end_topic(&topic(2), epoch(1), &limits, |_| true);
-        assert!(gapped(&tracks).is_empty());
+        assert_eq!(changed(&mut tracks), [stream(2, 1)]);
         assert!(tracks.get(&stream(2, 1)).is_some(), "the track stays");
+        tracks.end_topic(&topic(2), epoch(2), &limits, |_| true);
+        assert!(changed(&mut tracks).is_empty(), "nothing was missing");
     }
 
     #[test]

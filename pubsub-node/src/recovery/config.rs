@@ -45,11 +45,11 @@ pub struct RecoveryConfig {
     /// How many peers are asked for a missing range, one after the other,
     /// before the range is reported as not recovered and rests.
     pub range_peers_per_pass: u8,
-    /// How long a range reported as not recovered rests before it is asked
-    /// for again, and how long a catch-up round that did not open the
-    /// node's numbering rests before the next begins, in ticks. A round
-    /// that found no peer to ask does not rest: the next begins when a
-    /// peer is there.
+    /// How long a range that the peers asked did not have rests before it
+    /// is asked for again, and how long a catch-up round that did not
+    /// open the node's numbering rests before the next begins, in ticks.
+    /// A round that found no peer to ask does not rest, and neither does
+    /// a range: either goes on when a peer is there.
     pub retry_ticks: u64,
     /// The longest a peer or a range is left alone after repeated failures,
     /// in ticks: a peer that keeps letting requests run out, and a range
