@@ -1535,11 +1535,16 @@ fn range_response(
     let Some(recovery) = state.recovery.as_mut() else {
         return (Err(DropCause::RecoveryDisabled), Vec::new());
     };
+    // A response under an id that is not pending at its peer costs the
+    // node a lookup and no more, however many a peer sends.
+    let request_id = response.request_id;
+    if !recovery.requester.awaits_range(from, request_id) {
+        return (Err(DropCause::UnsolicitedResponse), Vec::new());
+    }
     // The ranges as they are now: a request whose range is gone since it
     // was sent, or set aside, is pending no longer.
     let found = sought(recovery);
     recovery.requester.survey(&found);
-    let request_id = response.request_id;
     let Some(ask) = recovery.requester.take_range(from, request_id) else {
         return (Err(DropCause::UnsolicitedResponse), Vec::new());
     };

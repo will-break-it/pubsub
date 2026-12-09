@@ -1984,10 +1984,19 @@ impl Requester {
     /// for an id that is not pending and for one that is pending at
     /// another peer.
     pub(crate) fn take_range(&mut self, from: &PeerId, request_id: u64) -> Option<RangeAsk> {
-        if self.asking.get(&request_id)?.peer != *from {
+        if !self.awaits_range(from, request_id) {
             return None;
         }
         self.asking.remove(&request_id)
+    }
+
+    /// Whether the request for a range `request_id` is pending at `from`.
+    /// A response for which this does not hold answers nothing, and the
+    /// node learns that without a look at its ranges.
+    pub(crate) fn awaits_range(&self, from: &PeerId, request_id: u64) -> bool {
+        self.asking
+            .get(&request_id)
+            .is_some_and(|ask| ask.peer == *from)
     }
 
     /// The request `request_id`, which was `ask`, ended as `outcome`

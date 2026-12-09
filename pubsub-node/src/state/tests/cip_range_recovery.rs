@@ -537,8 +537,20 @@ fn at_most_two_requests_are_in_flight_at_one_peer() {
         BTreeMap::from([(1, 2), (2, 2), (3, 2)]),
         "two to each of three peers"
     );
-    assert!(range_asks(&at(&mut state, 2)).is_empty());
+    // The four ranges that are left wait for room. They are not rested,
+    // and nobody is told that no peer had them: none was asked.
+    let effects = at(&mut state, 2);
+    assert!(range_asks(&effects).is_empty());
+    assert!(reports(&effects).is_empty());
     assert_eq!(status(&state).outstanding_requests, 6);
+    for publisher in [6, 7] {
+        assert!(gaps(&state, publisher)
+            .iter()
+            .all(|gap| gap.unrecoverable.is_none()));
+    }
+    // An answer makes room, and the next of them is asked for at once.
+    let (peer, request) = asks[0].clone();
+    assert_eq!(asked(&respond(&mut state, peer, empty(&request))).len(), 1);
 }
 
 // The settings say how many: one request at a time under a limit of one,
@@ -1210,6 +1222,63 @@ fn each_kind_of_structurally_invalid_response_strikes_and_is_reported() {
             assert!(!asked(&at(&mut state, slot)).contains(&peer), "{what}");
         }
     }
+}
+
+// A struck peer is asked for no range, also not for one it was never
+// asked for: a range that is revealed after the strike goes to the other
+// peer, and one more waits for room there.
+#[test]
+fn a_struck_peer_is_asked_for_no_other_range() {
+    let linked = [1, 2];
+    let order = ring(&linked);
+    let mut state = missing_below(prompt(), &linked, 9);
+    let (peer, request) = the_ask(&at(&mut state, 1));
+    assert_eq!(peer, order[0]);
+    let other = message(5, 8, b"not of the stream");
+    let effects = respond(
+        &mut state,
+        peer,
+        run_of(&request, ResponseStatus::Partial, &[other]),
+    );
+    assert_eq!(asked(&effects), [order[1]]);
+    assert_eq!(pending_and_struck(&state), (1, 1));
+
+    // The turn would come to the struck peer.
+    another_gap(&mut state, 2);
+    another_gap(&mut state, 3);
+    let effects = at(&mut state, 2);
+    assert_eq!(
+        asked(&effects),
+        [order[1]],
+        "two requests at the one peer left"
+    );
+    assert!(reports(&effects).is_empty());
+    assert!(range_asks(&at(&mut state, 3)).is_empty());
+}
+
+// An epoch install lets go of the exclusions with the links: the peer of
+// the new epoch's link is asked at once, though it let three requests
+// run out a moment before the epoch ended.
+#[test]
+fn an_epoch_install_lets_go_of_the_exclusions() {
+    let mut state = seeker(paced(2, 1, 40), &[1]);
+    // Three requests run out, at the slots 85, 89 and 95: the peer is
+    // excluded for two slots, for four, and then for eight, until slot
+    // 103, which is the third slot of the next epoch.
+    for (publisher, asked_at, runs_out_at) in [(2, 83, 85), (3, 87, 89), (5, 93, 95)] {
+        another_gap(&mut state, publisher);
+        assert_eq!(asked(&at(&mut state, asked_at)), [1], "slot {asked_at}");
+        at(&mut state, runs_out_at);
+    }
+    another_gap(&mut state, 6);
+    for slot in 96..=99 {
+        assert!(range_asks(&at(&mut state, slot)).is_empty(), "slot {slot}");
+    }
+
+    install_as(&mut state, EPOCH + 1, snapshot_with([]), &[1]);
+    let next_epoch = (EPOCH + 1) * CIP_EPOCH_SLOTS;
+    let effects = apply(&mut state, tick(next_epoch + 1));
+    assert_eq!(asked(&effects), [1, 1], "asked, and for two ranges at once");
 }
 
 // The same through `apply`, where the effects are what the shell is
