@@ -5538,23 +5538,30 @@ wrong and was corrected.
   (W33-14; ADR 0059, Consequences).
 - **A peer given up as busy is not counted as asked** (W33-5). The
   design's sentence, applied to a peer the implementation gives up. A
-  round among busy peers turns to every linked peer once, and tells its
-  application `asked: 0`. The other reading, the first form's, bounds a
-  round at six peers whatever they say.
+  round among busy peers tells its application `asked: 0`. The other
+  reading, the first form's, bounds a round at six peers whatever they
+  say. *Since the check (W33-20)*: such a peer is one of the peers a
+  round turned to, of which there are twelve at most; before that a
+  round among busy peers turned to every linked peer.
 - **What still opens the gate without the node having seen its head**
-  (W33-11). With `catchup_peers` answers the rule of the peer that was
-  never heard is not asked. An adversary that holds three links with a
-  node, and keeps every peer the round turns to before them busy, opens
-  the gate with three empty answers. The first form needed one link.
-  Behind it stands a question for WP32 and DESIGN 14.8: "own selections
-  first" asks exactly the peers that serve the node from the half of
-  their allowance that the peers they admitted share, and that others
-  can draw down. The half that is reserved is for the other direction.
+  (W33-11). *As the review's fixes left it*: with `catchup_peers` answers
+  the rule of the peer that was never heard was not asked, and an
+  adversary that held three links with a node, and kept every peer the
+  round turned to before them busy, opened the gate with three empty
+  answers. *Since the check (W33-20)* it does not: the node's own
+  selections have to stand behind a round. What is left is the question
+  for WP32 and DESIGN 14.8: "own selections first" asks exactly the peers
+  that serve the node from the half of their allowance that the peers
+  they admitted share, and that others can draw down. The half that is
+  reserved is for the other direction. An adversary that draws it down
+  keeps a node without a record from numbering for as long as it does.
 - **A silent peer can keep a node from numbering** (ADR 0059,
   Consequences): a node that holds links with fewer than `catchup_peers`
   answering peers beside one that holds its link and says nothing ends
   every round without having sufficed. The price of the rule above; a
-  node with more links replaces the silent peer.
+  node with more links replaces the silent peer. *Since the check*: a
+  silent peer the node selected itself does so whatever the others
+  answer, in every round that turns to it (W33-21).
 - **What bounds a topic a node can be answered on** (W33-6): the serving
   allowance of its peers, in bytes. The figures are in the setting's
   documentation. ADR 0059 names a reading of the gate that would not
@@ -5564,19 +5571,20 @@ wrong and was corrected.
 ### W33-17 — what the review asked for and was not built
 
 - **A page at every key the node signs with, before the walk** (F202).
-  A peer is heard when its walk has passed those keys, which is safe and
-  is the first page for a node that signs with its identity key alone.
-  A node with further keys on a large topic waits until the walks have
-  reached them, and a peer that walks slowly can hold its gate that
-  long. The pages asked ahead would end that; they need a second kind
-  of pending request, with its own place in what `Busy` and the room at
-  a peer mean, and are left for the owner to ask for.
+  *Built since the check (W33-20)*, without the second kind of pending
+  request this entry said it needed: the pages are asked one after the
+  other by the walk's own request, before the walk. As the review's
+  fixes left it, a node with further keys on a large topic waited until
+  the walks had reached them, and a peer that walked slowly held its
+  gate that long: 2,314 ticks in the check's measurement, which this
+  entry did not give.
 - **A deadline for a peer's first page.** A peer can hold back its first
   page for the nine requests a busy peer is allowed, each answered at
   the last moment: some hundred ticks under the defaults, where the
   review measured forty minutes for the walk. Then it is given up and
   replaced. Not shortened further: an honest peer under load is busy
-  for as long.
+  for as long. For a node with further keys it is as long for each of
+  the pages asked ahead.
 - **The exclusion of a peer that timed out** stays WP34's (W33-7).
 
 ### W33-18 — the operator's log
@@ -5586,7 +5594,7 @@ records, none read by a test (F196):
 
 - `catch_up_peer_given_up`, with the peer, the topic and why:
   `timed_out`, `stayed_busy`, `pages_ran_out`, `session_ended`,
-  `link_gone`, `response_refused`.
+  `link_gone`, `response_refused`; since the check, `walk_too_long`.
 - `peer_struck`, with the peer, the topic and the rule its response
   broke (`carries_messages`, `next_misplaced`, `too_many_heads`,
   `too_many_bytes`, `other_topic`, `not_ascending`, `bad_group`,
@@ -5651,3 +5659,151 @@ node's cursor; the two paths call one function.
 **Counts**: 2,064 tests in the library where 2,046 were: the eighteen
 of `cip_catch_up.rs`. The six pin tests pass with their recorded
 digests.
+
+### W33-20 — the check of the review's fixes
+
+The check of the fixes (`analysis.md`, addendum 32, F204 to F210) found
+two of the review's findings resolved in part and five things the fixes
+had left or brought in. All seven are confirmed and none is rejected.
+What changed in what a node does:
+
+- **The node's own selections stand behind a round that suffices**
+  (W33-21; F205). Every peer the round turned to that the node selected
+  itself was heard, and one such peer at the least; then the rule of the
+  review, `catchup_peers` answers or one answer and nobody left unheard.
+  The answers of peers the node did not select open the gate neither
+  beside a selected peer that was kept busy or silent, however many they
+  are, nor alone.
+- **A page is asked ahead at every further key the node signs with**
+  (F204). A walk that begins below the node's own key is preceded by a
+  page just below each publisher key the node was given, one after the
+  other in the order of the keys, by the same request a walk has
+  pending: no second kind of request. A peer is heard after as many
+  pages as the node has keys. Measured by a test in which one of three
+  peers answers each request nine ticks late with pages that say nothing:
+  the gate of a node with two keys opens at the nineteenth tick, where
+  the check measured 2,314.
+- **A walk has a time** (F206): `request_timeout_ticks`, and the wait
+  for a busy peer and a tick for each request a walk may be made of,
+  from the first request to its peer. 784 ticks under the defaults; the
+  check measured 24,930 for a peer that said `Busy` eight times before
+  each of 257 pages. The count of `Busy` still begins anew with every
+  page (W33-5), which a long walk needs.
+- **A round turns to twice `catchup_peers_max` peers at most** (F207),
+  those it gave up as busy among them.
+- **The wait for a busy peer is two ticks at the least** (F209), also
+  under a `request_timeout_ticks` of one.
+- **The documentation** of `fresh_start`, `PublishBlocked::CatchUpPending`,
+  `AppNotification::CatchUpCompleted`, `Recovery::next_publication` and
+  the local publish path says that a round can end with answers and
+  without having sufficed, and that `fresh_start` is read then (F208).
+- **The test that could not fail is gone** (F210):
+  `a_known_cursor_does_not_wait_for_a_round`. The test that does its
+  work is `a_known_cursor_is_used_while_the_gate_of_its_topic_is_closed`.
+
+**Not measured again**: the check's figures for the code as it was
+(2,314, 24,930 and 24,931 ticks). What was reproduced before anything
+was changed is each mechanism, by the tests below.
+
+**A wrong figure in a commit message.** The commit of the code
+(`f4d622f`) says that ten of its fourteen tests were seen to fail
+against the code as it was. It was six; W33-22 has which. A commit is
+not rewritten here, so the figure stands corrected in this entry.
+
+### W33-21 — what the check's fixes put to the owner
+
+- **The rule of the node's own selections is narrower than DESIGN
+  14.6**, which opens the gate when "at least one peer" answered. Two
+  prices. A peer the node selected itself that holds its link and never
+  answers keeps every round that turns to it from sufficing, whatever
+  the others answer; a round turns to three of the node's selections
+  from where the secret names, so a node with many selections passes
+  such a peer by in some rounds, and a node with three or fewer does
+  not. And a node none of whose selections holds a link does not number
+  without `fresh_start`, though peers it admitted answer. The check
+  named a smaller change, never to put a peer the node did not select in
+  the place of a busy selected one; it leaves a node whose picks are
+  busy without anyone to ask for the heads of others, and it does not
+  reach the node whose picks hold no link, which the check reproduced
+  with one link and no allowance drawn down.
+- **The time of a walk is derived, and reckoned from the node's own
+  settings.** A peer whose allowance regains less than the node's, or is
+  drawn on by others, hands over fewer than a page in three ticks, and
+  is cut if its walk is near the longest a node asks for; what it sent
+  is taken. A higher `catchup_max_pages` gives every walk more time. A
+  walk has about thirteen minutes under the defaults, and a round in
+  which every peer is cut and replaced twice that. That is long: the
+  gate does not wait for it; the end of the round, what the application
+  is told and the round that follows do.
+- **Twice `catchup_peers_max`** for the peers a round turns to is the
+  implementer's number.
+- **The pages asked ahead cost a page each**, at every peer of every
+  round that begins below the node's own key, and the walk brings their
+  heads again. A node with many publisher keys on a topic with large
+  heads spends its allowance at its peers on them; the exchange has no
+  request for one stream's head.
+- **`CatchUpCompleted` does not say whether its round sufficed.** An
+  application sees answers and a refused publication. The documentation
+  says so now; a field would be a change to a type of DESIGN 14.10.
+- **A peer can still hold back a page that makes it heard** for the nine
+  requests a busy peer is allowed, some hundred ticks for each key of
+  the node (W33-17).
+
+### W33-22 — the tests of the check, and what was shown to fail
+
+Fourteen tests added: eight in `cip_catch_up.rs`, where one more took
+the place of `a_peer_is_heard_when_its_pages_have_passed_every_key_the_node_signs_with`
+and one was removed (F210), and six in `requester.rs`. One assertion of
+`the_wait_for_a_busy_peer_follows_the_refill` reads two where it read
+one, and `a_walk_hands_over_every_head_a_peer_serves` follows the page
+asked ahead.
+
+**Written before the code was changed, and seen to fail against it**,
+each for the defect it holds, six:
+`enough_answers_do_not_open_the_gate_beside_a_selected_peer_that_was_never_heard`
+and `the_answers_of_peers_the_node_did_not_select_do_not_open_the_gate`
+(the gate read `Answered`, as the check found through `apply`),
+`a_page_is_asked_at_every_key_the_node_signs_with_before_the_walk`,
+`a_round_turns_to_twice_as_many_peers_as_it_may_ask_and_to_no_more`,
+`the_wait_for_a_busy_peer_is_two_ticks_under_the_shortest_timeout`, and
+`a_walk_that_takes_too_long_is_cut`. The last failed in a first form
+that ran for 800 slots, more than the fixture's epoch has; the form that
+stands has a walk of thirty pages and was written after the change.
+`fresh_start_opens_the_gate_after_a_round_that_was_answered_and_did_not_suffice`
+holds behaviour that was there and that no test held. The other seven
+were written after the change. Each of the fourteen fails under a single
+change below.
+
+**Single changes, each made in the checkout, run against the tests of
+`cip_catch_up`, `requester`, `cip_publish` and `cip_recovery`, and
+undone.** All are in `src/recovery/requester.rs`.
+
+| Change | Tests that fail |
+|---|---|
+| no walk is cut | `a_walk_that_takes_too_long_is_cut` |
+| the node's selections always stand behind a round | `enough_answers_do_not_open_the_gate_beside_a_selected_peer_that_was_never_heard`, `the_answer_of_one_selected_peer_does_not_stand_for_another_that_was_never_heard`, `the_answers_of_peers_the_node_did_not_select_do_not_open_the_gate` |
+| enough answers waive the selections | the same three |
+| no selected peer need be heard | `the_answers_of_peers_the_node_did_not_select_do_not_open_the_gate` |
+| one selected peer heard is enough | `the_answer_of_one_selected_peer_does_not_stand_for_another_that_was_never_heard` |
+| every peer counts as selected | `the_answers_of_peers_the_node_did_not_select_do_not_open_the_gate` |
+| a round that asks one peer is held to the selections | `the_round_after_an_answered_one_asks_whom_the_secret_names` |
+| a round asks beyond twice `catchup_peers_max` | `a_round_turns_to_twice_as_many_peers_as_it_may_ask_and_to_no_more` |
+| somebody is left to ask beyond twice `catchup_peers_max` | the same |
+| no page is asked ahead | `a_page_is_asked_at_every_key_the_node_signs_with_before_the_walk`, `a_peer_that_answers_late_holds_the_gate_of_a_node_with_two_keys_for_two_pages`, and three more |
+| a page is asked ahead at a key another page has passed | `a_page_ahead_is_not_asked_at_a_key_another_page_has_passed` |
+| the walk after the pages ahead begins at the lowest key | `a_page_is_asked_at_every_key_the_node_signs_with_before_the_walk`, and two more |
+| the time of a walk leaves out the pages ahead | `a_walk_has_the_time_of_the_requests_it_may_be_made_of` |
+| the wait is capped at the timeout alone | `the_wait_for_a_busy_peer_is_two_ticks_under_the_shortest_timeout`, `the_wait_for_a_busy_peer_follows_the_refill` |
+| a peer is heard with any page | `a_walk_from_the_lowest_key_is_heard_when_it_has_passed_every_key`, `a_key_without_a_page_ahead_is_passed_when_the_walk_comes_to_it`, and one more |
+| a page has passed every key below its end | `a_key_without_a_page_ahead_is_passed_when_the_walk_comes_to_it` |
+| a page has not passed the key it ends at | `a_walk_from_the_lowest_key_is_heard_when_it_has_passed_every_key`, and two more |
+| a page does not begin the count of `Busy` anew | `a_walk_larger_than_a_peers_allowance_ends_answered`, `a_walk_that_takes_too_long_is_cut` |
+| a round that ended with answers and without having sufficed leaves the gate as it was | `fresh_start_opens_the_gate_after_a_round_that_was_answered_and_did_not_suffice`, and three more |
+
+The three of W33-19 that
+`a_peer_is_heard_when_its_pages_have_passed_every_key_the_node_signs_with`
+failed under are the three before the last two here, with the tests
+that hold them now.
+
+**Counts**: 2,077 tests in the library where 2,064 were: fourteen added
+and one removed. The six pin tests pass with their recorded digests.

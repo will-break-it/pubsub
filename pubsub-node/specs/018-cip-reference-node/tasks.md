@@ -2884,6 +2884,10 @@ does not serve; ADR 0059 has to record that serving discloses it
       under a single change (`deviations.md`, W33-15 and W33-19). That
       the first tests came after the code is in ADR 0059 now (F195) and
       is the owner's to take or not.
+      After the check of the fixes (addendum 32, F204–F210): fourteen
+      tests are added and the one that could not fail is removed; six
+      were written before the code was changed and seen to fail, and
+      each of the fourteen fails under a single change (W33-22).
 - [x] T118 [US7] Implement. Scope: DESIGN 14.6; App D 2.8 and the catch-up
       algorithm of its section 3. Files: `src/recovery/{requester,mod}.rs`,
       `src/state/recovery.rs`, `src/state/publish.rs`,
@@ -2917,6 +2921,14 @@ does not serve; ADR 0059 has to record that serving discloses it
       the case beside a peer that was never heard (W33-11); three
       records in the operator's log (W33-18). Five things for the owner:
       W33-16. Not built: W33-17.
+      After the check of the fixes (W33-20): a round suffices only if
+      the node's own selections stand behind it, so the answers of
+      peers the node did not select open the gate neither beside a
+      selected peer that was never heard nor alone; a page is asked
+      ahead at every further key the node signs with; a walk has a
+      time; a round turns to twice `catchup_peers_max` peers at most;
+      the wait for a busy peer is two ticks at the least. Six things
+      for the owner: W33-21.
 - [x] T119 [US7] Write ADR 0059 (Catch-up, range recovery, serving budgets and
       persistence) in
       `docs/decisions/0059-catch-up-range-recovery-serving-persistence.md`, in
@@ -2930,6 +2942,10 @@ does not serve; ADR 0059 has to record that serving discloses it
       suffices, the round that asked nobody, and the response of a peer
       without a link; its consequences record that the tests came after
       the code, and what is left to an adversary.
+      After the check of the fixes: amended for the selections behind a
+      round, the pages asked ahead, the time of a walk and the peers a
+      round turns to; two alternatives are rewritten, one is built and
+      gone from the list, and four are added.
 - [x] T120 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
@@ -2944,6 +2960,9 @@ does not serve; ADR 0059 has to record that serving discloses it
       After the review (addendum 31): all three pass at each of its
       commits; 2064 tests in the library (2046), and the six pin tests
       with their recorded digests.
+      After the check of the fixes (addendum 32): all three pass at
+      each of its commits; 2077 tests in the library (2064), and the
+      six pin tests with their recorded digests.
 
 ---
 
@@ -3000,6 +3019,17 @@ them to the operator's log after every call that reaches the rounds
 look at a round returns two things, that it has sufficed and that it
 ended (`Settled`); only the first moves the node's record of its own
 streams.
+
+**Note (from the check of the WP33 fixes)**: three more
+(`analysis.md`, addendum 32; `deviations.md`, W33-20). A round suffices
+only with the word of the peers the node selected itself, and the
+requester keeps for each peer it turned to whether the node selected it
+(`Asked::selected`). A peer's walk has a time of its own beside the
+time of each request (`AskLimits::walk_ticks`, `Lapse::WalkedTooLong`);
+whether a peer that was cut is excluded like one that timed out is this
+package's to say with W33-7. And the wait before a busy peer is asked
+again is never less than two ticks, whatever `request_timeout_ticks`
+is, which holds for a range request sent again as well.
 
 **Note (from the review of WP31)**: two rules of the acceptance point
 bear on a recovered run (`deviations.md`, W31-5 and W31-9). A message

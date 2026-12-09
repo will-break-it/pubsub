@@ -52,8 +52,9 @@ strikes it for the epoch. Serving is paid from an allowance per peer and a
 global one, half of which is kept for the peers the node selected itself. A
 node numbers a publication only when it knows where its stream stands: from
 its own record, written ahead of sending, or from a catch-up round that
-sufficed: enough peers answered it, or one did and every peer the round
-turned to showed the node what it holds of the node's own streams.
+sufficed: the peers the node selected itself that the round turned to
+showed the node what they hold of its own streams, and enough peers
+answered it, or one did and every peer the round turned to showed as much.
 Persistence runs in order inside the event loop.**
 
 ### The exchange
@@ -149,23 +150,40 @@ have passed since the round began it asks only peers the node selected
 itself: their links come from the node's own private picks, where a peer
 that asked to be admitted chose itself. From then on it asks any linked
 peer. A peer whose request is not answered within `request_timeout_ticks`
-(10), whose session ended, or whose response is refused has not answered
-and is replaced by the next of the walk, until `catchup_peers_max` (6)
-peers were asked. A node has at most `max_inflight_per_peer` (2) requests
-pending at one peer, on whatever topics.
+(10), whose walk took too long (below), whose session ended, or whose
+response is refused has not answered and is replaced by the next of the
+walk, until `catchup_peers_max` (6) peers were asked, and until the round
+has turned to twice that many, those it gave up as busy among them (below).
+A node has at most `max_inflight_per_peer` (2) requests pending at one
+peer, on whatever topics.
 
 A response is taken only from a peer the node still holds a link with on
 the topic. A peer that gave its link up after it was asked holds no place
 among the node's peers and no admission; what it sends is dropped
 (`not_linked`), it has not answered, and it is not struck.
 
-**Which page.** While no round on a topic has been answered in this
-process, a peer's first page begins just below the node's own key: the
-greatest 32 bytes below it. The head under the node's own key is then the
-first message of the first page of every peer, and the node learns it
-whatever else the peer holds and however the walk ends. When the peer has
-reached the highest key the walk is begun again at the lowest and ends
-where it began. Once a round was answered, a walk begins at the lowest key.
+**Which page.** While no round on a topic has sufficed in this process, a
+peer's walk begins just below the node's own key: the greatest 32 bytes
+below it. The head under the node's own key is then the first message of
+the walk's first page, and the node learns it whatever else the peer holds
+and however the walk ends. When the peer has reached the highest key the
+walk is begun again at the lowest and ends where it began. Once a round
+has sufficed, a walk begins at the lowest key.
+
+**The pages asked ahead.** A node can sign with publisher keys beside its
+identity key, and such a key can lie anywhere among the keys of a topic. A
+walk that begins below the node's own key is preceded by one page at each
+further key, asked just below it, one after the other in the order of the
+keys; a key that an earlier page has passed is not asked at. The heads of
+such a page are taken like those of any page, and the walk brings them a
+second time when it comes to them. A peer has then shown what it holds of
+every stream of the node after as many pages as the node has keys. The
+pages are not further pages of the walk; each costs the node's allowance at
+the peer a request and what the page carries, which can be a full page. The
+first form had none, and the form after the review counted a peer as heard
+only when its walk had come to every key: one peer that walked slowly held
+the gate of a node with a publisher key for as long as its walk took, 2,314
+ticks in the check's measurement.
 
 **What an answer is.** A peer has answered when its walk reached its end. A
 round's count of answers is what the gate below reads, so it is kept
@@ -196,13 +214,35 @@ strict:
   own streams alone, without one complete walk; that would end the
   dependence of the gate on the size of the topic, and is not what the
   design says.
+- **A walk has a time**, counted from the first request to its peer:
+  `request_timeout_ticks`, and for each request the walk may be made of
+  the wait for a busy peer (below) and one tick. A walk is made of its
+  first page, `catchup_max_pages` further ones, the request that begins it
+  again at the lowest key, and the pages asked ahead: 10 + 258 × 3 = 784
+  ticks under the defaults for a node with one key. A peer that is not
+  through by then **has not answered** (`walk_too_long`); what it sent was
+  taken, and it is counted as asked. This is the pace of a peer that
+  serves a walk from an allowance it has used up, as the node reckons it
+  from its own settings: such a peer hands over a page, says `Busy` once,
+  and has regained a page when it is asked again two ticks later. The
+  forms before had no such time. Each request had its own, and the count
+  of `Busy` begins anew with every page (below), so one peer that said
+  `Busy` eight times before each page and sent 257 pages that said nothing
+  kept a round open for 24,930 ticks: the round's end, what the
+  application is told, the round that follows and, in a round that asks
+  one peer, the node's record of a stream that is behind all waited for it.
+  **For the owner**: the time is derived and is no setting. A peer whose
+  allowance regains less than the node reckons, or is drawn on by others,
+  and whose walk is near the longest a node asks for, is cut; a higher
+  `catchup_max_pages` gives every walk more time.
 - **`Busy` is no answer and no failure.** The peer is not replaced. The
   same page is asked of it again, under a new request id, after the time an
   allowance needs to regain more than a request costs, and one tick more:
   512 bytes divided by the node's own `serve_peer_refill_bytes`, and two
-  ticks, at most `request_timeout_ticks`. The node cannot know its peer's
-  settings and reckons with its own; under the defaults the wait is two
-  ticks. More than the cost, and not the cost as the design has it: a peer
+  ticks; at most `request_timeout_ticks`, and two ticks at the least
+  whatever that setting is, which may be one. The node cannot know its
+  peer's settings and reckons with its own; under the defaults the wait is
+  two ticks. More than the cost, and not the cost as the design has it: a peer
   charges a request before it finds that its allowance does not cover the
   answer, so an allowance that regained the cost and no more would pay for
   every request and for no answer. One tick more than that: the wait is
@@ -227,23 +267,40 @@ strict:
 - **A peer that only said `Busy` was not asked**, as DESIGN 14.6 has it
   ("does not count the peer as asked"): a peer given up as busy before it
   sent a page is not counted in `CatchUpCompleted.asked` and not against
-  `catchup_peers_max`, and the round does not turn to it again. A round
-  among busy peers therefore turns to every linked peer once, nine
-  requests of 512 bytes each. Such a peer has not been heard, which the
-  rule below reads. **For the owner**: the first form counted such a peer
-  as asked, so six busy peers ended a round while a seventh was never
-  asked. The reading taken now is the design's sentence, applied to a peer
-  the implementation gives up, which the design does not know.
+  `catchup_peers_max`, and the round does not turn to it again. Such a
+  peer has not been heard, which the rule below reads. It is one of the
+  peers the round *turned to*, and a round turns to at most twice
+  `catchup_peers_max` peers: twelve under the defaults, nine requests of
+  512 bytes to each that stays busy. **For the owner**: the first form
+  counted such a peer as asked, so six busy peers ended a round while a
+  seventh was never asked. The form after the review counted it against
+  nothing, and a round among busy peers turned to every peer the node
+  holds a link with: its length and its requests grew with the node's
+  degree. The reading taken now is the design's sentence for what the
+  application is told and for the six, and a bound of the implementation's
+  own, twice the setting, for the peers a round turns to in all. The
+  factor is the implementer's.
 
 **Heard.** A peer has been heard when its pages have passed every key the
 node signs with: its identity key, which is where the walk begins, and any
-publisher key it was given, which can lie anywhere in the walk. Such a peer
-has shown the node what it holds of the node's own streams. A peer that
-answered has been heard.
+publisher key it was given, at which a page is asked ahead of the walk.
+Such a peer has shown the node what it holds of the node's own streams. A
+peer that answered has been heard. In a round whose walks begin at the
+lowest key no page is asked ahead, and a peer is heard when its walk has
+come to each key; so is it for a key that has no bound below it.
 
-**When a round suffices.** A round has sufficed when `catchup_peers` peers
-answered it, or when one answered, every peer the round turned to was
-heard, and the round is to ask nobody else. Two things follow.
+**When a round suffices.** Two things have to hold.
+
+- *The node's own selections stand behind the round*: every peer the round
+  turned to that the node selected itself was heard, and one such peer at
+  the least.
+- *It has enough answers*: `catchup_peers` peers answered it, or one
+  answered, every peer the round turned to was heard, and the round is to
+  ask nobody else.
+
+A round that asks one peer after a round that sufficed is held to the
+second alone: it asks whichever peer the secret names, and the node's
+numbering has been opened by then. Three things follow.
 
 - *A round can suffice before it ends.* A peer that was heard and walks on
   does not hold the gate, and the node's record of its own streams follows
@@ -252,22 +309,33 @@ heard, and the round is to ask nobody else. Two things follow.
   each request late, with empty pages, kept a node from publishing for some
   forty minutes without a penalty. What a peer can still hold back is its
   first page, for the nine requests a busy peer is allowed: some hundred
-  ticks, after which it is given up and replaced. A node that signs with
-  further keys waits until the walks have passed them.
+  ticks, after which it is given up and replaced. For a node that signs
+  with further keys it is one such page for each key.
 - *An answer does not suffice beside a peer that was never heard*, unless
-  `catchup_peers` peers answered. The peers a node selected itself serve
-  it from the half of their allowance that the peers they admitted share
+  `catchup_peers` peers answered and the peer is not one the node selected
+  itself.
+- *The answers of peers the node did not select do not stand for its own
+  selections.* A peer that asked to be admitted chose itself, and an
+  adversary can send as many such peers as a node admits; the peers the
+  node selected are the ones nobody could arrange. Those serve the node
+  from the half of their allowance that the peers they admitted share
   (the reserved half is for the peers *they* selected), and others can
-  draw that half down. In the first form such peers were given up as
-  busy, a peer the node had not selected answered that it holds nothing,
-  and that one answer opened the gate: the node signed a sequence number a
-  second time. Now the round ends without having sufficed, the node
-  refuses to publish, and the next round begins `retry_ticks` later. **For
-  the owner**: with `catchup_peers` answers the rule is not asked, so an
-  adversary that holds that many links with a node and keeps every peer
-  the round turns to before them busy still opens the gate; and "own
-  selections first" asks exactly the peers that serve the node from the
-  half others can draw down. DESIGN 14.8 reserves the other direction.
+  draw that half down; and their links can be kept from forming by filling
+  the admissions of the peers a node picks. In the first form a selected
+  peer was given up as busy, a peer the node had not selected answered
+  that it holds nothing, and that one answer opened the gate: the node
+  signed a sequence number a second time. The form after the review closed
+  it for one such answer and left it open for `catchup_peers` of them, and
+  for a node none of whose own selections held a link: there one admitted
+  peer's answer, with nobody else to ask, sufficed. Now neither does. The
+  round ends without having sufficed, the node refuses to publish, and the
+  next round begins `retry_ticks` later. **For the owner**: this is
+  narrower than DESIGN 14.6, which opens the gate when "at least one peer"
+  answered, and its price is under the consequences below. "Own
+  selections first" still asks exactly the peers that serve the node from
+  the half others can draw down; DESIGN 14.8 reserves the other
+  direction. What is left to an adversary is to keep a node from
+  numbering, not to have it number over itself.
 
 **The end.** A round ends when no request of it is pending or waiting and
 either enough peers answered or nobody is left to ask. A round that nobody
@@ -278,7 +346,10 @@ answered. The application is told `CatchUpCompleted` with the topic, the
 epoch, how many peers were asked and how many answered. An answer is not
 proof that nothing was missed, and the notification's documentation says
 so. The counts do not say whether the round sufficed: a round can end with
-an answer and without having sufficed, and can suffice before it ends.
+an answer, even with as many as it asked for, and without having sufficed,
+and can suffice before it ends. **For the owner**: nothing the application
+is told says which. A field of the notification would; that is a change to
+a type DESIGN 14.10 fixes, and is not made here.
 
 ### What a response may be
 
@@ -414,11 +485,19 @@ is what keeps a restarted node from numbering over itself.
   application that publishes at start has to ask again; `CatchUpCompleted`
   tells it that a round ended and not that the node numbers now.
 - **A peer that holds a link and says nothing can keep a node from
-  numbering** when fewer than `catchup_peers` other peers answer it: the
-  round ends beside a peer that was never heard. That is the price of not
-  letting one answer stand for peers that were kept from answering. A node
-  with more links replaces the silent peer, and a node whose session with
-  it ended no longer holds the link in the next round.
+  numbering.** One the node did not select does when fewer than
+  `catchup_peers` other peers answer: the round ends beside a peer that
+  was never heard, and a node with more links replaces it. One the node
+  selected itself does whatever the others answer, in every round that
+  turns to it; a round turns to three of the node's selections, from where
+  the secret names, so a node with more selections than that passes it by
+  in some rounds and a node with few does not. A node whose session with
+  the peer ended no longer holds the link in the next round. That is the
+  price of not letting the answers of peers that chose themselves stand
+  for peers that were kept from answering.
+- **A node none of whose own selections holds a link does not number**,
+  unless its operator states `fresh_start`: the answers of the peers it
+  admitted do not open the gate alone. DESIGN 14.6 would have it number.
 - A node with no peer on a topic does not publish there, unless its
   operator states `fresh_start`. This is the price of not signing a second
   content, and the design names it.
@@ -426,9 +505,10 @@ is what keeps a restarted node from numbering over itself.
   withhold a head and cannot make one up. Three answers, from peers taken
   in an order no peer can arrange and from the node's own picks first, are
   what stands against it; from `catchup_fallback_ticks` on the peers are
-  any the node holds a link with, and the rule of a peer that was never
-  heard is what stands where the node's own picks were kept from
-  answering.
+  any the node holds a link with, and the rule that the node's own
+  selections stand behind a round is what stands where its picks were
+  kept from answering. A selected peer that is the adversary's own, and
+  answers, is one of the three the secret named.
 - The second stretch of a walk can bring heads a second time: a peer whose
   remaining streams fit one page sends that page whole, with the heads
   above where the walk began. They are recognised as held and cost the
@@ -456,6 +536,13 @@ is what keeps a restarted node from numbering over itself.
   was changed and seen to fail, and the changes the review named were
   made again against the new tests (`deviations.md`, W33-15 to W33-19). Whether the package is taken with
   this is the owner's to say.
+- **The check of those fixes found the gate still open** to the answers
+  of peers the node did not select, a walk without a time of its own, and
+  a node with a publisher key held by one slow peer (`analysis.md`,
+  addendum 32). The rules above are as they stand after it: the node's
+  own selections behind a round, the time of a walk, the pages asked
+  ahead, and the bound on the peers a round turns to (`deviations.md`,
+  W33-20 to W33-22).
 - The rounds write to the operator's log what the operator cannot see
   otherwise: a peer a round gave up and why (`catch_up_peer_given_up`), a
   peer struck and the rule its response broke (`peer_struck`), and a
@@ -475,18 +562,34 @@ is what keeps a restarted node from numbering over itself.
 - **Counting a `Busy`, or a peer whose pages ran out, as an answer.** Both
   let a peer open the gate of a restarted node without showing it the head
   of its stream.
-- **One deadline for a peer's whole walk**, in place of the rule that a
-  heard peer does not hold the gate. A walk that is longer than the peer's
-  allowance takes minutes by design, so the deadline would either cut
-  honest walks or be too long to help.
+- **One deadline for a peer's whole walk, in place of the rule that a
+  heard peer does not hold the gate.** A walk that is longer than the
+  peer's allowance takes minutes by design, so a deadline short enough to
+  help the gate would cut honest walks. Both are built: the gate does not
+  wait for a walk, and the walk has the time of its pages, which bounds a
+  round and not the gate.
+- **A deadline for being heard**, in place of the pages asked ahead. For a
+  node with a publisher key on a large topic an honest walk takes minutes
+  to come to that key, and a deadline shorter than that would give up
+  every peer.
+- **A second kind of request for the pages asked ahead**, pending beside
+  the walk. It would have a peer heard one request sooner, and would give
+  `Busy` and the room at a peer a second thing to mean. The pages are
+  asked one after the other, before the walk, by the walk's own request.
 - **Never replacing a busy peer by one the node did not select.** It keeps
   an answer of an admitted peer from standing for the node's own picks,
-  and leaves a node whose picks are busy without anyone to ask.
-- **Asking each peer a page at every key the node signs with before the
-  walk.** It would have a peer heard after as many requests as the node has
-  keys, wherever those lie. Not built: a peer is heard when its walk has
-  passed them, which is the same for a node that signs with its identity
-  key alone, and later for a node with further keys on a large topic.
+  and leaves a node whose picks are busy without anyone to ask, where
+  catch-up is also how a node learns the heads of others. The round asks
+  on; what it does not do is suffice.
+- **Holding a round to its busy selections alone**, and letting enough
+  answers stand for a selected peer that timed out. An adversary brings
+  about a `Busy` and not a silence, so this would close the attack as it
+  was described. It leaves the node that has no selected peer to turn to,
+  and it reads the cause of a failure where the rule is about whose word a
+  round has.
+- **A setting for the time of a walk or for the peers a round turns to.**
+  Both follow from settings that exist; a topic that needs longer walks
+  needs more pages too.
 - **`fresh_start` opening the gate at once.** A setting left on after the
   first run would then let a restarted node sign at zero before it asked
   anyone.
