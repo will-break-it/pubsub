@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::crypto::PublicKey;
 use crate::peer::PeerId;
 use crate::profile::ProfileError;
 use crate::wire::WireError;
@@ -113,4 +114,11 @@ pub enum NodeError {
     /// signed, or none at all.
     #[error("the node's verifier does not verify Ed25519 signatures")]
     VerifierNotEd25519,
+
+    /// A signer handed to a node of the CIP profile for a publisher key
+    /// does not sign as that profile's keys do: its signature does not
+    /// verify as an Ed25519 signature of the key it names. The node would
+    /// refuse every publication under that key.
+    #[error("the signer of publisher key {0} does not produce Ed25519 signatures of that key")]
+    LocalSignerNotEd25519(PublicKey),
 }

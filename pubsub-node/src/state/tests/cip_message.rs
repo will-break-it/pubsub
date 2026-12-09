@@ -100,7 +100,7 @@ fn registered(nodes: &[u16]) -> Arc<BTreeSet<PublicKey>> {
 /// Put `state` in the epoch with this index: it installs the epoch from a
 /// snapshot that holds no node and no topic, which leaves it in the epoch
 /// and ready, with nothing registered and nobody to dial.
-fn in_epoch(mut state: NodeState, index: u64) -> NodeState {
+pub(super) fn in_epoch(mut state: NodeState, index: u64) -> NodeState {
     let dial = cip_install(&mut state, index, cip_snapshot([], []));
     assert!(dial.is_empty());
     state
@@ -130,7 +130,7 @@ fn prototype_on_topic(policy: PublicationPolicy) -> NodeState {
 }
 
 /// A restricted policy listing the keys of the nodes numbered `nodes`.
-fn restricted(nodes: &[u16]) -> PublicationPolicy {
+pub(super) fn restricted(nodes: &[u16]) -> PublicationPolicy {
     PublicationPolicy::Restricted(nodes.iter().map(|n| key(*n)).collect())
 }
 
@@ -334,7 +334,7 @@ pub(super) struct CountingVerifier {
 }
 
 impl CountingVerifier {
-    fn asked(&self) -> usize {
+    pub(super) fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
     }
 
@@ -410,15 +410,26 @@ pub(super) fn ready_node(
     linked: &[u16],
     recovery: RecoveryConfig,
 ) -> (NodeState, Arc<CountingVerifier>) {
+    ready_of(n, linked, cip_parts(recovery))
+}
+
+/// [`ready_node`] for a state that enters the CIP profile with `parts`:
+/// one that signs with publisher keys beside its identity, or that is
+/// given a population range.
+pub(super) fn ready_of(
+    n: u16,
+    linked: &[u16],
+    parts: CipParts,
+) -> (NodeState, Arc<CountingVerifier>) {
     let verifier = Arc::new(CountingVerifier {
         asked: AtomicUsize::new(0),
         also_valid: Mutex::new(Vec::new()),
     });
-    let fresh = cip_state_recovering(
+    let fresh = cip_state_of(
         Arc::clone(&verifier) as Arc<dyn Verifier>,
         Arc::new(cip_signer(n)),
         strategies_of(n),
-        recovery,
+        parts,
     );
     let mut state = in_epoch(fresh, EPOCH);
     state
@@ -483,7 +494,7 @@ struct Held {
 /// Everything of a state that a message could change, with what the store
 /// says of the messages named.
 #[derive(Debug, PartialEq)]
-struct Fingerprint {
+pub(super) struct Fingerprint {
     subscriptions: BTreeSet<TopicId>,
     received: Vec<ReceivedDelivery>,
     candidates: BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
@@ -507,9 +518,12 @@ struct Fingerprint {
     tracks: Vec<Option<StreamTrack>>,
     /// The latest tick the node was told.
     now: Option<crate::recovery::Tick>,
+    /// Where the node's own publishing stands on each message's stream:
+    /// the sequence number and the hash of its last publication there.
+    cursors: Vec<Option<(u64, MessageHash)>>,
 }
 
-fn fingerprint(state: &NodeState, messages: &[&SignedMessage]) -> Fingerprint {
+pub(super) fn fingerprint(state: &NodeState, messages: &[&SignedMessage]) -> Fingerprint {
     let store = state.recovery.as_ref().map(|recovery| &recovery.store);
     Fingerprint {
         subscriptions: state.subscriptions.clone(),
@@ -560,6 +574,18 @@ fn fingerprint(state: &NodeState, messages: &[&SignedMessage]) -> Fingerprint {
             })
             .collect(),
         now: state.recovery.as_ref().map(|recovery| recovery.now),
+        cursors: state
+            .recovery
+            .as_ref()
+            .into_iter()
+            .flat_map(|recovery| {
+                messages.iter().map(|message| {
+                    recovery
+                        .cursor(&StreamKey::of(message))
+                        .map(|cursor| (cursor.sequence, cursor.hash.clone()))
+                })
+            })
+            .collect(),
     }
 }
 
@@ -575,13 +601,14 @@ pub(super) fn notifications(effects: &[Effect]) -> Vec<AppNotification> {
 }
 
 /// The kind of each effect, in order.
-fn kinds(effects: &[Effect]) -> Vec<&'static str> {
+pub(super) fn kinds(effects: &[Effect]) -> Vec<&'static str> {
     effects
         .iter()
         .map(|effect| match effect {
             Effect::Send { .. } => "send",
             Effect::Misbehaved { .. } => "misbehaved",
             Effect::Notify(_) => "notify",
+            Effect::PublishOutcome { .. } => "outcome",
         })
         .collect()
 }
@@ -673,6 +700,8 @@ fn into_cip_refuses_recovery_settings_that_are_out_of_bounds() {
         },
         epoch: EpochConfig::default(),
         recovery,
+        population: PopulationRange::ANY,
+        local_signers: Vec::new(),
     };
 
     let no_retention = RecoveryConfig {
@@ -1343,7 +1372,7 @@ fn deliveries_are_recorded_in_the_list_only_when_the_settings_say_so() {
 /// subscribed to three open topics, with a small message of node 4 held on
 /// the second and the third. Each topic's share of the store is then a
 /// third of it: 43,861 bytes.
-fn small_store() -> (NodeState, Arc<CountingVerifier>, [TopicId; 3]) {
+pub(super) fn small_store() -> (NodeState, Arc<CountingVerifier>, [TopicId; 3]) {
     let settings = RecoveryConfig {
         store_max_bytes: MIN_STREAM_MAX_BYTES,
         stream_max_bytes: MIN_STREAM_MAX_BYTES,
@@ -1366,7 +1395,7 @@ fn small_store() -> (NodeState, Arc<CountingVerifier>, [TopicId; 3]) {
 
 /// A payload whose message is accounted above a third of the smallest
 /// store, so that its body cannot be held by [`small_store`].
-fn payload_above_a_share(fill: u8) -> Vec<u8> {
+pub(super) fn payload_above_a_share(fill: u8) -> Vec<u8> {
     let share = usize::try_from(MIN_STREAM_MAX_BYTES / 3).expect("fits");
     let overhead = usize::try_from(STORED_OVERHEAD_BYTES).expect("fits");
     vec![fill; share - overhead + 1]

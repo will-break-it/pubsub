@@ -11,9 +11,11 @@ mod apply_basics;
 mod cip_epoch;
 mod cip_link;
 mod cip_message;
+mod cip_publish;
 mod cip_recovery;
 mod cip_serving;
 mod cip_session_loss;
+mod cip_status;
 mod connection;
 mod drop_causes;
 mod epoch_context;
@@ -182,6 +184,32 @@ fn cip_state_recovering(
     strategies: NodeStrategies,
     recovery: RecoveryConfig,
 ) -> NodeState {
+    cip_state_of(verifier, signer, strategies, cip_parts(recovery))
+}
+
+/// What the fixtures' states enter the CIP profile with, under the
+/// recovery settings given: the fixtures' deployment, the default epoch
+/// settings, every population and no publisher key beside the identity.
+fn cip_parts(recovery: RecoveryConfig) -> CipParts {
+    CipParts {
+        profile: CipProfile {
+            deployment: cip_deployment(),
+        },
+        epoch: EpochConfig::default(),
+        recovery,
+        population: PopulationRange::ANY,
+        local_signers: Vec::new(),
+    }
+}
+
+/// [`cip_state_with`] entering the CIP profile with `parts`, for a test
+/// that gives the state publisher keys or a population range.
+fn cip_state_of(
+    verifier: Arc<dyn Verifier>,
+    signer: Arc<dyn Signer>,
+    strategies: NodeStrategies,
+    parts: CipParts,
+) -> NodeState {
     NodeState::new(
         PeerId::new(signer.public_key()),
         BTreeSet::new(),
@@ -191,13 +219,7 @@ fn cip_state_recovering(
         strategies,
         Arc::new(ForwardToAll),
     )
-    .into_cip(CipParts {
-        profile: CipProfile {
-            deployment: cip_deployment(),
-        },
-        epoch: EpochConfig::default(),
-        recovery,
-    })
+    .into_cip(parts)
     .expect("the fixture's identity, strategies and settings fit the CIP profile")
 }
 
@@ -499,7 +521,7 @@ fn misbehaved(effects: &[Effect]) -> Vec<(PeerId, TopicId, &'static str)> {
             Effect::Misbehaved {
                 peer, topic, cause, ..
             } => Some((peer.clone(), topic.clone(), *cause)),
-            Effect::Send { .. } | Effect::Notify(_) => None,
+            Effect::Send { .. } | Effect::Notify(_) | Effect::PublishOutcome { .. } => None,
         })
         .collect()
 }
@@ -510,7 +532,7 @@ fn severed_kinds(effects: &[Effect]) -> Vec<LinkKind> {
         .iter()
         .filter_map(|effect| match effect {
             Effect::Misbehaved { kind, .. } => Some(*kind),
-            Effect::Send { .. } | Effect::Notify(_) => None,
+            Effect::Send { .. } | Effect::Notify(_) | Effect::PublishOutcome { .. } => None,
         })
         .collect()
 }

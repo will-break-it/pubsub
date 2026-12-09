@@ -579,6 +579,8 @@ fn cip_parts() -> CipParts {
         },
         epoch: EpochConfig::default(),
         recovery: RecoveryConfig::default(),
+        population: PopulationRange::ANY,
+        local_signers: Vec::new(),
     }
 }
 

@@ -1,12 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::connection_state::LinkState;
 use crate::crypto::ed25519::Ed25519Verifier;
-use crate::crypto::{PublicKey, Signature, Signer, Verifier};
+use crate::crypto::{PublicKey, Signature, Signer, Timestamp, Verifier};
 use crate::epoch::{EpochContext, EpochIndex};
 use crate::error::NodeError;
 use crate::event::{Event, EventQueue};
@@ -20,7 +22,10 @@ use crate::network::{Inbound, Network, NetworkHandle, NetworkSender};
 use crate::peer::PeerId;
 use crate::received::ReceivedDelivery;
 use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig};
-use crate::state::{apply, CipParts, Effect, EpochConfig, EpochStatus, NodeState};
+use crate::state::{
+    apply, CipParts, CoreStatus, Effect, EpochConfig, EpochStatus, NodeState, PopulationRange,
+    PublishOutcome, PublishRejection,
+};
 use crate::subscription_registry::{MembershipEvent, SubscriptionRegistry};
 use crate::topic::TopicId;
 use crate::topic_registry::{TopicRegistry, TopicRegistryEvent};
@@ -84,6 +89,41 @@ pub struct Node {
     // Producer tasks the node owns (the network adapter, plus any attached via
     // `spawn_producer`); all aborted on drop.
     producers: Vec<JoinHandle<()>>,
+    // The id the next request to publish is given. An id names one request
+    // for the life of the node.
+    next_request_id: AtomicU64,
+    // The requests to publish that wait for their answer. The event loop
+    // answers them, and closes the list when it ends.
+    publish_waiters: Arc<Mutex<PublishWaiters>>,
+    // What the node last reported of itself to those who watch it. The
+    // event loop refreshes it after a transition while somebody watches.
+    status: watch::Sender<Arc<CoreStatus>>,
+}
+
+/// The requests to publish that wait for their answer, by request id.
+#[derive(Default)]
+struct PublishWaiters {
+    /// Whether the event loop has ended. A request made from then on is
+    /// answered at once, the loop being the only thing that would.
+    stopped: bool,
+    pending: BTreeMap<u64, oneshot::Sender<PublishOutcome>>,
+}
+
+/// Held by the event loop's task for as long as it runs. When the task
+/// ends, by itself or because the node was dropped, the list of waiters is
+/// closed and every request still waiting learns that the node stopped.
+struct CloseWaitersOnDrop(Arc<Mutex<PublishWaiters>>);
+
+impl Drop for CloseWaitersOnDrop {
+    fn drop(&mut self) {
+        // A poisoned list is closed all the same: its waiters are let go.
+        let mut waiters = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        waiters.stopped = true;
+        waiters.pending.clear();
+    }
 }
 
 impl Node {
@@ -227,12 +267,16 @@ impl Node {
     ///   node's identity.
     /// - [`NodeError::StrategyIdentityMismatch`]: the selection or the
     ///   acceptance was built for another identity than the node's.
-    /// - [`NodeError::Profile`]: the strategies, the identity or the
-    ///   recovery settings are not ones the CIP profile takes (the relay
-    ///   links are not symmetric, there are publisher links, the identity
+    /// - [`NodeError::Profile`]: the strategies, the identity, the
+    ///   recovery settings or a publisher key are not ones the CIP profile
+    ///   takes (the relay links are not symmetric, there are publisher
+    ///   links, the identity or a publisher key the node is to sign with
     ///   is not a valid Ed25519 key, a recovery setting is out of bounds).
     /// - [`NodeError::SignerNotEd25519`]: the signer's signature does not
     ///   verify as an Ed25519 signature of the node's identity key.
+    /// - [`NodeError::LocalSignerNotEd25519`]: the signature of a signer
+    ///   of a publisher key does not verify as an Ed25519 signature of
+    ///   that key.
     /// - [`NodeError::VerifierNotEd25519`]: the verifier does not verify
     ///   Ed25519 signatures: it refuses a valid one or takes one over
     ///   other bytes.
@@ -248,6 +292,8 @@ impl Node {
             fanout_strategy,
             epoch,
             recovery,
+            population,
+            local_signers,
             notifications,
         } = parts;
 
@@ -287,6 +333,8 @@ impl Node {
             profile,
             epoch,
             recovery,
+            population,
+            local_signers: local_signers.clone(),
         })?;
         // The state has checked that the identity is an Ed25519 key. That
         // the signer signs with it, and that the verifier verifies such
@@ -294,6 +342,15 @@ impl Node {
         // speak the CIP's messages over signatures that prove nothing.
         if !signs_ed25519(signer.as_ref(), &self_id, &profile) {
             return Err(NodeError::SignerNotEd25519);
+        }
+        // The same of each publisher key the node is to sign with: a
+        // publication under a key whose signer signs otherwise would be
+        // refused by the node itself, every time.
+        for local in &local_signers {
+            let key = local.public_key();
+            if !signs_ed25519_as(local.as_ref(), &key, &self_id, &profile) {
+                return Err(NodeError::LocalSignerNotEd25519(key));
+            }
         }
         if !verifies_ed25519(verifier.as_ref()) {
             return Err(NodeError::VerifierNotEd25519);
@@ -322,8 +379,16 @@ impl Node {
         // loop, for a network that has one.
         let inbound_window = handle.inbound_window();
 
+        // What the node reports of itself before its first event. Nobody
+        // watches yet; `watch_status` refreshes the value as it subscribes.
+        let (status, _) = watch::channel(Arc::new(state.status()));
+        let status_for_task = status.clone();
+
         let state: Arc<Mutex<NodeState>> = Arc::new(Mutex::new(state));
         let state_for_task = Arc::clone(&state);
+
+        let publish_waiters = Arc::new(Mutex::new(PublishWaiters::default()));
+        let waiters_for_task = Arc::clone(&publish_waiters);
 
         let (events, mut event_rx) = EventQueue::channel();
 
@@ -334,6 +399,10 @@ impl Node {
         // and released before effects execute — effects do I/O (`await`) and
         // must not run under the lock.
         let event_loop = tokio::spawn(async move {
+            // Dropped when this task ends, however it ends: from then on
+            // nothing answers a request to publish, and the requests that
+            // wait are told so.
+            let _close_waiters = CloseWaitersOnDrop(Arc::clone(&waiters_for_task));
             while let Some(queued) = event_rx.recv().await {
                 // A resource of the shell, read off the queue's own mark
                 // and not off the event: a frame the network delivered
@@ -353,7 +422,15 @@ impl Node {
                     let mut guard = state_for_task
                         .lock()
                         .expect("event loop: state mutex poisoned");
-                    apply(&mut guard, event)
+                    let effects = apply(&mut guard, event);
+                    // Under the lock, so that what a watcher sees is the
+                    // state some transition left and the order is the
+                    // transitions'. Nothing is computed while nobody
+                    // watches.
+                    if status_for_task.receiver_count() > 0 {
+                        publish_status(&status_for_task, &guard);
+                    }
+                    effects
                 };
                 // Once for each delivered frame, after the transition and
                 // before its effects: the frame held its place while it
@@ -364,7 +441,14 @@ impl Node {
                     }
                 }
                 for effect in effects {
-                    execute_effect(&sender, &loop_self_id, notifications.as_ref(), effect).await;
+                    execute_effect(
+                        &sender,
+                        &loop_self_id,
+                        notifications.as_ref(),
+                        &waiters_for_task,
+                        effect,
+                    )
+                    .await;
                 }
                 if is_shutdown {
                     break;
@@ -378,6 +462,9 @@ impl Node {
             events,
             event_loop,
             producers: Vec::new(),
+            next_request_id: AtomicU64::new(0),
+            publish_waiters,
+            status,
         };
         // The first node-owned producer, a named async fn handed to
         // `spawn_producer` and aborted on drop: the network mailbox.
@@ -446,6 +533,138 @@ impl Node {
     /// re-forward, so forwarding terminates in cyclic topologies.
     pub fn publish(&self, message: SignedMessage) {
         self.events.push(Event::Publish(message));
+    }
+
+    /// Sign `payload` as a publication on `topic` and publish it. The
+    /// future resolves with what became of the request.
+    ///
+    /// For a node of the CIP profile. The message is signed with the key
+    /// `publisher` names, which is one the node was given a signer for
+    /// ([`NodeParts::local_signers`]), or with the node's identity key if
+    /// it names none. The node gives the message its sequence number and
+    /// the hash of the publication before it, and states the time of the
+    /// system clock as the publication time.
+    ///
+    /// The answer is [`PublishOutcome::Accepted`] once the node has
+    /// accepted the message and handed it to the network for each peer it
+    /// holds a link with on the topic. A request that is refused changes
+    /// nothing, and the answer says why ([`PublishRejection`]): the
+    /// payload is above the limit, the node is in no dissemination epoch,
+    /// the key may not publish on the topic, the stream's publication
+    /// allowance is spent for now, and so on. A node of the prototype
+    /// profile refuses every request
+    /// ([`PublishRejection::UnsupportedProfile`]); its way to publish is
+    /// [`publish`](Self::publish).
+    ///
+    /// The request is made when this is called, not when the future is
+    /// first polled, and requests are answered in the order they were
+    /// made. A request the event loop no longer takes, because the node
+    /// shut down, resolves with [`PublishRejection::NodeStopped`].
+    pub fn publish_local(
+        &self,
+        topic: TopicId,
+        publisher: Option<PublicKey>,
+        payload: Arc<[u8]>,
+    ) -> impl Future<Output = PublishOutcome> + Send + 'static {
+        self.request_publication(|request_id| Event::PublishLocal {
+            request_id,
+            topic,
+            publisher,
+            payload,
+            timestamp: Timestamp::now(),
+        })
+    }
+
+    /// Publish `message`, which is signed already. The future resolves
+    /// with what became of the request.
+    ///
+    /// For a node of the CIP profile. The publisher need not be this
+    /// node: a message any publisher of the topic signed is taken. The
+    /// node checks it as it checks every message, its signature included.
+    /// The answer is [`PublishOutcome::Accepted`] as for
+    /// [`publish_local`](Self::publish_local),
+    /// [`PublishOutcome::Duplicate`] if the node had accepted exactly this
+    /// message before, and otherwise the reason it was refused.
+    ///
+    /// The request is made when this is called, as with
+    /// [`publish_local`](Self::publish_local).
+    pub fn publish_signed(
+        &self,
+        message: SignedMessage,
+    ) -> impl Future<Output = PublishOutcome> + Send + 'static {
+        self.request_publication(|request_id| Event::PublishSigned {
+            request_id,
+            message,
+        })
+    }
+
+    /// Put a request to publish on the event queue under a new id, and
+    /// give the future of its answer. `event` builds the request's event
+    /// from the id.
+    fn request_publication(
+        &self,
+        event: impl FnOnce(u64) -> Event,
+    ) -> impl Future<Output = PublishOutcome> + Send + 'static {
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (answer, answered) = oneshot::channel();
+        // The waiter is listed before the event is queued, so the answer
+        // finds it. Once the loop has ended nothing is listed or queued,
+        // and the sending half is dropped here: the future below resolves
+        // at once.
+        let listed = {
+            let mut waiters = self
+                .publish_waiters
+                .lock()
+                .expect("request_publication: waiters mutex poisoned");
+            if waiters.stopped {
+                false
+            } else {
+                waiters.pending.insert(request_id, answer);
+                true
+            }
+        };
+        if listed {
+            self.events.push(event(request_id));
+        }
+        async move {
+            answered
+                .await
+                .unwrap_or(PublishOutcome::Rejected(PublishRejection::NodeStopped))
+        }
+    }
+
+    /// What the node reports of itself now: where it stands with respect
+    /// to its dissemination epochs, the topics it is a member of with
+    /// their members, links and admissions, the publisher keys the chain
+    /// tip has revoked, and the counters of its recovery state.
+    #[must_use]
+    pub fn status(&self) -> CoreStatus {
+        self.state
+            .lock()
+            .expect("status: state mutex poisoned")
+            .status()
+    }
+
+    /// A receiver of what the node reports of itself. It holds what
+    /// [`status`](Self::status) returns now, and is marked changed after
+    /// every event that leaves the node reporting something else, and
+    /// after no other. A watcher that reads less often than the status
+    /// changes sees the latest value, not each one.
+    ///
+    /// The status is computed after each event for as long as a receiver
+    /// exists, and not otherwise.
+    #[must_use]
+    pub fn watch_status(&self) -> watch::Receiver<Arc<CoreStatus>> {
+        // Under the state lock, as the event loop refreshes the value: no
+        // transition falls between the refresh and the subscription, so
+        // the receiver starts from the current status and misses no
+        // change after it.
+        let state = self
+            .state
+            .lock()
+            .expect("watch_status: state mutex poisoned");
+        publish_status(&self.status, &state);
+        self.status.subscribe()
     }
 
     /// Return this node's identifier.
@@ -708,6 +927,30 @@ pub struct NodeParts<N: Network> {
     /// became of its streams. Called from the node's event loop, in the
     /// order the node decided.
     pub notifications: Arc<dyn NotificationSink>,
+    /// The topic populations the deployment's profile was computed for.
+    /// The node's status says of each topic whether its population is
+    /// among them ([`PopulationRange::ANY`] if the deployment states no
+    /// range). Nothing else depends on it.
+    pub population: PopulationRange,
+    /// A signer for each publisher key the node publishes under beside
+    /// its identity key ([`Node::publish_local`]): each the Ed25519 signer
+    /// of a valid key. A signer of the identity key itself adds nothing,
+    /// and of two signers of one key the first is kept.
+    pub local_signers: Vec<Arc<dyn Signer>>,
+}
+
+/// Make `state`'s status the value `status` holds, if it is another than
+/// the one held. A receiver is marked changed only then.
+fn publish_status(status: &watch::Sender<Arc<CoreStatus>>, state: &NodeState) {
+    let now = state.status();
+    status.send_if_modified(|held| {
+        if **held == now {
+            false
+        } else {
+            *held = Arc::new(now);
+            true
+        }
+    });
 }
 
 /// Whether `signer` signs with the Ed25519 key `self_id` is.
@@ -719,6 +962,22 @@ pub struct NodeParts<N: Network> {
 /// link message is signed for one recipient, and that this node never
 /// sends.
 fn signs_ed25519(signer: &dyn Signer, self_id: &PeerId, profile: &CipProfile) -> bool {
+    signs_ed25519_as(signer, self_id.as_public_key(), self_id, profile)
+}
+
+/// Whether `signer` signs with the Ed25519 key `key`: the node's identity
+/// key for the node's own signer ([`signs_ed25519`]), a publisher key for
+/// a signer of one.
+///
+/// The bytes signed are the same for both, the link message of the node
+/// `self_id` to itself. Signed by a publisher key they are a link message
+/// of nobody: a link message is checked against its emitter's key.
+fn signs_ed25519_as(
+    signer: &dyn Signer,
+    key: &PublicKey,
+    self_id: &PeerId,
+    profile: &CipProfile,
+) -> bool {
     let probe = PlainLink {
         emitter: self_id.clone(),
         action: ConnectionAction::Terminated {
@@ -730,7 +989,7 @@ fn signs_ed25519(signer: &dyn Signer, self_id: &PeerId, profile: &CipProfile) ->
         .signed_bytes(&profile.deployment, self_id)
         .is_some_and(|bytes| {
             Ed25519Verifier
-                .verify(self_id.as_public_key(), &bytes, &signer.sign(&bytes))
+                .verify(key, &bytes, &signer.sign(&bytes))
                 .is_ok()
         })
 }
@@ -792,15 +1051,36 @@ fn verifies_ed25519(verifier: &dyn Verifier) -> bool {
 /// `Notify` hands its notification to `notifications`, the node's sink.
 /// The effects of a batch are executed one after the other, so the sink
 /// receives a delivery before the forwards of the same message are sent.
+///
+/// `PublishOutcome` resolves the request that waits under its id in
+/// `publish_waiters`. It is the last effect of its batch, so a request
+/// learns that its message was accepted after the message was handed to
+/// the network. An answer nobody waits for, the request's future having
+/// been dropped or the request not being one the node made, is let go.
 async fn execute_effect(
     sender: &NetworkSender,
     self_id: &PeerId,
     notifications: &dyn NotificationSink,
+    publish_waiters: &Mutex<PublishWaiters>,
     effect: Effect,
 ) {
     let handshake_violation = effect.is_handshake_violation();
     match effect {
         Effect::Notify(notification) => notifications.notify(notification),
+        Effect::PublishOutcome {
+            request_id,
+            outcome,
+        } => {
+            let waiter = publish_waiters
+                .lock()
+                .expect("execute_effect: waiters mutex poisoned")
+                .pending
+                .remove(&request_id);
+            if let Some(waiter) = waiter {
+                // The future of the request may be gone; nobody is told.
+                let _ = waiter.send(outcome);
+            }
+        }
         Effect::Send { to, message } => {
             if let Err(error) = sender.send(self_id, &to, message).await {
                 tracing::warn!(
@@ -974,7 +1254,7 @@ mod tests {
 
     use tokio::sync::mpsc::unbounded_channel;
 
-    use super::{execute_effect, network_mailbox_loop, DiscardNotifications};
+    use super::{execute_effect, network_mailbox_loop, DiscardNotifications, PublishWaiters};
     use crate::connection_state::LinkKind;
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
@@ -1000,6 +1280,11 @@ mod tests {
 
     fn peer(byte: u8) -> PeerId {
         PeerId::new(PublicKey::new(vec![byte; 32]))
+    }
+
+    /// The list of requests to publish of a node on which nobody waits.
+    fn no_waiters() -> Mutex<PublishWaiters> {
+        Mutex::new(PublishWaiters::default())
     }
 
     fn message(sequence: u64) -> SignedMessage {
@@ -1069,7 +1354,7 @@ mod tests {
         ];
         let mut seen_at_each_step = Vec::new();
         for effect in batch {
-            execute_effect(&sender, node.id(), &sink, effect).await;
+            execute_effect(&sender, node.id(), &sink, &no_waiters(), effect).await;
             let notified = sink.0.lock().expect("not poisoned").len();
             seen_at_each_step.push((notified, mailbox.try_recv().is_ok()));
         }
@@ -1098,6 +1383,7 @@ mod tests {
             &sender,
             node.id(),
             &DiscardNotifications,
+            &no_waiters(),
             Effect::Notify(delivered(1)),
         )
         .await;
@@ -1107,6 +1393,7 @@ mod tests {
             &sender,
             node.id(),
             &DiscardNotifications,
+            &no_waiters(),
             Effect::Send {
                 to: peer(2),
                 message: Message::Dissemination(message(1)),
@@ -1162,7 +1449,7 @@ mod tests {
             ),
         ];
         for (effect, reported) in batch {
-            execute_effect(&sender, &peer(1), &sink, effect).await;
+            execute_effect(&sender, &peer(1), &sink, &no_waiters(), effect).await;
             let reported: Vec<PeerId> = reported.into_iter().map(peer).collect();
             assert_eq!(probe.reported(), reported);
         }
@@ -1184,13 +1471,27 @@ mod tests {
         let sender = node.sender();
 
         let violation = report(2, DropCause::EmitterNotSender);
-        execute_effect(&sender, node.id(), &DiscardNotifications, violation).await;
+        execute_effect(
+            &sender,
+            node.id(),
+            &DiscardNotifications,
+            &no_waiters(),
+            violation,
+        )
+        .await;
         assert!(mailbox.try_recv().is_err(), "a report sends nothing");
         let send = Effect::Send {
             to: peer(2),
             message: Message::Dissemination(message(1)),
         };
-        execute_effect(&sender, node.id(), &DiscardNotifications, send).await;
+        execute_effect(
+            &sender,
+            node.id(),
+            &DiscardNotifications,
+            &no_waiters(),
+            send,
+        )
+        .await;
         assert!(matches!(mailbox.try_recv(), Ok(Inbound::Frame(frame)) if frame.from == peer(1)));
     }
 
@@ -1263,12 +1564,15 @@ mod tests {
 
     mod from_parts {
         use std::collections::BTreeSet;
+        use std::future::Future;
         use std::str::FromStr;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
-        use super::super::{signs_ed25519, verifies_ed25519, Node, NodeParts};
+        use super::super::{
+            signs_ed25519, verifies_ed25519, Node, NodeParts, PublishOutcome, PublishRejection,
+        };
         use super::Collected;
         use crate::chain::follower::EPOCHS_KEPT_BEHIND;
         use crate::chain::{BlockRef, Slot};
@@ -1292,7 +1596,7 @@ mod tests {
         use crate::profile::{CipProfile, DeploymentId, Profile, ProfileError};
         use crate::received::Origin;
         use crate::recovery::{AppNotification, RecoveryConfig};
-        use crate::state::{EpochConfig, EpochPhase};
+        use crate::state::{EpochConfig, EpochPhase, LinkStatus, PopulationRange};
         use crate::strategies::acceptance::UnifiedAcceptance;
         use crate::strategies::config::{CipStrategyParams, NodeStrategies};
         use crate::strategies::connection::Selection;
@@ -1352,6 +1656,8 @@ mod tests {
                 epoch: EpochConfig::default(),
                 recovery: RecoveryConfig::default(),
                 notifications: Arc::new(Collected::default()),
+                population: PopulationRange::ANY,
+                local_signers: Vec::new(),
             }
         }
 
@@ -2455,6 +2761,489 @@ mod tests {
             settle().await;
             assert_eq!(linked(&node), BTreeSet::from([identity(3)]));
             assert!(probe.reported().is_empty());
+        }
+
+        // ---- the requests to publish that are answered --------------------------
+
+        /// The nodes 1 and 2 in epoch 3 on the topic, linked with each
+        /// other, with the sinks they tell their applications through.
+        /// The nodes numbered `registered` are the epoch's members, and
+        /// `change` is made to the parts of each node before it is built.
+        async fn pair_of(
+            registered: &[u8],
+            change: impl Fn(u8, &mut NodeParts<InMemoryNetwork>),
+        ) -> (Vec<Node>, Vec<Arc<Collected>>) {
+            let network = Arc::new(InMemoryNetwork::new());
+            let mut nodes = Vec::new();
+            let mut sinks = Vec::new();
+            for n in [1, 2] {
+                let sink = Arc::new(Collected::default());
+                let mut parts = parts(n, &network);
+                parts.notifications = sink.clone();
+                change(n, &mut parts);
+                nodes.push(Node::from_parts(parts).await.expect("a node"));
+                sinks.push(sink);
+            }
+            for node in &nodes {
+                node.events()
+                    .push(Event::EpochInputs(Box::new(inputs(3, registered))));
+                node.events().push(Event::SlotTick {
+                    slot: Slot(3 * EPOCH_SLOTS),
+                });
+            }
+            settle().await;
+            assert_eq!(linked(&nodes[0]), BTreeSet::from([identity(2)]));
+            assert_eq!(linked(&nodes[1]), BTreeSet::from([identity(1)]));
+            (nodes, sinks)
+        }
+
+        /// [`pair_of`] the two nodes alone, with their parts as they are.
+        async fn pair() -> (Vec<Node>, Vec<Arc<Collected>>) {
+            pair_of(&[1, 2], |_, _| {}).await
+        }
+
+        fn payload(bytes: &[u8]) -> Arc<[u8]> {
+            Arc::from(bytes)
+        }
+
+        /// The answer to a request to publish. A request that is never
+        /// answered fails its test here, where it would otherwise hold it
+        /// for ever: the runtime's clock is paused, so the limit is
+        /// reached as soon as nothing else can happen.
+        async fn answered(request: impl Future<Output = PublishOutcome>) -> PublishOutcome {
+            tokio::time::timeout(Duration::from_secs(3600), request)
+                .await
+                .expect("a request to publish is answered")
+        }
+
+        /// A message of the numbered node on the topic, signed with its
+        /// key over the CIP's bytes.
+        fn signed_by(n: u8, sequence: u64, bytes: &[u8]) -> SignedMessage {
+            let plain = PlainMessage {
+                topic: topic(),
+                publisher_id: PublisherId::new(signer(n).public_key()),
+                parent_hash: None,
+                sequence,
+                timestamp: Timestamp::from_millis(7),
+                payload: MessagePayload::Opaque(Arc::from(bytes)),
+            };
+            Profile::Cip(profile())
+                .sign_message(&signer(n), plain)
+                .expect("signed")
+        }
+
+        // A local publication is signed by the node, answered once it was
+        // accepted and handed to the network, told to the node's own
+        // application and received by its peer. The next one follows it.
+        #[tokio::test(start_paused = true)]
+        async fn a_local_publication_is_answered_and_reaches_the_peer() {
+            let (nodes, sinks) = pair().await;
+
+            let outcome = answered(nodes[0].publish_local(topic(), None, payload(b"first"))).await;
+            let PublishOutcome::Accepted {
+                sequence: 0,
+                hash: first,
+                forwarded_to: 1,
+            } = outcome
+            else {
+                panic!("the first publication of the stream, sent to one peer: {outcome:?}");
+            };
+            settle().await;
+
+            let told = deliveries(&sinks[0]);
+            let [(message, hash, Origin::Local)] = told.as_slice() else {
+                panic!("one delivery of the node's own: {told:?}");
+            };
+            assert_eq!(*hash, first);
+            assert_eq!(
+                message.plain.publisher_id,
+                PublisherId::new(signer(1).public_key())
+            );
+            assert_eq!(message.plain.topic, topic());
+            assert_eq!(message.plain.parent_hash, None);
+            assert_eq!(&*message.plain.payload.opaque_bytes(), b"first");
+            assert_eq!(
+                deliveries(&sinks[1]),
+                vec![(message.clone(), first.clone(), Origin::Peer(identity(1)))]
+            );
+
+            let outcome = answered(nodes[0].publish_local(topic(), None, payload(b"second"))).await;
+            assert!(
+                matches!(
+                    outcome,
+                    PublishOutcome::Accepted {
+                        sequence: 1,
+                        forwarded_to: 1,
+                        ..
+                    }
+                ),
+                "{outcome:?}"
+            );
+            settle().await;
+            let second = &deliveries(&sinks[1])[1].0;
+            assert_eq!(second.plain.parent_hash, Some(first));
+        }
+
+        // A request is made when the method is called, not when its
+        // future is polled: two requests are numbered in the order of the
+        // calls, in whatever order their answers are awaited.
+        #[tokio::test(start_paused = true)]
+        async fn requests_to_publish_are_taken_in_the_order_they_are_made() {
+            let (nodes, _) = pair().await;
+            let first = nodes[0].publish_local(topic(), None, payload(b"a"));
+            let second = nodes[0].publish_local(topic(), None, payload(b"b"));
+            assert!(matches!(
+                answered(second).await,
+                PublishOutcome::Accepted { sequence: 1, .. }
+            ));
+            assert!(matches!(
+                answered(first).await,
+                PublishOutcome::Accepted { sequence: 0, .. }
+            ));
+            // An answer nobody waits for is let go, and the node goes on.
+            drop(nodes[0].publish_local(topic(), None, payload(b"c")));
+            settle().await;
+            assert!(matches!(
+                answered(nodes[0].publish_local(topic(), None, payload(b"d"))).await,
+                PublishOutcome::Accepted { sequence: 3, .. }
+            ));
+        }
+
+        // A refusal reaches the caller as it is.
+        #[tokio::test(start_paused = true)]
+        async fn a_refused_request_is_answered_with_its_reason() {
+            let network = Arc::new(InMemoryNetwork::new());
+            let idle = Node::from_parts(parts(1, &network)).await.expect("a node");
+            assert_eq!(
+                answered(idle.publish_local(topic(), None, payload(b"early"))).await,
+                PublishOutcome::Rejected(PublishRejection::NotParticipating)
+            );
+            assert_eq!(
+                answered(idle.publish_signed(signed_by(1, 0, b"early"))).await,
+                PublishOutcome::Rejected(PublishRejection::NotParticipating)
+            );
+            drop(idle);
+
+            let (nodes, sinks) = pair().await;
+            let too_large = vec![0u8; 65_537];
+            assert_eq!(
+                answered(nodes[0].publish_local(topic(), None, Arc::from(too_large))).await,
+                PublishOutcome::Rejected(PublishRejection::PayloadTooLarge {
+                    len: 65_537,
+                    max: 65_536
+                })
+            );
+            assert_eq!(
+                answered(nodes[0].publish_local(
+                    topic(),
+                    Some(signer(2).public_key()),
+                    payload(b"x")
+                ))
+                .await,
+                PublishOutcome::Rejected(PublishRejection::NoLocalKey)
+            );
+            settle().await;
+            assert!(deliveries(&sinks[0]).is_empty());
+            assert!(deliveries(&sinks[1]).is_empty());
+        }
+
+        // A message that is signed already is published as it is, by a
+        // node that is not its publisher; a second request for it is a
+        // duplicate, and one whose signature does not verify is refused.
+        #[tokio::test(start_paused = true)]
+        async fn a_signed_publication_is_answered() {
+            let (nodes, sinks) = pair().await;
+            let theirs = signed_by(2, 0, b"signed elsewhere");
+            let hash = Profile::Cip(profile())
+                .message_hash(&theirs.plain)
+                .expect("a CIP message");
+
+            assert_eq!(
+                answered(nodes[0].publish_signed(theirs.clone())).await,
+                PublishOutcome::Accepted {
+                    sequence: 0,
+                    hash: hash.clone(),
+                    forwarded_to: 1
+                }
+            );
+            settle().await;
+            assert_eq!(
+                deliveries(&sinks[1]),
+                vec![(theirs.clone(), hash.clone(), Origin::Peer(identity(1)))]
+            );
+            assert_eq!(
+                answered(nodes[0].publish_signed(theirs.clone())).await,
+                PublishOutcome::Duplicate { sequence: 0, hash }
+            );
+
+            let forged = SignedMessage {
+                plain: signed_by(2, 1, b"other bytes").plain,
+                signature: theirs.signature,
+            };
+            assert_eq!(
+                answered(nodes[0].publish_signed(forged)).await,
+                PublishOutcome::Rejected(PublishRejection::InvalidSignature)
+            );
+            assert_eq!(linked(&nodes[0]), BTreeSet::from([identity(2)]));
+        }
+
+        // A node that was given a signer for a publisher key publishes
+        // under it, and its peer takes the message as that publisher's.
+        #[tokio::test(start_paused = true)]
+        async fn a_node_publishes_under_a_publisher_key_it_was_given_a_signer_for() {
+            // Node 9 is registered, so its key may publish on the open
+            // topic; no node runs under it.
+            let (nodes, sinks) = pair_of(&[1, 2, 9], |n, parts| {
+                if n == 1 {
+                    parts.local_signers = vec![Arc::new(signer(9))];
+                }
+            })
+            .await;
+            let key = signer(9).public_key();
+
+            let outcome = answered(nodes[0].publish_local(
+                topic(),
+                Some(key.clone()),
+                payload(b"under nine"),
+            ))
+            .await;
+            assert!(
+                matches!(outcome, PublishOutcome::Accepted { sequence: 0, .. }),
+                "{outcome:?}"
+            );
+            settle().await;
+            let received = deliveries(&sinks[1]);
+            let [(message, _, Origin::Peer(from))] = received.as_slice() else {
+                panic!("one delivery from the peer: {received:?}");
+            };
+            assert_eq!(*from, identity(1));
+            assert_eq!(message.plain.publisher_id, PublisherId::new(key.clone()));
+
+            // The other node was given no such signer.
+            assert_eq!(
+                answered(nodes[1].publish_local(topic(), Some(key), payload(b"x"))).await,
+                PublishOutcome::Rejected(PublishRejection::NoLocalKey)
+            );
+        }
+
+        // The signers of publisher keys are checked like the node's own:
+        // each names a valid Ed25519 key and signs with it.
+        #[tokio::test]
+        async fn a_signer_of_a_publisher_key_that_is_not_one_is_refused() {
+            let error = refused(|parts| parts.local_signers = vec![mock_signer("node-a")]).await;
+            assert!(matches!(
+                error,
+                NodeError::Profile(ProfileError::LocalKeyNotEd25519)
+            ));
+
+            let named = signer(9).public_key();
+            for signs in [
+                Arc::new(signer(2)) as Arc<dyn Signer>,
+                mock_signer("node-a"),
+            ] {
+                let error = refused(|parts| {
+                    parts.local_signers = vec![
+                        Arc::new(signer(8)),
+                        Arc::new(Mixed {
+                            key: named.clone(),
+                            signs,
+                        }),
+                    ];
+                })
+                .await;
+                assert!(
+                    matches!(&error, NodeError::LocalSignerNotEd25519(key) if *key == named),
+                    "{error:?}"
+                );
+            }
+        }
+
+        // Once the event loop has ended nothing answers a request: one
+        // made then is answered at once that the node stopped, and so is
+        // one that was waiting when the loop ended.
+        #[tokio::test(start_paused = true)]
+        async fn a_request_the_loop_no_longer_takes_is_answered_that_the_node_stopped() {
+            let (mut nodes, _) = pair().await;
+            let node = nodes.remove(0);
+
+            // The loop ends with the shutdown event; the node stays.
+            node.events().push(Event::Shutdown);
+            // Queued behind the shutdown: never applied.
+            let waiting = node.publish_local(topic(), None, payload(b"too late"));
+            assert_eq!(
+                answered(waiting).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+            assert_eq!(
+                answered(node.publish_local(topic(), None, payload(b"later"))).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+            assert_eq!(
+                answered(node.publish_signed(signed_by(2, 0, b"later"))).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+
+            // A node that is dropped lets its waiters go as well.
+            let other = nodes.remove(0);
+            let never = {
+                // Held back from the loop: the lock keeps the event from
+                // being applied until the node is gone.
+                let _held = other.state.lock().expect("not poisoned");
+                other.publish_local(topic(), None, payload(b"never"))
+            };
+            drop(other);
+            assert_eq!(
+                answered(never).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+        }
+
+        // A node of the prototype profile answers that it does not take
+        // these requests.
+        #[tokio::test(start_paused = true)]
+        async fn a_node_of_the_prototype_profile_refuses_the_requests() {
+            let id = PeerId::from_str("node-a").expect("an alias");
+            let node = Node::new(
+                id.clone(),
+                7,
+                Arc::new(InMemoryNetwork::new()),
+                mock_signer("node-a"),
+                Arc::new(TestVerifier),
+                Arc::new(InMemorySubscriptionRegistry::new()),
+                Arc::new(InMemoryTopicRegistry::new()),
+                NodeStrategies::relay_only(
+                    Arc::new(Selection::new(id.clone(), [0; 32])),
+                    Arc::new(UnifiedAcceptance::new(id.clone())),
+                ),
+                Arc::new(ForwardToRelays),
+            )
+            .await
+            .expect("a node of the prototype profile");
+            assert_eq!(
+                answered(node.publish_local(topic(), None, payload(b"x"))).await,
+                PublishOutcome::Rejected(PublishRejection::UnsupportedProfile)
+            );
+            let status = node.status();
+            assert_eq!(status.node_id, id);
+            assert_eq!(status.recovery, None);
+        }
+
+        // ---- the status ---------------------------------------------------------
+
+        // The status getter reads the state as it is.
+        #[tokio::test(start_paused = true)]
+        async fn the_status_names_the_epoch_the_topic_and_the_link() {
+            let (nodes, _) = pair().await;
+            let status = nodes[0].status();
+            assert_eq!(status.node_id, identity(1));
+            assert_eq!(status.phase, EpochPhase::Running);
+            assert_eq!(
+                status.epoch.as_ref().map(|epoch| epoch.index),
+                Some(EpochIndex::new(3))
+            );
+            assert!(status.registered);
+            let [shown] = status.topics.as_slice() else {
+                panic!("one topic: {status:?}");
+            };
+            assert_eq!(shown.topic, topic());
+            assert_eq!(shown.members, 2);
+            assert_eq!(
+                shown.links,
+                vec![LinkStatus {
+                    peer: identity(2),
+                    state: LinkState::Active
+                }]
+            );
+        }
+
+        // A watcher holds the status as it is when it begins to watch,
+        // and is woken by an event that changes what the node reports,
+        // and by no other.
+        #[tokio::test(start_paused = true)]
+        async fn a_watcher_of_the_status_is_woken_only_when_the_status_changes() {
+            let (nodes, _) = pair().await;
+            let node = &nodes[0];
+
+            // What happened before anyone watched is in the first value.
+            let mut watcher = node.watch_status();
+            assert_eq!(**watcher.borrow_and_update(), node.status());
+            assert!(!watcher.has_changed().expect("the node lives"));
+
+            // Events that leave the status as it is: the slot the node is
+            // at, told again; a request it refuses; a message from a node
+            // it holds no link with.
+            node.events().push(Event::SlotTick {
+                slot: Slot(3 * EPOCH_SLOTS),
+            });
+            let refused =
+                answered(node.publish_local(topic(), Some(signer(2).public_key()), payload(b"x")))
+                    .await;
+            assert_eq!(
+                refused,
+                PublishOutcome::Rejected(PublishRejection::NoLocalKey)
+            );
+            node.events().push(Event::MessageReceived {
+                from: identity(7),
+                message: Message::Dissemination(signed_by(2, 0, b"unlinked")),
+            });
+            settle().await;
+            assert!(!watcher.has_changed().expect("the node lives"));
+
+            // The clock moves on: the status says so, and the watcher is
+            // woken.
+            node.events().push(Event::SlotTick {
+                slot: Slot(3 * EPOCH_SLOTS + 1),
+            });
+            settle().await;
+            assert!(watcher.has_changed().expect("the node lives"));
+            let seen = Arc::clone(&watcher.borrow_and_update());
+            assert_eq!(seen.now_slot, Slot(3 * EPOCH_SLOTS + 1));
+            assert_eq!(*seen, node.status());
+
+            // An accepted publication changes the counters of the store.
+            let outcome = answered(node.publish_local(topic(), None, payload(b"held"))).await;
+            assert!(matches!(outcome, PublishOutcome::Accepted { .. }));
+            settle().await;
+            assert!(watcher.has_changed().expect("the node lives"));
+            let held = Arc::clone(&watcher.borrow_and_update());
+            assert_eq!(
+                held.recovery
+                    .as_ref()
+                    .map(|recovery| recovery.cached_messages),
+                Some(1)
+            );
+        }
+
+        // While nobody watches the status is not kept up, and a watcher
+        // that begins later starts from the status of that moment, not
+        // from the one an earlier watcher saw last.
+        #[tokio::test(start_paused = true)]
+        async fn a_later_watcher_starts_from_the_status_of_its_moment() {
+            let (nodes, _) = pair().await;
+            let node = &nodes[0];
+            let early = node.watch_status();
+            let at_first = Arc::clone(&early.borrow());
+            drop(early);
+
+            node.events().push(Event::SlotTick {
+                slot: Slot(3 * EPOCH_SLOTS + 5),
+            });
+            settle().await;
+
+            let mut late = node.watch_status();
+            assert!(!late.has_changed().expect("the node lives"));
+            let now = Arc::clone(&late.borrow_and_update());
+            assert_ne!(now, at_first);
+            assert_eq!(now.now_slot, Slot(3 * EPOCH_SLOTS + 5));
+
+            // Two watchers are woken alike.
+            let second = node.watch_status();
+            node.events().push(Event::SlotTick {
+                slot: Slot(3 * EPOCH_SLOTS + 6),
+            });
+            settle().await;
+            assert!(late.has_changed().expect("the node lives"));
+            assert!(second.has_changed().expect("the node lives"));
         }
     }
 }

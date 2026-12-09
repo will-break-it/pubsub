@@ -56,7 +56,8 @@ use pubsub_node::{
     AppNotification, CipProfile, CipStrategyParams, DeploymentId, Ed25519Signer, Ed25519Verifier,
     EpochConfig, EpochIndex, EpochPhase, ForwardToAll, InMemoryNetwork, LinkState, MessageHash,
     MessagePayload, Node, NodeParts, NodeStrategies, NotificationSink, PeerId, PlainMessage,
-    Profile, PublicKey, PublisherId, RecoveryConfig, SignedMessage, Signer, Timestamp, TopicId,
+    PopulationRange, Profile, PublicKey, PublisherId, RecoveryConfig, SignedMessage, Signer,
+    Timestamp, TopicId,
 };
 
 // ---- the deployment -----------------------------------------------------------------
@@ -574,6 +575,8 @@ impl World {
             epoch: EpochConfig::default(),
             recovery: RecoveryConfig::default(),
             notifications: told.clone(),
+            population: PopulationRange::ANY,
+            local_signers: Vec::new(),
         })
         .await
         .expect("the parts make a node of the CIP profile");

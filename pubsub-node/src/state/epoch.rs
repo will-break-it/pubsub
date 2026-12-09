@@ -60,6 +60,7 @@ use std::sync::Arc;
 
 use super::{handle_heartbeat, recovery, Effect, NodeState};
 use crate::chain::Slot;
+use crate::crypto::PublicKey;
 use crate::epoch::{
     ChainStatus, DegradedPolicy, EpochContext, EpochIndex, EpochInputs, Narrowings,
     RegistrySnapshot, TipNarrowing, TipView,
@@ -297,6 +298,20 @@ impl EpochState {
             },
             chain: self.chain.clone(),
         }
+    }
+
+    /// Whether the entry of `key` is active in the snapshot of the epoch
+    /// the node installed last. `false` in a state that installed none,
+    /// for a key the snapshot has no entry of, and for an entry that is
+    /// withdrawing.
+    pub(super) fn is_active_in_snapshot(&self, key: &PublicKey) -> bool {
+        self.current.as_ref().is_some_and(|epoch| {
+            epoch
+                .snapshot
+                .nodes
+                .get(key)
+                .is_some_and(|record| record.active)
+        })
     }
 
     /// What is left at the chain tip of the publication policy of `topic`

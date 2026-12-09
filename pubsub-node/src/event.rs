@@ -10,11 +10,15 @@
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+use std::sync::Arc;
+
 use crate::chain::Slot;
+use crate::crypto::{PublicKey, Timestamp};
 use crate::epoch::{ChainStatus, EpochInputs, TipView};
 use crate::message::{Message, SignedMessage};
 use crate::peer::PeerId;
 use crate::subscription_registry::MembershipEvent;
+use crate::topic::TopicId;
 use crate::topic_registry::TopicRegistryEvent;
 
 /// An input to a [`Node`](crate::Node)'s event loop.
@@ -124,6 +128,43 @@ pub enum Event {
     PeerDisconnected {
         /// The peer whose session ended.
         peer: PeerId,
+    },
+    /// The node's application asks the node to sign `payload` and publish
+    /// it on `topic`, pushed by
+    /// [`Node::publish_local`](crate::Node::publish_local).
+    ///
+    /// A node of the CIP profile chooses the sequence number and the
+    /// parent, signs the message with the key asked for and publishes it
+    /// as it publishes any message. It answers the request once, with what
+    /// became of it, as the last effect of the transition; a request it
+    /// refuses changes nothing. A node of the prototype profile refuses
+    /// every such request: its way to publish is [`Publish`](Event::Publish),
+    /// which takes a signed message and gives no answer.
+    PublishLocal {
+        /// What pairs the answer with the request. The answer carries it
+        /// back; the node reads nothing from it.
+        request_id: u64,
+        /// The topic to publish on.
+        topic: TopicId,
+        /// The key to publish under: the node's identity key if `None`,
+        /// or a key the node was given a signer for.
+        publisher: Option<PublicKey>,
+        /// The bytes to publish.
+        payload: Arc<[u8]>,
+        /// The time the message states as its publication time, read from
+        /// the wall clock by whoever pushes the event.
+        timestamp: Timestamp,
+    },
+    /// The node's application hands the node a message that is signed
+    /// already, pushed by
+    /// [`Node::publish_signed`](crate::Node::publish_signed): what
+    /// [`Publish`](Event::Publish) does, with an answer. The publisher
+    /// need not be a key the node holds.
+    PublishSigned {
+        /// What pairs the answer with the request.
+        request_id: u64,
+        /// The signed message.
+        message: SignedMessage,
     },
     /// The graceful-teardown trigger, pushed by
     /// [`Node::shutdown`](crate::Node::shutdown). The node notifies every

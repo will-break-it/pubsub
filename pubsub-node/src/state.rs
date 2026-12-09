@@ -209,6 +209,15 @@ pub(crate) struct NodeState {
     /// is the acceptance point ([`recovery::accept`]) and `seen` is not
     /// used; where it is absent the record point keeps its set of hashes.
     recovery: Option<Recovery>,
+    /// The publisher keys the node signs publications with beside its
+    /// identity key, each with its signer, by public key. The identity
+    /// signer is `signer` and is not repeated here. Given with the parts
+    /// of the CIP profile; empty in the prototype profile.
+    local_signers: BTreeMap<PublicKey, Arc<dyn Signer>>,
+    /// The topic populations the deployment's profile was computed for:
+    /// what the status view holds each topic's population against.
+    /// Nothing else reads it. Every population in the prototype profile.
+    population: PopulationRange,
 }
 
 /// Whether a key may publish on a topic, as the node sees it now.
@@ -248,6 +257,11 @@ pub(crate) struct CipParts {
     /// The settings of recovery: the bounds of the message store among
     /// them.
     pub(crate) recovery: RecoveryConfig,
+    /// The topic populations the deployment's profile was computed for.
+    pub(crate) population: PopulationRange,
+    /// A signer for each publisher key the node publishes under beside
+    /// its identity key, which the node's own signer holds.
+    pub(crate) local_signers: Vec<Arc<dyn Signer>>,
 }
 
 impl NodeState {
@@ -294,6 +308,8 @@ impl NodeState {
             selected: BTreeSet::new(),
             registered_nodes: Arc::default(),
             recovery: None,
+            local_signers: BTreeMap::new(),
+            population: PopulationRange::ANY,
         }
     }
 
@@ -313,7 +329,12 @@ impl NodeState {
     /// the node's identity is a valid Ed25519 public key. A node in the CIP
     /// profile keeps a message store, bounded by the recovery settings:
     /// [`ProfileError::Recovery`] if a setting is out of bounds
-    /// ([`RecoveryConfig::validate`]).
+    /// ([`RecoveryConfig::validate`]). A publisher key the node is to
+    /// sign with is a valid Ed25519 public key as well:
+    /// [`ProfileError::LocalKeyNotEd25519`] if one is not. A signer of the
+    /// node's identity key among them adds nothing, the node's own signer
+    /// being the one that signs with that key; of two signers of one key
+    /// the first is kept.
     ///
     /// A state in the CIP profile takes its membership, its topics and its
     /// epoch from the snapshots of the epochs it installs, and no longer
@@ -345,8 +366,20 @@ impl NodeState {
             profile,
             epoch,
             recovery,
+            population,
+            local_signers,
         } = parts;
         recovery.validate()?;
+        let mut signers = BTreeMap::new();
+        for signer in local_signers {
+            let key = signer.public_key();
+            if parse_public_key(key.as_bytes()).is_err() {
+                return Err(ProfileError::LocalKeyNotEd25519);
+            }
+            if key != *self.self_id.as_public_key() {
+                signers.entry(key).or_insert(signer);
+            }
+        }
         // What the registry streams, the constructor and the prototype's
         // handshakes wrote: in the CIP profile each is an install's to
         // write.
@@ -360,7 +393,20 @@ impl NodeState {
         self.profile = Profile::Cip(profile);
         self.epoch_state = EpochState::snapshots(epoch);
         self.recovery = Some(Recovery::new(recovery));
+        self.local_signers = signers;
+        self.population = population;
         Ok(self)
+    }
+
+    /// The signer of `key`, if the node signs with it: the node's own
+    /// signer for its identity key, or the signer it was given for a
+    /// publisher key.
+    fn signer_for(&self, key: &PublicKey) -> Option<&Arc<dyn Signer>> {
+        if key == self.self_id.as_public_key() {
+            Some(&self.signer)
+        } else {
+            self.local_signers.get(key)
+        }
     }
 
     /// The dissemination epoch the node is in, if it is in one. The link
@@ -759,6 +805,18 @@ pub(crate) enum Effect {
     /// notification sink. Emitted by the acceptance point of the CIP
     /// profile; a node in the prototype profile emits none.
     Notify(AppNotification),
+    /// The answer to a request to publish ([`Event::PublishLocal`],
+    /// [`Event::PublishSigned`]): what became of it. Each request is
+    /// answered once, and the answer is the last effect of the request's
+    /// transition, after the delivery and the sends of an accepted
+    /// publication. The executor hands it to whoever waits for the
+    /// request's answer.
+    PublishOutcome {
+        /// The id the request carried.
+        request_id: u64,
+        /// What became of the request.
+        outcome: PublishOutcome,
+    },
 }
 
 impl Effect {
@@ -786,6 +844,10 @@ impl Effect {
 /// The end of a peer's session is acted on by a state of the CIP profile
 /// alone ([`link::handle_peer_disconnected`]): the prototype profile's
 /// network holds no session, and its state ignores the event.
+///
+/// A request to publish is answered by every state, with exactly one
+/// [`Effect::PublishOutcome`]; a state of the prototype profile answers
+/// that it does not take such requests ([`publish`]).
 // FR-008 purity (ambient tracing permitted per spec Assumptions / ADR 0011);
 // one dispatch arm per Event variant and registry mode — new variants add a
 // handler, not edits to existing arms (FR-012).
@@ -796,6 +858,32 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
             handle_message_received(state, from, message)
         }
         (Event::Publish(signed), _) => handle_publish(state, signed),
+        (
+            Event::PublishLocal {
+                request_id,
+                topic,
+                publisher,
+                payload,
+                timestamp,
+            },
+            _,
+        ) => publish::handle_publish_local(
+            state,
+            request_id,
+            publish::LocalPublication {
+                topic,
+                publisher,
+                payload,
+                timestamp,
+            },
+        ),
+        (
+            Event::PublishSigned {
+                request_id,
+                message,
+            },
+            _,
+        ) => publish::handle_publish_signed(state, request_id, message),
         (Event::Heartbeat, _) => handle_heartbeat(state),
         (Event::Shutdown, _) => handle_shutdown(state),
         (Event::MembershipUpdate(update), RegistryMode::Streams) => {
@@ -1668,6 +1756,16 @@ mod link;
 
 // The acceptance point of the CIP profile.
 mod recovery;
+
+// The requests to publish that are answered.
+mod publish;
+pub use publish::{PublishOutcome, PublishRejection};
+
+// What the node reports of itself.
+mod status;
+pub use status::{
+    CoreStatus, EpochView, LinkStatus, PolicyKind, PopulationRange, TopicStatus, MAX_REVOKED_SHOWN,
+};
 
 // Synchronous state-machine tests: construct a NodeState, apply scripted
 // events, assert on state and returned effects after each step. No async

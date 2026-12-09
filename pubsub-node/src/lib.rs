@@ -172,10 +172,13 @@ pub use received::{Origin, ReceivedDelivery};
 pub use recovery::{
     AppNotification, CatchUpRequest, CatchUpResponse, ChainCheck, Delivery, DeliveryRecord,
     DeliverySource, EquivocationEvidence, GapEntry, NotificationSink, PersistenceMode,
-    RangeRequest, RangeResponse, RecoveryConfig, RecoveryConfigError, RecoveryMessage,
-    RecoveryStatus, ResponseStatus, SeqRange, StreamKey, UnrecoverableReason,
+    PublishBlocked, RangeRequest, RangeResponse, RecoveryConfig, RecoveryConfigError,
+    RecoveryMessage, RecoveryStatus, ResponseStatus, SeqRange, StreamKey, UnrecoverableReason,
 };
-pub use state::{DropCause, EpochConfig, EpochPhase, EpochStatus};
+pub use state::{
+    CoreStatus, DropCause, EpochConfig, EpochPhase, EpochStatus, EpochView, LinkStatus, PolicyKind,
+    PopulationRange, PublishOutcome, PublishRejection, TopicStatus, MAX_REVOKED_SHOWN,
+};
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
     selection_seed_bytes, AcceptanceParams, CipStrategyParams, NodeStrategies, SelectionParams,

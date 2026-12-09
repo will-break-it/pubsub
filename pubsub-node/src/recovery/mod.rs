@@ -26,10 +26,10 @@
 //!   linked peer for messages it missed and the answer to each
 //!   ([`RecoveryMessage`]), and their bodies as a session carries them.
 //! - `Recovery`: what a node in the CIP profile holds of all this, its
-//!   settings, its store, its tracks, what it may still serve and the
-//!   last tick it was told. The acceptance point that reads and writes
-//!   it, and the handler that answers a peer's request, are part of the
-//!   node's state transitions.
+//!   settings, its store, its tracks, what it may still serve, where each
+//!   stream it publishes on stands and the last tick it was told. The
+//!   acceptance point that reads and writes it, and the handler that
+//!   answers a peer's request, are part of the node's state transitions.
 //!
 //! The constants below are part of the recovery exchange: both ends respect
 //! them, so they are not configuration.
@@ -41,7 +41,7 @@ mod serve;
     not(test),
     expect(
         dead_code,
-        reason = "six readers of the store have no caller yet: first_epoch, min_first_epoch, len, bytes, topic_bytes and stream_bytes are read by the status report and persistence"
+        reason = "four readers of the store have no caller yet: first_epoch, min_first_epoch, topic_bytes and stream_bytes are read by persistence"
     )
 )]
 mod store;
@@ -49,7 +49,10 @@ mod tracker;
 pub mod types;
 pub mod wire;
 
+use std::collections::BTreeMap;
+
 use crate::cip::message::MAX_ENCODED_LEN;
+use crate::crypto::MessageHash;
 
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
@@ -119,6 +122,38 @@ pub const ACCEPT_BUCKET_REFILL: u64 = 65_792;
 /// A constant of the implementation, not a setting.
 pub const ACCEPT_HEAD_RESERVE: u64 = ACCEPT_BUCKET_CAPACITY / 2;
 
+/// Why the node cannot number its next publication on a stream.
+#[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
+pub enum PublishBlocked {
+    /// The node knows that the stream has messages and does not know the
+    /// last of them: it cannot name the message its next one follows.
+    #[error("the node does not know the last message of this stream yet")]
+    CatchUpPending,
+    /// The node holds two different messages at the head of the stream,
+    /// both signed with the key it would publish under.
+    #[error("the node holds two conflicting messages at the head of this stream")]
+    OwnEquivocation,
+    /// The stream's last message has the highest sequence number there
+    /// is.
+    #[error("the sequence numbers of this stream are used up")]
+    SequenceExhausted,
+}
+
+/// Where a stream the node publishes on stands: the last message the node
+/// published on it in this process.
+///
+/// The next publication on the stream follows it: the next sequence
+/// number, with this message as its parent. The hash is kept here because
+/// the store may not hold the message: a body the store could not keep is
+/// published all the same.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PublisherCursor {
+    /// The sequence number of the last publication.
+    pub(crate) sequence: u64,
+    /// Its hash.
+    pub(crate) hash: MessageHash,
+}
+
 /// The recovery state of a node: its settings, the message store they
 /// bound, and what it tracks of each stream. A node in the CIP profile has
 /// one; a node in the prototype profile has none and keeps its set of
@@ -134,6 +169,15 @@ pub(crate) struct Recovery {
     pub(crate) serve: ServeBudget,
     /// The latest tick the slot clock told the node. It never goes back.
     pub(crate) now: Tick,
+    /// Where each stream stands that the node published on in this
+    /// process under a key it signs with, by stream.
+    ///
+    /// An entry is made by a publication and stays for as long as the
+    /// node runs, also when its topic has ended for the node: a topic that
+    /// comes back is published on where the node left it. There is one
+    /// entry for each topic and key the node published under, and the
+    /// keys are the node's own and the topics those it subscribed to.
+    cursors: BTreeMap<StreamKey, PublisherCursor>,
 }
 
 impl Recovery {
@@ -148,6 +192,98 @@ impl Recovery {
             tracks: Tracks::default(),
             serve,
             now: 0,
+            cursors: BTreeMap::new(),
+        }
+    }
+
+    /// The sequence number of the node's next publication on `stream`,
+    /// and the hash of the message it follows: `None` for the first of a
+    /// stream.
+    ///
+    /// - A stream the node published on in this process continues after
+    ///   its last publication, whatever else the node has seen of the
+    ///   stream since.
+    /// - A stream the node has not published on in this process and
+    ///   tracks, having accepted messages of it from its peers, continues
+    ///   after its head, with the message accepted there as the parent.
+    ///   Two messages accepted there are a conflict the node cannot
+    ///   continue ([`PublishBlocked::OwnEquivocation`]), and a head whose
+    ///   message the node no longer knows by its hash has no parent to
+    ///   name ([`PublishBlocked::CatchUpPending`]).
+    /// - A stream the node knows nothing of begins at sequence number
+    ///   zero.
+    ///
+    /// Reads the state and changes nothing: a sequence number is taken
+    /// when the publication is accepted
+    /// ([`note_publication`](Self::note_publication)), and not before.
+    pub(crate) fn next_publication(
+        &self,
+        stream: &StreamKey,
+    ) -> Result<(u64, Option<MessageHash>), PublishBlocked> {
+        let after = |sequence: u64, hash: MessageHash| {
+            sequence
+                .checked_add(1)
+                .map(|next| (next, Some(hash)))
+                .ok_or(PublishBlocked::SequenceExhausted)
+        };
+        if let Some(cursor) = self.cursors.get(stream) {
+            return after(cursor.sequence, cursor.hash.clone());
+        }
+        let Some(track) = self.tracks.get(stream) else {
+            return Ok((0, None));
+        };
+        let head = track.head();
+        // What was accepted at the head, as the acceptance point reads
+        // it: what the track remembers of the position, or else what the
+        // store's slot records.
+        let accepted = track
+            .contents(head)
+            .map_or_else(|| self.store.slot_hashes(stream, head), Contents::hashes);
+        match accepted.as_slice() {
+            [] => Err(PublishBlocked::CatchUpPending),
+            [only] => after(head, only.clone()),
+            _ => Err(PublishBlocked::OwnEquivocation),
+        }
+    }
+
+    /// The node published the message with this hash on `stream`, at
+    /// `sequence`: the stream's next publication follows it, unless the
+    /// node published at a higher sequence number before.
+    pub(crate) fn note_publication(
+        &mut self,
+        stream: &StreamKey,
+        sequence: u64,
+        hash: MessageHash,
+    ) {
+        let behind = self
+            .cursors
+            .get(stream)
+            .is_some_and(|cursor| cursor.sequence >= sequence);
+        if !behind {
+            self.cursors
+                .insert(stream.clone(), PublisherCursor { sequence, hash });
+        }
+    }
+
+    /// Where the stream stands that the node published on, if it did in
+    /// this process.
+    #[cfg(test)]
+    pub(crate) fn cursor(&self, stream: &StreamKey) -> Option<&PublisherCursor> {
+        self.cursors.get(stream)
+    }
+
+    /// The counters of the recovery state, for the status view. The node
+    /// sends no request of the recovery exchange yet, so none is
+    /// outstanding and no peer is left out.
+    pub(crate) fn status(&self) -> RecoveryStatus {
+        let (streams, declared_gaps) = self.tracks.counts();
+        RecoveryStatus {
+            streams,
+            cached_messages: self.store.len(),
+            cached_bytes: self.store.bytes(),
+            declared_gaps,
+            outstanding_requests: 0,
+            struck_peers: 0,
         }
     }
 }

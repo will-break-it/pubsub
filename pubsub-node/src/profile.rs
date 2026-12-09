@@ -90,6 +90,10 @@ pub enum ProfileError {
     /// A recovery setting is out of bounds.
     #[error("the recovery settings are not usable: {0}")]
     Recovery(#[from] RecoveryConfigError),
+    /// A publisher key the node is to sign publications with is not a
+    /// valid Ed25519 public key.
+    #[error("a publisher key the node is to sign with is not a valid Ed25519 public key")]
+    LocalKeyNotEd25519,
 }
 
 /// The byte constructions a node speaks.

@@ -35,19 +35,28 @@
 //!    of it, so that what a peer brings of a stream's past does not hold
 //!    up what the stream publishes now. The node knows a stream's past
 //!    only below the head it has: a message above it is taken for a new
-//!    one, whatever its age. A publication of the node's own is exempt
-//!    and takes nothing from the allowance.
+//!    one, whatever its age. A publication made at the node takes
+//!    nothing from this allowance and is not held to it. It is held to
+//!    the stream's publication allowance, of the same capacity and
+//!    refill, which only publications draw on: the node publishes on a
+//!    stream no faster than its peers accept of it, and a publication
+//!    beyond that is refused here, before a peer would refuse it. The two
+//!    allowances are apart, so that what peers bring of a stream does not
+//!    keep the node from publishing on it.
 //! 5. **Room.** The message is the first of a stream and its topic tracks
 //!    as many streams as the node tracks, none of which may go: refused.
-//!    The stream of the node's own key is exempt: it is tracked beyond
-//!    the limit and never makes room.
+//!    A stream of a key the node signs with, its identity key or a
+//!    publisher key it was given a signer for, is exempt: it is tracked
+//!    beyond the limit and never makes room.
 //!
 //! An accepted message is stored for its topic's retention, counted from
 //! the epoch the node is in; the track takes its position; its parent
 //! hash is checked against its neighbours; and the application is told,
 //! in this order: the delivery, a chain conflict for each message found
 //! to name a wrong parent, what changed in the stream's gaps, and for a
-//! second content the conflict.
+//! second content the conflict. A publication made at the node under a
+//! key the node signs with also moves on where the node's own numbering
+//! of the stream stands, so that the next one follows it.
 //!
 //! # Forwarding
 //!
@@ -116,8 +125,11 @@
 //! nothing and is dropped; the messages it carries do not reach the
 //! acceptance point.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use super::{Effect, LinkKey, LinkKind, LinkState, MessageOutcome, NodeState, Standing};
-use crate::crypto::MessageHash;
+use crate::crypto::{MessageHash, PublicKey, Signer};
 use crate::epoch::EpochIndex;
 use crate::message::{Message, PublisherId, SignedMessage};
 use crate::peer::PeerId;
@@ -204,7 +216,8 @@ pub(crate) enum AcceptRefusal {
     /// The message is the first of its stream, and its topic has as many
     /// streams as the node tracks.
     StreamLimit,
-    /// The stream's acceptance allowance does not cover the message now.
+    /// The stream's acceptance allowance does not cover the message now,
+    /// or, for a publication made at the node, its publication allowance.
     RateLimited,
     /// The node has no acceptance point now: it is in no dissemination
     /// epoch, so there is no epoch to count the retention from, or it
@@ -266,7 +279,7 @@ pub(crate) fn accept(
     };
     let stream = StreamKey::of(message);
     let sequence = message.plain.sequence;
-    let own = is_own(&state.self_id, &stream);
+    let own = is_own(&state.self_id, &state.local_signers, &stream);
 
     let decision = decide(recovery, message, &hash, source, own)?;
     for (publisher, head) in &decision.displaced {
@@ -289,6 +302,9 @@ pub(crate) fn accept(
         retention,
     );
     let edges = check_edges(&mut recovery.store, message, &hash);
+    if own && source == DeliverySource::Publish {
+        recovery.note_publication(&stream, sequence, hash.clone());
+    }
     let late = matches!(
         decision.class,
         SlotClass::Missing { declared: true } | SlotClass::Abandoned
@@ -340,16 +356,22 @@ pub(crate) fn accept(
     })
 }
 
-/// Whether `stream` is the stream of the node's own key.
-fn is_own(self_id: &crate::peer::PeerId, stream: &StreamKey) -> bool {
-    stream.publisher.as_public_key() == self_id.as_public_key()
+/// Whether `stream` is a stream of the node's own: of its identity key,
+/// or of a publisher key it was given a signer for.
+fn is_own(
+    self_id: &crate::peer::PeerId,
+    local_signers: &BTreeMap<PublicKey, Arc<dyn Signer>>,
+    stream: &StreamKey,
+) -> bool {
+    let key = stream.publisher.as_public_key();
+    key == self_id.as_public_key() || local_signers.contains_key(key)
 }
 
 /// Decide whether the message is accepted, in the order the module
 /// states. A refusal changes nothing. The one change an acceptance makes
 /// here is the last step's: room for a new stream, which may remove
-/// tracks that are idle. `own` says that the stream is the one of the
-/// node's own key.
+/// tracks that are idle. `own` says that the stream is one of a key the
+/// node signs with.
 fn decide(
     recovery: &mut Recovery,
     message: &SignedMessage,
@@ -388,8 +410,15 @@ fn decide(
         return Err(AcceptRefusal::GapLimit);
     }
 
-    if source != DeliverySource::Publish {
-        let size = accounted_size(message);
+    let size = accounted_size(message);
+    let covered = if source == DeliverySource::Publish {
+        // A publication draws on the stream's publication allowance and
+        // on nothing else. A stream the node does not track yet has the
+        // whole of it.
+        track.map_or(size <= ACCEPT_BUCKET_CAPACITY, |track| {
+            track.allows_publication(recovery.now, size)
+        })
+    } else {
         // What may be the stream's present uses the whole allowance: a
         // message above the head, and one for a gap still in its grace
         // period. What the node knows to be the stream's past leaves the
@@ -404,12 +433,12 @@ fn decide(
             size.saturating_add(ACCEPT_HEAD_RESERVE)
         };
         // A stream the node does not track yet has its whole allowance.
-        let covered = track.map_or(needed <= ACCEPT_BUCKET_CAPACITY, |track| {
+        track.map_or(needed <= ACCEPT_BUCKET_CAPACITY, |track| {
             track.allows(recovery.now, needed)
-        });
-        if !covered {
-            return Err(AcceptRefusal::RateLimited);
-        }
+        })
+    };
+    if !covered {
+        return Err(AcceptRefusal::RateLimited);
     }
 
     let stored = first.as_ref().is_none_or(|first| slot.contains(first));
@@ -493,7 +522,9 @@ fn record(
             // second content arrives at a position that is taken.
             SlotClass::New | SlotClass::Accepted | SlotClass::Settled => {}
         }
-        if source != DeliverySource::Publish {
+        if source == DeliverySource::Publish {
+            track.charge_publication(now, accounted_size(message));
+        } else {
             track.charge(now, accounted_size(message));
         }
         track.accepted_until(EpochIndex::new(own_expiry));
@@ -617,8 +648,8 @@ fn review_standings(state: &NodeState, recovery: &mut Recovery) -> Vec<Effect> {
 /// 4. Every track applies the horizon rule, for the topic's retention and
 ///    the epochs the node waits beyond it, and records its head.
 /// 5. The tracks that may be removed to make room for a new stream are
-///    those with no missing range and no body in the store, the stream of
-///    the node's own key excepted.
+///    those with no missing range and no body in the store, the streams
+///    of the keys the node signs with excepted.
 ///
 /// The effects are the notifications. A state that keeps no recovery
 /// state does nothing.
@@ -693,7 +724,8 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
         ));
     });
     tracks.mark_displaceable(|stream| {
-        is_own(&state.self_id, stream) || store.highest_held(stream, u64::MAX).is_some()
+        is_own(&state.self_id, &state.local_signers, stream)
+            || store.highest_held(stream, u64::MAX).is_some()
     });
 
     state.recovery = Some(recovery);

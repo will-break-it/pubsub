@@ -477,8 +477,11 @@ impl Driver {
                 Effect::Misbehaved { .. } => outcome.severed += 1,
                 // The application's notifications are the CIP profile's;
                 // the cores an experiment drives are in the prototype
-                // profile and emit none.
-                Effect::Notify(_) => {}
+                // profile and emit none. The answer to a request to
+                // publish is returned for the two events that ask for
+                // one; the driver publishes through `Event::Publish`,
+                // which asks for none.
+                Effect::Notify(_) | Effect::PublishOutcome { .. } => {}
             }
         }
     }
