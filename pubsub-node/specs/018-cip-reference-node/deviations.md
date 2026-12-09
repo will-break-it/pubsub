@@ -5157,46 +5157,72 @@ written, and what the package changed outside the files the plan lists.
   DESIGN 14.6 supersedes: "not an answer and does not count the peer as
   asked; the same request is re-sent to that peer after the refill time
   for one request."
-- **Built**: DESIGN's, with four things it leaves open.
+- **Built**: DESIGN's, with four things it leaves open. Three of them
+  read differently since the review (W33-15, W33-16).
   - *The refill time* is reckoned with the node's own
     `serve_peer_refill_bytes`: the node does not know its peer's.
-  - *One tick more than the time for the cost*: 512 / refill + 1 ticks,
-    at most `request_timeout_ticks`. A peer charges a request before it
-    finds that its allowance does not cover the answer (WP32), so an
-    allowance that regained exactly the cost pays for every request and
-    for no answer. The first form of the code waited for the cost alone
-    and the test of two states showed the peer answering `Busy` to every
-    attempt. One tick under the defaults either way.
-  - *"Does not count the peer as asked"* is read as: the peer is not
-    used up. It keeps its place in the round, is not replaced, and is
-    counted once in `CatchUpCompleted.asked`, whatever it answers in the
-    end.
-  - *A peer that stays busy*: more than eight `Busy` in one round and it
-    has failed in the round (`BUSY_RETRIES`, a constant; the design has
-    no bound, and a round would wait for such a peer for ever).
-- **A `Busy` is said of every request pending at the peer** (from W32-6,
-  as the lead asked): each is pending no longer and is asked again after
-  the wait. The other answer cannot come.
+  - *Two ticks more than the time for the cost*: 512 / refill + 2 ticks,
+    at most `request_timeout_ticks`; two ticks under the defaults. The
+    first of the two: a peer charges a request before it finds that its
+    allowance does not cover the answer (WP32), so an allowance that
+    regained exactly the cost pays for every request and for no answer.
+    The first form of the code waited for the cost alone and the test of
+    two states showed the peer answering `Busy` to every attempt. The
+    second (F186, F201): the wait is counted in the node's ticks and the
+    allowance in the peer's, each node reads its own clock, and a peer
+    says `Busy` once in a tick and nothing more in it. A request sent one
+    tick after a `Busy` by a node whose clock is ahead reached the peer in
+    the tick of its `Busy`, was not answered, and its time ran out on a
+    peer that had only been busy.
+  - *"Does not count the peer as asked"*: a peer keeps its place in the
+    round while it is busy and is not replaced. A peer that is given up
+    as busy before it sent a page is not counted in
+    `CatchUpCompleted.asked` and not against `catchup_peers_max`, and the
+    round does not turn to it again (F192). A peer that sent a page is
+    counted once, whatever it answers in the end. The first form counted
+    every peer, so six busy peers ended a round while a seventh was never
+    asked. **For the owner**: the design knows no peer that is given up
+    for being busy; its sentence is applied to one here.
+  - *A peer that stays busy*: more than eight `Busy` in a row, with no
+    page in between, and it has failed in the round (`BUSY_RETRIES`, a
+    constant; the design has no bound, and a round would wait for such a
+    peer for ever). The count begins anew with every page (F187, F198):
+    the first form counted every `Busy` of a round, and a peer that
+    served a walk longer than its allowance, which says `Busy` between
+    its pages, was given up at the ninth.
+- **A `Busy` is said of every request pending at the peer** (from W32-6):
+  each is pending no longer and is asked again after the wait. The other
+  answer cannot come.
 
 ### W33-6 — what counts as an answer, and `catchup_max_pages`
 
 - **Design** (appendix D 3.5): a peer whose pages reached
   `catchup_max_pages` is counted as answered.
-- **Built**: it is not. The count of answers is what opens the gate of
-  the node's numbering (W33-11), and a peer that was cut off has not
+- **Built**: it is not. The count of answers is what the gate of the
+  node's numbering reads (W33-11), and a peer that was cut off has not
   shown the node everything it holds: a publisher key of the node other
   than its identity key can lie anywhere in the walk. What the peer sent
   is taken, and it is counted as asked.
-- **The default stays 256** (the question WP32 left). One peer hands
-  over the heads of some 16,000 publishers within it, or passes over
-  65,000 streams it does not serve; it does not cover
-  `max_streams_per_topic` (65,536) publishers that are all served, which
-  takes 1,024 pages. ADR 0059 has the reasons: the setting bounds what
-  one peer can make a node fetch in a round, and a topic of that size is
-  beyond what a serving allowance pays for. **For the owner**: the nodes
-  of a topic with more than some 16,000 publishers are never answered
-  under the default and so never publish from a fresh state without
-  `fresh_start`; the setting's documentation says so.
+- **What a page beyond the first is** (F188): one asked for after a page
+  that said that there is more. The request that begins the walk again
+  at the lowest key is not counted. The first form counted it, so a
+  setting of zero, which the settings' check takes, left a node that no
+  peer could answer.
+- **The default stays 256** (the question WP32 left), as the bound on
+  what one peer can make a node fetch in a round. **What bounds a topic a
+  peer can answer is the serving allowance** (F187, F198): a page carries
+  what the peer's allowance pays for, 4 MiB at once under the defaults
+  and about 128 KiB with every page after. Within 256 pages one peer
+  hands over the heads of some 16,000 publishers if a head is under
+  2 KiB, some 8,000 at 4 KiB and some 500 at 64 KiB. The first form of
+  this entry and of ADR 0059 gave 16,000 whatever the size, and the code
+  as it was gave up a peer long before: about 4.5 MiB of heads. **For the
+  owner**: the nodes of a topic that holds more than a peer hands over
+  are never answered under the defaults and so never publish from a
+  fresh state without `fresh_start`; the setting's documentation says
+  so, and that such a topic needs a larger serving allowance at its
+  peers beside more pages. ADR 0059 names a reading of the gate that
+  would not depend on the size of the topic.
 
 ### W33-7 — timeouts, strikes and what is left to WP34
 
@@ -5253,6 +5279,13 @@ written, and what the package changed outside the files the plan lists.
   either direction and of either kind" (WP32), so that is what admitted
   the request. A node of the CIP profile holds relay links; the report
   names the kind of a link that was held.
+- **A response is taken only from a peer the node still holds a link
+  with on the topic** (F203, F190). The first form looked only at whether
+  the request was pending, so a peer that sent `Terminated` after it was
+  asked went on being heard, could be counted as an answer, and a forged
+  head of it was reported as a severed relay link where none was held.
+  Such a response is dropped as `not_linked`; its peer has not answered
+  and is not struck.
 - **What was taken before the forged head stays taken**, with its
   notifications and forwards.
 
@@ -5270,6 +5303,15 @@ written, and what the package changed outside the files the plan lists.
 - **A next round begins only with a link** to a peer that is not struck,
   so a node alone on a topic is told once per epoch that nobody was
   asked.
+- **A round that turned to no peer is not waited out** (F189). It ends
+  fifteen ticks after the install under the defaults, in the slot of the
+  fifth dial pass, and the first form began the next sixty ticks later
+  whatever links had formed by then. The next round begins at the first
+  tick a peer is there to ask. A round whose peers were all given up as
+  busy did turn to peers, and is followed after `retry_ticks`.
+- **"Answered" is read as "sufficed"** for which round follows (W33-11):
+  a round that ended with an answer and without having sufficed is
+  followed by a full round after `retry_ticks`.
 - **The round's clock at an install** is the slot of the install: the
   install runs before the recovery's own tick in the transition of a
   slot, so the recovery's clock is brought up first
@@ -5280,7 +5322,21 @@ written, and what the package changed outside the files the plan lists.
 - **Design** (DESIGN 14.6): a known cursor "is used as is"; otherwise
   the first round must have completed with a peer answering; with none,
   `CatchUpPending` unless `fresh_start`.
-- **Built** as that, with three readings.
+- **Built** as that, with four readings.
+  - *"Completed with at least one peer answering" is read as "sufficed"*
+    since the review (F199, F200, F202). A round has sufficed when
+    `catchup_peers` peers answered it, or when one answered, every peer
+    the round turned to was *heard*, and it is to ask nobody else. A
+    peer is heard when its pages have passed every key the node signs
+    with: its first page, for a node that signs with its identity key
+    alone. Narrower than the design where a round turned to a peer it
+    never heard: one answer, or two, do not open the gate then, because
+    the peers a node selected can be kept busy by others and a peer it
+    did not select then answers in their place (ADR 0059 has the
+    sequence; the node signed a sequence number twice). Wider where a
+    peer that was heard walks on: the gate opens before the round ends,
+    because one slow peer otherwise held it for as long as its pages
+    lasted. `fresh_start` and a cursor are untouched by both.
   - *`fresh_start` is read only once a round has ended.* Before that the
     node refuses whatever the setting says. A setting left on after the
     first run then still has a restarted node ask before it signs.
@@ -5291,10 +5347,11 @@ written, and what the package changed outside the files the plan lists.
     (F170) has the block: a message under the node's key above its last
     publication refuses the next with `OwnEquivocation`. This package
     ends the block as the note at WP33 asked: when a round on the topic
-    ends with a peer's answer, the cursor moves to the head the node
-    holds, if it holds one message there (`Recovery::follow_heads`).
-    Between the acceptance of the message and the end of the round the
-    node still refuses. Two messages at the head stay a block.
+    has sufficed, the cursor moves to the head the node holds, if it
+    holds one message there (`Recovery::follow_heads`). Between the
+    acceptance of the message and that moment the node still refuses,
+    and it goes on refusing after a round that did not suffice. Two
+    messages at the head stay a block.
 - **For WP35**: a cursor read from a file that a catch-up finds to be
   behind is brought up by the same function. It writes no
   `Persist(PublisherCursor)`: the cursor is persisted when the node's
@@ -5336,10 +5393,16 @@ sends catch-up requests. Tests about other things met both.
 
 - **Not written first.** The tests of this package were written after
   the code they hold, as W26-11 and W37-2 record for theirs. This breaks
-  the plan's rule 2 and cannot be undone; whether the package is taken
-  with it is the owner's to say. What stands in for the order: every
-  behaviour the plan lists has a test, and each was shown to fail by a
-  change to the code, in the table below.
+  the plan's rule 2 and the constitution's second principle, which is
+  binding for recovery, and cannot be undone; whether the package is
+  taken with it is the owner's to say. ADR 0059 records it under its
+  consequences (F195). What stands in for the order: every behaviour the
+  plan lists has a test, and each was shown to fail by a change to the
+  code, in the table below. **The table did not hold**: the review found
+  the test of the known cursor unable to fail, eight behaviours no test
+  held, and defects of the rounds themselves (W33-15). The table below
+  is of the first form of the code and is kept as it was written; W33-19
+  has the tests and the single changes of the review.
 - **Every item of T117 has its test** (`cip_catch_up`, unless named): a
   round at every install; the order of the peers per secret; the first
   page below the node's key, scripted and against a state that serves;
@@ -5418,10 +5481,173 @@ tests of room at a peer and of the busy peer without a link were added
 while these runs were made, each with the change it fails.
 
 **Not held by a test**: that a held head is not written to the
-operator's log (logs are no test surface), and the two `Err` returns of
+operator's log (logs are no test surface), and the `Err` returns of
 `take_catch_up_response` for a state whose recovery state is gone
-between two lines of one transition, which cannot happen.
+between two lines of one transition, which cannot happen. Since the
+review, three more. That an install which leaves the node in no epoch
+begins no round: the next tick lets every round go
+(`a_node_whose_epoch_ended_waits_for_no_answer` holds that), and a
+response in between is refused for the epoch, so nothing outside the
+state can tell. That a forged head of a peer without a link is not
+reported: a response of such a peer is not looked at, so the line cannot
+be reached. And the three records the rounds write to the operator's
+log (W33-18).
 
 **Counts**: 2,046 tests in the library where 1,988 were: 58 added (44 in
 `cip_catch_up.rs`, 11 in `requester.rs`, 3 in `selection.rs`). The six
 pin tests pass with their recorded digests.
+
+### W33-15 — the review of the package
+
+The review made eighteen findings (`analysis.md`, addendum 31, F186 to
+F203): two blockers, six major, ten minor. All are confirmed. What
+changed in what a node does, each with the entry that has it:
+
+- A busy peer is asked again two ticks later and not one (W33-5; F186,
+  F201).
+- `Busy` is counted in a row and not over a round (W33-5; F187, F198),
+  and a peer that only said `Busy` was not asked (W33-5; F192).
+- The request for the second stretch of a walk is not a further page
+  (W33-6; F188).
+- A round that turned to no peer is begun again when a peer is there
+  (W33-10; F189).
+- A response is taken only from a peer the node holds a link with, and a
+  severed link is reported only where one was held (W33-9; F203, F190).
+- A round opens the gate when it has *sufficed*, which is narrower than
+  "a peer answered" beside a peer that was never heard, and earlier than
+  the round's end beside a peer that was heard and walks on (W33-11;
+  F199, F200, F202).
+- The rounds write to the operator's log (W33-18; F196).
+
+**Tests first, this time.** The tests of these changes were written
+before the code was changed and run against the code as the review found
+it. Ten failed, each for the defect it holds: the tick of the `Busy`, the
+walk longer than an allowance, the second stretch, the round that asked
+nobody, the peer whose link is gone, the peers that only say `Busy`, one
+answer and two answers beside a peer never heard, the peer that showed
+its first page, and the keys the node signs with. Eight hold behaviour
+that was right and that no test held (F191, F193, F194); W33-19 has the
+single change each fails under. Two of the eight did fail in that first
+run, for other reasons than their own: one for the length of the wait,
+which the fix changed, and one for an expectation of the test that was
+wrong and was corrected.
+
+### W33-16 — what is put to the owner
+
+- **Whether the package is taken though its tests came after its code**
+  (W33-14; ADR 0059, Consequences).
+- **A peer given up as busy is not counted as asked** (W33-5). The
+  design's sentence, applied to a peer the implementation gives up. A
+  round among busy peers turns to every linked peer once, and tells its
+  application `asked: 0`. The other reading, the first form's, bounds a
+  round at six peers whatever they say.
+- **What still opens the gate without the node having seen its head**
+  (W33-11). With `catchup_peers` answers the rule of the peer that was
+  never heard is not asked. An adversary that holds three links with a
+  node, and keeps every peer the round turns to before them busy, opens
+  the gate with three empty answers. The first form needed one link.
+  Behind it stands a question for WP32 and DESIGN 14.8: "own selections
+  first" asks exactly the peers that serve the node from the half of
+  their allowance that the peers they admitted share, and that others
+  can draw down. The half that is reserved is for the other direction.
+- **A silent peer can keep a node from numbering** (ADR 0059,
+  Consequences): a node that holds links with fewer than `catchup_peers`
+  answering peers beside one that holds its link and says nothing ends
+  every round without having sufficed. The price of the rule above; a
+  node with more links replaces the silent peer.
+- **What bounds a topic a node can be answered on** (W33-6): the serving
+  allowance of its peers, in bytes. The figures are in the setting's
+  documentation. ADR 0059 names a reading of the gate that would not
+  depend on it: to let a round suffice on what peers showed of the
+  node's own streams, without one complete walk.
+
+### W33-17 — what the review asked for and was not built
+
+- **A page at every key the node signs with, before the walk** (F202).
+  A peer is heard when its walk has passed those keys, which is safe and
+  is the first page for a node that signs with its identity key alone.
+  A node with further keys on a large topic waits until the walks have
+  reached them, and a peer that walks slowly can hold its gate that
+  long. The pages asked ahead would end that; they need a second kind
+  of pending request, with its own place in what `Busy` and the room at
+  a peer mean, and are left for the owner to ask for.
+- **A deadline for a peer's first page.** A peer can hold back its first
+  page for the nine requests a busy peer is allowed, each answered at
+  the last moment: some hundred ticks under the defaults, where the
+  review measured forty minutes for the walk. Then it is given up and
+  replaced. Not shortened further: an honest peer under load is busy
+  for as long.
+- **The exclusion of a peer that timed out** stays WP34's (W33-7).
+
+### W33-18 — the operator's log
+
+Three records at info level, under the target of the node's other
+records, none read by a test (F196):
+
+- `catch_up_peer_given_up`, with the peer, the topic and why:
+  `timed_out`, `stayed_busy`, `pages_ran_out`, `session_ended`,
+  `link_gone`, `response_refused`.
+- `peer_struck`, with the peer, the topic and the rule its response
+  broke (`carries_messages`, `next_misplaced`, `too_many_heads`,
+  `too_many_bytes`, `other_topic`, `not_ascending`, `bad_group`,
+  `next_behind`) or `invalid_signature`. The rule was computed and
+  thrown away before.
+- `own_stream_followed`, with the stream and the sequence numbers the
+  node's place moved from and to. Nothing else tells that it moved.
+
+The requester stays without a log of its own: it holds what a round
+gave up (`Requester::take_lapses`) and the state's transition writes it,
+with the node's identity, as it writes every other record.
+
+### W33-19 — the tests of the review, and what was shown to fail
+
+Eighteen tests added to `cip_catch_up.rs`, and eleven changed, seven
+there and four in `requester.rs`, for the wait of two ticks, the page
+that is not counted, the keys a round is handed and what a look at a
+round returns.
+
+**Single changes, each made in the checkout, run against the tests of
+`cip_catch_up`, `requester`, `cip_publish` and `cip_recovery`, and
+undone.** `R` is `src/recovery/requester.rs`, `S` is
+`src/state/recovery.rs`, `M` is `src/recovery/mod.rs`. The first nine
+are the changes the review named as passing every test.
+
+| File | Change | Tests that fail |
+|---|---|---|
+| M | a stream with a cursor waits for the gate too | `a_known_cursor_is_used_while_the_gate_of_its_topic_is_closed` |
+| R | a peer given up as busy is counted as asked | `peers_that_only_say_busy_are_not_counted_as_asked`, `one_answer_does_not_open_the_gate_beside_a_peer_that_was_never_heard` |
+| R | a round ends at its first answer | `a_round_goes_on_until_three_peers_answered`, and one more |
+| S | the cursor follows the heads after a round that did not suffice | `a_cursor_that_is_behind_stays_blocked_after_a_round_nobody_answered` |
+| M | the cursors of every topic follow | `a_round_on_one_topic_does_not_move_a_cursor_on_another` |
+| S | a node in no epoch keeps its requests | `a_node_whose_epoch_ended_waits_for_no_answer` |
+| R | a struck peer is somebody left to ask | `a_round_does_not_wait_for_a_struck_peer` |
+| R | a busy peer is asked again whatever is pending at it | `a_busy_peer_is_asked_again_only_when_it_has_room` |
+| R | the round after an answered one asks the node's own selections first | `the_round_after_an_answered_one_asks_whom_the_secret_names` |
+| R | the wait is one tick more than the cost, not two | `a_busy_peer_is_asked_again_when_the_tick_of_its_busy_has_passed`, and eleven more |
+| R | a page does not begin the count of `Busy` anew | `a_walk_larger_than_a_peers_allowance_ends_answered` |
+| R | the request for the second stretch is a further page | `the_second_stretch_of_a_walk_is_not_a_further_page`, `a_peer_whose_pages_run_out_has_not_answered` |
+| R | a round that asked nobody is waited out | `a_round_that_asked_nobody_is_begun_again_when_a_link_is_there` |
+| S | a response is taken from a peer without a link | `a_response_of_a_peer_whose_link_is_gone_is_not_taken` |
+| R | an answer suffices beside a peer that was never heard | `one_answer_does_not_open_the_gate_beside_a_peer_that_was_never_heard`, `two_answers_do_not_open_the_gate_beside_a_peer_that_was_never_heard`, and two more |
+| R | a round suffices only when nothing of it is open | `a_peer_that_showed_its_first_page_does_not_hold_the_gate`, and one more |
+| R | an answer suffices while somebody is left to ask | `a_round_goes_on_until_three_peers_answered` |
+| R | a peer is heard with its first page, whatever keys the node signs with | `a_peer_is_heard_when_its_pages_have_passed_every_key_the_node_signs_with` |
+| R | a page has passed every key below its end | the same |
+| R | a page has not passed the key it ends at | the same |
+| R | a peer given up as busy counts against `catchup_peers_max` | `peers_that_only_say_busy_are_not_counted_as_asked` |
+| S | the cursor does not follow when a response makes a round suffice | `a_cursor_that_is_behind_follows_the_head_a_round_finds`, `a_message_above_the_nodes_last_blocks_until_the_round_has_ended` |
+| R | a `Busy` is said of its own request alone | `a_busy_is_read_as_said_of_every_request_pending_at_the_peer` |
+
+One change passed every test and cannot do otherwise: a forged head
+reported though no link was held. The line is behind the check of the
+link (W33-14, "Not held by a test").
+
+**Not held by a test**, beside what W33-14 names: that the cursor
+follows the heads when it is a tick, and not a response, that makes a
+round suffice. That takes a link of a peer the round had yet to ask to
+go between a response and the next tick while a head lies above the
+node's cursor; the two paths call one function.
+
+**Counts**: 2,064 tests in the library where 2,046 were: the eighteen
+of `cip_catch_up.rs`. The six pin tests pass with their recorded
+digests.

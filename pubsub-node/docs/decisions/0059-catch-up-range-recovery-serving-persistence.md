@@ -51,8 +51,10 @@ peer for a while; only a response that is not what a response may be
 strikes it for the epoch. Serving is paid from an allowance per peer and a
 global one, half of which is kept for the peers the node selected itself. A
 node numbers a publication only when it knows where its stream stands: from
-its own record, written ahead of sending, or from a catch-up round that a
-peer answered. Persistence runs in order inside the event loop.**
+its own record, written ahead of sending, or from a catch-up round that
+sufficed: enough peers answered it, or one did and every peer the round
+turned to showed the node what it holds of the node's own streams.
+Persistence runs in order inside the event loop.**
 
 ### The exchange
 
@@ -116,11 +118,19 @@ sends what it asks for.
 **When.** A round begins on every topic the node subscribes to at every
 epoch install, which covers the start of the node. The install asks nobody:
 the links of the epoch are not formed. The slot clock's tick asks. A round
-that a peer answered is followed, `catchup_refresh_ticks` (600) later, by
-one that asks a single peer; zero means never. A round that no peer
-answered is followed by a full one `retry_ticks` (60) later. Either begins
-only once the node holds a link on the topic with a peer it may ask, so a
-node without a link is told once that its round ended and not every minute.
+that sufficed (below) is followed, `catchup_refresh_ticks` (600) after its
+end, by one that asks a single peer; zero means never. A round that did
+not is followed by a full one `retry_ticks` (60) later. Either begins only
+once the node holds a link on the topic with a peer it may ask, so a node
+without a link is told once that its round ended and not every minute.
+
+A round that ended without a peer to turn to is not waited out. It ends
+fifteen ticks after the install under the defaults, which is also the slot
+of the fifth dial pass, and a node whose first links come from that pass or
+a later one would otherwise be told that nobody was asked in the slot it
+dials them and ask them nothing for sixty ticks more. The round that
+follows such a round begins at the first tick a peer is there to ask (the
+CIP: "as links for a new epoch become available").
 
 **Whom.** The peers the node holds an active link with on the topic, in the
 order of their keys, are walked from the peer at
@@ -144,6 +154,11 @@ and is replaced by the next of the walk, until `catchup_peers_max` (6)
 peers were asked. A node has at most `max_inflight_per_peer` (2) requests
 pending at one peer, on whatever topics.
 
+A response is taken only from a peer the node still holds a link with on
+the topic. A peer that gave its link up after it was asked holds no place
+among the node's peers and no admission; what it sends is dropped
+(`not_linked`), it has not answered, and it is not struck.
+
 **Which page.** While no round on a topic has been answered in this
 process, a peer's first page begins just below the node's own key: the
 greatest 32 bytes below it. The head under the node's own key is then the
@@ -156,36 +171,103 @@ where it began. Once a round was answered, a walk begins at the lowest key.
 round's count of answers is what the gate below reads, so it is kept
 strict:
 
-- A peer is asked for `catchup_max_pages` (256) pages beyond its first. A
-  peer whose pages ran out before its walk ended **has not answered**: what
-  it sent was taken, and it is counted as asked. The appendix counted it as
-  an answer. A page holds at most 64 publishers, so under the default one
-  peer hands over the heads of some 16,000 publishers of a topic, or
-  passes over 65,000 streams it does not serve. **The default stays at
+- A peer is asked for `catchup_max_pages` (256) pages after a page that
+  said that there is more; the request that begins the walk again at the
+  lowest key is not one of them, so a setting of zero still lets a peer
+  that holds little answer. A peer whose pages ran out before its walk
+  ended **has not answered**: what it sent was taken, and it is counted as
+  asked. The appendix counted it as an answer. **The default stays at
   256.** It is the bound on what one peer can make a node fetch in one
-  round: every page may be full, and a full page is 262,144 bytes. A
-  setting that covered `max_streams_per_topic` (65,536) publishers would
-  be 1,024 pages and four times that bound, for a topic size at which a
-  peer's serving allowance, 4 MiB and 64 KiB a tick, does not pay for a
-  walk in any case. The nodes of a topic with more than some 16,000
-  publishers need a higher setting to be answered at all; the setting's
-  documentation says so.
+  round: every page may be full, and a full page is 262,144 bytes.
+- **What bounds a topic a peer can answer** is the serving allowance, and
+  the pages only for small heads. A page carries what the peer's allowance
+  pays for and at most 64 publishers. Under the defaults on both sides a
+  peer hands over 4 MiB at once and then what two ticks regain, about
+  128 KiB, with every page. Within 256 pages that is the heads of some
+  16,000 publishers if a head is under 2 KiB, some 8,000 at 4 KiB and
+  some 500 at 64 KiB, about 34 MiB at the most, and the walk takes some
+  eight minutes. The first form of this record gave 16,000 publishers
+  whatever their size; that was wrong for large heads. **For the owner**:
+  the nodes of a topic that holds more than this are never answered under
+  the defaults, and a node without a record of its own stream there does
+  not publish without `fresh_start`. Such a topic needs a larger serving
+  allowance at its peers as well as more pages. The rule below under
+  which a round suffices could be read on what peers showed of the node's
+  own streams alone, without one complete walk; that would end the
+  dependence of the gate on the size of the topic, and is not what the
+  design says.
 - **`Busy` is no answer and no failure.** The peer is not replaced. The
   same page is asked of it again, under a new request id, after the time an
-  allowance needs to regain more than a request costs: 512 bytes divided by
-  the node's own `serve_peer_refill_bytes`, and one tick, at most
-  `request_timeout_ticks`. The node cannot know its peer's settings and
-  reckons with its own; under the defaults the wait is one tick. More than
-  the cost, and not the cost as the design has it: a peer charges a request
-  before it finds that its allowance does not cover the answer, so an
-  allowance that regained the cost and no more would pay for every request
-  and for no answer.
+  allowance needs to regain more than a request costs, and one tick more:
+  512 bytes divided by the node's own `serve_peer_refill_bytes`, and two
+  ticks, at most `request_timeout_ticks`. The node cannot know its peer's
+  settings and reckons with its own; under the defaults the wait is two
+  ticks. More than the cost, and not the cost as the design has it: a peer
+  charges a request before it finds that its allowance does not cover the
+  answer, so an allowance that regained the cost and no more would pay for
+  every request and for no answer. One tick more than that: the wait is
+  counted in the node's ticks and the allowance in the peer's, and every
+  node reads its own clock. A peer says `Busy` once in a tick and nothing
+  more in it, so a request sent one tick after a `Busy` by a node whose
+  clock is ahead reaches the peer in the tick of its `Busy` and is not
+  answered; its time would run out on a peer that had only been busy. With
+  two ticks the peer has passed that tick for any two clocks less than a
+  slot apart.
 - **A `Busy` is read as said of every request the node has pending at that
   peer.** A peer says `Busy` once in a tick, so of two requests its
   allowance does not cover one is answered and the other is not. Each is
   pending no longer and each is asked again after the wait.
-- A peer that answers `Busy` more than eight times in one round has failed
-  in it. The number is a constant of the implementation and no setting.
+- **A peer that answers `Busy` more than eight times in a row, with no page
+  in between, has failed in the round.** The number is a constant of the
+  implementation and no setting. The count begins anew with every page:
+  a peer that serves a walk longer than its allowance says `Busy` between
+  its pages for as long as the walk lasts. The first form counted every
+  `Busy` of a round, and such a peer was given up at its ninth although it
+  handed over every head; no round on a large topic was ever answered.
+- **A peer that only said `Busy` was not asked**, as DESIGN 14.6 has it
+  ("does not count the peer as asked"): a peer given up as busy before it
+  sent a page is not counted in `CatchUpCompleted.asked` and not against
+  `catchup_peers_max`, and the round does not turn to it again. A round
+  among busy peers therefore turns to every linked peer once, nine
+  requests of 512 bytes each. Such a peer has not been heard, which the
+  rule below reads. **For the owner**: the first form counted such a peer
+  as asked, so six busy peers ended a round while a seventh was never
+  asked. The reading taken now is the design's sentence, applied to a peer
+  the implementation gives up, which the design does not know.
+
+**Heard.** A peer has been heard when its pages have passed every key the
+node signs with: its identity key, which is where the walk begins, and any
+publisher key it was given, which can lie anywhere in the walk. Such a peer
+has shown the node what it holds of the node's own streams. A peer that
+answered has been heard.
+
+**When a round suffices.** A round has sufficed when `catchup_peers` peers
+answered it, or when one answered, every peer the round turned to was
+heard, and the round is to ask nobody else. Two things follow.
+
+- *A round can suffice before it ends.* A peer that was heard and walks on
+  does not hold the gate, and the node's record of its own streams follows
+  the heads at that moment. The first form waited for every walk, and each
+  page had its own time to be answered: one peer of three that answered
+  each request late, with empty pages, kept a node from publishing for some
+  forty minutes without a penalty. What a peer can still hold back is its
+  first page, for the nine requests a busy peer is allowed: some hundred
+  ticks, after which it is given up and replaced. A node that signs with
+  further keys waits until the walks have passed them.
+- *An answer does not suffice beside a peer that was never heard*, unless
+  `catchup_peers` peers answered. The peers a node selected itself serve
+  it from the half of their allowance that the peers they admitted share
+  (the reserved half is for the peers *they* selected), and others can
+  draw that half down. In the first form such peers were given up as
+  busy, a peer the node had not selected answered that it holds nothing,
+  and that one answer opened the gate: the node signed a sequence number a
+  second time. Now the round ends without having sufficed, the node
+  refuses to publish, and the next round begins `retry_ticks` later. **For
+  the owner**: with `catchup_peers` answers the rule is not asked, so an
+  adversary that holds that many links with a node and keeps every peer
+  the round turns to before them busy still opens the gate; and "own
+  selections first" asks exactly the peers that serve the node from the
+  half others can draw down. DESIGN 14.8 reserves the other direction.
 
 **The end.** A round ends when no request of it is pending or waiting and
 either enough peers answered or nobody is left to ask. A round that nobody
@@ -195,7 +277,8 @@ links form a moment after the install is not told at once that nobody
 answered. The application is told `CatchUpCompleted` with the topic, the
 epoch, how many peers were asked and how many answered. An answer is not
 proof that nothing was missed, and the notification's documentation says
-so.
+so. The counts do not say whether the round sufficed: a round can end with
+an answer and without having sufficed, and can suffice before it ends.
 
 ### What a response may be
 
@@ -243,7 +326,9 @@ the node asked this peer.
 - A message whose signature does not verify ends the response. Every link
   the node holds with the peer on the topic is given up, the peer is
   reported (`Effect::Misbehaved`, `invalid_signature`, as on a link) and
-  struck. What the response held before that message was taken.
+  struck. What the response held before that message was taken. The report
+  names a link that was held: a response of a peer without one is not
+  taken.
 - A message the node holds is passed over without a record in the
   operator's log: it is what a round finds for most publishers.
 - Every other message goes to the acceptance point as one a peer's answer
@@ -260,13 +345,12 @@ the node's next publication on a stream:
 - **A stream the node has a record for** (a publication in this process;
   with WP35, a cursor read from a file) continues after that record. No
   round is waited for.
-- **Any other stream waits** until a catch-up round on the topic has ended
-  in this process with a peer's answer. Until then the request to publish
-  is refused with `CatchUpPending`. With the answer the stream continues
-  after the head the node learnt, with that message as the parent; two
-  messages at the head are `OwnEquivocation`; a stream no peer knew begins
-  at zero.
-- **A round that ended with no peer answering** opens the gate only under
+- **Any other stream waits** until a catch-up round on the topic has
+  sufficed in this process (above). Until then the request to publish is
+  refused with `CatchUpPending`. From then on the stream continues after
+  the head the node learnt, with that message as the parent; two messages
+  at the head are `OwnEquivocation`; a stream no peer knew begins at zero.
+- **A round that ended without having sufficed** opens the gate only under
   `fresh_start`, the operator's statement that the node's keys have never
   published in the deployment. Before a round has ended the setting is not
   read: a node whose operator left it on from the first run still asks.
@@ -276,8 +360,7 @@ the node's next publication on a stream:
 - **A record that is behind.** A message under the node's key above its
   last publication blocks the next (ADR 0058, as built by WP26): the node
   cannot tell from one message how far the stream reaches. When a round on
-  the topic ends with a peer's answer, the node's record of each such
-  stream moves to the head the round found, if it holds exactly one message
+  the topic has sufficed, the node's record of each such stream moves to the head the round found, if it holds exactly one message
   there (`Recovery::follow_heads`), and the node continues from it as a
   node would that was restarted without its record. Two messages there stay
   a block. This is how a cursor read from a file, which a catch-up finds to
@@ -326,16 +409,26 @@ is what keeps a restarted node from numbering over itself.
 ## Consequences
 
 - A node that starts, and a node that begins to subscribe to a topic,
-  refuses to publish on it until a peer has answered a round: under the
-  defaults one or two slots after its first link is formed. An application
-  that publishes at start has to ask again after `CatchUpCompleted`.
+  refuses to publish on it until a round has sufficed: under the defaults
+  one or two slots after its first link is formed, if its peers answer. An
+  application that publishes at start has to ask again; `CatchUpCompleted`
+  tells it that a round ended and not that the node numbers now.
+- **A peer that holds a link and says nothing can keep a node from
+  numbering** when fewer than `catchup_peers` other peers answer it: the
+  round ends beside a peer that was never heard. That is the price of not
+  letting one answer stand for peers that were kept from answering. A node
+  with more links replaces the silent peer, and a node whose session with
+  it ended no longer holds the link in the next round.
 - A node with no peer on a topic does not publish there, unless its
   operator states `fresh_start`. This is the price of not signing a second
   content, and the design names it.
 - A node whose peers all withhold its head is not protected: a peer can
-  withhold a head and cannot make one up. Three peers drawn from the
-  node's own picks, in an order no peer can arrange, are what stands
-  against it.
+  withhold a head and cannot make one up. Three answers, from peers taken
+  in an order no peer can arrange and from the node's own picks first, are
+  what stands against it; from `catchup_fallback_ticks` on the peers are
+  any the node holds a link with, and the rule of a peer that was never
+  heard is what stands where the node's own picks were kept from
+  answering.
 - The second stretch of a walk can bring heads a second time: a peer whose
   remaining streams fit one page sends that page whole, with the heads
   above where the walk began. They are recognised as held and cost the
@@ -349,8 +442,25 @@ is what keeps a restarted node from numbering over itself.
 - The tests of the rounds are through `apply`, with scripted peers and with
   several states that exchange effects, and of `requester.rs` alone, among
   them a property that walks what `serve_heads` serves. Single changes to
-  the code, 35 of them, each fail a named test (`deviations.md`, section of
-  WP33).
+  the code each fail a named test (`deviations.md`, section of WP33).
+- **The tests of the package were written after its code.** The
+  constitution's second principle and the plan's rule 2 ask for the test
+  first, failing for the right reason, and the principle is binding for
+  recovery; `tasks.md` records T117 as done all the same. The order cannot
+  be made good. What stands in for it is the table of single changes, and
+  it did not hold: the review found a test that could not fail (the known
+  cursor, whose gate was open), behaviours no test held, and defects of
+  the rounds themselves, one of which let a node sign a sequence number
+  twice and one of which kept the nodes of a large topic from publishing
+  for good. The tests of the review's fixes were written before the code
+  was changed and seen to fail, and the changes the review named were
+  made again against the new tests (`deviations.md`, W33-15 to W33-19). Whether the package is taken with
+  this is the owner's to say.
+- The rounds write to the operator's log what the operator cannot see
+  otherwise: a peer a round gave up and why (`catch_up_peer_given_up`), a
+  peer struck and the rule its response broke (`peer_struck`), and a
+  stream of the node whose place moved to a head a round found
+  (`own_stream_followed`). No test reads them.
 
 ## Alternatives considered
 
@@ -365,6 +475,18 @@ is what keeps a restarted node from numbering over itself.
 - **Counting a `Busy`, or a peer whose pages ran out, as an answer.** Both
   let a peer open the gate of a restarted node without showing it the head
   of its stream.
+- **One deadline for a peer's whole walk**, in place of the rule that a
+  heard peer does not hold the gate. A walk that is longer than the peer's
+  allowance takes minutes by design, so the deadline would either cut
+  honest walks or be too long to help.
+- **Never replacing a busy peer by one the node did not select.** It keeps
+  an answer of an admitted peer from standing for the node's own picks,
+  and leaves a node whose picks are busy without anyone to ask.
+- **Asking each peer a page at every key the node signs with before the
+  walk.** It would have a peer heard after as many requests as the node has
+  keys, wherever those lie. Not built: a peer is heard when its walk has
+  passed them, which is the same for a node that signs with its identity
+  key alone, and later for a node with further keys on a large topic.
 - **`fresh_start` opening the gate at once.** A setting left on after the
   first run would then let a restarted node sign at zero before it asked
   anyone.

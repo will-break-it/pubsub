@@ -2876,6 +2876,14 @@ does not serve; ADR 0059 has to record that serving discloses it
       `src/recovery/requester.rs` and 3 beside the selection policy. What
       shows that they can fail is the table of 35 single changes to the
       code in W33-14, each of which fails the tests it names.
+      After the review (`analysis.md`, addendum 31, F186–F203): the
+      table did not hold. The test of the known cursor could not fail
+      and eight behaviours had no test (F191, F193, F194); eighteen
+      tests are added, written before the code was changed, ten of them
+      seen to fail for the defect they hold and eight shown to fail
+      under a single change (`deviations.md`, W33-15 and W33-19). That
+      the first tests came after the code is in ADR 0059 now (F195) and
+      is the owner's to take or not.
 - [x] T118 [US7] Implement. Scope: DESIGN 14.6; App D 2.8 and the catch-up
       algorithm of its section 3. Files: `src/recovery/{requester,mod}.rs`,
       `src/state/recovery.rs`, `src/state/publish.rs`,
@@ -2896,6 +2904,19 @@ does not serve; ADR 0059 has to record that serving discloses it
       round found, which ends the block of F170 (W33-11). Files beyond the
       plan's list: W33-1; what changed in the tests of other packages:
       W33-13. No dependency, `Cargo.lock` unchanged.
+      After the review: a busy peer is asked again two ticks later, is
+      given up for nine `Busy` in a row and not in a round, and is not
+      counted as asked if it said nothing else (W33-5); the request for
+      the second stretch is no further page, and what bounds an
+      answerable topic is the serving allowance (W33-6); a response is
+      taken only from a peer that still holds its link (W33-9); a round
+      that turned to nobody is begun again when a peer is there
+      (W33-10); the gate opens when a round has sufficed: with
+      `catchup_peers` answers, or with one when every peer the round
+      turned to was heard, which can be before the round ends and is not
+      the case beside a peer that was never heard (W33-11); three
+      records in the operator's log (W33-18). Five things for the owner:
+      W33-16. Not built: W33-17.
 - [x] T119 [US7] Write ADR 0059 (Catch-up, range recovery, serving budgets and
       persistence) in
       `docs/decisions/0059-catch-up-range-recovery-serving-persistence.md`, in
@@ -2904,6 +2925,11 @@ does not serve; ADR 0059 has to record that serving discloses it
       what WP32 left for it (the two halves of the allowance, what serving
       discloses, the pages a round may take), and says what WP34 and WP35
       build under it and find in the requester.
+      After the review: amended for the wait, the count of `Busy`, what
+      bounds an answerable topic, when a peer is heard and a round
+      suffices, the round that asked nobody, and the response of a peer
+      without a link; its consequences record that the tests came after
+      the code, and what is left to an adversary.
 - [x] T120 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
@@ -2915,6 +2941,9 @@ does not serve; ADR 0059 has to record that serving discloses it
       with their recorded digests. A prototype state has no recovery state,
       asks nobody and drops a response as `recovery_disabled`
       (`a_prototype_state_takes_no_response`).
+      After the review (addendum 31): all three pass at each of its
+      commits; 2064 tests in the library (2046), and the six pin tests
+      with their recorded digests.
 
 ---
 
@@ -2955,6 +2984,22 @@ decides for the range response with that before it. A range response is
 dropped as unsolicited until this package asks for ranges. `Busy` is
 handled for a round as W33-5 says (the wait, the eight attempts); the
 ranges have their own rule in DESIGN 14.7.
+
+**Note (from the review of WP33)**: four things in the requester read
+differently now (`analysis.md`, addendum 31; `deviations.md`, W33-15).
+The wait before a busy peer is asked again is two ticks more than the
+time for the cost and not one: a peer says `Busy` once in a tick and
+nothing more in it, and the two clocks are not in step, which holds for
+a range request sent again as well (W33-5). A catch-up response is
+taken only from a peer the node still holds a link with on the topic,
+and is dropped as `not_linked` otherwise; a range response wants the
+same check (W33-9). A round's failures carry their reason
+(`Requester::failed` with a `Lapse`), and the state's transitions write
+them to the operator's log after every call that reaches the rounds
+(`log_lapses`, W33-18): the ranges' failures belong there too. And a
+look at a round returns two things, that it has sufficed and that it
+ended (`Settled`); only the first moves the node's record of its own
+streams.
 
 **Note (from the review of WP31)**: two rules of the acceptance point
 bear on a recovered run (`deviations.md`, W31-5 and W31-9). A message

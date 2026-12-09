@@ -3055,3 +3055,161 @@ answers where it panicked.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 1,988 tests pass in the library (1,987 before), and
 the six of the pin with their recorded digests.
+
+## Addendum 31 — 2026-12-09 (WP33 review findings F186–F203)
+
+Numbered in the lane that built WP33.
+
+The review of WP33 (`1b64cb2` to `ed48c1b`) made eighteen findings: two
+blockers, six major and ten minor. Each was checked against the code,
+DESIGN 14.6, 14.8 and 17, ADR 0059 and the CIP ("Dissemination, recovery
+and retention": catch-up is attempted "as links for a new epoch become
+available", and "an empty or incomplete response MUST NOT be treated as
+proof that no publications were missed"). All eighteen are confirmed;
+none is rejected. Two pairs are one defect seen twice (F186 with F201,
+F187 with F198). Seventeen are resolved in the code, the tests or the
+records; of F194 one behaviour of seven is left without a test, with its
+reason, and of F202 the part that costs time and not safety is left
+open. Five things wait for the owner (W33-16). The tests of the fixes
+were written before the code was changed. Of the eighteen new tests, ten
+were seen to fail against the code as the review found it, each for the
+defect it holds. The other eight hold behaviour that was right and
+unheld; each fails under a single change to the code (`deviations.md`,
+W33-19). ADR 0059 is amended.
+
+- **F186 (MAJOR; a busy peer is asked again while it is still in the
+  tick of its `Busy`)** and **F201 (MAJOR; the same, from the clocks)** —
+  the wait before a busy peer is asked again was one tick under the
+  defaults, counted in the node's ticks. A responder says `Busy` once in
+  a tick and then nothing, and each node reads its own clock, so the
+  request of a node whose clock is ahead reached the peer in the tick of
+  its `Busy`, was not answered, and timed out: a peer that had only been
+  busy failed for the round. Checked: confirmed in `serve.rs`
+  (`tell_busy`, `Charge::Silent`) and by a test of two states in which
+  the peer is told the slot of the `Busy` first and the node the next.
+  **Resolution**: the wait is the time for the cost and two ticks
+  (`AskLimits::of`), two under the defaults, so the peer has passed the
+  tick of its `Busy` for clocks less than a slot apart. Test:
+  `a_busy_peer_is_asked_again_when_the_tick_of_its_busy_has_passed`.
+- **F187 (MAJOR; `Busy` is counted over a whole round)** and **F198
+  (BLOCKER; publication can be blocked for a whole topic)** — a peer was
+  given up at its ninth `Busy` of a round, and a peer that serves a walk
+  longer than its allowance says `Busy` between its pages. Under the
+  defaults no peer could finish a walk of more than about 4.5 MiB of
+  heads; no round on such a topic was answered, and a node without a
+  record of its stream never published there. ADR 0059 and W33-6 gave
+  the bound as 16,000 publishers. Checked: confirmed, with two states
+  and a peer that holds 840,000 bytes of heads under the smallest
+  allowance and half the default refill: `(1, 0)`. **Resolution**: the count is of `Busy` answers in
+  a row and begins anew with every page (`Requester::page`). The
+  setting's documentation, ADR 0059 and W33-6 give what bounds an
+  answerable topic now: the serving allowance, in bytes, and the pages
+  only for small heads. Test:
+  `a_walk_larger_than_a_peers_allowance_ends_answered` (more than eight
+  `Busy`, one round, answered, every head held).
+- **F188 (MINOR; the request for the second stretch is counted as a
+  further page)** — with `catchup_max_pages = 0`, which the settings'
+  check takes, no peer could answer a topic. Checked: confirmed.
+  **Resolution**: a further page is one asked for after a page that said
+  there is more; the request that begins the walk again is not counted.
+  Tests: `the_second_stretch_of_a_walk_is_not_a_further_page`;
+  `a_peer_whose_pages_run_out_has_not_answered` reads with one page
+  where it had two.
+- **F189 (MINOR; a round that asked nobody is followed sixty ticks
+  later)** — such a round ends in the slot of the fifth dial pass, and a
+  link formed after it was asked nothing for `retry_ticks`. Checked:
+  confirmed. **Resolution**: the round that follows one which turned to
+  no peer begins at the first tick a peer is there to ask
+  (`Requester::is_due`). Test:
+  `a_round_that_asked_nobody_is_begun_again_when_a_link_is_there`.
+- **F190 (MINOR; a forged head is reported as a severed relay link
+  where no link was held)** — checked: confirmed by reading; reachable
+  only through F203. **Resolution**: with F203 a response of a peer
+  without a link is not looked at; and the report is made only of a link
+  that was removed. Test:
+  `a_response_of_a_peer_whose_link_is_gone_is_not_taken`, with a forged
+  head.
+- **F191 (MAJOR; the test of the known cursor cannot fail)** — its gate
+  was open when it published. Checked: confirmed; a cursor made to wait
+  for the gate passed every test. **Resolution**:
+  `a_known_cursor_is_used_while_the_gate_of_its_topic_is_closed`: the
+  node publishes on a topic, leaves it for an epoch and comes back, so
+  the cursor exists and the gate is `Pending`. It fails with the cursor
+  made to wait.
+- **F192 (MAJOR; a peer that only says `Busy` is counted as asked)** —
+  against DESIGN 14.6, and held by no test either way: six busy peers
+  ended a round while a seventh was never asked. Checked: confirmed.
+  **Resolution**: the design's reading. A peer given up as busy before
+  it sent a page is not counted in `asked` and not against
+  `catchup_peers_max`, and is not turned to again in the round. Test:
+  `peers_that_only_say_busy_are_not_counted_as_asked` (seven peers, nine
+  requests each, `(0, 0)`, the next round sixty ticks later). **For the
+  owner** (W33-16).
+- **F193 (MINOR; nothing holds that a round goes on until three peers
+  answered)** — checked: confirmed. **Resolution**:
+  `a_round_goes_on_until_three_peers_answered`.
+- **F194 (MINOR; seven behaviours without a test)** — checked:
+  confirmed. **Resolution**: a test for six
+  (`a_cursor_that_is_behind_stays_blocked_after_a_round_nobody_answered`,
+  `a_round_on_one_topic_does_not_move_a_cursor_on_another`,
+  `a_node_whose_epoch_ended_waits_for_no_answer`,
+  `a_round_does_not_wait_for_a_struck_peer`,
+  `a_busy_peer_is_asked_again_only_when_it_has_room`,
+  `the_round_after_an_answered_one_asks_whom_the_secret_names`). The
+  seventh, that an install which leaves the node in no epoch begins no
+  round, cannot be seen from outside: the next tick lets every round go,
+  and a response in between is refused for the epoch. W33-14 names it.
+- **F195 (MINOR; the tests were written after the code, and ADR 0059
+  does not say so)** — checked: confirmed. **Resolution**: ADR 0059
+  records it under its consequences, with what stood in for the order
+  and that it did not hold. It cannot be made good, and is the owner's
+  to take or not.
+- **F196 (MINOR; the rounds leave no record in the operator's log)** —
+  checked: confirmed. **Resolution**: three records at info level:
+  `catch_up_peer_given_up` (peer, topic, and one of six causes),
+  `peer_struck` (peer, topic, the rule broken or `invalid_signature`)
+  and `own_stream_followed` (stream, from, to). No test reads them.
+- **F197 (MINOR; "as the lead asked")** — checked: confirmed.
+  **Resolution**: the record alone is cited.
+- **F199 (BLOCKER; a sequence number can be forced to be signed
+  twice)** — the peers a node selected serve it from the half of their
+  allowance that others can draw down; kept busy, they were given up; a
+  peer the node did not select answered that it holds nothing; and one
+  answer with nobody left to ask opened the gate. Checked: confirmed by
+  reading (`ask_more`, `pick`, `settle_among`, `admit_request`). The
+  scripted test of that sequence failed against the code as it was, and
+  the test of two answers beside a silent peer was answered
+  `Accepted { sequence: 0 }` where it expects a refusal.
+  **Resolution**: a round suffices with `catchup_peers` answers, or with
+  an answer when every peer it turned to was heard; an answer beside a
+  peer that was never heard does not open the gate, and the round is
+  begun again after `retry_ticks`. The attack becomes a refusal to
+  publish. Tests:
+  `one_answer_does_not_open_the_gate_beside_a_peer_that_was_never_heard`
+  (which then has the next round hear the selected peer and continue
+  the stream) and
+  `two_answers_do_not_open_the_gate_beside_a_peer_that_was_never_heard`.
+  **For the owner** (W33-16): what is left.
+- **F200 (MAJOR; one peer can hold the gate for some forty minutes)** —
+  each page had its own time, and the gate waited for every walk.
+  Checked: confirmed. **Resolution**: a round suffices before it ends:
+  when a peer has answered, every other peer the round turned to was
+  heard, and nobody else is to be asked, the gate opens and the node's
+  record follows the heads; the walk goes on. Test:
+  `a_peer_that_showed_its_first_page_does_not_hold_the_gate`. What a
+  peer can still hold back is its first page, for the nine requests a
+  busy peer is allowed.
+- **F202 (MINOR; "own stream first" covers the identity key alone)** —
+  checked: confirmed. **Resolution**, in part: a peer is heard when its
+  pages have passed every key the node signs with, so a stream under a
+  publisher key is not numbered on the word of peers whose walks had not
+  reached it. Test:
+  `a_peer_is_heard_when_its_pages_have_passed_every_key_the_node_signs_with`.
+  **Left open**: a page asked at each such key before the walk, which
+  would have a node with further keys wait no longer than one with its
+  identity key alone (W33-17).
+- **F203 (MINOR; a response is taken from a peer the node no longer
+  holds a link with)** — checked: confirmed. **Resolution**: such a
+  response is dropped as `not_linked`; the peer has failed in the round
+  and is not struck. Test:
+  `a_response_of_a_peer_whose_link_is_gone_is_not_taken`.
