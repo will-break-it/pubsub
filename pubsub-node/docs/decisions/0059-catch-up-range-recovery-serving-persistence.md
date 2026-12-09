@@ -2,8 +2,8 @@
 
 **Status**: Accepted
 **Date**: 2026-12-09
-**Feature**: 018-cip-reference-node (work package WP33, which built the catch-up rounds and the gate of the node's own numbering; serving was built under this record by WP32 before the record was written; range recovery and persistence are built under it by WP34 and WP35)
-**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 14.4 to 14.9 and 19; `design/recovery.md` decisions R9 to R14, sections 2.7 to 2.10 and 3.4 to 3.7; `specs/018-cip-reference-node/deviations.md`, W32-3 to W32-6 and the section of WP33
+**Feature**: 018-cip-reference-node (work package WP33, which built the catch-up rounds and the gate of the node's own numbering; serving was built under this record by WP32 before the record was written; range recovery was built under it by WP34, and persistence is built under it by WP35)
+**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 14.4 to 14.9 and 19; `design/recovery.md` decisions R9 to R14, sections 2.7 to 2.10 and 3.4 to 3.7; `specs/018-cip-reference-node/deviations.md`, W32-3 to W32-6 and the sections of WP33 and WP34
 
 ## Context
 
@@ -376,7 +376,9 @@ because a response reaches the node's state as a value.
 
 A response that fails is dropped whole (`malformed_response`), and its peer
 is **struck**: it is asked nothing more in this epoch, on any topic. The
-strikes are let go at the next install, with the links.
+strikes are let go at the next install, with the links. Since WP34 the
+response is reported as well, as a range response that fails its own
+checks is (below).
 
 A response that answers no request pending at its peer (an id the node did
 not give, the id of a request to another peer, a second answer, an answer
@@ -440,30 +442,103 @@ the node's next publication on a stream:
 A restart without persistence can therefore not reuse sequence numbers
 because its peers were slow or absent: it refuses to publish.
 
-### Range recovery (WP34 builds it)
+### Range recovery (built by WP34)
 
-For each declared missing range, in order of age, a chunk of at most 64
-sequence numbers is asked of one linked peer at a time, at most
-`max_inflight_total` (8) requests at once and two per peer. A pass asks
-`range_peers_per_pass` (3) peers; a pass without progress reports the range
-once and parks it for `retry_ticks`. A timeout excludes the peer from
-recovery requests for a period that doubles from `request_timeout_ticks` up
-to `reask_ticks`, and a valid answer clears it; the end of a session fails
-the peer's requests without extending the exclusion. A structurally
-invalid response strikes, and is reported as misbehaviour.
+For each missing range the application was told of, the node asks one
+linked peer at a time for a chunk of at most 64 sequence numbers, the
+highest of the range. It looks at its ranges at every tick and after every
+answer to such a request (`Requester::survey`, `Requester::ask_ranges`;
+the rules are in the documentation of `src/recovery/requester.rs`).
 
-Three things in the requester are left as WP34 needs them:
-
-- The catch-up rounds know no exclusion: a peer that timed out has failed
-  in its round and is asked again in the next. Whether the exclusion of
-  range recovery also keeps a peer out of a round is WP34's to say.
-- `max_inflight_total` is not held against catch-up requests. A round has
-  at most `catchup_peers` requests pending per topic, and the count is for
-  the ranges.
-- A structurally invalid catch-up response strikes and is not reported:
-  the report of such a response is a new meaning of `Effect::Misbehaved`,
-  beside a severed link and a handshake violation, and WP34 introduces it
-  for both kinds of response.
+- **What the node is doing about a range is the requester's.** The tracks
+  say which positions are missing. Whom the node asked for a range, how
+  its pass stands, which request is pending and until when it rests are
+  kept beside the rounds, by stream and first sequence number, and are
+  brought in line with the tracks at every look: a range the requester
+  knew, or a part of one that a message split, keeps what was known of it;
+  a range that is gone takes its pending request with it, whose answer
+  then answers nothing.
+- **Order.** The range the node has known longest first (DESIGN 14.7, "in
+  order of age"). Of two ranges met at one look the higher is the older,
+  and a part of a range is as old as the range was.
+- **How many.** `max_inflight_total` (8) requests for ranges at once,
+  and `max_inflight_per_peer` (2) requests at one peer, the requests of
+  the catch-up rounds counted with them. `max_inflight_total` is not held
+  against the rounds, which have their own bound.
+- **Whom.** The peer whose delivery revealed the range, once: an answer
+  of it that brings nothing ends that. After an answer that brought a
+  message, the peer that sent it. Else the linked peers of the topic in
+  turn, in the order of their keys, the turn passing from range to range.
+  A stream keeps a hint for each range it may track and no more.
+- **A pass** is `range_peers_per_pass` (3) peers asked one after the
+  other without a message of the range. It ends there, or when every
+  linked peer that may be asked was, or when the node holds no link with
+  one. The application is told once (`GapUnrecoverable`, not given up)
+  until the range makes progress. The range rests for `retry_ticks` and
+  the pass that follows asks the peers that were not asked; when every
+  peer was asked it rests for `reask_ticks`, and all of them may be asked
+  again. A range for which peers are left that cannot be asked at this
+  tick (they have their requests, said `Busy`, or are excluded) waits for
+  the next look and is not rested. The gap report shows how the last pass
+  for a range ended (`GapEntry::unrecoverable`) until the range makes
+  progress or an epoch is installed.
+- **`Busy`** is read as in a round: said of every request the node has
+  pending at the peer, of both kinds, and no answer. The peer is not
+  counted in the pass, is asked for no range for the wait of a round's
+  busy peer, and the range goes to another peer meanwhile. More than eight
+  in a row for one range count the last peer as asked, so a range among
+  busy peers has passes that end.
+- **A peer that does not answer in time** is asked for no range for
+  `request_timeout_ticks`, for twice as long each time it happens again,
+  and for `reask_ticks` at the most; requests that run out at one tick are
+  one failure, and the requests of both kinds feed it. A response of the
+  peer that is what a response may be ends it, whatever it says, and so
+  does an epoch install. **The catch-up rounds do not read the
+  exclusion**: a round suffices only with the word of every selected peer
+  it turned to, and a peer that a round passed over because it was
+  silent a moment ago would no longer stand in the way of a gate it
+  should hold shut. A peer whose walk was cut is not excluded for it.
+- **The end of a session** fails the requests pending at the peer. The
+  peer is not excluded and was not asked, as a pass counts it. The same
+  holds for a response of a peer that gave its link up since it was
+  asked, which is dropped (`not_linked`).
+- **A response that answers no request pending at its peer** is dropped
+  unread and strikes nobody (`unsolicited_response`), where DESIGN 14.7
+  lists "an unknown or reused request id" among what strikes. An answer
+  that comes a tick after its request's time is one, and so is the answer
+  to a request whose range a link filled meanwhile: an honest peer sends
+  both.
+- **A structurally invalid response strikes and is reported**
+  (`check_run`: the counts and the bytes before a message is looked at,
+  then the stream, the range, the order, the status, the parent links and
+  the conflicting messages). The report is a third meaning of
+  `Effect::Misbehaved`, beside a severed link and a handshake violation
+  (`Effect::is_response_violation`): the peer keeps its link. The
+  executor writes it to the operator's log (`recovery_violation`) and
+  does not hand it to the network, whose report is for what a session
+  carried against the handshake. A structurally invalid catch-up response
+  is reported the same way.
+- **The messages of a run** go to the acceptance point as ones a range
+  request brought, each followed by the second content at its sequence
+  number if the response carries one. They are taken from the run's
+  highest message down, or from its lowest up where only that one lies at
+  an end of its missing range, so that a stream which tracks as many
+  ranges as it may takes the run (ADR 0058: such a stream takes a message
+  only at an end of a range). A message the stream's acceptance allowance
+  does not cover ends the run for now: the peer is neither struck nor
+  counted, and is asked again when the allowance covers a message; a
+  stream whose allowance would not cover one is not asked about. A forged
+  message ends the response as in a catch-up response; what was taken
+  before it stays.
+- **One `GapUpdated` per range and response**, after everything else the
+  response had the node tell and send: the range as it was, what is left
+  of it, and the state of the parent-hash checks over what the response
+  filled: a conflict if a check of any message failed, verified if every
+  filled position is held with a content recorded below it and a body
+  above it, incomplete otherwise.
+- **An epoch install** lets go of the requests, the exclusions and the
+  passes of the epoch before: every range is asked for anew among the new
+  links.
 
 ### Persistence (WP35 builds it)
 
@@ -548,6 +623,30 @@ is what keeps a restarted node from numbering over itself.
   peer struck and the rule its response broke (`peer_struck`), and a
   stream of the node whose place moved to a head a round found
   (`own_stream_followed`). No test reads them.
+- **A range is recovered from one honest linked peer that holds it**,
+  whatever the others do: each of them costs the time of a request at the
+  most before the turn passes, and a pass that brought nothing costs its
+  rest. Under the defaults a range behind five silent peers is asked of
+  the sixth within some two minutes of slots. A node none of whose
+  linked peers holds the range tells its application once and keeps
+  asking, at the pace of `reask_ticks`.
+- **A peer can keep a range from being filled for as long as it is the
+  only one asked and answers with less than it holds**: a partial run is
+  an answer a peer may send, and the node asks it for the rest. What
+  bounds this is that every answer that is taken fills a position, and
+  that an answer which fills none passes the turn.
+- **A peer that sends what no response may be keeps its link.** It is
+  asked nothing more in the epoch and the operator's log names it; the
+  network is not told. Whether such a peer should lose its links, or be
+  reported to the network as a handshake violation is, is the owner's to
+  say (`deviations.md`, W34-15).
+- **The tests of range recovery were written after its code**, as those
+  of the rounds were. What stands in for the order is the table of single
+  changes in `deviations.md` (W34-16), each of which fails a named test.
+- Range recovery writes to the operator's log a request for a range that
+  failed and why (`range_request_failed`) and a response that was refused
+  for its structure (`recovery_violation`, beside `peer_struck`). No test
+  reads them.
 
 ## Alternatives considered
 
@@ -602,8 +701,44 @@ is what keeps a restarted node from numbering over itself.
   a serving allowance does not cover either.
 - **Striking for an unsolicited response**, as DESIGN 14.7 lists "an
   unknown or reused request id". An answer that arrives a tick after its
-  request's time is one, and comes from an honest peer under load. Left to
-  WP34 to decide for range responses with the same argument before it.
+  request's time is one, and comes from an honest peer under load. WP34
+  decided the same for range responses, where the answer to a request
+  whose range a link filled meanwhile is one more.
+- **Keeping an excluded peer out of the catch-up rounds**, as "excluded
+  from recovery requests" can be read. A round that passes a silent
+  selected peer by is a round that peer no longer holds, and the answers
+  of others would open the gate beside it: what the rule about the node's
+  own selections is there to prevent. The rounds replace a peer that
+  fails them and ask it again in the next.
+- **Resting a range when no peer can be asked at the tick**, as the
+  appendix's scheduler parks when it finds no peer. Under the bound of two
+  requests at a peer, a node with one linked peer and three missing ranges
+  would tell its application that nobody had the third, and leave it for
+  a minute, because the peer was answering the other two.
+- **Counting a `Busy` as an answer that brought nothing**, as the
+  appendix has it. Three peers that are refilling their allowance would
+  end a pass and have the application told that no peer had the range,
+  when none was asked.
+- **The ranges in the order of their streams' keys**, as the appendix's
+  scheduler walks them. With eight requests at once, the ranges of the
+  streams with the highest keys would wait behind every range of the
+  others, however long they have been missing. DESIGN 14.7 says "in order
+  of age".
+- **Applying a run from its lowest message up**, as the appendix has it.
+  A stream at its limit of ranges refuses a message strictly inside a
+  range, so the run for the top chunk of such a range would be refused
+  from its first message on.
+- **Keeping what the node is doing about a range in the track**, as the
+  appendix's `MissingRange` does. The track is what a snapshot persists
+  and what the acceptance point reads; whom the node asked in this epoch
+  is neither.
+- **Handing a response violation to the network**, like a handshake
+  violation. The network's report names a peer for what its session
+  carried; a response that breaks the rules of the exchange is the
+  recovery layer's to answer, with a strike.
+- **Several peers asked for one chunk at once.** The appendix rejects it:
+  it multiplies the bytes in the common case that the first peer has the
+  range.
 - **Signed requests.** A session is authenticated (ADR 0057) and a request
   is honoured only from a linked peer; a signature would add a verification
   per request to what an adversary can ask of a node.

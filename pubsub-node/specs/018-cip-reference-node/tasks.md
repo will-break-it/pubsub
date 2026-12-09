@@ -3044,7 +3044,7 @@ only while half the stream's allowance is left after it: a refusal as
 of T121 holds for a stream that is not publishing at the full rate of
 its allowance meanwhile.
 
-- [ ] T121 [US7] Tests first, failing for the right reason before T122: a gap
+- [x] T121 [US7] Tests first, failing for the right reason before T122: a gap
       filled from one peer; chunks of 64; at most eight requests in flight and
       two per peer; three peers asked without progress give one report, the
       range is parked and retried with a fresh pass; the hint is asked once; a
@@ -3054,16 +3054,50 @@ its allowance meanwhile.
       one honest linked peer holding the range and the others silent, empty or
       busy in any pattern, the range is filled within a bounded number of
       ticks.
-- [ ] T122 [US7] Implement. Scope: DESIGN 14.7; the scheduling, range-response
+      Done, and **not first**: the tests were written after the code they
+      hold, which breaks rule 2 and cannot be undone (`deviations.md`,
+      W34-16; put to the owner, W34-15). Every item has its test, in
+      `src/state/tests/cip_range_recovery.rs` (new; `cip_recovery.rs`
+      keeps the tracker's behaviour), through `apply`: the gap filled
+      between two states, the rest against scripted peers, the property
+      against one honest state and up to five peers that are silent,
+      empty or busy in a repeating pattern. Beside them: tests of
+      `check_run`, of the hunts and of the exclusion in `requester.rs`,
+      among them a property that what `serve_range` serves passes
+      `check_run`, and three tests in `tracker.rs`. Fifty-one single
+      changes to the code each fail a named test (W34-16).
+- [x] T122 [US7] Implement. Scope: DESIGN 14.7; the scheduling, range-response
       and timeout algorithms of App D section 3. Files:
       `src/recovery/requester.rs`, `src/state/recovery.rs`,
       `src/state/tests/cip_recovery.rs`.
-- [ ] T123 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Done, in those two source files and seven more (W34-1). Where the
+      built behaviour differs from the appendix or decides what DESIGN
+      leaves open: the record of a range's requests is the requester's
+      (W34-2); the ranges by age, looked at on the tick and after an
+      answer (W34-3); the hint, the peer that brought progress, the
+      turns, and both kinds of request counted at a peer (W34-4); a
+      range waits and is not rested while a peer is left that cannot be
+      asked now, and `Busy` is no answer (W34-5); the exclusion is for
+      range requests and not for the rounds (W34-6); a late or unknown
+      id strikes nobody (W34-8); a structurally invalid response of
+      either kind strikes and is reported as a third meaning of
+      `Effect::Misbehaved`, which the executor logs and does not hand to
+      the network (W34-9); a run is applied from an end of its range and
+      a refusal for the allowance asks again later (W34-10, W34-11, the
+      note from the review of WP31); one `GapUpdated` per range and
+      response (W34-12). ADR 0059 is amended. Nine things for the owner:
+      W34-15.
+- [x] T123 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: CIP-only code. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
       it has none; `git status` clean.
+      Done: all three pass at each of the package's commits; 2138 tests
+      in the library with all features (2077 before), and the six pin
+      tests with their recorded digests. A prototype state keeps no
+      recovery state, asks for no range and drops a range response as
+      `recovery_disabled` (`a_node_in_the_prototype_profile_drops_the_exchange`).
 
 ---
 
@@ -3103,6 +3137,17 @@ cursor on disk before that, `follow_heads` is where the effect starts.
 What a round said of a topic (`Gate`) is in memory only and is not part
 of what this package persists: a restarted node asks again.
 
+**Note (from WP34)**: range recovery is built (`deviations.md`, WP34).
+What the node is doing about a missing range, whom it asked, how its
+pass stands, which peers it leaves alone, is the requester's and in
+memory only (W34-2): a restored range is asked for as one nobody was
+asked for. One thing of it is in the track: `MissingRange::parked`
+carries `NoPeerHadIt` or `NoPeers` while the last pass for the range
+failed (W34-13), beside `PublisherNotAcceptable` for a range that is
+set aside. The first two are said of the links of an epoch and an epoch
+install takes them back; a snapshot that carries them should not bring
+them back after a restart.
+
 - [ ] T124 [US7] Tests first, failing for the right reason before T125: the
       48-byte cursor vector; a torn segment tail is truncated; a corrupt
       tracker file is set aside, a corrupt cursor file is an error; another
@@ -3132,6 +3177,18 @@ none
 
 **Note**: the 40 s bound is measured again and recorded, as in WP30
 (`analysis.md`, C1).
+
+**Note (from WP34)**: three things the scenarios of T127 meet
+(`deviations.md`, WP34). A gap is asked for at the tick after it is
+declared, and a gap revealed by a live message is declared after
+`gap_grace_ticks`; the peer whose delivery revealed it is asked first.
+The messages of a recovered run are delivered from the highest sequence
+number down for the most part, each marked late, and the application is
+told once per response what became of the gap (W34-10, W34-12). And an
+entry of the `gaps` query says in `unrecoverable` how the last pass of
+requests for a range ended while the node is still asking for it
+(`NoPeerHadIt`, `NoPeers`), beside the reason of a range it is not
+asking for (W34-5, W34-13).
 
 - [ ] T127 [US7] Tests first (separate processes), failing for the right
       reason before T128: a node that was down during publications reports the

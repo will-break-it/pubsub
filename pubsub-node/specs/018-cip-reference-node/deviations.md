@@ -5807,3 +5807,530 @@ that hold them now.
 
 **Counts**: 2,077 tests in the library where 2,064 were: fourteen added
 and one removed. The six pin tests pass with their recorded digests.
+
+## WP34 — Range recovery
+
+The package has no record of its own: ADR 0059 is amended for what was
+built ("Range recovery (built by WP34)", five consequences, eight
+alternatives), and this section has what was built where the design
+documents differ from one another, are silent, or could not be built as
+written, and what the package changed outside the files the plan lists.
+It takes up what the notes in `tasks.md` left for it (from WP21, WP33,
+the two reviews of WP33 and the review of WP31).
+
+### W34-1 — where it was built
+
+- **Plan**: `src/recovery/requester.rs`, `src/state/recovery.rs`,
+  `src/state/tests/cip_recovery.rs`.
+- **Built** in the first two, and in seven files more:
+  `src/recovery/tracker.rs` (W34-13); `src/recovery/mod.rs`, which hands
+  on what the state's transitions read of the requester;
+  `src/recovery/config.rs`, in the documentation of five settings only;
+  `src/state.rs`, where `Effect::Misbehaved` has a third meaning and
+  `Effect::is_response_violation` tells it apart (W34-9);
+  `src/state/drop_cause.rs`, which says which cause tags that meaning;
+  `src/node.rs`, where the executor has an arm for it; and
+  `src/state/link.rs`, in the documentation of the session-loss handler,
+  which called `on_peer_disconnected` already (the note from WP21 is met
+  by WP33's call and this package's `Requester::ranges_gone` behind it).
+- **Tests**: `src/state/tests/cip_range_recovery.rs` (new, 40 tests)
+  and not `cip_recovery.rs`, which holds the tracker's behaviour through
+  `apply` and whose fixtures the new file uses; the tests of
+  `requester.rs` (17 more), of `tracker.rs` (3 more) and of
+  `drop_cause.rs` (1 more). W34-14 has what changed in the tests of
+  other packages.
+
+### W34-2 — what the node is doing about a range is kept by the requester
+
+- **Design** (appendix D 2.5): `MissingRange` carries `attempt`, `asked`,
+  `hint` and `reported`.
+- **Built**: the track has none of them (W31-5). The requester keeps a
+  record for each range it asks for, by stream and first sequence
+  number (`Hunt`: the peers asked, the pass, the count of `Busy`,
+  whether the application was told, the peer to ask first, the request
+  pending or the rest). At every look the records are brought in line
+  with the tracks (`Requester::survey`): a range that is still there, or
+  a part of one that a message split, keeps the record of the range
+  that held its first sequence number; a range that is new gets a new
+  one; the record of a range that is gone is let go, and with it the
+  request that was pending for that range alone.
+- **Why**: a track is what the acceptance point reads and what WP35
+  persists. Whom the node asked in this epoch is neither, and is let go
+  at every install.
+- **What follows**: the answer to a request whose range was filled by
+  what a link brought, or set aside because its publisher lost its
+  standing, answers nothing and is dropped as `unsolicited_response`
+  (W34-8).
+  `a_part_of_a_range_keeps_what_was_known_of_the_range`,
+  `a_request_for_a_range_that_is_gone_is_pending_no_longer`,
+  `a_range_of_a_publisher_that_lost_its_standing_is_not_asked_for`.
+- **Bounds**: the records are as many as the tracks have ranges. The
+  exclusions and the waits for busy peers are by peer and are let go at
+  every install; the hints are bounded per stream (W34-4). A look walks
+  the streams that have a missing range (W34-13), at every tick and after
+  every range response that answers a pending request; a response that
+  answers none is dropped before it (`Requester::awaits_range`).
+
+### W34-3 — the order of the ranges, and when the node looks at them
+
+- **Design**: DESIGN 14.7 says "in order of age". The appendix's
+  scheduler (3.6) walks the streams in the order of their keys and the
+  ranges of a stream from the highest down, and stops at the bound on
+  the requests.
+- **Built**: by age. A range is given a number when the requester first
+  meets it; of two met at one look the higher is the older, and a part of
+  a range is as old as the range was. Under the appendix's order the
+  ranges of the streams with the highest keys wait behind every range of
+  the others for as long as eight requests are pending.
+  `the_oldest_range_is_asked_for_first`.
+- **When**: at every tick, after the gaps that are due were declared and
+  the rounds moved on, and after every range response that was taken
+  (`pursue_ranges`). Not from the acceptance point: a delivery that
+  reveals a gap sends nothing, and a gap declared at once is asked for at
+  the next tick.
+
+### W34-4 — whom the node asks
+
+- **The hint** (DESIGN 14.7: "asked first, once"). The acceptance point
+  tells the requester which peer delivered the message that revealed a
+  range (`Requester::hint`), for a message a link or a peer's answer
+  brought, and not for one the node published. The hint waits until the
+  range is declared. An answer of that peer that brings nothing ends it,
+  and so does an epoch install; a hinted peer that holds no link, or
+  that cannot be asked at the tick, is passed over. A stream keeps
+  `max_gaps_per_stream` hints at the most, those of the highest ranges,
+  and a hint for a range that is not missing is let go at the next look.
+  `the_peer_that_revealed_a_gap_is_asked_first_and_once`,
+  `a_hint_waits_for_its_gap_to_be_declared`,
+  `a_stream_keeps_as_many_hints_as_it_tracks_ranges`.
+- **After progress** the appendix says "the same peer may be asked
+  again". Built as a preference: the peer whose answer brought a message
+  is asked for what is left, until an answer of it brings nothing.
+  `a_range_is_asked_for_in_chunks_of_64_from_its_highest_positions`.
+- **The turns** are a cursor per topic over the linked peers in the order
+  of their keys, as the appendix has it. A request to a hinted peer does
+  not move it. A round's order comes from the node's secret (W33-3); the
+  turns do not: a peer that knows the order learns which range request
+  it will get and nothing it can use, since the run it returns is signed
+  and held against the request.
+- **Who may be asked** at a tick: a linked peer that is not struck, was
+  not asked for this range since the range last made progress, has fewer
+  than `max_inflight_per_peer` requests pending, is not excluded (W34-6)
+  and did not say `Busy` within the wait (W34-5).
+- **Both kinds of request count at a peer** (the note from WP33 left it
+  to this package): a peer that is answering a round's request has room
+  for one range request under the defaults. `max_inflight_total` is held
+  against the range requests alone (W33-7).
+  `the_requests_of_both_kinds_count_at_a_peer`.
+
+### W34-5 — a pass, its end, and `Busy`
+
+- **Design** (DESIGN 14.7): a pass asks three distinct peers; the pass
+  counter is separate from the cumulative set of peers asked and is reset
+  when a parked range is retried; a pass without progress is reported
+  once and parked for `retry_ticks`. The appendix (R10) rests a range
+  for `reask_ticks` when no unasked peer remains and clears the set then.
+- **Built** as both say, with three ends of a pass: three peers asked
+  (`NoPeerHadIt`, `retry_ticks`); every linked peer that may be asked was
+  asked (`NoPeerHadIt`, `reask_ticks`, and all may be asked again after
+  it); no linked peer that may be asked (`NoPeers`, `retry_ticks`).
+- **A range is not rested because nobody can be asked at this tick.**
+  The appendix parks when its choice of a peer finds none. With two
+  requests at a peer, a node with one linked peer and three missing
+  ranges would report the third as held by nobody and leave it for a
+  minute. Built: while a peer is left that was not asked for the range,
+  the range waits for the next look.
+  `at_most_two_requests_are_in_flight_at_one_peer` (the four ranges that
+  wait are neither rested nor reported).
+- **Told once.** The application is told of the first pass that ends so
+  since the range last made progress, with the range as it is then. Later
+  passes are not told, whatever their reason. **The gap report** shows
+  how the last pass ended (`GapEntry::unrecoverable`,
+  `StreamTrack::set_outcome`), is updated by every pass, and is cleared
+  when the range makes progress and at an epoch install.
+  `three_peers_without_the_range_give_one_report_and_a_fresh_pass_follows`,
+  `a_node_without_a_link_reports_that_it_has_nobody_to_ask`,
+  `a_range_that_made_progress_is_asked_for_among_all_peers_again`.
+- **What counts as asked**: an `Empty` answer; an answer none of whose
+  messages was accepted (all held already, or refused for another
+  reason than the allowance); a request that ran out; a response the
+  node refused. Not: a peer whose session or link ended, and an answer
+  the stream's allowance did not cover (W34-11).
+- **`Busy`.** The appendix counts a `Busy` as an answer that brought
+  nothing. DESIGN 14.6 reads it otherwise for a round, and W33-5 built
+  that: said of every request pending at the peer, and no answer.
+  **Built the same for a range**: the peer is not counted, it is asked
+  for no range until the wait of a round's busy peer is over
+  (`AskLimits::busy_wait`, two ticks at the least), and the range goes to
+  another peer meanwhile. A `Busy` to a request of either kind ends every
+  request of both kinds pending at the peer; those of the rounds are
+  sent again as before. More than `BUSY_RETRIES` (8) in a row for one
+  range count the last peer as asked. Under the appendix's rule three
+  peers that are refilling their allowance end a pass, and the
+  application is told that no peer had a range nobody was asked for.
+  `a_busy_peer_is_passed_over_for_the_wait_and_is_not_counted`,
+  `a_busy_is_read_as_said_of_every_range_request_pending_at_the_peer`,
+  `a_busy_to_a_catch_up_request_ends_the_range_requests_at_the_peer`,
+  `a_peer_that_stays_busy_is_counted_in_the_end`.
+
+### W34-6 — a peer that does not answer in time
+
+- **Design** (DESIGN 14.7): "A timeout excludes the peer from recovery
+  requests for a period that doubles from `request_timeout_ticks` up to
+  `reask_ticks`; any valid answer from the peer clears it."
+- **Built**: by peer, over all topics. The first period is
+  `request_timeout_ticks`, each further one twice the last, capped at
+  `reask_ticks`. Requests that run out at one tick are one failure. A
+  request of either kind that runs out feeds it. A response of the peer
+  that passes the structural checks ends it, of either kind and whatever
+  its status; so does an epoch install
+  (`an_epoch_install_lets_go_of_the_exclusions`).
+  `a_timeout_excludes_the_peer_for_a_doubling_period_and_a_valid_answer_clears_it`,
+  `a_peer_that_lets_a_catch_up_request_run_out_is_asked_for_no_range_for_a_while`,
+  `a_peer_that_does_not_answer_is_left_alone_for_twice_as_long_each_time`.
+- **The exclusion keeps a peer out of range requests, and not out of a
+  catch-up round** (W33-7 left it to this package). "Recovery requests"
+  can be read to include the rounds. A round suffices only if every peer
+  it turned to that the node selected itself was heard (W33-20); a round
+  that passes a silent selected peer by is no longer held by it, and the
+  answers of others would open the gate of the node's numbering beside a
+  peer that was kept from answering. The rounds keep their own rule: a
+  peer that fails is replaced in the round and asked again in the next.
+  `a_peer_excluded_from_range_requests_is_still_asked_for_heads`.
+- **A peer whose walk was cut** (`Lapse::WalkedTooLong`) is not excluded
+  for it: it answered each request in its time. No test holds this.
+- **The peer that let a request for a range run out was asked**, as a
+  pass counts it, as the appendix has it.
+- **The appendix's second-timeout strike** stays superseded (W33-7).
+
+### W34-7 — the end of a session, and a link that is gone
+
+- **Design** (DESIGN 14.7): `on_peer_disconnected` fails the peer's
+  pending requests without extending the exclusion.
+- **Built**: the requests for ranges pending at the peer fail with those
+  of the rounds (`Requester::peer_gone`). The peer is not excluded, and
+  it was not asked as a pass counts it: it said nothing of the range.
+  With the link gone the range is asked of another peer at the next tick,
+  or reported for want of one.
+  `a_disconnect_fails_pending_requests_without_exclusion`,
+  `the_answer_to_a_request_a_disconnect_failed_is_dropped`.
+- **A range response of a peer the node no longer holds a link with on
+  the topic** is dropped as `not_linked`, like a catch-up response
+  (W33-9, as the note from the review of WP33 asked). Its request has
+  ended; the peer is neither struck nor counted.
+  `a_range_response_of_a_peer_whose_link_is_gone_is_not_taken`.
+
+### W34-8 — a response that answers nothing strikes nobody
+
+- **Design** (DESIGN 14.7): "an unknown or reused request id" is among
+  what strikes.
+- **Built**: such a response is dropped unread as `unsolicited_response`
+  and strikes nobody, as W33-8 has it for a catch-up response and with
+  the same argument: an answer that arrives after its request's time is
+  one, and an honest peer under load sends it. Range recovery adds a
+  second honest case: the answer to a request whose range was filled by
+  what a link brought while the request was pending (W34-2). A strike
+  costs the node a peer for the epoch.
+  `an_answer_that_comes_too_late_is_dropped_and_strikes_nobody`,
+  `a_response_that_answers_no_request_of_its_peer_changes_nothing`.
+- **For the owner** with W34-15: a peer can send range responses under
+  ids the node never gave at the cost of a lookup each; what bounds it is
+  the session's flow control, as for any message the node drops.
+
+### W34-9 — a response no response may be, and its report
+
+- **The checks** (`check_run`) are the appendix's V1 to V6 in this order:
+  an empty or busy response carries no message; a run of one message at
+  the least, at most as many as the request named sequence numbers and
+  at most 64, and at most one conflicting message for each; the bytes of
+  all of them within `MAX_RESPONSE_BYTES`; every message of the
+  request's topic and publisher; the run within the range and its
+  sequence numbers ascending by one (with a checked addition); complete
+  exactly if the run covers the range; each message naming the one
+  before it by the profile's hash; the conflicting messages strictly
+  ascending, each beside a message of the run and another content.
+  The counts and the bytes are checked before a message is hashed. A
+  response that came over a session has passed the counts in the decoder
+  already; they are checked again because a response reaches the state
+  as a value.
+  `each_kind_of_structurally_invalid_response_strikes_and_is_reported`
+  (nineteen kinds), the four tables beside `check_run`,
+  `the_size_of_a_run_is_checked_before_a_message_is_hashed`,
+  `what_a_node_serves_for_a_range_is_a_run_a_peer_may_send`.
+- **The strike**: the peer is asked nothing more in the epoch, for heads
+  or for a range. The range goes to the next peer; the struck peer was
+  asked, as a pass counts it. `a_struck_peer_is_asked_for_no_other_range`.
+- **The report** (DESIGN 14.7: "also reported as misbehaviour") is a
+  third meaning of `Effect::Misbehaved`, as the note from WP33 said it
+  would be: `LinkKind::Relay`, the request's topic, the cause
+  `malformed_response`. `Effect::is_response_violation` tells it from a
+  severed link and from a handshake violation. The peer keeps its links.
+  **A structurally invalid catch-up response is reported the same way
+  now**, which changes what WP33 built (W33-8) and three of its tests
+  (W34-14).
+- **The executor does not hand it to the network.** DESIGN 7.2 maps the
+  causes of the handshake's checks 1a and 1c to `report_violation`
+  (W21-5) and names no other. The executor writes a warn record,
+  `recovery_violation`, with the peer and the topic.
+  `the_executor_reports_a_handshake_violation_to_the_network_and_nothing_else`
+  has a row for it. Whether the network should be told is put to the
+  owner (W34-15).
+
+### W34-10 — the messages of a run
+
+- **Design** (appendix D 3.6): the run ascending, each message followed
+  by its sibling from `conflicts`; a message the store holds is skipped;
+  a forged signature severs and strikes and ends the response; any other
+  failure ends it.
+- **The order** (the note from the review of WP31). A stream that tracks
+  `max_gaps_per_stream` ranges refuses a message strictly inside a range
+  (`GapLimit`, W31-5), so the run for the top chunk of a range would be
+  refused from its first message on. Built: the run is taken from its
+  highest message down if that one lies at an end of its missing range
+  or the lowest does not, and from its lowest up otherwise; each message
+  is then at an end when it is taken. A run that lies strictly inside
+  the one range such a stream may track is refused whole; the peer
+  answered as a peer may and is not struck, and was asked.
+  `a_run_into_a_stream_at_its_gap_limit_is_applied_from_an_end_of_its_range`,
+  `a_run_inside_the_one_range_of_a_stream_at_its_limit_is_refused_without_a_strike`.
+- **A consequence for the application**: the deliveries of a recovered
+  run come in descending order of their sequence numbers for the most
+  part, each marked late.
+- **A refusal does not end the run** unless it is one of three: the
+  stream's allowance (W34-11), a publisher that may not publish (what is
+  left of the response is of that publisher, W33-9), and a signature that
+  does not verify. A message the node holds already is passed over.
+- **A forged message**: the link with the peer is severed and reported,
+  as on a link, and the peer is struck; what the response brought before
+  it stays accepted, and its range has made progress if anything was.
+  `a_forged_message_in_a_run_severs_the_link_and_strikes_the_peer`.
+- **The second content** at a sequence number goes to the acceptance
+  point after the run's message and is delivered as the conflict it is.
+  `a_conflicting_message_of_a_run_is_delivered_as_the_second_content`.
+
+### W34-11 — the stream's acceptance allowance
+
+- **The note from the review of WP31**: a recovered message is accepted
+  only while half the stream's allowance is left after it (W31-9), and a
+  refusal as `RateLimited` "is a reason to ask again later, not a
+  strike".
+- **Built**: the first such refusal ends the run. If the response
+  brought nothing before it, its request ends as `RangeOutcome::Later`:
+  the peer is not struck and not counted as asked, no pass moves, and the
+  range is asked for again when the allowance covers a message. If it
+  brought something, the range has made progress.
+- **A stream is not asked about while its allowance would not cover a
+  message**: the reserve and one message of the largest payload
+  (`ACCEPT_HEAD_RESERVE + ACCEPT_BUCKET_REFILL`). Without this a node
+  would ask at once for what it has just refused.
+  `a_run_the_allowance_does_not_cover_is_asked_for_again_later`,
+  `a_run_is_taken_as_far_as_the_allowance_covers_it`.
+- **What is left**: a stream whose publisher sends at the full rate of
+  the allowance keeps it below the reserve, and its ranges are not asked
+  for while that lasts. The plan's property holds for a stream that is
+  not doing so, as the note says.
+
+### W34-12 — what the application is told of a response
+
+- **Design** (appendix D 3.3): inside one response the `Updated` events
+  are coalesced, one `GapUpdated` per original `before`, after the
+  `Delivered` notifications of the response, "with the fill's
+  `ChainStatus`".
+- **Built** (`coalesce_updates`): one `GapUpdated` for each range a
+  response filled positions of, with the range as it was and what is
+  left, placed after every other effect of the response. A response has
+  many fills and one status has to stand for them: `Conflict` if a
+  parent-hash check of any of its messages failed; `Verified` if every
+  position it filled is held with a content recorded at the position
+  below (or is position 0) and a body at the position above (or is the
+  last sequence number), so that each edge was checked when its second
+  end arrived; `Incomplete` otherwise. A chunk whose lower neighbour is
+  still missing is therefore `Incomplete`, and the chunk that closes the
+  range is `Verified`.
+  `a_gap_is_filled_from_one_peer`,
+  `a_range_is_asked_for_in_chunks_of_64_from_its_highest_positions`.
+- **The status is read from the store**, not from the checks as they ran:
+  it says that both neighbours were there, and the conflict flag says
+  whether a check failed.
+
+### W34-13 — the tracker
+
+- `StreamTrack::report` is in use and lost its allowance for dead code.
+- **`Tracks::gapped`**: the streams with a missing range, kept as a
+  record per topic beside the one of the streams with a suspected range,
+  so that a look at the ranges does not walk every track. It follows an
+  acceptance, a change that is none, a track that is inserted or
+  removed, and the end of a topic.
+  `the_streams_with_a_missing_range_are_named_in_their_order`.
+- **`StreamTrack::set_outcome`** and **`Tracks::note_on`**: how the last
+  pass for a range ended, written into `parked` for every range that
+  begins within the span given. A range set aside for
+  `PublisherNotAcceptable` keeps that reason.
+  `the_outcome_of_a_pass_shows_in_the_report_until_it_is_taken_back`,
+  `the_outcome_of_a_pass_leaves_a_range_of_a_refused_publisher_as_it_is`.
+- **`parked` has two uses now**: a range the node is not asking for
+  (`PublisherNotAcceptable`, W31-5) and a range it is asking for whose
+  last pass failed (`NoPeerHadIt`, `NoPeers`). Only the first keeps a
+  range from being asked for. An epoch install takes the second back.
+- **For WP35**: a snapshot of a track would carry `NoPeerHadIt` or
+  `NoPeers` in `parked`. They are of the links of an epoch and mean
+  nothing after a restart.
+
+### W34-14 — what changed in the tests of other packages
+
+- `cip_catch_up.rs`: `assert_refused` expected no effect for a refused
+  catch-up response and now expects the report and nothing else
+  (`a_response_that_is_not_what_a_response_may_be_strikes_its_peer`,
+  `a_page_lies_above_the_bound_of_its_request`,
+  `the_messages_of_one_publisher_are_one_or_a_pair`). `Mesh` and six of
+  its methods are visible to the sibling test modules.
+- `cip_status.rs`:
+  `the_recovery_counters_follow_what_the_node_accepts_and_declares`
+  expects one outstanding request once the gap is declared, since the
+  node asks for it.
+- `node.rs`:
+  `the_executor_reports_a_handshake_violation_to_the_network_and_nothing_else`
+  has a row for the response violation.
+- `requester.rs`: `the_limits_of_a_round_are_the_settings` reads the four
+  settings the ranges added.
+- No other test changed.
+  `a_response_is_dropped_and_its_messages_are_not_accepted`
+  (`cip_serving`) still holds: a range response nobody asked for is
+  dropped.
+
+### W34-15 — what is put to the owner
+
+1. **A response violation is not handed to the network** (W34-9). The
+   peer is struck for the epoch and keeps its links, and the operator's
+   log names it. If the network should score or end the session of such a
+   peer, the executor's arm is the place, and DESIGN 7.2 the text.
+2. **The exclusion does not reach the catch-up rounds** (W34-6), where
+   DESIGN 14.7 says "recovery requests".
+3. **No strike for an unknown, reused or late request id** (W34-8),
+   where DESIGN 14.7 lists it.
+4. **`Busy` is no answer for a range** (W34-5), where the appendix counts
+   it as one.
+5. **The ranges are asked for by age** as DESIGN has it and not in the
+   order of the streams as the appendix has it (W34-3); "age" is the
+   order in which the requester met them.
+6. **`max_inflight_per_peer` counts both kinds of request together**
+   (W34-4): under the defaults a peer that is walking for a round is
+   asked for one range at a time.
+7. **A recovered run is delivered from its highest message down**
+   (W34-10).
+8. **The gap report keeps the reason of the last failed pass** in the
+   field that also says that a range is set aside (W34-13).
+9. **The tests were written after the code** (W34-16).
+
+### W34-16 — tests, and what was shown to fail
+
+- **Not written first.** The code of the package was written before its
+  tests, as W33-14 records for the rounds. This breaks the plan's rule 2
+  and the constitution's second principle and cannot be undone; whether
+  the package is taken with it is the owner's to say. What stands in for
+  the order is the table below: fifty-one single changes to the code,
+  each made in the checkout, run against the tests named, and undone.
+  Three of them found nothing at first: no test held that a struck peer
+  is asked for no range it was never asked for, nor that an epoch install
+  lets go of the exclusions, and the change for the executor was one that
+  changed nothing a test can see. The two tests were added
+  (`a_struck_peer_is_asked_for_no_other_range`,
+  `an_epoch_install_lets_go_of_the_exclusions`), the change was made
+  again as one that hands the report to the network, and
+  `at_most_two_requests_are_in_flight_at_one_peer` gained the assertions
+  that the ranges which wait are neither rested nor reported. The commit
+  that brought them speaks of three tests; it is two tests and those
+  assertions.
+- **Every item of T121 has its test** (`cip_range_recovery`):
+  `a_gap_is_filled_from_one_peer` (two states that exchange effects);
+  `a_range_is_asked_for_in_chunks_of_64_from_its_highest_positions`;
+  `at_most_eight_requests_are_in_flight` and
+  `at_most_two_requests_are_in_flight_at_one_peer`;
+  `three_peers_without_the_range_give_one_report_and_a_fresh_pass_follows`;
+  `the_peer_that_revealed_a_gap_is_asked_first_and_once`;
+  `a_timeout_excludes_the_peer_for_a_doubling_period_and_a_valid_answer_clears_it`;
+  `a_disconnect_fails_pending_requests_without_exclusion`;
+  `each_kind_of_structurally_invalid_response_strikes_and_is_reported`;
+  and the property
+  `with_one_honest_peer_the_range_is_filled_within_a_bounded_number_of_ticks`.
+- **The property**: up to five peers that are silent, answer `Empty` or
+  answer `Busy`, each in a pattern of one to three steps that repeats;
+  one honest peer that is a state of its own and answers as a node does,
+  anywhere in the order of the keys; the gap revealed by any of them or
+  by nobody; a range of one to eleven positions for the most part and of
+  sixty to sixty-nine now and then, which takes two requests where it is
+  longer than sixty-four. Under a
+  timeout of two ticks, a rest of three and of eight, the range is
+  filled within eighteen ticks: five peers at two ticks, two rests of
+  three, the tick of the first request and one to spare. Thirty-two
+  cases. `the_honest_peer_is_reached_behind_five_silent_ones` is the
+  worst case by hand, and shows the bound is not slack: the range is
+  filled after the tenth tick and by the eighteenth.
+- **Beyond the list**: the tests named in W34-2 to W34-13.
+- **No test reads the log.**
+
+**Single changes, each made in the checkout, run against the tests of
+`cip_range_recovery`, `cip_catch_up`, `cip_recovery`, `cip_serving`,
+`cip_status`, `requester`, `tracker` and `node`, and undone.** The
+second column says where: `requester` is `src/recovery/requester.rs`,
+`state` is `src/state/recovery.rs`, `tracker` is
+`src/recovery/tracker.rs` and `node` is `src/node.rs`. All fifty-one were
+run against the code as it stands at the package's last commit of code.
+
+| Change | In | Tests that fail |
+|---|---|---|
+| a request names 65 sequence numbers | requester | `a_request_names_the_highest_sequence_numbers_of_its_range`, `a_range_is_asked_for_in_chunks_of_64_from_its_highest_positions`, and two more |
+| no bound on the requests for ranges | requester | `at_most_eight_requests_are_in_flight`, `the_oldest_range_is_asked_for_first` |
+| no bound on the requests at one peer for ranges | requester | `the_requests_of_both_kinds_count_at_a_peer`, `a_struck_peer_is_asked_for_no_other_range`, and two more |
+| a pass never ends at three peers | requester | `a_range_that_made_progress_is_asked_for_among_all_peers_again`, `the_peer_that_revealed_a_gap_is_asked_first_and_once`, and one more |
+| every pass that ends is told | requester | `a_node_without_a_link_reports_that_it_has_nobody_to_ask`, `three_peers_without_the_range_give_one_report_and_a_fresh_pass_follows` |
+| a new range takes no hint | requester | `a_hint_waits_for_its_range_and_is_used_once`, `a_hint_waits_for_its_gap_to_be_declared`, and two more |
+| a hint is kept after its peer had nothing | requester | `the_peer_that_revealed_a_gap_is_asked_first_and_once` |
+| the exclusion does not double | requester | `a_peer_that_does_not_answer_is_left_alone_for_twice_as_long_each_time`, `a_timeout_excludes_the_peer_for_a_doubling_period_and_a_valid_answer_clears_it`, and one more |
+| a range request that runs out does not exclude | requester | `a_request_for_a_range_that_is_not_answered_in_time_fails_and_excludes_its_peer`, `a_peer_excluded_from_range_requests_is_still_asked_for_heads`, and two more |
+| a valid answer does not clear the exclusion | requester | `a_peer_that_does_not_answer_is_left_alone_for_twice_as_long_each_time`, `a_timeout_excludes_the_peer_for_a_doubling_period_and_a_valid_answer_clears_it` |
+| a disconnect counts as a timeout for the range | requester | `a_disconnect_fails_pending_requests_without_exclusion` |
+| a disconnect excludes the peer | requester | `a_disconnect_fails_pending_requests_without_exclusion` |
+| a run outside the range passes | requester | `a_run_is_a_stretch_of_the_stream_within_the_range_asked_for`, `each_kind_of_structurally_invalid_response_strikes_and_is_reported` |
+| the status of a run is not held against it | requester | `the_status_of_a_range_response_is_held_against_its_run`, `each_kind_of_structurally_invalid_response_strikes_and_is_reported` |
+| a conflicting message may be the message of the run | requester | `a_conflicting_message_stands_beside_a_message_of_the_run`, `each_kind_of_structurally_invalid_response_strikes_and_is_reported` |
+| a malformed range response does not strike | state | `a_struck_peer_is_asked_for_no_other_range`, `each_kind_of_structurally_invalid_response_strikes_and_is_reported` |
+| a malformed range response is not reported | state | `a_response_that_is_refused_is_reported_through_apply`, `each_kind_of_structurally_invalid_response_strikes_and_is_reported` |
+| a response is taken from whoever sends its id | requester | `a_request_for_a_range_that_is_gone_is_pending_no_longer`, `a_response_that_answers_no_request_of_its_peer_changes_nothing` |
+| a busy peer is counted as asked | requester | `a_busy_is_read_as_said_of_every_range_request_pending_at_the_peer`, `a_busy_peer_is_passed_over_for_the_wait_and_is_not_counted`, and two more |
+| a busy peer is asked again at once | requester | `a_busy_is_read_as_said_of_every_range_request_pending_at_the_peer`, `a_busy_peer_is_passed_over_for_the_wait_and_is_not_counted`, and two more |
+| an answer the allowance did not cover counts the peer | requester | `a_run_the_allowance_does_not_cover_is_asked_for_again_later` |
+| a run is always applied from the top | state | `a_run_into_a_stream_at_its_gap_limit_is_applied_from_an_end_of_its_range` |
+| a stream is asked about whatever its allowance | state | `a_run_is_taken_as_far_as_the_allowance_covers_it`, `a_run_the_allowance_does_not_cover_is_asked_for_again_later` |
+| the updates of a response are not made one | state | `a_conflicting_message_of_a_run_is_delivered_as_the_second_content`, `a_gap_is_filled_from_one_peer`, and two more |
+| what a response filled is always verified | state | `a_conflicting_message_of_a_run_is_delivered_as_the_second_content`, `a_partial_answer_is_taken_and_the_rest_is_asked_for`, and one more |
+| an epoch install keeps the passes | requester | `an_epoch_install_begins_every_range_anew`, `an_epoch_install_lets_go_of_the_exclusions` |
+| a range of a refused publisher is asked for | requester | `a_range_is_asked_for_when_it_is_declared_and_may_be_filled`, `a_range_of_a_publisher_that_lost_its_standing_is_not_asked_for` |
+| the ranges are asked for in the order of the streams | requester | `a_hint_waits_for_its_range_and_is_used_once`, `a_part_of_a_range_keeps_what_was_known_of_the_range`, and three more |
+| a response is taken from a peer whose link is gone | state | `a_range_response_of_a_peer_whose_link_is_gone_is_not_taken` |
+| a forged message of a run does not sever | state | `a_forged_message_in_a_run_severs_the_link_and_strikes_the_peer` |
+| a Busy to a catch-up request leaves the range requests | requester | `a_busy_to_a_catch_up_request_ends_the_range_requests_at_the_peer` |
+| a catch-up request that runs out does not exclude | requester | `a_peer_that_lets_a_catch_up_request_run_out_is_asked_for_no_range_for_a_while` |
+| the gap report does not take how a pass ended | state | `a_node_without_a_link_reports_that_it_has_nobody_to_ask`, `an_epoch_install_begins_every_range_anew`, and one more |
+| progress leaves the outcome in the gap report | state | `a_range_that_made_progress_is_asked_for_among_all_peers_again` |
+| a pass of three rests as long as one of all peers | requester | `a_range_that_made_progress_is_asked_for_among_all_peers_again`, `the_honest_peer_is_reached_behind_five_silent_ones`, and two more |
+| the exclusion is not read | requester | `a_peer_that_does_not_answer_is_left_alone_for_twice_as_long_each_time`, `a_request_for_a_range_that_is_not_answered_in_time_fails_and_excludes_its_peer`, and four more |
+| a malformed catch-up response is not reported | state | `a_page_lies_above_the_bound_of_its_request`, `a_response_that_is_not_what_a_response_may_be_strikes_its_peer`, and one more |
+| the second content beside a run member is not taken | state | `a_conflicting_message_of_a_run_is_delivered_as_the_second_content`, `a_response_a_peer_may_send_is_taken` |
+| a message the allowance does not cover does not end the run | state | `a_run_the_allowance_does_not_cover_is_asked_for_again_later` |
+| the requests of the rounds do not count at a peer for ranges | requester | `the_requests_of_both_kinds_count_at_a_peer`, `a_busy_peer_is_asked_again_only_when_it_has_room`, and one more |
+| the record of gapped streams does not follow an acceptance | tracker | `the_streams_with_a_missing_range_are_named_in_their_order`, `a_busy_is_read_as_said_of_every_range_request_pending_at_the_peer`, and 40 more |
+| the peer that brought a message is not asked next | requester | `the_peer_that_brought_a_message_is_asked_for_what_is_left`, `a_range_is_asked_for_in_chunks_of_64_from_its_highest_positions`, and two more |
+| when every peer was asked nobody is asked again | requester | `the_peer_that_revealed_a_gap_is_asked_first_and_once`, `three_peers_without_the_range_give_one_report_and_a_fresh_pass_follows` |
+| a response violation is handed to the network | node | `the_executor_reports_a_handshake_violation_to_the_network_and_nothing_else` |
+| an epoch install keeps the outcome in the gap report | state | `an_epoch_install_begins_every_range_anew` |
+| an epoch install keeps the exclusions | requester | `an_epoch_install_lets_go_of_the_exclusions` |
+| a gap is asked for before it is declared | requester | `a_hint_waits_for_its_range_and_is_used_once`, `a_range_is_asked_for_when_it_is_declared_and_may_be_filled`, and two more |
+| the turns do not move | requester | `a_hint_waits_for_its_range_and_is_used_once`, `a_part_of_a_range_keeps_what_was_known_of_the_range`, and two more |
+| a struck peer is asked for ranges | requester | `a_struck_peer_is_asked_for_no_other_range` |
+| nobody linked is no reason to tell | requester | `a_disconnect_fails_pending_requests_without_exclusion`, `a_node_without_a_link_reports_that_it_has_nobody_to_ask` |
+| a range rests when no peer can be asked at the tick | requester | `a_request_for_a_range_that_is_not_answered_in_time_fails_and_excludes_its_peer`, `the_requests_of_both_kinds_count_at_a_peer`, and nine more |
+
+**Counts**: 2,138 tests in the library where 2,077 were: sixty-one
+added and none removed. The six pin tests pass with their recorded
+digests.
