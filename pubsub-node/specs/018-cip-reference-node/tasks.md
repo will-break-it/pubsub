@@ -2032,6 +2032,19 @@ the public interface (W22-11). The owner's question whether another
 transport than TCP could be supported is answered in W22-2, for ADR 0056
 to record.
 
+**Note (after the review)**: fourteen findings, F168 to F181
+(`analysis.md`, addendum 29; `deviations.md`, W22-13). Twelve are fixed:
+a session's writer runs outside the runtime's count of operations and
+keeps its own; a dropped handle's reason stands; a deadline the clock
+cannot count to is none; the name lookups in flight are bounded
+(`max_name_lookups`); the listener pauses only for a failure of its own;
+a dial that panics is a dial that failed; the transport's decisions have
+events, and a session's two are at debug; four rules gained tests and
+one test lost its wall-clock assertion. Two are one finding about the
+subject line of `3e64c7b`, left to the lead with the trailer of
+`ab58f2f`. 106 tests of the package where there were 93; 2,235 pass in
+all.
+
 - [x] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
       link and dissemination messages; a different deployment yields no
@@ -2195,6 +2208,22 @@ is `src/network/tcp/tests.rs` (`World`, `Node`, and `Raw`, the test's
 own end of a session, which can say what no node would); the loopback
 tests through the public interface are in `tests/tcp_transport.rs`.
 
+**Note (from the review of WP22)**: three things the session loop needs
+kept (`deviations.md`, W22-7, W22-13). The writing loop runs under
+`tokio::task::unconstrained`, because the reader, asked before it in the
+same task, uses up the runtime's count of operations whenever its peer
+keeps sending; in return the writer gives its turn back after
+`FRAMES_PER_TURN` frames. Whatever the three queues and
+`flush_and_close` make of `write_frames`, both have to stay true, and
+`a_peer_that_floods_is_still_written_to` and
+`a_peer_that_floods_and_reads_nothing_loses_its_session_at_the_write_deadline`
+(`tests.rs`) hold them; a test with a flood steps the clock by hand
+(`until_stepped`), since a runtime that is never idle does not move a
+paused clock. A session that is replaced can see its queue close before
+it sees its reason (`Stopped::HandleGone`, `end_of_writing`): moving the
+queued frames has to work in that order. And `Raw::flood` and
+`DuplexNet::fail_accept` are there for the tests of this package.
+
 - [ ] T084 [US5] Tests first, failing for the right reason before T085: a
       simultaneous open from both sides ends with exactly one session, the one
       initiated by the smaller key, and no queued message is lost; **a forged
@@ -2276,6 +2305,18 @@ has to record of it (`deviations.md`, W22-2, W22-5, W22-6, W22-10).
 - *`TransportLimits`* has the fields WP22 reads, `TransportStats` the
   counts it makes, and `TcpConfig` no `jitter_seed`. `effective()` is
   where a new limit that could make the code panic is clamped.
+- *From the review of WP22* (`deviations.md`, W22-6, W22-13). The name
+  lookups in flight are bounded by `max_name_lookups` (8), and a lookup
+  the dial gave up on holds its place until the system's resolver
+  returns. Names that never resolve can therefore hold every place
+  while the node keeps sending to their peers: the backoff has to
+  cover a name that did not resolve (keyed on the identity and the
+  endpoint, there being no address), so that it is not looked up again
+  at once. `session.established` and `session.closed` are at debug
+  because nothing limits how often a registered peer opens a session;
+  with the limits of this package they can be at info, and
+  `dial.failed`, at info now, is then said once for a backoff period
+  and not once for a message.
 - The tokio dev feature `test-util` is already in `Cargo.toml`.
 
 - [ ] T087 [US5] Tests first, failing for the right reason before T088: a full

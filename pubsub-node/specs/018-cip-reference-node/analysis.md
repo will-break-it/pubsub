@@ -2864,3 +2864,142 @@ enough answered `Empty`; every stream served.
 Gates after the changes: formatting clean; clippy clean with all targets
 and all features; 1846 tests pass in the library (1845 before), and the
 six of the pin with their recorded digests.
+
+## Addendum 29 — 2026-12-09 (WP22 review findings F168–F181)
+
+Numbered in the lane that built WP22.
+
+The review of WP22 (`3e64c7b` to `98567e9`) made fourteen findings, two
+major and twelve minor; two of the minor ones are the same finding from
+two reviewers (F171 and F177), and two more are one defect seen from
+two sides (F170 and F178). Each was checked against the code, DESIGN
+13.2 to 13.5, appendix C 2.6 and 2.7, and the source of tokio 1.52.3.
+All fourteen are confirmed. Twelve are fixed in `ab58f2f`, `70b6405`,
+`5d2a171`, `da34dbb`, `72f521f` and `03247ee`; F171 and F177 are about
+a commit message and are left to the lead. The package has no ADR of
+its own; what changed is in `deviations.md`, W22-5 to W22-7, W22-10,
+W22-11 and W22-13.
+
+- **F168 (MAJOR; a session's writer and its write deadline starved by
+  the reader)** — `run_session` asks the close decision, the reading
+  loop and the writing loop in one task, in that order. The reader
+  uses up the task's count of operations (128, which is 64 small
+  frames) whenever its peer keeps data ahead of it, and everything the
+  writer waits on is then told to wait: its queue, the connection, and
+  the timer inside `timeout(write_timeout, ..)`. Checked: confirmed,
+  with two tests over the pipes in memory that fail on the code as it
+  was (a frame offered to a peer that floods was never written in
+  10,000 turns of the scheduler; a peer that floods and reads nothing
+  kept its session past twice the write deadline). The design has two
+  tasks (App C 2.7.1) and W22-7, which merged them, did not record
+  this. **Resolution**: the writing loop runs under
+  `tokio::task::unconstrained` and gives the task's turn back after 32
+  frames of its own count; one task and one place for a session's end
+  are kept. W22-7 records the cost and the remedy, and the note at
+  WP23 says what the three queues have to keep.
+- **F169 (MINOR; a replaced session can end as lost and send no
+  `Close(Duplicate)`)** — `install` gives the reason and drops the
+  handle in one step, and the queue's sending end goes with the
+  handle; a session's task in the middle of a turn on another thread
+  sees the queue close first. Checked: confirmed by reading; not
+  reachable on the single thread the in-crate tests run on.
+  **Resolution**: `write_frames` returns why it stopped, and
+  `end_of_writing` ends a session whose handle is gone for the reason
+  the handle was given. Tested as its two pieces (W22-13).
+- **F170 (MINOR; `dns_timeout` bounds the dial's wait and not the
+  lookup)** — the system's resolver runs on the runtime's blocking
+  pool and a dial that gives up leaves the thread there. Checked:
+  confirmed (`net/addr.rs` uses `spawn_blocking` for a name; the pool
+  has 512 threads and the chain follower's poll uses it too). The
+  sentence of W22-6 that a registry entry "costs the node one attempt
+  at a time" did not hold for lookups. **Resolution**: with F178.
+- **F171 (MINOR; the subject of `3e64c7b`)** — the commit has no blank
+  line after its subject, so git reads its first paragraph as the
+  subject. Checked: confirmed; the body and both trailers are intact
+  and the commit is local only. **Not changed here**: this lane does
+  not amend or rebase. For the lead to reword before the push, or to
+  accept; W22-13 records it.
+- **F172 (MAJOR; a handshake deadline of `Duration::MAX` refuses every
+  connection)** — the accepting side added the deadline to the moment
+  of the accept and read an overflow as that moment. Checked:
+  confirmed by a test that fails on the code as it was (the Hello
+  cannot be written: the pipe is closed). It contradicts `limits.rs`
+  ("every other value is taken as it is") and the dialling side, where
+  the runtime's timeout takes the same value as no deadline.
+  **Resolution**: `peer::deadline` reads a time the clock cannot count
+  to as thirty years; `limits.rs` and W22-10 say so.
+- **F173 (MINOR; four rules no test held)** — a Hello deadline above
+  the handshake's; the entry removed from the table at a session's end
+  and at a failed dial; a frame of exactly the limit; the listener's
+  pause after a failed accept. Checked: confirmed; each single change
+  left every test passing. **Resolution**: a test for each, the last
+  with a fabric of pipes that can be told to fail an accept; each
+  change now fails its test (W22-13).
+- **F174 (MINOR; an assertion on the wall clock)** —
+  `a_connection_that_says_nothing_is_closed_at_the_hello_deadline` in
+  `tests/tcp_transport.rs` compared elapsed real time with the
+  deadline. Checked: confirmed; the constitution forbids it and the
+  file's header denied it. **Resolution**: the comparison is removed;
+  the state the test waits for still tells the Hello's deadline from
+  the handshake's. Header and W22-11 reworded.
+- **F175 (MINOR; decisions that leave no event)** — a failed dial, the
+  frames dropped with it, in `offer`, in `install` and at a session's
+  end, a connection refused for want of a handshake place, and a
+  failed accept, which had no count either. Checked: confirmed
+  against the constitution's rule on observable transitions.
+  **Resolution**: an event at each point with the peer and the count
+  (`dial.failed`, `dial.frames_dropped`, `dial.name_unresolved`,
+  `send.dropped`, `handshake.no_place`, `accept.failed`,
+  `accept.connection_failed`; `session.closed` carries the frames
+  unwritten), and the count `accepts_failed`. Levels in W22-13. Host
+  names stay out of the log. No test reads an event.
+- **F176 (MINOR; a property's comment claims what it does not
+  assert)** — `bytes_without_the_key_give_no_payload` said that no
+  more is held than a frame may be. Checked: confirmed.
+  **Resolution**: the clause is cut and the comment names the two
+  tests that hold the bound. Asserting the reader's capacity in the
+  property would pin how the runtime grows a buffer.
+- **F177 (MINOR; the subject of `3e64c7b`, again)** — the same as
+  F171, from a second reviewer, with CONTRIBUTING.md's rule on the
+  summary line. As F171.
+- **F178 (MINOR; lookups that outlive their deadline are not
+  bounded)** — F170 as an attack: identities registered with names
+  that a name server never answers, each dial starting up to three
+  lookups, no backoff, and the pool filled. Checked: confirmed from
+  the code and tokio's source; not run. **Resolution**:
+  `TransportLimits::max_name_lookups` (8). The resolver is handed a
+  place with the question; the system resolver moves it into the
+  blocking call, so it is given back when the call returns. The time
+  a lookup is given covers the wait for a place, and a name that gets
+  none did not resolve. Two tests on the paused clock and one on
+  sockets. What stays possible is recorded in W22-6 and at WP24: all
+  eight places held by names that never resolve.
+- **F179 (MINOR; a registered identity can flood the log)** —
+  `session.established` and `session.closed` were at info and nothing
+  limits how often a peer opens a session. Checked: confirmed.
+  **Resolution**: both at debug, with the reason beside them, until
+  WP24 limits sessions; both are counted.
+- **F180 (MINOR; the listener sleeps after any accept error)** — on
+  systems that report a connection reset before the accept as an
+  error of `accept`, ten aborted connections a second keep the
+  listener asleep. Checked: confirmed by reading; the reviewer found
+  it not reachable on this Linux kernel. **Resolution**: the pause is
+  for an error that is not known to be of one connection; an error of
+  one connection is followed by the next accept at once. Tested with
+  the fabric of pipes on the paused clock.
+- **F181 (MINOR; a dial that panics leaves its peer out of reach)** —
+  the table is told of a dial's end from `install` or `dial_failed`
+  and from neither after a panic in the directory, the resolver or the
+  signer. Checked: confirmed by a test with a directory that panics
+  once, which fails on the code as it was. **Resolution**: a dial
+  holds a guard that tells the table when it is dropped without a
+  session.
+
+Ten single changes were made in the checkout, the test written for
+each run against it, and the files put back; every one fails its test
+(W22-13 lists them).
+
+Gates after the changes: formatting clean; clippy clean with all targets
+and all features; 2,018 tests pass in the library (2,005 before), the
+twelve of `tests/tcp_transport.rs`, and the six of the pin with their
+recorded digests.
