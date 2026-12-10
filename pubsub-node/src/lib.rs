@@ -139,9 +139,13 @@
 //!   reports it through [`Node::epoch_status`] and [`Node::epoch_context`].
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
+//! - [`cli`] — the commands of the `pubsub-node` binary, as functions the
+//!   binary's `main` dispatches to: `prototype`, the single-process
+//!   command of the prototype profile with the flags it always had.
 
 pub mod chain;
 pub mod cip;
+pub mod cli;
 mod connection_state;
 pub mod crypto;
 pub mod epoch;
