@@ -28,13 +28,13 @@
 //! prove to be the peer, are passed over by the dials to that peer that
 //! follow, for a time that doubles with each failure in a row; the dial
 //! goes on to the peer's other endpoints. A peer that no dial reached, or
-//! whose session did not last, is not dialled at all for such a time:
-//! what the node sends it meanwhile is dropped, as for a peer that does
-//! not answer, and a session the peer opens is taken as ever. Each of
-//! these is remembered under the peer the dial was for, and not under
-//! the address alone: the registry's entries are written by their
-//! operators, and one of them naming the address of another peer must
-//! not keep the node from dialling that peer.
+//! that ended its session before the session had lasted, is not dialled
+//! at all for such a time: what the node sends it meanwhile is dropped,
+//! as for a peer that does not answer, and a session the peer opens is
+//! taken as ever. Each of these is remembered under the peer the dial was
+//! for, and not under the address alone: the registry's entries are
+//! written by their operators, and one of them naming the address of
+//! another peer must not keep the node from dialling that peer.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -357,12 +357,23 @@ impl Shared {
     /// A session the node held with `peer` ended, `lasted` after it was
     /// established, and no other took its place. One that lasted
     /// [`stable_after`](super::TransportLimits::stable_after) has the
-    /// failures of the peer forgotten; a shorter one is a failure of the
-    /// peer, whoever ended it.
-    pub(super) fn session_lasted(&self, peer: &PeerId, lasted: Duration) {
+    /// failures of the peer forgotten. A shorter one is a failure of the
+    /// peer when it ended `by_the_peer`: the peer closed it, or its
+    /// connection was lost.
+    ///
+    /// A short session this node ended is neither. The node closes a
+    /// session for what it decided itself (no link came, nothing was
+    /// heard, a violation, which has a cool-off of its own), and a frame
+    /// whose tag fails can be the work of anyone on the path: were those
+    /// failures of the peer, the node would stop dialling a peer for
+    /// what the peer did not do.
+    pub(super) fn session_lasted(&self, peer: &PeerId, lasted: Duration, by_the_peer: bool) {
         if lasted >= self.limits.stable_after {
             let whom = Unreached::Peer(peer.clone());
             self.book().backoff.reached(&whom);
+            return;
+        }
+        if !by_the_peer {
             return;
         }
         let wait = self.peer_failed(peer);

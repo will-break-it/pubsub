@@ -1,8 +1,9 @@
 //! What the transport remembers of those it has not let in, or will not
 //! for a while: the connections whose handshake is under way, how often a
 //! source opens connections and an identity opens sessions, who is left
-//! alone after a violation, and how long the node waits before it dials
-//! again what it did not reach.
+//! alone after a violation, how long the node waits before it dials
+//! again what it did not reach, and since when a peer has been with the
+//! node whose session ended a moment ago.
 //!
 //! Nothing here does I/O or reads a clock. Time is a count of
 //! milliseconds the caller gives. Each structure is bounded in what it
@@ -258,6 +259,9 @@ pub(super) struct Book {
     pub(super) cooling: CoolOffs,
     /// What was not reached, and until when it is not dialled again.
     pub(super) backoff: Backoff,
+    /// Since when each peer has been with the node whose session ended
+    /// lately.
+    pub(super) stays: Stays,
 }
 
 impl Book {
@@ -270,6 +274,7 @@ impl Book {
             sessions: Rates::default(),
             cooling: CoolOffs::default(),
             backoff: Backoff::new(jitter_seed),
+            stays: Stays::default(),
         }
     }
 }
@@ -473,6 +478,74 @@ impl Backoff {
     }
 }
 
+/// Since when each peer has been with the node whose session ended
+/// lately.
+///
+/// The stay of a peer begins with the first session the node holds with
+/// it and goes on through every session that follows another: one that
+/// takes the place of the one held, and one the node comes to hold within
+/// a given time of the end of the one before. How old a session is, where
+/// that decides whether it may give way to another, is how old the stay
+/// is. Were it the age of the session, a peer that opened its session
+/// again every few seconds would never be old enough to give way.
+///
+/// The table of sessions has the beginning of the stay of a peer it holds
+/// a session with. Here is that of a peer it holds none with any more,
+/// for as long as a session with it would go on with the stay.
+///
+/// It remembers `at_most` peers. When it is full, the one whose session
+/// ended longest ago makes room: the next session of that peer begins a
+/// stay.
+#[derive(Default)]
+pub(super) struct Stays {
+    /// For each peer, when its stay began and when its last session
+    /// ended.
+    left: BTreeMap<PeerId, (u64, u64)>,
+}
+
+impl Stays {
+    /// The session with `peer`, whose stay began at `since_ms`, ended at
+    /// `now_ms`, and the node holds no other with it.
+    pub(super) fn ended(&mut self, peer: &PeerId, since_ms: u64, now_ms: u64, at_most: usize) {
+        if at_most == 0 {
+            return;
+        }
+        if !self.left.contains_key(peer) {
+            while self.left.len() >= at_most {
+                let longest = self.left.iter().min_by_key(|(_, (_, ended))| *ended);
+                let Some(longest) = longest.map(|(peer, _)| peer.clone()) else {
+                    break;
+                };
+                self.left.remove(&longest);
+            }
+        }
+        self.left.insert(peer.clone(), (since_ms, now_ms));
+    }
+
+    /// The node holds a session with `peer` again, at `now_ms`. When the
+    /// last one ended less than `within` ago, the stay goes on: this is
+    /// when it began. Otherwise a stay begins now. Either way the peer is
+    /// remembered here no more: the table of sessions has it.
+    pub(super) fn resumed(&mut self, peer: &PeerId, now_ms: u64, within: Duration) -> Option<u64> {
+        let (since, ended) = self.left.remove(peer)?;
+        let within = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
+        (now_ms.saturating_sub(ended) < within).then_some(since)
+    }
+
+    /// Forgets the peers whose last session ended `within` ago or longer.
+    pub(super) fn prune(&mut self, now_ms: u64, within: Duration) {
+        let within = u64::try_from(within.as_millis()).unwrap_or(u64::MAX);
+        self.left
+            .retain(|_, (_, ended)| now_ms.saturating_sub(*ended) < within);
+    }
+
+    /// How many peers are remembered.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.left.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -481,7 +554,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::super::tests::identity;
-    use super::{Backoff, CoolOffs, Cooled, Entered, Pending, Rates, Source, Unreached};
+    use super::{Backoff, CoolOffs, Cooled, Entered, Pending, Rates, Source, Stays, Unreached};
     use crate::network::tcp::limits::Rate;
 
     fn source(n: u8) -> Source {
@@ -882,6 +955,59 @@ mod tests {
         assert_eq!(none.len(), 0);
     }
 
+    // A stay goes on when the peer is back within the time given, a
+    // millisecond short of it, and not at it; a peer that is back is
+    // remembered no more, and one that was never here has no stay.
+    #[test]
+    fn a_stay_goes_on_for_a_peer_that_is_back_in_time() {
+        let minute = Duration::from_secs(60);
+        let mut stays = Stays::default();
+        let (peer, other) = (identity(2), identity(3));
+        assert_eq!(stays.resumed(&peer, 0, minute), None, "never here");
+        stays.ended(&peer, 1_000, 5_000, 8);
+        assert_eq!(stays.resumed(&other, 5_000, minute), None);
+        assert_eq!(stays.resumed(&peer, 64_999, minute), Some(1_000));
+        assert_eq!(stays.len(), 0);
+        assert_eq!(stays.resumed(&peer, 64_999, minute), None, "told once");
+
+        stays.ended(&peer, 1_000, 5_000, 8);
+        assert_eq!(stays.resumed(&peer, 65_000, minute), None, "a minute on");
+        assert_eq!(stays.len(), 0, "and forgotten");
+        // A second end of the same stay keeps its beginning.
+        stays.ended(&peer, 1_000, 5_000, 8);
+        stays.ended(&peer, 1_000, 9_000, 8);
+        assert_eq!(stays.resumed(&peer, 68_999, minute), Some(1_000));
+    }
+
+    // It remembers so many, the peer whose session ended longest ago
+    // making room, and forgets a peer once the time is over in which its
+    // stay would go on.
+    #[test]
+    fn the_stays_are_bounded_and_forgotten_with_time() {
+        let minute = Duration::from_secs(60);
+        let mut stays = Stays::default();
+        stays.ended(&identity(1), 0, 3_000, 2);
+        stays.ended(&identity(2), 0, 1_000, 2);
+        stays.ended(&identity(3), 0, 2_000, 2);
+        assert_eq!(stays.len(), 2);
+        assert_eq!(
+            stays.resumed(&identity(2), 2_000, minute),
+            None,
+            "made room"
+        );
+        // One that is remembered ends again: nobody makes room for it.
+        stays.ended(&identity(3), 0, 4_000, 2);
+        assert_eq!(stays.len(), 2);
+        stays.prune(62_999, minute);
+        assert_eq!(stays.len(), 2);
+        stays.prune(63_000, minute);
+        assert_eq!(stays.len(), 1, "the one that ended at 3,000");
+        stays.prune(64_000, minute);
+        assert_eq!(stays.len(), 0);
+        stays.ended(&identity(4), 0, 0, 0);
+        assert_eq!(stays.len(), 0, "a book of none remembers none");
+    }
+
     proptest! {
         // Whatever the seed and however often something fails, each wait
         // is at least a half of the base and at most the most.
@@ -910,6 +1036,23 @@ mod tests {
                     _ => backoff.reached(&whom),
                 }
                 prop_assert!(backoff.len() <= 4);
+            }
+        }
+
+        // However sessions end and come back, no more peers are
+        // remembered than may be.
+        #[test]
+        fn the_stays_stay_within_their_bound(
+            steps in proptest::collection::vec((0..12u8, any::<bool>(), 0..100_000u64), 0..200),
+        ) {
+            let mut stays = Stays::default();
+            for (n, ends, now) in steps {
+                if ends {
+                    stays.ended(&identity(n), 0, now, 4);
+                } else {
+                    stays.resumed(&identity(n), now, Duration::from_secs(60));
+                }
+                prop_assert!(stays.len() <= 4);
             }
         }
 

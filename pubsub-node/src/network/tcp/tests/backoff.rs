@@ -264,10 +264,11 @@ async fn a_name_that_did_not_resolve_is_not_asked_for_again_while_it_waits() {
     assert_eq!(a.stats().dials_failed, 0);
 }
 
-// A session that ended before it had lasted thirty seconds is a failure
-// of the peer, whoever ended it: the node waits before it dials the
-// peer again, longer after the second in a row. A session that lasted
-// thirty seconds is none, and the failures before it are forgotten.
+// A session that the peer ended, or the loss of its connection, before
+// it had lasted thirty seconds is a failure of the peer: the node waits
+// before it dials the peer again, longer after the second in a row. A
+// session that lasted thirty seconds is none, and the failures before
+// it are forgotten.
 #[tokio::test(start_paused = true)]
 async fn a_session_that_did_not_last_is_a_failure_of_the_peer() {
     let world = World::new();
@@ -320,6 +321,63 @@ async fn a_session_that_did_not_last_is_a_failure_of_the_peer() {
     let _raw = accept_as(&two, 2).await;
     let stats = a.stats();
     assert_eq!((stats.dials_failed, stats.dropped_outbound_backoff), (0, 3));
+}
+
+// A session that ended because a frame failed its tag is held against
+// nobody, however short it was: anyone on the path can cause that. The
+// peer is dialled again at once.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_ended_for_a_bad_tag_is_no_failure_of_the_peer() {
+    let world = World::new();
+    let a = world.start_with(1, seeded);
+    world.registry.set(2, vec![endpoint(addr(2))]);
+    let two = world.net.listen(addr(2));
+
+    a.send(&identity(2), &link_message(1, 2)).await;
+    let mut raw = accept_as(&two, 2).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let mut frame = raw.sealed(&ping_payload(1));
+    *frame.last_mut().expect("a tag") ^= 1;
+    raw.write(&frame).await;
+    until("the session is over", || a.stats().tag_failures == 1).await;
+    assert!(a.connected().is_empty());
+
+    a.send(&identity(2), &link_message(1, 2)).await;
+    let _raw = accept_as(&two, 2).await;
+    let stats = a.stats();
+    assert_eq!((stats.dials_failed, stats.dropped_outbound_backoff), (0, 0));
+    assert_eq!(a.transport.shared.book().backoff.len(), 0);
+}
+
+// Nor is a session the node closed for a reason of its own, here one
+// that carried no link for as long as a session may: the node ended it,
+// fifteen seconds old, and dials the peer again at once.
+#[tokio::test(start_paused = true)]
+async fn a_session_the_node_closed_itself_is_no_failure_of_the_peer() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        seeded(settings);
+        settings.limits.unlinked_grace = Duration::from_secs(10);
+    });
+    world.registry.set(2, vec![endpoint(addr(2))]);
+    let two = world.net.listen(addr(2));
+    a.answers(&Answers::admitting([2]));
+    let given = Instant::now();
+
+    a.send(&identity(2), &link_message(1, 2)).await;
+    let mut raw = accept_as(&two, 2).await;
+    assert_eq!(
+        raw.next().await,
+        Some(close_payload(CloseReason::Unlinked).to_vec())
+    );
+    assert_eq!(given.elapsed(), Duration::from_secs(15));
+    end(&a, raw, 2).await;
+
+    a.send(&identity(2), &link_message(1, 2)).await;
+    let _raw = accept_as(&two, 2).await;
+    let stats = a.stats();
+    assert_eq!((stats.dials_failed, stats.dropped_outbound_backoff), (0, 0));
+    assert_eq!(a.transport.shared.book().backoff.len(), 0);
 }
 
 // While the node waits to dial a peer, a session that peer opens is

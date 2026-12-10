@@ -223,10 +223,19 @@ pub struct TransportLimits {
     /// How young a session is that never gives way to a new one: it may
     /// be about to carry a link the node's state has not recorded yet.
     /// The interval at which the node reads the chain is the time to set.
+    /// The age is that of the peer's stay, which a session that follows
+    /// another goes on with ([`stay_gap`](Self::stay_gap)).
     pub eviction_min_age: Duration,
+    /// How soon after the end of a session the next one with the same
+    /// peer has to come to go on with the peer's stay, and so to be as old
+    /// as the first of them where [`eviction_min_age`](Self::eviction_min_age)
+    /// is asked. A session that takes the place of the one held always
+    /// goes on with it. A peer that stayed away for this long begins a new
+    /// stay, and is young again.
+    pub stay_gap: Duration,
     /// How long a session may be held with a peer the node holds no link
     /// with before it is closed with `Close(Unlinked)`, counted from the
-    /// first look that found no link.
+    /// first look that found that session without a link.
     pub unlinked_grace: Duration,
     /// How often the transport looks for such sessions and forgets what
     /// it need not remember any more. A millisecond at least.
@@ -263,9 +272,11 @@ pub struct TransportLimits {
     /// The longest of those waits, before its random part.
     pub backoff_max: Duration,
     /// How long a session has to last for it not to count against its
-    /// peer: one that ends sooner, whoever ended it, is a failure of the
-    /// peer like a dial that did not reach it, and one that lasted has
-    /// the peer's failures forgotten.
+    /// peer: one that ends sooner because the peer closed it or its
+    /// connection was lost is a failure of the peer like a dial that did
+    /// not reach it, and one that lasted has the peer's failures
+    /// forgotten. A session this node closed for a reason of its own, and
+    /// one that ended on a frame whose tag failed, is held against nobody.
     pub stable_after: Duration,
     /// How many of a peer's endpoints a dial looks at, from the first.
     pub max_endpoints_per_peer: usize,
@@ -372,6 +383,7 @@ impl Default for TransportLimits {
             max_inbound_sessions: 384,
             session_headroom: 64,
             eviction_min_age: Duration::from_secs(5),
+            stay_gap: Duration::from_secs(60),
             unlinked_grace: Duration::from_secs(60),
             maintenance_interval: Duration::from_secs(5),
             max_closing_sessions: 64,
@@ -710,6 +722,7 @@ mod tests {
         assert_eq!(limits.max_inbound_sessions, 384);
         assert_eq!(limits.session_headroom, 64);
         assert_eq!(limits.eviction_min_age, Duration::from_secs(5));
+        assert_eq!(limits.stay_gap, Duration::from_secs(60));
         assert_eq!(limits.unlinked_grace, Duration::from_secs(60));
         assert_eq!(limits.maintenance_interval, Duration::from_secs(5));
         assert_eq!(limits.max_closing_sessions, 64);

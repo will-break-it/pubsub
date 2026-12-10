@@ -1085,7 +1085,11 @@ pub(super) async fn run_session<S>(
     // ended, if it was still the one the node held. What waited behind it
     // is lost with it, unless another session took its place and its
     // frames with it.
-    let unwritten = shared.session_ended(&peer, number);
+    // Whether the peer ended it, or the loss of the connection did: a
+    // session this node closed, and one that ended on a tag that failed,
+    // is held against nobody.
+    let by_the_peer = matches!(end, End::Lost | End::ClosedByPeer);
+    let unwritten = shared.session_ended(&peer, number, by_the_peer);
     let said = match end {
         End::Violation => Some(CloseReason::Violation),
         End::Closing(reason) => Some(reason),

@@ -56,6 +56,12 @@
 //! evicted, and neither is a young one: it may be about to carry a link
 //! the node's state has not recorded yet.
 //!
+//! How old a session is, for that, is how long its peer has been with the
+//! node: since the first of the sessions that followed one another, each
+//! taking the place of the one before or coming within `stay_gap` of its
+//! end ([`Stays`](super::admission::Stays)). A peer cannot make itself
+//! young by opening its session again.
+//!
 //! When no session can give way, a session the peer opened, of a peer the
 //! node holds no link with, is refused with `Close(Busy)`: the dialler
 //! can tell a full node from an unreachable one. A session of a peer the
@@ -111,9 +117,14 @@ struct Dialling {
 pub(super) struct PeerEntry {
     session: Option<SessionHandle>,
     dial: Option<Dialling>,
-    /// When the transport first found a session held with the peer and
-    /// no link of the node with it, if it has since found none.
+    /// When the transport first found the session held with the peer
+    /// and no link of the node with it, if it has since found none. It is
+    /// the session's: one that takes its place starts without.
     unlinked_since: Option<Instant>,
+    /// When the stay began that the session held with the peer is of, as
+    /// the transport's counts read the time. It outlasts a session that
+    /// another takes the place of.
+    since: u64,
 }
 
 /// The peers the node holds a session with or is dialling, and whether the
@@ -404,17 +415,19 @@ impl Shared {
         peer: &PeerId,
         dialled: bool,
         linked: &BTreeSet<PeerId>,
-        now: Instant,
+        now_ms: u64,
     ) -> Room {
         let (held, inbound) = table.sessions();
         // When the sessions that peers opened are as many as there may
         // be, and this is one more of them, one of those has to go: then
         // neither count is higher after the exchange than before it.
         let of_a_peer = !dialled && inbound >= self.limits.max_inbound_sessions;
-        let min_age = self.limits.eviction_min_age;
+        let min_age = self.limits.eviction_min_age.as_millis();
+        let min_age = u64::try_from(min_age).unwrap_or(u64::MAX);
         let candidates = table.peers.iter().filter_map(|(other, entry)| {
             let session = entry.session.as_ref()?;
-            let old_enough = now.saturating_duration_since(session.established) >= min_age;
+            // The age of the peer's stay, and not of this session of it.
+            let old_enough = now_ms.saturating_sub(entry.since) >= min_age;
             let gives_way =
                 !linked.contains(other) && old_enough && !(of_a_peer && session.dialled);
             gives_way.then(|| (session.activity.load(Ordering::Relaxed), other.clone()))
@@ -427,6 +440,7 @@ impl Shared {
                     // Its reason first, as for a session that is replaced.
                     evicted.close(CloseReason::Busy);
                     evicted.gate.close(|| self.say_disconnected(&victim));
+                    self.stay_ended(&victim, entry.since, now_ms);
                 }
                 if entry.dial.is_none() {
                     table.peers.remove(&victim);
@@ -464,6 +478,7 @@ impl Shared {
         linked: &BTreeSet<PeerId>,
     ) -> Installed {
         let now = Instant::now();
+        let now_ms = self.now_ms();
         let closing = table.closing;
         if closing.is_some() && !session.dialled {
             drop(table);
@@ -471,7 +486,7 @@ impl Shared {
             return Installed::Refused(CloseReason::Shutdown);
         }
         if self.wants_room(&table, peer, session.dialled) {
-            let room = self.make_room(&mut table, peer, session.dialled, linked, now);
+            let room = self.make_room(&mut table, peer, session.dialled, linked, now_ms);
             if let Room::None(not_taken) = room {
                 // The dial this session came of is over, and what waited
                 // for it has no session to be written on.
@@ -545,6 +560,15 @@ impl Shared {
         if let Some(until) = closing {
             session.flush(until);
         }
+        if !replaced {
+            // The first session of a stay, or the next of one that goes
+            // on: the peer was here until a moment ago.
+            let gap = self.limits.stay_gap;
+            let went_on = self.book().stays.resumed(peer, now_ms, gap);
+            entry.since = went_on.unwrap_or(now_ms);
+        }
+        // Whether it carries a link is asked of this session anew.
+        entry.unlinked_since = None;
         entry.session = Some(session);
         drop(table);
         if replaced {
@@ -552,6 +576,15 @@ impl Shared {
         }
         self.frames_dropped_at_install(peer, &dropped);
         Installed::Held
+    }
+
+    /// The session held with `peer`, of a stay that began at `since`, is
+    /// held no more, and no other took its place: a session with `peer`
+    /// that comes soon goes on with the stay. Called under the table's
+    /// lock, which is taken before the book's.
+    fn stay_ended(&self, peer: &PeerId, since: u64, now_ms: u64) {
+        let at_most = self.limits.max_remembered;
+        self.book().stays.ended(peer, since, now_ms, at_most);
     }
 
     /// Counts what an install dropped, and says it.
@@ -604,14 +637,17 @@ impl Shared {
     /// The session numbered `number` with `peer` is over. If it is the one
     /// the node holds with `peer`, the node holds none from now on and is
     /// told that the session ended; the frames that still waited on it are
-    /// dropped and counted. Returns how many that was. A session that did
-    /// not last is held against the peer
+    /// dropped and counted. Returns how many that was.
+    ///
+    /// `by_the_peer` says whether the peer ended it, or the loss of its
+    /// connection did, and not this node for a reason of its own: only
+    /// then is a session that did not last held against the peer
     /// ([`session_lasted`](Self::session_lasted)).
     ///
     /// A session another one took the place of was given up when that
     /// happened, and one the node never held was never the node's: of
     /// either, nothing is left to do here.
-    pub(super) fn session_ended(&self, peer: &PeerId, number: u64) -> usize {
+    pub(super) fn session_ended(&self, peer: &PeerId, number: u64, by_the_peer: bool) -> usize {
         let mut table = self.table();
         let Some(entry) = table.peers.get_mut(peer) else {
             return 0;
@@ -627,6 +663,7 @@ impl Shared {
                 unwritten = ended.outbound.drain().len();
                 ended.gate.close(|| self.say_disconnected(peer));
                 lasted = Some(Instant::now().saturating_duration_since(ended.established));
+                self.stay_ended(peer, entry.since, self.now_ms());
             }
         }
         if entry.session.is_none() && entry.dial.is_none() {
@@ -636,7 +673,7 @@ impl Shared {
         let lasted = lasted.filter(|_| table.closing.is_none());
         drop(table);
         if let Some(lasted) = lasted {
-            self.session_lasted(peer, lasted);
+            self.session_lasted(peer, lasted, by_the_peer);
         }
         self.stats
             .dropped_outbound_session_ended

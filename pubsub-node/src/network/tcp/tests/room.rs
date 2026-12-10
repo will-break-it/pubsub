@@ -144,6 +144,124 @@ async fn a_young_session_is_never_evicted() {
     );
 }
 
+// The age that keeps a session from giving way is that of its peer's
+// stay, and not its own: a session that takes the place of another with
+// the same peer is as old as the first. A peer that opens its session
+// again every second is never five seconds old itself, and gives way
+// five seconds after it first came all the same; a millisecond before,
+// the newcomer is told `Close(Busy)`.
+#[tokio::test(start_paused = true)]
+async fn a_session_opened_again_is_as_old_as_the_first() {
+    let world = World::new();
+    let mut a = world.start_with(1, |settings| {
+        quiet(settings);
+        settings.limits.max_sessions = 1;
+    });
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    let mut two = world.session_as(2, 1).await;
+    let since = Instant::now();
+    for second in 1..=4 {
+        tokio::time::sleep_until(since + Duration::from_secs(second)).await;
+        two = world.session_as(2, 1).await;
+    }
+    assert_eq!(a.stats().sessions_replaced, 4);
+    assert_eq!(a.seen(), [1, 2, 3, 4].map(|_| Seen::Ended(identity(2))));
+
+    tokio::time::sleep_until(since + ms(4_999)).await;
+    let mut three = world.session_as(3, 1).await;
+    assert_eq!(three.next().await, Some(busy()));
+    settle().await;
+    assert_eq!(held(&a), [2]);
+    assert!(a.nothing_delivered(), "no session the node held ended");
+
+    tokio::time::sleep_until(since + Duration::from_secs(5)).await;
+    let _three = world.session_as(3, 1).await;
+    assert_eq!(two.next().await, Some(busy()), "a second old, and old");
+    assert_eq!(a.next_ended().await, identity(2));
+    assert_eq!(held(&a), [3]);
+    let stats = a.stats();
+    assert_eq!(
+        (stats.sessions_evicted, stats.sessions_refused_capacity),
+        (1, 1)
+    );
+}
+
+// Nor does a peer start its time again by ending its session and opening
+// another: a session the node comes to hold within a minute of the end
+// of the last one with that peer goes on with the same stay, and is as
+// old as that. A millisecond short of the minute it gives way at once;
+// at the minute it is a new stay, and young.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_comes_back_within_a_minute_goes_on_with_its_stay() {
+    let world = World::new();
+    let mut a = world.start_with(1, |settings| {
+        quiet(settings);
+        settings.limits.max_sessions = 1;
+    });
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    // Five seconds with the node, and gone.
+    let two = world.session_as(2, 1).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    drop(two);
+    assert_eq!(a.next_ended().await, identity(2));
+    let left = Instant::now();
+
+    tokio::time::sleep_until(left + ms(59_999)).await;
+    let mut two = world.session_as(2, 1).await;
+    let three = world.session_as(3, 1).await;
+    assert_eq!(two.next().await, Some(busy()), "as old as it was");
+    assert_eq!(a.next_ended().await, identity(2));
+    assert_eq!(held(&a), [3]);
+    let left = Instant::now();
+
+    // A minute after that end node 2 is back, and node 3, a minute old,
+    // gives way to it. Node 3 comes back at once, which goes on with its
+    // stay, and finds node 2 young: a new stay.
+    tokio::time::sleep_until(left + Duration::from_secs(60)).await;
+    let _two = world.session_as(2, 1).await;
+    assert_eq!(a.next_ended().await, identity(3));
+    drop(three);
+    let mut three = world.session_as(3, 1).await;
+    assert_eq!(three.next().await, Some(busy()));
+    settle().await;
+    assert_eq!(held(&a), [2]);
+    let stats = a.stats();
+    assert_eq!(
+        (stats.sessions_evicted, stats.sessions_refused_capacity),
+        (2, 1)
+    );
+    assert!(a.nothing_delivered(), "no session the node held ended");
+
+    // A session that was made to give way ended like any other: when
+    // node 2 is five seconds old it gives way to node 3, comes back at
+    // once and is as old as it was, so that node 3, which makes way for
+    // it in turn, has its place back the moment it asks.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mut kept_open = Vec::new();
+    for newcomer in [3, 2, 3] {
+        kept_open.push(world.session_as(newcomer, 1).await);
+        assert_eq!(a.next_ended().await, identity(5 - newcomer));
+        assert_eq!(held(&a), [newcomer]);
+    }
+    let stats = a.stats();
+    assert_eq!(
+        (stats.sessions_evicted, stats.sessions_refused_capacity),
+        (5, 1)
+    );
+
+    // A stay is remembered for as long as a session could go on with it,
+    // and forgotten at the transport's next look after that.
+    drop(kept_open);
+    until("the last session is over", || a.connected().is_empty()).await;
+    let remembered = || a.transport.shared.book().stays.len();
+    assert_eq!(remembered(), 2);
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    settle().await;
+    assert_eq!(remembered(), 0);
+}
+
 // The session of a peer the node holds a link with never gives way,
 // however old and however idle: a stranger that comes to a node whose
 // sessions are all of such peers is told `Close(Busy)`, and nothing the
@@ -386,6 +504,35 @@ async fn a_session_with_no_link_for_a_minute_is_closed_with_close_unlinked() {
     let stats = a.stats();
     assert_eq!((stats.sessions_unlinked, stats.sessions_evicted), (2, 0));
     assert_eq!(stats.violations, 0, "held against nobody");
+}
+
+// The minute a session has to come to carry a link is the session's own.
+// One that takes the place of another, with a peer the transport had
+// found without a link for almost that long, is not closed a second
+// after it was opened: its minute starts at the first look that finds it
+// without a link.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_takes_the_place_of_another_has_a_minute_of_its_own_for_a_link() {
+    let world = World::new();
+    let a = world.start_with(1, quiet);
+    world.registry.set(2, Vec::new());
+    a.answers(&Answers::admitting([2]));
+    let given = Instant::now();
+    let _first = world.session_as(2, 1).await;
+    // Found without a link at five seconds; opened again at sixty-four.
+    tokio::time::sleep_until(given + Duration::from_secs(64)).await;
+    let mut second = world.session_as(2, 1).await;
+    tokio::time::sleep_until(given + ms(124_999)).await;
+    settle().await;
+    assert_eq!(held(&a), [2]);
+    assert_eq!(a.stats().sessions_unlinked, 0);
+
+    assert_eq!(
+        second.next().await,
+        Some(close_payload(CloseReason::Unlinked).to_vec())
+    );
+    assert_eq!(given.elapsed(), Duration::from_secs(125));
+    assert_eq!(a.stats().sessions_unlinked, 1);
 }
 
 // --- Sessions that are closing -------------------------------------------

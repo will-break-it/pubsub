@@ -802,6 +802,7 @@ async fn maintain(shared: Arc<Shared>) {
         // lasts, twice: what fails again within that waits longer.
         let keep = shared.limits.backoff_max.saturating_mul(2);
         book.backoff.prune(now, keep);
+        book.stays.prune(now, shared.limits.stay_gap);
     }
 }
 
