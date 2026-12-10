@@ -3722,3 +3722,155 @@ Gates after the change: formatting clean; clippy clean with all targets
 and all features; 2,235 tests pass, 2,018 of them in the library and
 the twelve of `tests/tcp_transport.rs` among the rest, as before, and
 the six of the pin with their recorded digests.
+
+## Addendum 50 — 2026-12-10 (the check of the WP34 fixes: F300–F304)
+
+Numbered in the lane that built WP33 and WP34, like addendum 33. Two
+lanes write to this ledger at once: this one numbers its findings from
+F300 and its addenda from 50, and leaves F241 to F299 and the addenda
+36 to 49 to the other.
+
+The check of the fixes for F211–F224 (`d44878f`) made four findings:
+one major, one medium, one minor and a nit. Each was checked against
+the code, DESIGN 14.7, the appendix's R10 and ADR 0059. All four are
+confirmed; none is rejected. A fifth was found while the second was
+fixed (F304). Two change the schedule of the requests, one a look, and
+three more things wait for the owner (`deviations.md`, W34-15, items 12
+to 14). An earlier attempt at the four was interrupted and left changes
+in the working tree, uncommitted; what of it was kept and what was
+replaced is in W34-19. Three tests, for F301 and F304, were written
+before the code was changed and seen to fail against it; those for
+F300 came with the attempt's code and fail against the code without
+the bound; two were written after the code they hold; each of the
+twelve fails under a single change (W34-20). The code and its tests
+are `be1f065`, `b100553`, `15d4583` and `cf7745c`. ADR 0059 is
+amended.
+
+- **F300 (MAJOR; what was left of F212 and F223: a peer that answers at
+  once with one message keeps a range to itself)** — the review's rule
+  prefers the peer that brought a message if its answer came within a
+  tick of the request (`PROMPT_TICKS`) or brought all that was asked,
+  and `Hunt::take` kept the preference for every such answer, with no
+  bound. A linked peer that answered each request one tick later with
+  the highest message alone was the only peer asked for the range: the
+  check measured 150 missing positions filled at slot 151 by that peer,
+  with no request to two peers that held all of it. W34-15 (item 10),
+  W34-17 and ADR 0059 called it a preference kept "at one position for
+  each exchange" and left a bound to the owner. Checked: confirmed in
+  `Hunt::take` and `pursue`; against the code without the bound the
+  test of 150 positions does not fill its range in the sixty slots it
+  runs, after fifty-nine answers of the one peer and none of another.
+  **Resolution**: a bound on parts in a row. After two answers in a
+  row that each brought a part of what was asked (`PART_ANSWERS`,
+  `Hunt::parts`), the next request for the range goes by the turns, to
+  another peer than the one that brought them (`Requester::whom`). If
+  that peer brings nothing the first is asked again, twice, and then
+  the peer the turns come to next; if it brings a part at once, it is
+  the one asked first from then on; an answer that brings all that was
+  asked ends a row; and while no other peer can be asked at the tick
+  the first is asked on. One request for a range in three at the least
+  goes by the turns. Two and not one, because a part is what an honest
+  peer sends where its response ended for its size or where it holds
+  no more. The preference is not dropped after a part, for the reason
+  addendum 33 gives. Tests:
+  `a_peer_that_drips_a_range_out_a_tick_at_a_time_is_asked_twice_and_then_another`
+  (150 positions beside two peers that hold them: filled at the third
+  slot, two answers of the one peer),
+  `a_peer_that_drips_a_range_out_from_below_a_tick_at_a_time_is_asked_twice_too`,
+  `a_peer_that_drips_a_range_out_has_it_for_two_slots_for_each_other_peer`
+  (the stated bound: one peer that holds the range, the last the turns
+  come to behind four that hold nothing; filled at the eleventh slot,
+  ten answers of the one peer), and four beside the requester
+  (W34-20). **Left, and for the owner** (W34-15, item 13): such a peer
+  has two requests in three for a range until the turns have come to a
+  peer that holds it; the turns are those of the topic, so the requests
+  for its other ranges move them; and beside an honest peer whose
+  answers are all parts every third request goes to another peer.
+- **F301 (MEDIUM; made reachable by the fix for F211: a range that the
+  peers linked first had nothing of rests for `reask_ticks` beside the
+  links that form after)** — since `d44878f` a range is asked for at
+  the first tick with a link after an install. The links of an epoch
+  form one after the other, `pursue` ended the pass when every peer
+  linked at that look was asked, and nothing wakes a resting range
+  when a link becomes active: the range rested for 1,800 ticks under
+  the defaults though a second link formed a tick later. Before
+  `d44878f` the range rested at the install itself (F211), so the path
+  was not reached. Checked: confirmed in `pursue`, and through `apply`
+  in the order a running node installs (the inputs prepared, the tick
+  of the first slot, the default settings but for the grace of a gap):
+  the first peer's `Empty` answer ended the pass, the gap report read
+  `NoPeerHadIt`, and the peer that linked a slot later was not asked.
+  **Resolution**: the first of the two the check named. Until
+  `catchup_fallback_ticks + request_timeout_ticks` have passed since
+  the install (`AskLimits::forming_ticks`, the time after which
+  `NoPeers` is told), a pass does not end because every linked peer
+  was asked: the range waits, nobody is told, and the first look that
+  finds a link with a peer that was not asked asks it. When the time
+  is over and every linked peer was asked, the pass ends as before.
+  Waking the resting ranges of a topic when a link on it becomes
+  active, the second, was not taken: it puts the requester into the
+  handshake's transition, which ADR 0059 rejects for the rounds and
+  addendum 33 for F211. The interrupted attempt had ended the pass and
+  rested the range until the links had had their time; that was
+  replaced (W34-19). Tests:
+  `a_link_that_forms_after_the_first_peer_had_nothing_is_asked_at_the_next_tick`
+  (production order; the second peer is asked at the tick after its
+  link formed, the application is told once at the fifteenth slot, and
+  a third link after that is not asked in the epoch),
+  `a_pass_does_not_end_with_every_linked_peer_asked_while_the_links_of_the_epoch_form`
+  and `three_linked_peers_all_asked_do_not_end_a_pass_while_the_links_form`
+  (beside the requester). Six tests through `apply` and one beside the
+  requester, whose passes ended with every linked peer asked within
+  the first fifteen ticks of an epoch, read with the end at the tick
+  the links have had their time. **Left, and for the owner** (W34-15,
+  item 14): a peer whose link forms after that time, beside peers that
+  were all asked, is asked when the range's rest is over or in the
+  next epoch; and `NoPeerHadIt` on the word of three linked peers or
+  fewer, who are all there are, is told at the fifteenth tick of an
+  epoch at the earliest.
+- **F302 (MINOR; what `LOOK_SPAN` costs is not stated)** — the
+  module's documentation, W34-2 and W34-15 (item 12) said that a look
+  turns to thirty-two streams it cannot ask about and that "the looks
+  that follow come to every stream", "some looks later". Checked:
+  confirmed;
+  the count follows from `ask_ranges`. A stream that can be asked
+  about waits one look for every thirty-two streams before it that
+  cannot: it is reached at look `n / 32 + 1` behind `n` of them, the
+  32nd behind 1,000 and the 2,049th behind 65,536
+  (`max_streams_per_topic`), for each request it makes, and a look is
+  a tick while no request is pending. **Resolution**: stated with the
+  numbers in the module's documentation, at the constant, in W34-2,
+  W34-15 and ADR 0059, with the four kinds of stream that take a turn
+  they cannot use. Nothing a node does is changed for it. Test:
+  `a_stream_behind_others_that_cannot_be_asked_about_waits_a_look_for_every_thirty_two`
+  (the count at 0, 31, 32, 63, 64, 999 and 1,000 streams, and the
+  number given for the default bound). **For the owner** (W34-15, item
+  12): whether thirty-two is the number, and whether a stream whose
+  allowance covers no recovered message, which its publisher can hold
+  it in, should stand in the line.
+- **F303 (NIT; one line of the module's documentation over its
+  width)** — line 194 of `src/recovery/requester.rs`, in the paragraph
+  on whom the node asks, was 110 columns wide, where `rustfmt` leaves
+  comments as they are. Checked: confirmed. **Resolution**: the
+  paragraph is wrapped, and the rule of F300 has a paragraph of its
+  own after it.
+- **F304 (MINOR; found while F301 was fixed: a look stops before it
+  has come to every stream that waits)** — `ask_ranges` ended a look
+  when as many turns in a row had brought no request as streams were
+  in the line. A stream whose ranges all went to rest at its turn left
+  the line and was counted all the same. Of two streams whose passes
+  ended at one tick the second was ended, and its application told, a
+  look later; of `n`, about half at each look. In the code since
+  `d44878f`; it shows where several passes end at one tick, which the
+  fix for F301 makes the common case at the tick the links of an epoch
+  have had their time. Checked: reproduced beside the requester before
+  the change, and through `apply` in
+  `a_timeout_excludes_the_peer_for_a_doubling_period_and_a_valid_answer_clears_it`,
+  where one of two reports came a slot late. **Resolution**: a stream
+  that left the line is not counted in that row; the bound of
+  thirty-two turns in vain for a look is as it was. Test:
+  `a_look_comes_to_the_stream_behind_one_whose_range_went_to_rest`.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 2,265 tests pass in the library (2,253 before), and
+the six of the pin with their recorded digests.

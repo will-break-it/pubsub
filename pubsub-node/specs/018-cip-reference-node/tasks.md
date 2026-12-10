@@ -3243,6 +3243,13 @@ its allowance meanwhile.
       first holds "without exclusion" and the second moves the honest
       peer; W34-18 has the single change each fails under and which of
       them failed against the code as the review found it.
+      After the check of the review's fixes (addendum 50, F300–F304):
+      twelve tests are added, four through `apply` and eight beside the
+      requester, and seven are changed that had a pass end with every
+      linked peer asked within the first fifteen ticks of an epoch.
+      Three, for F301 and F304, were written before the code was
+      changed and seen to fail against it; W34-20 has that, and the
+      single change each of the twelve fails under.
 - [x] T122 [US7] Implement. Scope: DESIGN 14.7; the scheduling, range-response
       and timeout algorithms of App D section 3. Files:
       `src/recovery/requester.rs`, `src/state/recovery.rs`,
@@ -3273,6 +3280,13 @@ its allowance meanwhile.
       changed and turns to a bounded number of streams (W34-2,
       W34-13); `Busy` is counted in a row, and an install ends the
       hints that wait. Twelve things for the owner: W34-15.
+      After the check of the review's fixes (W34-19): a peer that
+      brings a part at once is asked for the rest twice in a row, and
+      the request after that goes by the turns to another peer
+      (W34-4); a pass does not end with every linked peer asked while
+      the links of an epoch form (W34-5); a look comes to every stream
+      that waits, and what its bound costs is stated with its numbers
+      (W34-2). Fourteen things for the owner: W34-15.
 - [x] T123 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
@@ -3287,6 +3301,10 @@ its allowance meanwhile.
       After the review (addendum 33): all three pass at each of its
       commits; 2159 tests in the library (2138), and the six pin tests
       with their recorded digests.
+      After the check of the review's fixes (addendum 50): all three
+      pass at each of its commits; 2265 tests in the library (2253,
+      with what was merged from the other lane since), and the six pin
+      tests with their recorded digests.
 
 ---
 
@@ -3396,6 +3414,16 @@ scenario that waits for `NoPeers` waits that long. And the ranges of
 several streams are asked for in turns, one request for each stream,
 so a scenario with gaps on more than one stream does not see them
 asked for in the order they went missing (W34-3).
+
+**Note (from the check of the WP34 fixes)**: one more
+(`analysis.md`, addendum 50; `deviations.md`, W34-5). A node says
+`NoPeerHadIt` of a range on the word of every peer it holds a link
+with, where they are three or fewer, only once
+`catchup_fallback_ticks` and `request_timeout_ticks` have passed since
+the install, fifteen ticks under the defaults: until then the range
+waits for another link, and a scenario with two nodes that waits for
+`NoPeerHadIt` waits that long. A peer whose link forms within that
+time is asked at the next tick.
 
 - [ ] T127 [US7] Tests first (separate processes), failing for the right
       reason before T128: a node that was down during publications reports the
