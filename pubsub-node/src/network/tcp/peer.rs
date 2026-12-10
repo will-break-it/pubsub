@@ -717,23 +717,30 @@ async fn decided(decision: &mut watch::Receiver<Decision>) -> Option<Decision> {
     Some(*decided)
 }
 
-/// One more connection of the transport that is doing something a
-/// shutdown waits for: a dial, or a session. Counted from when it is made
-/// to when it is dropped, however the task that holds it ends.
-pub(super) struct Running(Arc<Shared>);
+/// One more thing of the transport that a shutdown waits for: a dial, or
+/// a session. Counted from when it is made to when it is dropped, however
+/// the task that holds it ends.
+///
+/// A session's is made by its task. A dial's is made where the dial is
+/// asked for and kept by the table of sessions, since the task of a dial
+/// first runs some time after that: a shutdown that began in between
+/// would find nothing to wait for, with a frame waiting for that dial.
+///
+/// It holds the count and not the transport, so the table can keep one.
+pub(super) struct Running(Arc<watch::Sender<usize>>);
 
 impl Running {
-    pub(super) fn new(shared: &Arc<Shared>) -> Self {
+    pub(super) fn new(shared: &Shared) -> Self {
         shared.running.send_modify(|running| {
             *running = running.saturating_add(1);
         });
-        Self(Arc::clone(shared))
+        Self(Arc::clone(&shared.running))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.running.send_modify(|running| {
+        self.0.send_modify(|running| {
             *running = running.saturating_sub(1);
         });
     }

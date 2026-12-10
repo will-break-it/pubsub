@@ -265,7 +265,7 @@ impl<F: Fabric> Transport<F> {
             dials,
             next_session: AtomicU64::new(0),
             closing: watch::Sender::new(None),
-            running: watch::Sender::new(0),
+            running: Arc::new(watch::Sender::new(0)),
             stop,
         };
         Ok(Self {
@@ -388,7 +388,9 @@ impl TcpSender {
     /// a peer opens and takes nothing to send. Every session writes the
     /// link messages and the published messages that wait on it, says
     /// `Close(Shutdown)` and ends; a dial that is under way may still give
-    /// a session, which writes the frames that waited for it and closes.
+    /// a session, which writes the frames that waited for it and closes. A
+    /// dial is under way from the send that asked for it, so a message sent
+    /// just before this call to a peer with no session is waited for.
     /// Returns when every session has ended or the time has passed,
     /// whichever comes first: a peer that cannot be reached, or does not
     /// read, within that time does not get what was meant for it, and is
@@ -439,8 +441,9 @@ pub(crate) struct Shared {
     /// shutting down: what the listener and the dials watch. The table has
     /// the same moment under its lock.
     closing: watch::Sender<Option<Instant>>,
-    /// How many dials and sessions are running. A shutdown waits for none.
-    running: watch::Sender<usize>,
+    /// How many dials were asked for and have not ended, and how many
+    /// sessions are running. A shutdown waits for none.
+    running: Arc<watch::Sender<usize>>,
     /// Closes when the network and every sender of it are dropped.
     stop: watch::Receiver<()>,
 }

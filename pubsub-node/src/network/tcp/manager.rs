@@ -45,7 +45,8 @@
 //! **Shutting down** ([`Shared::begin_flush`]): from then on nothing is
 //! taken to send and no session the peer opens is taken; the sessions held
 //! write what waits and close; a dial under way may still complete, write
-//! the frames that waited for it, and close.
+//! the frames that waited for it, and close. A dial is under way from the
+//! send that asked for it, whether or not its task has run yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::MutexGuard;
@@ -54,19 +55,29 @@ use tokio::time::Instant;
 
 use super::dial::DialQueue;
 use super::frame::CloseReason;
-use super::peer::{Lane, Offered, Outbound, SessionHandle};
+use super::peer::{Lane, Offered, Outbound, Running, SessionHandle};
 use super::session::{resolve_collision, Collision};
 use super::Shared;
 use crate::error::NetworkError;
 use crate::network::Inbound;
 use crate::peer::PeerId;
 
+/// A dial to one peer, from when it is asked for until the table is told
+/// how it ended: the frames that wait for it, and its place among what a
+/// shutdown waits for.
+struct Dialling {
+    waiting: DialQueue,
+    /// Taken where the dial is asked for, under the table's lock: a
+    /// shutdown that begins before the dial's task has run waits for it.
+    _counted: Running,
+}
+
 /// What the node holds for one peer: a session, a dial under way with the
 /// frames that wait for it, or both. A peer with neither has no entry.
 #[derive(Default)]
 pub(super) struct PeerEntry {
     session: Option<SessionHandle>,
-    dial: Option<DialQueue>,
+    dial: Option<Dialling>,
 }
 
 /// The peers the node holds a session with or is dialling, and whether the
@@ -201,15 +212,20 @@ impl Shared {
             return Ok(());
         }
         let bound = self.limits.dial_queue;
-        if let Some(waiting) = &mut entry.dial {
-            let room = waiting.push(Instant::now(), lane, payload, bound);
+        if let Some(dial) = &mut entry.dial {
+            let room = dial.waiting.push(Instant::now(), lane, payload, bound);
             drop(table);
             self.dropped_for_want_of_room(to, "dial", usize::from(!room));
             return Ok(());
         }
         let mut waiting = DialQueue::default();
         let room = waiting.push(Instant::now(), lane, payload, bound);
-        entry.dial = Some(waiting);
+        // Counted here and not by the dial's task, which runs later: the
+        // node may shut down before it does.
+        entry.dial = Some(Dialling {
+            waiting,
+            _counted: Running::new(self),
+        });
         if self.dials.send(to.clone()).is_err() {
             // The task that dials is gone, and the transport with it.
             table.peers.remove(to);
@@ -279,10 +295,13 @@ impl Shared {
         }
         let collision = self.collision_with(peer);
         let entry = table.peers.entry(peer.clone()).or_default();
+        // The session of the dial ends the dial, and is counted itself by
+        // now; a session the peer opened leaves the dial under way.
         let waited = if session.dialled {
-            entry.dial.take()
+            entry.dial.take().map(|dial| dial.waiting)
         } else {
-            entry.dial.as_mut().map(std::mem::take)
+            let dial = entry.dial.as_mut();
+            dial.map(|dial| std::mem::take(&mut dial.waiting))
         };
         let mut dropped = Dropped::default();
         let mut fresh = Vec::new();
@@ -358,8 +377,8 @@ impl Shared {
         let mut table = self.table();
         let mut dropped = 0usize;
         if let Some(entry) = table.peers.get_mut(peer) {
-            if let Some(waited) = entry.dial.take() {
-                dropped = waited.len();
+            if let Some(dial) = entry.dial.take() {
+                dropped = dial.waiting.len();
             }
             if entry.session.is_none() {
                 table.peers.remove(peer);

@@ -3079,6 +3079,57 @@ async fn a_dial_under_way_at_shutdown_may_complete_and_write_what_waited_for_it(
     assert_eq!(stats.dropped_outbound_dial_failed, 0);
 }
 
+// A dial is one of the things a shutdown waits for from the moment it is
+// asked for, and not from when its task first runs. A notice for a peer
+// the node holds no session with, and the shutdown straight after it with
+// no wait between the two, on a task of their own as a node's shutdown
+// has them: the call returns when the notice is written and its session
+// over, and not before the peer was dialled.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_straight_after_a_send_waits_for_the_dial_the_send_started() {
+    let world = World::new();
+    let a = world.start(1);
+    world.registry.set(9, vec![endpoint(addr(9))]);
+    let listener = world.net.listen(addr(9));
+    let notice = terminated(1, 9);
+
+    let (sender, last) = (a.sender(), notice.clone());
+    let shared = Arc::clone(&a.transport.shared);
+    let started = Instant::now();
+    let shutting_down = tokio::spawn(async move {
+        let sent = sender.send(&identity(1), &identity(9), last).await;
+        sent.expect("a message with a wire encoding");
+        sender.flush_and_close().await;
+        // What was done when the call returned.
+        let stats = shared.stats.snapshot();
+        (stats.frames_out, stats.sessions_closed)
+    });
+
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+    let mut raw = answer(stream, hello, 9).await;
+    assert_eq!(raw.next_message().await, notice);
+    assert_eq!(
+        raw.next().await,
+        Some(close_payload(CloseReason::Shutdown).to_vec())
+    );
+    assert_eq!(raw.next().await, None);
+    drop(raw);
+    let done_at_its_return = within(shutting_down).await.expect("ran to its end");
+    assert_eq!(
+        done_at_its_return,
+        (1, 1),
+        "the notice written and its session over"
+    );
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "as long as the peer took"
+    );
+    assert_eq!(a.stats().dropped_outbound_dial_failed, 0);
+    assert_eq!(world.held_by(1), 0);
+}
+
 // --- Sockets ------------------------------------------------------------
 
 // The same exchange over TCP on loopback, with the content of each frame

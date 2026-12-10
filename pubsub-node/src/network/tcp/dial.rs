@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 
 use super::fabric::Fabric;
 use super::limits::QueueBound;
-use super::peer::{run_session, Lane, Running};
+use super::peer::{run_session, Lane};
 use super::session::{Initiator, SessionKeys, EPHEMERAL_LEN, REPLY_LEN};
 use super::Shared;
 use crate::chain::{Endpoint, HostAddr};
@@ -403,11 +403,11 @@ impl Drop for UnderWay {
 /// starts another dial.
 ///
 /// A dial that is under way when the node shuts down has until the
-/// shutdown's deadline to give a session, and is given up then.
+/// shutdown's deadline to give a session, and is given up then. The
+/// shutdown waits for it from the moment it was asked for: the table
+/// counts a dial from then until it is told how the dial ended, by the
+/// session's install or by [`UnderWay`], and this task counts nothing.
 pub(super) async fn dial<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>, peer: PeerId) {
-    // Counted before the table is told anything: a shutdown that waits for
-    // the sessions waits for this dial, whose frames may still be written.
-    let _running = Running::new(&shared);
     let mut under_way = UnderWay {
         shared: Arc::clone(&shared),
         peer: peer.clone(),
