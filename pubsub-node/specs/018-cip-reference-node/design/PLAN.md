@@ -3,6 +3,8 @@
 Companion to `DESIGN.md` (same directory). "DESIGN n" points at a section of that document;
 "App A" to "App E" point at the area documents (`encodings-keys-profile.md`, `epochs-chain.md`,
 `transport-wire.md`, `recovery.md`, `runtime-devnet.md`). Where they differ, `DESIGN.md` wins.
+"App F" is `post-quantum-frozen.md`, added on 2026-12-09 with packages WP40 to WP43; it extends
+`DESIGN.md` and nothing in it changes version 1.
 
 ## Rules for every package
 
@@ -40,7 +42,12 @@ Companion to `DESIGN.md` (same directory). "DESIGN n" points at a section of tha
 | Multi-process devnet | WP25–WP30 | `pubsub-node devnet init`, `run`, `ctl`; process tests |
 | Recovery | WP31–WP36 | Gaps, catch-up, range recovery, persistence |
 | Cardano testnet | WP37–WP38 | Indexer-backed reader, ledger-nonce beacon |
+| Publisher signature schemes | WP40–WP42 | A restricted topic lists an SLH-DSA publisher; its version 2 messages are verified, relayed and recovered |
+| Frozen-snapshot mode | WP43 | With the chain away, nodes configured to freeze keep rotating on the last snapshot |
 | Documentation | WP39 | Feedback, contract requirements, correspondence |
+
+WP40 to WP43 were added after WP39 was numbered. They are built before WP39, which documents
+them.
 
 ---
 
@@ -659,9 +666,119 @@ Companion to `DESIGN.md` (same directory). "DESIGN n" points at a section of tha
   epoch.
 - **EXP:** not touched.
 
+## WP40 — Signature scheme tags in the registry
+
+- **Depends on:** WP30, WP38. **Size:** M. **ADR:** 0065 (begun here, finished in WP42).
+- **Scope:** App F sections F.1.1, F.1.2 and F.2. `SignatureScheme` with the CIP-0206 identifier
+  (read CIP-0206 on the CIPs master and record the commit); the publisher entry of the topic datum
+  as `Constr 0 [alg_id, key]`; reader rule T7 and the skip rules; the scheme in `TopicRecord`, in
+  the restricted policy and in the snapshot digest under a new digest tag version; the devnet
+  tooling and every fixture write the new form; `docs/contract-requirements.md` gains the layout
+  and T7. No message changes: after this package every listed publisher is still Ed25519 in
+  behaviour, and a listed SLH-DSA key is known but nothing can be sent under it.
+- **Files:** `src/crypto/{scheme,mod}.rs`, `src/cip/tags.rs`, `src/chain/{datum,index,snapshot}.rs`,
+  `src/epoch/inputs.rs`, `src/topic_registry/mod.rs` (only if the policy type is shared),
+  `src/devnet/*`, `tests/fixtures/**`, `docs/contract-requirements.md`,
+  `docs/decisions/0065-publisher-signature-schemes-and-message-v2.md`.
+- **Tests:** datum round trip for a list with both schemes; an entry with an unknown identifier
+  or a key of the wrong length is skipped and the rest stands; the same key bytes twice keeps the
+  first (T7), in both orders of scheme; the bare 32-byte form is refused; two snapshots that differ
+  only in one key's scheme have different digests; the digest of an all-Ed25519 snapshot is
+  recorded again and pinned; a property test that decode-then-encode of any accepted datum is the
+  identity; the devnet tooling writes a list with a tagged key and the reader gives it back.
+- **EXP:** the experiments do not read datums. If the policy type is shared with the prototype
+  profile, the pin shows whether anything moved; it must not.
+
+## WP41 — Message version 2 and the scheme-aware message path
+
+- **Depends on:** WP36, WP40. **Size:** M. **ADR:** none (0065).
+- **Scope:** App F sections F.1.3 (the `SchemeVerifiers` seam, without SLH-DSA itself) and F.3.
+  The version 2 signature input, hash and eight-item CBOR form beside version 1; the decoder
+  told apart by the array head; `MAX_ENCODED_LEN_V2` and every bound derived from the encoded
+  length (wire frame check, store and tracker budgets, recovery page budgets, persistence records);
+  the message path's new checks in the order F.3 gives; drop causes `SchemeMismatch`,
+  `SchemeNotBuilt` and the refusal of version 2 on an open topic; recovery serves and accepts
+  version 2 messages. Verification under SLH-DSA is exercised with a test-only verifier injected
+  for that scheme, so this package needs no new dependency.
+- **Files:** `src/cip/{message,message_v2,tags}.rs`, `src/crypto/scheme.rs`, `src/message.rs`,
+  `src/wire/{mod,convert}.rs`, `src/recovery/{wire,store,config}.rs`, `src/state.rs`,
+  `src/state/{drop_cause,recovery}.rs`, `src/state/tests/cip_message_v2.rs`,
+  `tests/wire_allocation.rs`.
+- **Tests:** pinned vectors for the version 2 preimage, hash and CBOR (built by hand in the test,
+  byte by byte, as App A does for version 1); every version 1 vector unchanged; a version 2
+  message stating Ed25519, a signature of the wrong length for its scheme, a seven-item array with
+  a long signature and an eight-item array with an unknown identifier are each refused by the
+  decoder; through `apply`: accepted and relayed on a restricted topic that lists the key under
+  the scheme; dropped before the verifier when the key is unlisted, when the topic is open, and
+  when the stated scheme is not the listed one (a counting verifier shows zero calls); dropped
+  with `SchemeNotBuilt` and no misbehaviour report when no verifier is built for the scheme; a
+  bad signature under the listed scheme severs the link as in version 1; a stream of version 2
+  messages chains, reports a gap and is recovered by catch-up and by range; allocation tests for
+  the largest version 2 frame.
+- **EXP:** touches `src/message.rs` and the message path, which the experiments run. The
+  prototype profile never builds a version 2 message; the pin must pass unedited, and if it fails
+  the change to a shared type is where to look.
+
+## WP42 — SLH-DSA behind `pq-signatures`, keys and local publication
+
+- **Depends on:** WP28, WP41. **Size:** M. **ADR:** 0065 (finished).
+- **Scope:** App F sections F.1.3 (the verifier and signer) and F.4. Choose the SLH-DSA crate
+  (look at the pure-Rust crates again; record crate, version, licence, minimum Rust and audit
+  state; it must build at Rust 1.85 or the ADR says what changes), behind the non-default cargo
+  feature `pq-signatures`, which the all-features gates and CI cover; NIST known-answer vectors
+  vendored under `tests/vectors/slh-dsa/`; the tagged key file and text form; `key generate
+  --scheme`, `key show`; the devnet tooling lists a tagged publisher; local publication signs on a
+  blocking thread with sequence and parent reserved first.
+- **Files:** `Cargo.toml`, `Cargo.lock`, `src/crypto/{slh_dsa,keyfile,scheme}.rs`,
+  `src/cli/key.rs`, `src/devnet/*`, `src/state/publish.rs` or the shell's publish path,
+  `src/runtime/mod.rs`, `tests/slh_dsa_vectors.rs`, `tests/cip_in_process.rs`,
+  `tests/devnet_process.rs`, `.github/workflows/*` only if a feature list is spelled out there,
+  `docs/decisions/0065-publisher-signature-schemes-and-message-v2.md`.
+- **Tests:** the NIST vectors for key generation, signing and verification of SLH-DSA-SHA2-128s;
+  a signature with one bit changed, a truncated one and one under another key fail; key file
+  round trip, a file without `scheme` reads as Ed25519, a secret of the wrong length is refused;
+  the text form round trips and a tagged key with an unknown identifier is refused; two
+  publications on one stream issued together come out with consecutive sequences and the second's
+  parent is the first; a publication still signing at shutdown is reported to its caller; in one
+  process, a restricted topic with one Ed25519 and one SLH-DSA publisher delivers both streams to
+  every subscriber; a devnet of processes does the same and a node restarted in between catches
+  up on the SLH-DSA stream; a build without the feature drops those messages with
+  `SchemeNotBuilt` and keeps its links.
+- **EXP:** not touched. The new dependency is optional; `Cargo.lock` changes, so confirm the pin
+  and the minimum toolchain build once with and once without the feature.
+
+## WP43 — Frozen-snapshot mode
+
+- **Depends on:** WP35, WP38. **Size:** M. **ADR:** 0066.
+- **Scope:** App F section F.5. `DegradedPolicy::Freeze`; the frozen epoch's index, slots,
+  snapshot and derived randomness under `pubsub/frozen-eta/v1`; installing frozen epochs where
+  `Hold` would stop; chain inputs replacing a frozen epoch, including for the index the node is
+  in; the pinned checkpoint in configuration; persisted epoch inputs and loading them at start-up;
+  `ctl snapshot export` and `run --import-snapshot`; `EpochStatus.frozen` and the two
+  notifications. The default policy stays `Hold`.
+- **Files:** `src/epoch/{inputs,beacon,frozen}.rs`, `src/cip/tags.rs`, `src/state/epoch.rs`,
+  `src/state/tests/cip_epoch_frozen.rs`, `src/config/{mod,validate}.rs`, `src/runtime/mod.rs`,
+  `src/runtime/epoch_store.rs`, `src/control/*`, `src/cli/*`, `tests/cip_in_process.rs`,
+  `tests/devnet_process.rs`, `docs/decisions/0066-frozen-snapshot-mode.md`.
+- **Tests:** a pinned vector for the derived randomness; through `apply`: under `Freeze`, a node
+  whose hold ran out installs the frozen epoch for the index its slot is in, with the last chain
+  snapshot's digest and the randomness derived the right number of times, and two nodes that
+  begin freezing in different epochs hold the same context once both are frozen; under `Hold` and
+  `Stop` nothing changes (the existing tests pass unedited); chain inputs for a later index and
+  for the current index each replace a frozen epoch, and the same inputs are still dropped when
+  the installed epoch is not frozen; narrowings of the last chain epoch are kept; a property test
+  that any interleaving of ticks, chain status changes and inputs leaves a frozen node either
+  frozen on the last chain snapshot or on chain inputs, never on a mix; with a pin, inputs above
+  the pinned epoch are not installed, a snapshot file with another digest is refused, and a pin
+  with no snapshot is a start-up error; the epoch store keeps four, survives a torn write and
+  ignores a file whose digest does not verify; in one process, five nodes whose chain source
+  stops keep delivering across three frozen boundaries and return to the chain when it comes
+  back; a devnet of processes does the same across a restart of one node during the freeze.
+- **EXP:** not touched; `Freeze` exists only in a CIP-profile state.
+
 ## WP39 — Documentation and correspondence update
 
-- **Depends on:** WP36, WP38. **Size:** M. **ADR:** none.
+- **Depends on:** WP36, WP38, WP42, WP43. **Size:** M. **ADR:** none.
 - **Scope:** DESIGN 20 and 21; the constitution's traceability and analysis-ledger rules. Write
   `docs/cip-feedback.md` (the 35 items), finish `docs/contract-requirements.md`, complete the three
   operator documents, update the README and `specs/ROADMAP.md` and
@@ -672,6 +789,11 @@ Companion to `DESIGN.md` (same directory). "DESIGN n" points at a section of tha
   `docs/configuration.md`, `docs/local-interface.md`, `docs/decisions/README.md`, `README.md`,
   `specs/ROADMAP.md`, `specs/IMPLEMENTATION_NOTES.md`,
   `specs/018-cip-reference-node/{correspondence.md,analysis.md}`.
+- **Added with App F:** `docs/cip-feedback.md` also carries what a CIP change for publisher
+  signature schemes and for frozen-snapshot mode would have to say (the identifier for Ed25519,
+  the version 2 message, the publisher entry, the exception to "a parameter value must not be
+  carried forward"), and the operator documents describe `pq-signatures`, tagged keys and the
+  `[degraded]` table. `correspondence.md` marks both as extensions with no CIP MUST behind them.
 - **Tests:** no new behaviour. Doc tests pass; every test named in `correspondence.md` exists
   (checked by a small test that reads the table and greps the test names); all gates.
 - **EXP:** not touched; the final pin run is recorded in `analysis.md`.
@@ -720,4 +842,8 @@ Companion to `DESIGN.md` (same directory). "DESIGN n" points at a section of tha
 | WP36 | Recovery process scenarios and control queries | WP30, WP34, WP35 | S | none |
 | WP37 | Indexer-backed reader | WP13 | M | none (amends 0054 with the verified endpoint list) |
 | WP38 | Ledger-nonce wiring, cross-check, rollback hardening | WP17, WP28, WP37 | M | 0063 |
-| WP39 | Documentation and correspondence update | WP36, WP38 | M | none |
+| WP40 | Signature scheme tags in the registry | WP30, WP38 | M | 0065 (begun) |
+| WP41 | Message version 2 and the scheme-aware message path | WP36, WP40 | M | none (0065) |
+| WP42 | SLH-DSA behind `pq-signatures`, keys and local publication | WP28, WP41 | M | 0065 |
+| WP43 | Frozen-snapshot mode | WP35, WP38 | M | 0066 |
+| WP39 | Documentation and correspondence update | WP36, WP38, WP42, WP43 | M | none |

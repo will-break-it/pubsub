@@ -143,7 +143,7 @@ specs/018-cip-reference-node/
 ├── correspondence.md    # WP39: CIP MUST → function → test
 └── design/
     ├── DESIGN.md                  # authoritative design
-    ├── PLAN.md                    # work packages WP01–WP39
+    ├── PLAN.md                    # work packages WP01–WP43
     ├── encodings-keys-profile.md  # appendix A
     ├── epochs-chain.md            # appendix B
     ├── transport-wire.md          # appendix C

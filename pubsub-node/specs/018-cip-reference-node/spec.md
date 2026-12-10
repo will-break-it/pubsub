@@ -12,7 +12,7 @@ branch that carries the work is assigned by the project owner)
 
 - [`design/DESIGN.md`](design/DESIGN.md) — the single authoritative design
   ("DESIGN n" below is its section n);
-- [`design/PLAN.md`](design/PLAN.md) — the work packages WP01 to WP39;
+- [`design/PLAN.md`](design/PLAN.md) — the work packages WP01 to WP43;
 - the five area documents the design names as its appendices:
   [`design/encodings-keys-profile.md`](design/encodings-keys-profile.md) (A),
   [`design/epochs-chain.md`](design/epochs-chain.md) (B),
@@ -308,6 +308,63 @@ every named test in the tree (WP39).
    **Then** it lists the 35 items of DESIGN 20.
 2. **Given** `correspondence.md`, **When** its test runs, **Then** every test
    it names exists.
+
+### User Story 10 - A topic's publishers can sign with a post-quantum scheme (Priority: P3)
+
+A topic owner lists a publisher key with its signature scheme, Ed25519 or
+SLH-DSA-SHA2-128s. Messages of an SLH-DSA publisher carry one signature, are
+verified under that scheme, relayed and recovered like any other. Nothing
+about Ed25519 publishers, node identity, links or sessions changes. Added on
+2026-12-09 at the owner's request; the design is `design/post-quantum-frozen.md`.
+
+**Why this priority**: authenticity of published messages is what the
+protocol delivers, and it is the one property a break of elliptic curves
+would end. No deployment exists yet, so the registry can still state a scheme
+per key without a migration.
+
+**Independent Test**: a devnet topic with one publisher of each scheme
+delivers both streams to every subscriber, and a restarted node catches up on
+both (WP42).
+
+**Acceptance Scenarios**:
+
+1. **Given** a restricted topic listing an SLH-DSA key, **When** its
+   publisher publishes, **Then** every subscriber receives the message and
+   its signature verifies against the NIST-conformant implementation.
+2. **Given** a message that states a scheme other than the one the list gives
+   its key, **When** a node receives it, **Then** it is dropped before any
+   signature is checked.
+3. **Given** a node built without `pq-signatures`, **When** it receives such
+   a message, **Then** it drops it, keeps its links and reports no
+   misbehaviour.
+4. **Given** any deployment whose topics list only Ed25519 keys, **Then**
+   every message byte is the one version 1 defines.
+
+### User Story 11 - A node keeps running when the chain cannot be read (Priority: P3)
+
+An operator who chooses the `freeze` policy has a node that, where it would
+otherwise stop, goes on with the last registry snapshot it read and with
+randomness derived from the last value the chain gave, until the chain can be
+read again. An operator can pin the last trusted snapshot by its digest.
+Added on 2026-12-09 at the owner's request.
+
+**Why this priority**: the node is meant to be usable as a channel when the
+chain itself is halted. With the default policy it goes silent one epoch
+after the chain does.
+
+**Independent Test**: five nodes whose chain source stops keep delivering
+across three epoch boundaries and return to the chain when it comes back
+(WP43).
+
+**Acceptance Scenarios**:
+
+1. **Given** nodes with the same last snapshot and the `freeze` policy,
+   **When** the chain stays unavailable past the hold, **Then** they install
+   the same epochs with the same randomness and keep their topics delivering.
+2. **Given** a frozen node, **When** the chain gives inputs again, **Then**
+   it installs them at once and is no longer frozen.
+3. **Given** the default policy, **Then** nothing about today's behaviour
+   changes.
 
 ### Edge Cases
 
