@@ -385,3 +385,184 @@ impl StatusStream {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The client against a node that is a few lines written by hand:
+    //! what it sends, and what it makes of answers a node should not
+    //! give. What it makes of a node's own answers is
+    //! `tests/control_interface.rs`'s.
+
+    use tokio::io::{AsyncReadExt, DuplexStream};
+
+    use super::*;
+    use crate::control::codec::encode_ok;
+
+    /// A client and the other end of its connection.
+    fn pair() -> (ControlClient, DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        (ControlClient::over(ours), theirs)
+    }
+
+    /// Writes `answer` and a newline to the client, after its request
+    /// has come, and gives the request back.
+    async fn answer(node: &mut DuplexStream, answer: &[u8]) -> String {
+        let mut request = Vec::new();
+        loop {
+            let byte = node.read_u8().await.expect("a request");
+            if byte == b'\n' {
+                break;
+            }
+            request.push(byte);
+        }
+        node.write_all(answer).await.expect("written");
+        node.write_all(b"\n").await.expect("written");
+        String::from_utf8(request).expect("text")
+    }
+
+    fn hello(id: Option<&RequestId>) -> String {
+        encode_ok(
+            id,
+            &Hello {
+                protocol: 1,
+                version: "0.0.0".to_owned(),
+                node_id: Hex32([1; 32]),
+                node_id_bech32: "pubsub1".to_owned(),
+                session: crate::control::Hex8([2; 8]),
+                profile_digest: Hex32([3; 32]),
+                cursor: 4,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn requests_are_numbered_and_an_answer_is_taken_by_its_number() {
+        let (mut client, mut node) = pair();
+        let first = hello(Some(&RequestId::Unsigned(1)));
+        let (answered, request) = tokio::join!(client.hello(), answer(&mut node, first.as_bytes()));
+        assert_eq!(request, r#"{"cmd":"hello","id":1}"#);
+        assert_eq!(answered.expect("answered").cursor, 4);
+
+        // An answer that names no request is the answer to the one sent:
+        // a node that refuses a line it cannot read names none.
+        let unnamed = hello(None);
+        let (answered, request) =
+            tokio::join!(client.hello(), answer(&mut node, unnamed.as_bytes()));
+        assert_eq!(request, r#"{"cmd":"hello","id":2}"#);
+        answered.expect("answered");
+
+        // An answer to another request is not.
+        let other = hello(Some(&RequestId::Unsigned(2)));
+        let (answered, request) = tokio::join!(client.hello(), answer(&mut node, other.as_bytes()));
+        assert_eq!(request, r#"{"cmd":"hello","id":3}"#);
+        assert!(matches!(answered, Err(ClientError::WrongAnswer)));
+    }
+
+    #[tokio::test]
+    async fn what_is_no_answer_is_an_error_and_not_a_panic() {
+        let not_answers: [&[u8]; 6] = [
+            b"",
+            b"hello",
+            b"[]",
+            b"{\"ok\":true}",
+            b"{\"event\":\"lagged\",\"missed\":1}",
+            b"\xff\xfe",
+        ];
+        for line in not_answers {
+            let (mut client, mut node) = pair();
+            let (answered, _) = tokio::join!(client.hello(), answer(&mut node, line));
+            assert!(
+                matches!(answered, Err(ClientError::Protocol(_))),
+                "{answered:?}"
+            );
+        }
+        // A refusal is the node's answer, with its code.
+        let (mut client, mut node) = pair();
+        let refusal = br#"{"ok":false,"id":1,"code":"busy","message":"later"}"#;
+        let (answered, _) = tokio::join!(client.hello(), answer(&mut node, refusal));
+        let error = answered.expect_err("refused");
+        assert_eq!(error.code(), Some("busy"));
+        assert_eq!(
+            error.to_string(),
+            "the node refused the request: busy: later"
+        );
+        // A node that closes without a word.
+        let (mut client, node) = pair();
+        drop(node);
+        assert!(matches!(
+            client.hello().await,
+            Err(ClientError::Closed | ClientError::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_one_is_not_sent() {
+        let (client, mut node) = pair();
+        let topics = vec![[7u8; 32]; MAX_SUBSCRIBE_TOPICS + 1];
+        assert!(matches!(
+            client.subscribe(&topics, None).await,
+            Err(ClientError::TooManyTopics)
+        ));
+        let (mut client, mut other) = pair();
+        assert!(matches!(
+            client.messages([1; 32], [2; 32], 5, 4).await,
+            Err(ClientError::EmptyRange)
+        ));
+        drop(client);
+        // Neither wrote a byte.
+        let mut sent = Vec::new();
+        node.read_to_end(&mut sent).await.expect("read");
+        other.read_to_end(&mut sent).await.expect("read");
+        assert_eq!(sent, Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn a_stream_keeps_the_cursor_of_what_it_read() {
+        let (client, mut node) = pair();
+        let subscribed = br#"{"ok":true,"id":1,"cursor":40}"#;
+        let (stream, request) = tokio::join!(
+            client.subscribe(&[[7; 32]], Some(41)),
+            answer(&mut node, subscribed)
+        );
+        assert_eq!(
+            request,
+            format!(
+                r#"{{"cmd":"subscribe","id":1,"topics":["{}"],"after":41}}"#,
+                "07".repeat(32)
+            )
+        );
+        let mut stream = stream.expect("subscribed");
+        assert_eq!(stream.cursor(), 40);
+        node.write_all(
+            b"{\"event\":\"lagged\",\"missed\":2}\n\
+              {\"event\":\"unknown\",\"cursor\":43}\n\
+              {\"event\":\"of_a_later_version\",\"cursor\":44,\"more\":[1]}\n\
+              {\"event\":\"of_a_later_version\"}\n",
+        )
+        .await
+        .expect("written");
+        assert_eq!(
+            stream.next().await.expect("read"),
+            Some(StreamEvent::Lagged { missed: 2 })
+        );
+        assert_eq!(stream.cursor(), 40);
+        assert_eq!(
+            stream.next().await.expect("read"),
+            Some(StreamEvent::Unknown { cursor: 43 })
+        );
+        assert_eq!(stream.cursor(), 43);
+        assert_eq!(
+            stream.next().await.expect("read"),
+            Some(StreamEvent::Unknown { cursor: 44 })
+        );
+        assert_eq!(stream.cursor(), 44);
+        // An event without a cursor that this version does not know has
+        // no place in the stream.
+        assert!(matches!(
+            stream.next().await,
+            Err(ClientError::Protocol(DecodeError::NotAnEvent))
+        ));
+        drop(node);
+        assert_eq!(stream.next().await.expect("read"), None);
+    }
+}

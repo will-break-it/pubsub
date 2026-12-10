@@ -1086,6 +1086,57 @@ async fn a_signed_message_is_published_once_and_its_stream_is_answered_for() {
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_messages_of_a_stream_are_answered_a_page_at_a_time() {
+    let world = ready().await;
+    let topic = topic_bytes(&world);
+    let served = serve_member(world.member(0)).await;
+    let mut client = served.client().await;
+    // Sixty-six publications of the node's own: two more than a page.
+    let mut hashes = Vec::new();
+    for sequence in 0..66u64 {
+        let payload = format!("message {sequence}");
+        let published = within("publish", client.publish(topic, payload.as_bytes(), None))
+            .await
+            .expect("published");
+        assert_eq!(published.sequence, sequence);
+        hashes.push(published.hash);
+    }
+    let held = |page: &MessagesReply| -> Vec<Hex32> {
+        page.messages
+            .iter()
+            .map(|message| {
+                let message = pubsub_node::control::codec::message_from_cbor(&message.0)
+                    .expect("a message in its CBOR form");
+                Hex32(*common::cip::hash_of(&message).as_bytes())
+            })
+            .collect()
+    };
+
+    let first = within(
+        "messages",
+        client.messages(topic, key_bytes(0), 0, u64::MAX),
+    )
+    .await
+    .expect("answered");
+    assert_eq!(held(&first), hashes[..64]);
+    assert_eq!(first.next, Some(64));
+    let rest = within(
+        "messages",
+        client.messages(topic, key_bytes(0), 64, u64::MAX),
+    )
+    .await
+    .expect("answered");
+    assert_eq!(held(&rest), hashes[64..]);
+    assert_eq!(rest.next, None);
+    // A range inside the stream is answered whole.
+    let some = within("messages", client.messages(topic, key_bytes(0), 10, 12))
+        .await
+        .expect("answered");
+    assert_eq!(held(&some), hashes[10..=12]);
+    assert_eq!(some.next, None);
+}
+
 fn round(topic: [u8; 32], epoch: u64) -> AppNotification {
     AppNotification::CatchUpCompleted {
         topic: TopicId::from_id(topic),
