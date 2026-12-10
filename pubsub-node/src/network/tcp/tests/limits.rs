@@ -313,6 +313,63 @@ async fn an_identity_opens_so_many_sessions_in_a_time() {
     assert_eq!(a.stats().sessions_refused_rate, 2);
 }
 
+/// Opens a connection to node 1 that claims to be node `claimed` and
+/// finishes the handshake with the signature of node `by`: a claim that
+/// is not proven. Returns when the node has given the handshake up.
+async fn claim_unproven(world: &World, a: &Node, claimed: u8, by: u8) {
+    use crate::network::tcp::session::{signature_preimage, transcript, Role};
+
+    let before = a.stats().handshakes_failed_inbound;
+    let mut stream = world.open_to(1).await;
+    let (_, claim) = hello(claimed, 1);
+    stream.write_all(&claim).await.expect("written");
+    let mut reply = [0; REPLY_LEN];
+    within(stream.read_exact(&mut reply))
+        .await
+        .expect("a Reply");
+    let own = Hello::decode(&claim).expect("a Hello");
+    let transcript = transcript(&own, reply[..32].try_into().expect("32"));
+    let preimage = signature_preimage(&transcript, Role::Initiator);
+    let forged = signer(by).sign(&preimage);
+    stream.write_all(forged.as_bytes()).await.expect("written");
+    assert_eq!(rest_of(&mut stream).await, Vec::<u8>::new());
+    until("the handshake is given up", || {
+        a.stats().handshakes_failed_inbound == before + 1
+    })
+    .await;
+}
+
+// What an identity may open in a time is counted when the identity has
+// proven itself, and not before. Connections that claim it and cannot
+// prove it, however many, use up nothing of it: the peer whose identity
+// it is opens its sessions as if they had not been.
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_is_not_proven_uses_up_nothing_of_what_the_identity_may_open() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        settings.limits.session_rate_per_identity = Rate::per_second(2, 1);
+    });
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    for _ in 0..3 {
+        claim_unproven(&world, &a, 2, 3).await;
+    }
+    assert_eq!(a.stats().sessions_refused_rate, 0);
+
+    let _first = world.session_as(2, 1).await;
+    let mut second = world.session_as(2, 1).await;
+    let said = published(2, 0, b"held");
+    second.send_message(&said).await;
+    let mut a = a;
+    assert_eq!(a.seen(), [Seen::Ended(identity(2))], "the first, replaced");
+    assert_eq!(a.next().await, (identity(2), said));
+    let stats = a.stats();
+    assert_eq!(
+        (stats.sessions_established, stats.sessions_refused_rate),
+        (2, 0)
+    );
+}
+
 // --- After a violation -------------------------------------------------
 
 // A peer that wrote something malformed under its own key is left alone
@@ -380,7 +437,8 @@ async fn a_reported_peer_is_left_alone_and_a_bad_tag_is_held_against_nobody() {
     assert_eq!((a.stats().tag_failures, a.stats().cooloffs_started), (1, 0));
     let _again = world.session_as(3, 1).await;
 
-    let mut raw = world.session_as(2, 1).await;
+    let source = world.stranger();
+    let mut raw = world.session_from(source, 2, 1).await;
     a.sender().report_violation(&identity(2));
     assert_eq!(
         raw.next().await,
@@ -388,6 +446,11 @@ async fn a_reported_peer_is_left_alone_and_a_bad_tag_is_held_against_nobody() {
     );
     assert_eq!(a.stats().cooloffs_started, 1);
     assert_eq!(answer_to(&world, &hello(2, 1).1).await, Vec::<u8>::new());
+    // Where its session came from is left alone with it, whoever the
+    // next connection from there would claim to be.
+    let mut same_source = world.open_from(source, 1).await;
+    assert!(is_closed(&mut same_source).await);
+    assert_eq!(a.stats().handshakes_refused_inbound, 1);
     // A report of a peer the node holds no session with counts the same.
     world.registry.set(4, Vec::new());
     a.sender().report_violation(&identity(4));
@@ -955,6 +1018,34 @@ async fn a_dial_that_reaches_a_peer_left_alone_meanwhile_gives_no_session() {
     until("the dial is over", || a.stats().dials_failed == 1).await;
     let stats = a.stats();
     assert_eq!(stats.dropped_outbound_dial_failed, 1);
+    assert!(a.connected().is_empty());
+    assert!(a.nothing_delivered(), "no session was held, and none ended");
+    assert_eq!(world.held_by(1), 0);
+}
+
+// Nor does a handshake the peer had under way when the node's state
+// reported it: the Finish proves the peer, and the session is closed
+// without a word and never held.
+#[tokio::test(start_paused = true)]
+async fn a_handshake_of_a_peer_left_alone_meanwhile_gives_no_session() {
+    let world = World::new();
+    let mut a = world.start(1);
+    world.registry.set(2, Vec::new());
+    let (initiator, hello) = hello(2, 1);
+    let mut stream = world.open_to(1).await;
+    stream.write_all(&hello).await.expect("written");
+    let mut reply = [0; REPLY_LEN];
+    within(stream.read_exact(&mut reply))
+        .await
+        .expect("the node replies");
+
+    a.sender().report_violation(&identity(2));
+    let (finish, _keys) = initiator
+        .on_reply(&reply, signer(2).as_ref(), &Ed25519Verifier)
+        .expect("the node's reply verifies");
+    stream.write_all(&finish).await.expect("written");
+    assert_eq!(rest_of(&mut stream).await, Vec::<u8>::new(), "not a word");
+    until("the session is over", || a.stats().sessions_closed == 1).await;
     assert!(a.connected().is_empty());
     assert!(a.nothing_delivered(), "no session was held, and none ended");
     assert_eq!(world.held_by(1), 0);

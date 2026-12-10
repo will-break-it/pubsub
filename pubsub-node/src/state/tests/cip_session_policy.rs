@@ -228,6 +228,9 @@ fn a_member_of_a_prepared_epoch_is_admissible_before_its_install() {
     // The members of the epoch the node is in stay admissible.
     assert!(state.session_admissible(&id(1)));
     assert!(state.session_admissible(&id(2)));
+    // The node is itself an active member of the shared topic in the
+    // prepared epoch, and has no use for a session with itself.
+    assert!(!state.session_admissible(&id(NODE)), "the node itself");
 }
 
 // The node's own entry counts as the peer's does: withdrawing in the
@@ -358,11 +361,11 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 proptest! {
-    // Whatever the peers and the network do within an epoch: the linked
-    // peers are exactly the peers of the entries of the two maps, and a
-    // session with every one of them is admissible. The network closes
-    // no session of a linked peer to make room, and refuses none: both
-    // rest on this.
+    // Whatever the peers and the network do within an epoch: a session
+    // with every peer the node says it holds a link with is admissible.
+    // The network closes no session of a linked peer to make room, and
+    // refuses none: both rest on this. Which peers those are is held by
+    // `the_linked_peers_are_those_of_every_link_in_either_direction_and_any_state`.
     #[test]
     fn every_linked_peer_is_admissible(
         picks in proptest::collection::btree_set(1u16..=6, 0..=6),
@@ -386,14 +389,7 @@ proptest! {
                 Step::Lost(n) => session_lost(n),
             };
             apply(&mut state, event);
-            let held: BTreeSet<PeerId> = state
-                .upstream
-                .keys()
-                .chain(state.downstream.keys())
-                .map(|key| key.peer.clone())
-                .collect();
-            prop_assert_eq!(&state.linked_peers(), &held);
-            for peer in &held {
+            for peer in &state.linked_peers() {
                 prop_assert!(state.session_admissible(peer), "{:?} after {:?}", peer, step);
             }
         }

@@ -86,6 +86,7 @@ async fn a_full_table_of_sessions_evicts_the_longest_idle_and_the_newcomer_proce
     assert_eq!(three.next().await, Some(busy()), "the longest idle");
     assert_eq!(a.next_ended().await, identity(3));
     assert_eq!(held(&a), [2, 4, 5]);
+    assert_eq!(world.held_by(1), 3, "nothing is kept for the one that went");
     let said = published(5, 0, b"the newcomer is held");
     five.send_message(&said).await;
     assert_eq!(a.next().await, (identity(5), said));
@@ -364,6 +365,155 @@ async fn a_linked_peer_is_taken_over_the_bound_and_never_told_busy() {
     assert!(a.nothing_delivered(), "no session the node held ended");
 }
 
+// A second session with a peer the node holds one with is not one more:
+// one of the two goes, as at any other time, and at a node that holds as
+// many sessions as it may nobody else gives way for it and nobody is
+// told that the node is busy.
+#[tokio::test(start_paused = true)]
+async fn a_second_session_with_a_peer_held_makes_nobody_else_give_way() {
+    let world = World::new();
+    let mut a = world.start_with(1, |settings| {
+        quiet(settings);
+        settings.limits.max_sessions = 2;
+    });
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    let mut old = world.session_as(2, 1).await;
+    let mut three = world.session_as(3, 1).await;
+    // Both old enough to give way, and node 3 the idler of the two.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let heard = published(2, 0, b"heard from");
+    old.send_message(&heard).await;
+    assert_eq!(a.next().await, (identity(2), heard));
+
+    let mut new = world.session_as(2, 1).await;
+    assert_eq!(
+        old.next().await,
+        Some(close_payload(CloseReason::Duplicate).to_vec())
+    );
+    assert_eq!(a.next_ended().await, identity(2));
+    assert_eq!(held(&a), [2, 3]);
+    let stats = a.stats();
+    assert_eq!(
+        (
+            stats.sessions_replaced,
+            stats.sessions_evicted,
+            stats.sessions_refused_capacity
+        ),
+        (1, 0, 0)
+    );
+    for (n, raw) in [(2, &mut new), (3, &mut three)] {
+        let said = published(n, 1, b"held");
+        raw.send_message(&said).await;
+        assert_eq!(a.next().await, (identity(n), said));
+    }
+    assert!(!is_closed(&mut three.stream).await, "not a word to node 3");
+}
+
+// The dial to a peer goes on when the session that peer opened gives
+// way: what the node sends the peer after that waits for the dial that
+// is under way, no second dial is started, and the session the dial
+// gives writes what waited.
+#[tokio::test(start_paused = true)]
+async fn the_dial_to_a_peer_whose_session_gave_way_goes_on() {
+    let world = World::new();
+    let mut a = world.start_with(1, |settings| {
+        quiet(settings);
+        settings.limits.max_sessions = 1;
+        // A dial has five seconds for its handshake: less than that.
+        settings.limits.eviction_min_age = Duration::from_secs(1);
+    });
+    world.registry.set(2, vec![endpoint(addr(2))]);
+    world.registry.set(3, Vec::new());
+    let listener = world.net.listen(addr(2));
+    let dials = || {
+        let all = world.net.connects();
+        all.iter().filter(|to| **to == addr(2)).count()
+    };
+
+    // The node dials node 2, which is slow to answer and opens a session
+    // of its own meanwhile.
+    let first = link_message(1, 2);
+    a.send(&identity(2), &first).await;
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+    let mut opened = world.session_as(2, 1).await;
+    assert_eq!(opened.next_message().await, first);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _three = world.session_as(3, 1).await;
+    assert_eq!(opened.next().await, Some(busy()));
+    assert_eq!(a.next_ended().await, identity(2));
+    assert_eq!(held(&a), [3]);
+    assert_eq!(world.held_by(1), 2, "a session, and the dial to node 2");
+
+    let second = published(1, 0, b"waits for the dial under way");
+    a.send(&identity(2), &second).await;
+    settle().await;
+    assert_eq!(dials(), 1, "no second dial");
+    let mut raw = answer(stream, hello, 2).await;
+    assert_eq!(raw.next_message().await, second);
+    assert_eq!(held(&a), [2, 3], "the node's own dial, over the bound");
+    let stats = a.stats();
+    assert_eq!(
+        (stats.dials_failed, stats.dropped_outbound_dial_failed),
+        (0, 0)
+    );
+    assert_eq!(stats.dropped_outbound_backoff, 0);
+}
+
+// A node that shuts down makes no room: a session a dial under way
+// gives it then is taken to write what waited for it, and the session
+// the node holds, old and idle as it is, is not made to give way. It
+// writes what waits on it and is told that the node shuts down.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_shuts_down_makes_no_room() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        quiet(settings);
+        settings.limits.max_sessions = 1;
+    });
+    world.registry.set(2, Vec::new());
+    world.registry.set(9, vec![endpoint(addr(9))]);
+    let listener = world.net.listen(addr(9));
+    let mut slow = world.session_as(2, 1).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // More than the peer, which reads nothing yet, takes at once: the
+    // session is still writing when the dial gives its own.
+    let data: Vec<Message> = (0..3)
+        .map(|n| published(1, n, &vec![0x55; 40_000]))
+        .collect();
+    for message in &data {
+        a.send(&identity(2), message).await;
+        settle().await;
+    }
+    let waited = link_message(1, 9);
+    a.send(&identity(9), &waited).await;
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+
+    let flushing = flush(&a);
+    settle().await;
+    let shutdown = Some(close_payload(CloseReason::Shutdown).to_vec());
+    let mut raw = answer(stream, hello, 9).await;
+    assert_eq!(raw.next_message().await, waited);
+    assert_eq!(raw.next().await, shutdown);
+    assert_eq!(a.stats().sessions_evicted, 0);
+
+    for expected in &data {
+        assert_eq!(&slow.next_message().await, expected);
+    }
+    assert_eq!(slow.next().await, shutdown);
+    drop((slow, raw));
+    within(flushing).await.expect("ran to its end");
+    let stats = a.stats();
+    assert_eq!(
+        (stats.sessions_evicted, stats.sessions_refused_capacity),
+        (0, 0)
+    );
+    assert_eq!(stats.dropped_outbound_session_ended, 0);
+}
+
 // A session the node dialled is one its state asked for: it is taken
 // over the bound like that of a linked peer, and beyond the headroom it
 // is closed without a word, the dial is one that failed, what waited for
@@ -579,5 +729,39 @@ async fn so_many_sessions_take_the_time_to_say_why_they_close() {
     until("the third is over", || a.stats().sessions_closed == 4).await;
     let _sixth = world.session_as(2, 1).await;
     assert_eq!(fifth.next().await, duplicate);
+    assert_eq!(held(&a), [2]);
+}
+
+// The same places are for the sessions told that the node is busy, which
+// anyone a session has a use with can cause in number at a node that is
+// full: with one place, one newcomer is told `Close(Busy)` and the next
+// is closed without a word, until the first is over.
+#[tokio::test(start_paused = true)]
+async fn so_many_sessions_take_the_time_to_hear_that_the_node_is_busy() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        quiet(settings);
+        settings.limits.max_sessions = 1;
+        settings.limits.max_closing_sessions = 1;
+    });
+    for n in 2..=4 {
+        world.registry.set(n, Vec::new());
+    }
+    let answers = Answers::admitting([3, 4]);
+    answers.link(2);
+    a.answers(&answers);
+    let _linked = world.session_as(2, 1).await;
+
+    let mut first = world.session_as(3, 1).await;
+    assert_eq!(first.next().await, Some(busy()), "one is told");
+    // It waits for its peer to close, which does not.
+    let mut second = world.session_as(4, 1).await;
+    assert_eq!(second.rest().await, Vec::<u8>::new(), "not a word");
+    assert_eq!(a.stats().sessions_refused_capacity, 2);
+
+    drop(first);
+    until("the first is over", || a.stats().sessions_closed == 2).await;
+    let mut third = world.session_as(4, 1).await;
+    assert_eq!(third.next().await, Some(busy()));
     assert_eq!(held(&a), [2]);
 }
