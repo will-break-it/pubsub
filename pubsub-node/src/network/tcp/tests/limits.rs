@@ -52,6 +52,297 @@ async fn before_the_node_gives_its_answers_a_registered_peer_is_answered() {
     assert_eq!(a.connected(), [identity(2)]);
 }
 
+// --- The handshakes under way ------------------------------------------
+
+/// Whether the node closed its side of `stream` and wrote nothing more on
+/// it. Asked when the node has had its turn: a stream it left open has
+/// nothing to read and is not closed.
+async fn is_closed(stream: &mut DuplexStream) -> bool {
+    settle().await;
+    let mut byte = [0; 1];
+    matches!(
+        timeout(Duration::ZERO, stream.read(&mut byte)).await,
+        Ok(Ok(0))
+    )
+}
+
+// With as many handshakes under way as there may be, the next connection
+// is not refused: the one that has been in its handshake longest is
+// closed for it, and it proceeds to a session. One short of that many,
+// nobody is closed. A session holds no place, and a handshake that ended
+// has given its place back.
+#[tokio::test(start_paused = true)]
+async fn a_full_table_of_handshakes_evicts_the_oldest_and_the_newest_proceeds() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.max_pending_inbound = 3);
+    world.registry.set(2, Vec::new());
+    let mut first = world.open_to(1).await;
+    let mut second = world.open_to(1).await;
+    let mut third = world.open_to(1).await;
+    for stream in [&mut first, &mut second, &mut third] {
+        assert!(!is_closed(stream).await, "room for three");
+    }
+    assert_eq!(a.stats().handshakes_evicted_inbound, 0);
+
+    let fourth = world.open_to(1).await;
+    assert!(is_closed(&mut first).await, "the oldest");
+    assert!(!is_closed(&mut second).await);
+    assert!(!is_closed(&mut third).await);
+    let stats = a.stats();
+    assert_eq!(stats.handshakes_evicted_inbound, 1);
+    assert_eq!(stats.handshakes_refused_inbound, 0, "nobody was refused");
+    assert_eq!(stats.handshakes_failed_inbound, 1, "the one evicted");
+
+    // The newest proceeds: its handshake completes, and the session it
+    // gives holds no place.
+    let _session = world.handshake_over(fourth, 2, 1).await;
+    until("the node holds the session", || {
+        a.connected() == [identity(2)]
+    })
+    .await;
+    let _fifth = world.open_to(1).await;
+    assert!(
+        !is_closed(&mut second).await,
+        "the session's place was free"
+    );
+    let _sixth = world.open_to(1).await;
+    assert!(is_closed(&mut second).await, "the oldest again");
+    assert!(!is_closed(&mut third).await);
+    assert_eq!(a.stats().handshakes_evicted_inbound, 2);
+
+    // The places come back as the handshakes run out of time.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut late = world.open_to(1).await;
+    assert!(!is_closed(&mut late).await);
+    assert_eq!(a.stats().handshakes_evicted_inbound, 2);
+}
+
+// Of the connections that claim one identity, two are answered at once.
+// The Hello of a third closes the oldest of the three, and the third is
+// answered and can complete its handshake. A connection that claims
+// another identity is left alone.
+#[tokio::test(start_paused = true)]
+async fn a_third_hello_for_one_identity_evicts_the_oldest_of_the_three() {
+    let world = World::new();
+    let a = world.start(1);
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    let mut reply = [0; REPLY_LEN];
+
+    let mut other = world.open_to(1).await;
+    other.write_all(&hello(3, 1).1).await.expect("written");
+    within(other.read_exact(&mut reply))
+        .await
+        .expect("answered");
+    let mut claiming = Vec::new();
+    for _ in 0..2 {
+        let mut stream = world.open_to(1).await;
+        stream.write_all(&hello(2, 1).1).await.expect("written");
+        within(stream.read_exact(&mut reply))
+            .await
+            .expect("answered");
+        claiming.push(stream);
+    }
+    for stream in &mut claiming {
+        assert!(!is_closed(stream).await, "two at once");
+    }
+    assert_eq!(a.stats().handshakes_evicted_inbound, 0);
+
+    let third = world.open_to(1).await;
+    let _session = world.handshake_over(third, 2, 1).await;
+    until("the node holds the session", || {
+        a.connected() == [identity(2)]
+    })
+    .await;
+    assert!(is_closed(&mut claiming[0]).await, "the oldest of the three");
+    assert!(!is_closed(&mut claiming[1]).await);
+    assert!(!is_closed(&mut other).await, "it claims another identity");
+    assert_eq!(a.stats().handshakes_evicted_inbound, 1);
+}
+
+// One source has four connections in their handshake at once. A fifth is
+// closed at once and evicts nobody; a connection from another source has
+// its place.
+#[tokio::test(start_paused = true)]
+async fn a_source_has_four_handshakes_at_once_and_a_fifth_is_closed() {
+    let world = World::new();
+    let a = world.start(1);
+    let source = world.stranger();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(world.open_from(source, 1).await);
+    }
+    for stream in &mut held {
+        assert!(!is_closed(stream).await, "four at once");
+    }
+    assert_eq!(a.stats().handshakes_refused_inbound, 0);
+
+    // The same address at another port is the same source.
+    let mut again = source;
+    again.set_port(source.port() + 1);
+    let mut fifth = world.open_from(again, 1).await;
+    assert!(is_closed(&mut fifth).await);
+    assert_eq!(a.stats().handshakes_refused_inbound, 1);
+    assert_eq!(a.stats().handshakes_evicted_inbound, 0);
+    for stream in &mut held {
+        assert!(!is_closed(stream).await, "nobody made room for it");
+    }
+    let mut elsewhere = world.open_to(1).await;
+    assert!(!is_closed(&mut elsewhere).await);
+}
+
+// One source opens sixteen connections in a burst and two more a second:
+// the seventeenth at once is closed where it is accepted, and half a
+// second later the next is taken.
+#[tokio::test(start_paused = true)]
+async fn a_source_opens_sixteen_connections_at_once_and_two_more_a_second() {
+    let world = World::new();
+    let a = world.start(1);
+    let source = world.stranger();
+    for n in 1..=16 {
+        // Closed by the test at once: its place is free for the next.
+        drop(world.open_from(source, 1).await);
+        until("the handshake is given up", || {
+            a.stats().handshakes_failed_inbound == n
+        })
+        .await;
+    }
+    assert_eq!(a.stats().handshakes_refused_inbound, 0);
+    let mut one_more = world.open_from(source, 1).await;
+    assert!(is_closed(&mut one_more).await);
+    assert_eq!(a.stats().handshakes_refused_inbound, 1);
+    assert_eq!(a.stats().handshakes_failed_inbound, 16);
+
+    tokio::time::sleep(ms(499)).await;
+    let mut too_soon = world.open_from(source, 1).await;
+    assert!(is_closed(&mut too_soon).await);
+    tokio::time::sleep(ms(1)).await;
+    let mut in_time = world.open_from(source, 1).await;
+    assert!(!is_closed(&mut in_time).await);
+    assert_eq!(a.stats().handshakes_refused_inbound, 2);
+    // Another source is not held to what this one did.
+    let mut elsewhere = world.open_to(1).await;
+    assert!(!is_closed(&mut elsewhere).await);
+}
+
+// An identity opens so many sessions in a time: here two at once and one
+// more a second. A handshake it completes beyond that gives no session
+// and is closed without a word; another identity is not held to it.
+#[tokio::test(start_paused = true)]
+async fn an_identity_opens_so_many_sessions_in_a_time() {
+    let world = World::new();
+    let mut a = world.start_with(1, |settings| {
+        settings.limits.session_rate_per_identity = Rate::per_second(2, 1);
+    });
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    let _first = world.session_as(2, 1).await;
+    let _second = world.session_as(2, 1).await;
+    assert_eq!(a.stats().sessions_established, 2);
+
+    let stream = world.open_to(1).await;
+    let mut third = world.handshake_over(stream, 2, 1).await;
+    assert_eq!(third.rest().await, Vec::<u8>::new(), "not a word");
+    let stats = a.stats();
+    assert_eq!(
+        (stats.sessions_established, stats.sessions_refused_rate),
+        (2, 1)
+    );
+    assert_eq!(a.connected(), [identity(2)], "the session held is left");
+    assert_eq!(a.seen(), [Seen::Ended(identity(2))], "the first, replaced");
+
+    let _other = world.session_as(3, 1).await;
+    tokio::time::sleep(ms(999)).await;
+    let stream = world.open_to(1).await;
+    let mut too_soon = world.handshake_over(stream, 2, 1).await;
+    assert_eq!(too_soon.rest().await, Vec::<u8>::new());
+    tokio::time::sleep(ms(1)).await;
+    let _fourth = world.session_as(2, 1).await;
+    assert_eq!(a.stats().sessions_refused_rate, 2);
+}
+
+// --- After a violation -------------------------------------------------
+
+// A peer that wrote something malformed under its own key is left alone
+// for a minute: its Hello is not answered, from wherever it comes;
+// nothing is sent to it and no dial to it is started; and no connection
+// from where its connection came is taken, whoever it claims to be. A
+// millisecond before the minute is over that still holds, and at the
+// minute the peer is answered again.
+#[tokio::test(start_paused = true)]
+async fn a_peer_is_left_alone_for_a_minute_after_a_violation() {
+    let world = World::new();
+    let mut a = world.start(1);
+    // The peer says it is where nobody listens: a dial to it would fail,
+    // and be counted.
+    world.registry.set(2, vec![endpoint(addr(2))]);
+    world.registry.set(3, Vec::new());
+    let source = world.stranger();
+    let mut raw = world.session_from(source, 2, 1).await;
+    raw.send(&[0xff]).await;
+    assert_eq!(
+        raw.next().await,
+        Some(close_payload(CloseReason::Violation).to_vec())
+    );
+    assert_eq!(a.next_ended().await, identity(2));
+    let violated = Instant::now();
+    assert_eq!(a.stats().cooloffs_started, 1);
+
+    let unanswered = |a: &Node| a.stats().handshakes_failed_inbound;
+    assert_eq!(answer_to(&world, &hello(2, 1).1).await, Vec::<u8>::new());
+    assert_eq!(unanswered(&a), 1, "from another address");
+    let mut same_source = world.open_from(source, 1).await;
+    assert!(is_closed(&mut same_source).await, "whoever it would claim");
+    assert_eq!(a.stats().handshakes_refused_inbound, 1);
+    let _other = world.session_as(3, 1).await;
+
+    a.send(&identity(2), &link_message(1, 2)).await;
+    settle().await;
+    let stats = a.stats();
+    assert_eq!((stats.dropped_outbound_cooloff, stats.dials_failed), (1, 0));
+    assert_eq!(world.held_by(1), 1, "no dial was started");
+
+    tokio::time::sleep_until(violated + ms(59_999)).await;
+    assert_eq!(answer_to(&world, &hello(2, 1).1).await, Vec::<u8>::new());
+    let mut same_source = world.open_from(source, 1).await;
+    assert!(is_closed(&mut same_source).await);
+    tokio::time::sleep_until(violated + Duration::from_secs(60)).await;
+    let _again = world.session_from(source, 2, 1).await;
+    assert!(a.connected().contains(&identity(2)));
+    assert_eq!(a.stats().cooloffs_started, 1);
+}
+
+// A peer the node's state reports is left alone as well; one whose frame
+// failed its tag is not, since anyone on the path can cause that.
+#[tokio::test(start_paused = true)]
+async fn a_reported_peer_is_left_alone_and_a_bad_tag_is_held_against_nobody() {
+    let world = World::new();
+    let mut a = world.start(1);
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    let mut raw = world.session_as(3, 1).await;
+    let mut frame = raw.sealed(&ping_payload(1));
+    *frame.last_mut().expect("a tag") ^= 1;
+    raw.write(&frame).await;
+    assert_eq!(a.next_ended().await, identity(3));
+    assert_eq!((a.stats().tag_failures, a.stats().cooloffs_started), (1, 0));
+    let _again = world.session_as(3, 1).await;
+
+    let mut raw = world.session_as(2, 1).await;
+    a.sender().report_violation(&identity(2));
+    assert_eq!(
+        raw.next().await,
+        Some(close_payload(CloseReason::Violation).to_vec())
+    );
+    assert_eq!(a.stats().cooloffs_started, 1);
+    assert_eq!(answer_to(&world, &hello(2, 1).1).await, Vec::<u8>::new());
+    // A report of a peer the node holds no session with counts the same.
+    world.registry.set(4, Vec::new());
+    a.sender().report_violation(&identity(4));
+    assert_eq!(answer_to(&world, &hello(4, 1).1).await, Vec::<u8>::new());
+    assert_eq!(a.stats().cooloffs_started, 2);
+}
+
 // --- What a peer may send in a given time ------------------------------
 
 /// A message of a kind nobody defined, as the payload of a frame:
@@ -590,4 +881,29 @@ async fn by_default_a_burst_of_answers_is_not_held() {
         assert_eq!(raw.next_message().await, caught_up(request_id));
     }
     assert_eq!(started.elapsed(), ms(0));
+}
+
+// A dial that completes its handshake with a peer the node's state
+// reported meanwhile gives no session: the connection is closed without a
+// word, what waited for the dial is dropped, and nothing of the dial is
+// left behind.
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_reaches_a_peer_left_alone_meanwhile_gives_no_session() {
+    let world = World::new();
+    let mut a = world.start(1);
+    world.registry.set(2, vec![endpoint(addr(2))]);
+    let listener = world.net.listen(addr(2));
+    a.send(&identity(2), &link_message(1, 2)).await;
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+
+    a.sender().report_violation(&identity(2));
+    let mut raw = answer(stream, hello, 2).await;
+    assert_eq!(raw.rest().await, Vec::<u8>::new(), "not a word");
+    until("the dial is over", || a.stats().dials_failed == 1).await;
+    let stats = a.stats();
+    assert_eq!(stats.dropped_outbound_dial_failed, 1);
+    assert!(a.connected().is_empty());
+    assert!(a.nothing_delivered(), "no session was held, and none ended");
+    assert_eq!(world.held_by(1), 0);
 }

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -418,6 +418,8 @@ struct World {
     names: Arc<Names>,
     /// What each node that was started has counted.
     started: Mutex<BTreeMap<u8, Arc<Shared>>>,
+    /// How many strangers' addresses were made up so far.
+    strangers: AtomicU32,
 }
 
 /// What a node finds in its mailbox.
@@ -444,7 +446,16 @@ impl World {
             registry: Arc::new(Registry::default()),
             names: Arc::new(Names::default()),
             started: Mutex::default(),
+            strangers: AtomicU32::new(0),
         }
+    }
+
+    /// An address nobody connected from before: each connection of a test
+    /// comes from its own, unless the test says where from.
+    fn stranger(&self) -> SocketAddr {
+        let n = self.strangers.fetch_add(1, Ordering::Relaxed);
+        let [_, high, low, last] = n.to_be_bytes();
+        SocketAddr::from(([STRANGER[0], high, low, last], 50_000))
     }
 
     /// How many peers the numbered node, which was started, holds
@@ -520,20 +531,22 @@ impl World {
         }
     }
 
-    /// A connection from a stranger's address to the numbered node.
+    /// A connection to the numbered node from an address of its own.
     async fn open_to(&self, n: u8) -> DuplexStream {
-        let from = SocketAddr::from((STRANGER, 50_000));
+        self.open_from(self.stranger(), n).await
+    }
+
+    /// A connection from `from` to the numbered node.
+    async fn open_from(&self, from: SocketAddr, n: u8) -> DuplexStream {
         within(self.net.connect(from, addr(n)))
             .await
             .expect("the node listens")
     }
 
-    /// A session with node `to` that the test holds as node `from`. When
-    /// this returns the node holds it too: a frame the node is then asked
-    /// to send goes to this session and does not wait for a dial.
-    async fn session_as(&self, from: u8, to: u8) -> Raw {
-        let before = self.sessions_of(to);
-        let mut stream = self.open_to(to).await;
+    /// The dialling side of a handshake with node `to` over `stream`, as
+    /// node `from`, to its last byte. Whether the node then holds the
+    /// session is for the node to say.
+    async fn handshake_over(&self, mut stream: DuplexStream, from: u8, to: u8) -> Raw {
         let (initiator, hello) = hello(from, to);
         stream.write_all(&hello).await.expect("written");
         let mut reply = [0; REPLY_LEN];
@@ -544,11 +557,26 @@ impl World {
             .on_reply(&reply, signer(from).as_ref(), &Ed25519Verifier)
             .expect("the node's reply verifies");
         stream.write_all(&finish).await.expect("written");
+        Raw::new(stream, &keys)
+    }
+
+    /// A session with node `to` that the test holds as node `from`. When
+    /// this returns the node holds it too: a frame the node is then asked
+    /// to send goes to this session and does not wait for a dial.
+    async fn session_as(&self, from: u8, to: u8) -> Raw {
+        self.session_from(self.stranger(), from, to).await
+    }
+
+    /// The same, over a connection from the address `source`.
+    async fn session_from(&self, source: SocketAddr, from: u8, to: u8) -> Raw {
+        let before = self.sessions_of(to);
+        let stream = self.open_from(source, to).await;
+        let raw = self.handshake_over(stream, from, to).await;
         until("the node holds the session", || {
             self.sessions_of(to) > before
         })
         .await;
-        Raw::new(stream, &keys)
+        raw
     }
 }
 
@@ -1407,39 +1435,6 @@ async fn a_finish_that_does_not_prove_the_claimed_identity_gets_no_session() {
     assert_eq!(a.stats().sessions_established, 0);
 }
 
-// The handshakes under way are bounded: a connection accepted beyond the
-// bound is closed at once, without waiting for its Hello, and a place
-// comes back when a handshake ends, however it ends.
-#[tokio::test(start_paused = true)]
-async fn the_handshakes_under_way_are_bounded() {
-    let world = World::new();
-    let a = world.start_with(1, |settings| settings.limits.max_pending_inbound = 2);
-    world.registry.set(2, Vec::new());
-    let mut byte = [0; 1];
-
-    let mut first = world.open_to(1).await;
-    let mut second = world.open_to(1).await;
-    let started = Instant::now();
-    let mut third = world.open_to(1).await;
-    assert_eq!(within(third.read(&mut byte)).await.expect("closed"), 0);
-    assert_eq!(started.elapsed(), Duration::ZERO, "closed at once");
-    assert_eq!(a.stats().handshakes_refused_inbound, 1);
-    assert_eq!(a.stats().handshakes_failed_inbound, 0);
-
-    // The two that hold the places are given their second, and then the
-    // places are free: one for a handshake that completes, and one more.
-    assert_eq!(within(first.read(&mut byte)).await.expect("closed"), 0);
-    assert_eq!(within(second.read(&mut byte)).await.expect("closed"), 0);
-    assert!(about(started.elapsed(), Duration::from_secs(1)));
-    let _session = world.session_as(2, 1).await;
-    let _fourth = world.open_to(1).await;
-    let _fifth = world.open_to(1).await;
-    let mut sixth = world.open_to(1).await;
-    assert_eq!(within(sixth.read(&mut byte)).await.expect("closed"), 0);
-    assert_eq!(a.stats().handshakes_refused_inbound, 2);
-    assert_eq!(a.connected(), [identity(2)], "a session holds no place");
-}
-
 // An accept that fails because one connection was gone before it could be
 // handed over costs the connections behind it nothing: the listener asks
 // again at once. One that fails for a reason of the listener's own, as
@@ -1974,7 +1969,13 @@ fn link_with_no_key_for_an_emitter() -> Vec<u8> {
 #[tokio::test(start_paused = true)]
 async fn a_malformed_protocol_body_closes_with_close_violation() {
     let world = World::new();
-    let mut a = world.start(1);
+    // The peer comes back at once after each, and eleven times: neither
+    // the time it is left alone after a violation nor how often an
+    // identity may open a session is what this test is about.
+    let mut a = world.start_with(1, |settings| {
+        settings.limits.violation_cooloff = Duration::ZERO;
+        settings.limits.session_rate_per_identity = no_limit();
+    });
     world.registry.set(2, Vec::new());
     let truncated = payload_of(&published(2, 0, b"cut short"));
     let malformed: Vec<(&str, Vec<u8>)> = vec![

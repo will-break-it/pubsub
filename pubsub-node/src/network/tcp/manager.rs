@@ -57,6 +57,7 @@ use std::sync::MutexGuard;
 
 use tokio::time::Instant;
 
+use super::admission::Source;
 use super::dial::DialQueue;
 use super::frame::CloseReason;
 use super::peer::{Lane, Offered, Outbound, Running, SessionHandle};
@@ -118,6 +119,9 @@ pub(super) enum Installed {
     /// It is not: the node keeps the one it holds, or is shutting down.
     /// The reason is said to the peer and the session delivers nothing.
     Refused(CloseReason),
+    /// It is not, and nothing is said to the peer: the connection is
+    /// closed.
+    Dropped,
 }
 
 /// Whether a newly authenticated session takes the place of the one held
@@ -187,7 +191,8 @@ impl Shared {
 
     /// The send path: `payload` goes to the queue of `lane` of the session
     /// with `to`; with no session it waits for the dial to `to`, which is
-    /// started if none is under way.
+    /// started if none is under way. A payload for a peer that is left
+    /// alone after a violation is dropped, and starts no dial.
     ///
     /// A control frame that finds its queue full closes the session: the
     /// peer has not read for as long as it took to fill it.
@@ -199,6 +204,10 @@ impl Shared {
     ) -> Result<(), NetworkError> {
         if *to == self.self_id {
             self.stats.dropped_self.add();
+            return Ok(());
+        }
+        if self.is_cooling(to) {
+            self.stats.dropped_outbound_cooloff.add();
             return Ok(());
         }
         let mut table = self.table();
@@ -442,12 +451,14 @@ impl Shared {
     }
 
     /// Has the session with `peer`, if there is one, closed with `reason`.
-    pub(super) fn close_session(&self, peer: &PeerId, reason: CloseReason) {
+    /// Returns where its connection came from, of a session the peer
+    /// opened.
+    pub(super) fn close_session(&self, peer: &PeerId, reason: CloseReason) -> Option<Source> {
         let table = self.table();
         let entry = table.peers.get(peer);
-        if let Some(session) = entry.and_then(|entry| entry.session.as_ref()) {
-            session.close(reason);
-        }
+        let session = entry.and_then(|entry| entry.session.as_ref())?;
+        session.close(reason);
+        session.source
     }
 
     /// The node is shutting down: nothing more is taken to send, every

@@ -427,7 +427,7 @@ pub(super) async fn dial<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>, peer: P
     match reached {
         Ok(Some((stream, keys))) => {
             under_way.reached();
-            run_session(shared, peer, true, stream, keys).await;
+            run_session(shared, peer, None, stream, keys).await;
         }
         Ok(None) => under_way.without = Some("no_endpoint_answered"),
         Err(_) => under_way.without = Some("budget_spent"),

@@ -18,6 +18,9 @@
 //! - [`peer`] — the accepting side of the handshake, and the session that
 //!   follows a handshake of either side: a reader and a writer over the two
 //!   halves of a connection.
+//! - [`admission`] — what is remembered of those the node holds no
+//!   session with: the handshakes under way, how often a source and an
+//!   identity come, and who is left alone after a violation. No I/O.
 //! - [`manager`] — the table that says which session, if any, the node
 //!   holds with each peer: which of two sessions with one peer stays, and
 //!   the node being told when a session it held ended.
@@ -36,10 +39,13 @@
 //! the same peer stays; the node is told when a session it held ended;
 //! what a peer may send in a given time is bounded, class by class; a
 //! peer of which nothing is heard loses its session; and a node that
-//! shuts down has what waits written first. The limits on how many
-//! sessions and handshakes there are, and the waiting between dials, are
-//! not built yet.
+//! shuts down has what waits written first. The handshakes under way
+//! are bounded, as is how often a source opens a connection and an
+//! identity a session, and a peer that wrote something malformed is left
+//! alone for a while. The limit on how many sessions there are, and the
+//! waiting between dials, are not built yet.
 
+pub(crate) mod admission;
 pub(crate) mod dial;
 pub(crate) mod fabric;
 pub(crate) mod frame;
@@ -55,20 +61,21 @@ use std::future::pending;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::time::{sleep_until, timeout_at, Instant};
 
+use self::admission::{Book, Cooled, Entered, Source};
 use self::dial::Resolver;
 use self::fabric::{Fabric, TcpFabric};
 use self::frame::CloseReason;
 use self::limits::{Counters, TokenBucket};
 pub use self::limits::{QueueBound, Rate, TransportLimits, TransportStats};
 use self::manager::Table;
-use self::peer::{accept_session, deadline, run_session, Lane};
+use self::peer::{accept_session, deadline, run_session, Lane, Refused};
 use super::{
     Inbound, InboundWindow, Network, NetworkHandle, NetworkSender, PeerDirectory, SessionPolicy,
 };
@@ -264,7 +271,7 @@ impl<F: Fabric> Transport<F> {
             recovery_pace: Mutex::new(TokenBucket::new(limits.recovery_out_rate, 0)),
             stats: Counters::default(),
             window: Arc::new(InboundWindow::new(limits.inbound_window)),
-            pending: Arc::new(Semaphore::new(limits.max_pending_inbound)),
+            book: Mutex::new(Book::default()),
             lookups: Arc::new(Semaphore::new(limits.max_name_lookups)),
             limits,
             mailbox: OnceLock::new(),
@@ -391,9 +398,11 @@ impl TcpSender {
 
     /// The node's state reported `peer` for a link message it had no right
     /// to deliver: the session with it, if there is one, is closed with
-    /// `Close(Violation)`.
+    /// `Close(Violation)`, and the peer is left alone for a while
+    /// ([`violation_cooloff`](TransportLimits::violation_cooloff)).
     pub(crate) fn report_violation(&self, peer: &PeerId) {
-        self.shared.close_session(peer, CloseReason::Violation);
+        let source = self.shared.close_session(peer, CloseReason::Violation);
+        self.shared.cool_off(peer, source);
     }
 
     /// Shuts the network down, giving what the node has handed it the time
@@ -449,9 +458,10 @@ pub(crate) struct Shared {
     stats: Counters,
     /// The bound on the frames delivered to the node and not yet applied.
     window: Arc<InboundWindow>,
-    /// One place for each accepted connection whose handshake is under
-    /// way.
-    pending: Arc<Semaphore>,
+    /// What is remembered of those the node holds no session with. Taken
+    /// for a look or a change and never across a wait; after the table of
+    /// sessions when both are needed, never before it.
+    book: Mutex<Book>,
     /// One place for each name lookup in flight, held until the resolver
     /// is done with it.
     lookups: Arc<Semaphore>,
@@ -520,6 +530,110 @@ impl Shared {
         pace.take(u64::try_from(len).unwrap_or(u64::MAX), self.now_ms())
     }
 
+    fn book(&self) -> MutexGuard<'_, Book> {
+        // Nothing panics while it holds the book.
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place among the handshakes under way for a connection from
+    /// `from`, and what tells its task that it lost the place to a newer
+    /// connection. `None` for a connection that gets none: its source is
+    /// left alone after a violation, opened more connections than a
+    /// source may in the time, or has as many in their handshake as a
+    /// source may.
+    ///
+    /// When there are as many handshakes under way as there may be, the
+    /// oldest loses its place to this one.
+    fn place_for(self: &Arc<Self>, from: &SocketAddr) -> Option<(Place, oneshot::Receiver<()>)> {
+        let source = Source::of(from);
+        let now = self.now_ms();
+        let limits = &self.limits;
+        let (evict, evicted) = oneshot::channel();
+        let mut book = self.book();
+        if book.cooling.active(&Cooled::Source(source), now) {
+            return None;
+        }
+        let rate = limits.accept_rate_per_source;
+        if !book.accepts.take(&source, rate, now, limits.max_remembered) {
+            return None;
+        }
+        let entered = book.pending.enter(
+            source,
+            evict,
+            limits.max_pending_inbound,
+            limits.max_pending_per_source,
+        );
+        drop(book);
+        let Entered::Placed { id, evicted: lost } = entered else {
+            return None;
+        };
+        self.tell_evicted(lost);
+        let place = Place {
+            shared: Arc::clone(self),
+            id,
+        };
+        Some((place, evicted))
+    }
+
+    /// Tells a connection that lost its place among the handshakes that
+    /// it did.
+    fn tell_evicted(&self, lost: Option<oneshot::Sender<()>>) {
+        if let Some(lost) = lost {
+            // Its task may have ended on its own just now.
+            let _ = lost.send(());
+            self.stats.handshakes_evicted_inbound.add();
+        }
+    }
+
+    /// The connection at `place` claims `identity`, and the node means to
+    /// answer it: when as many others in their handshake claim the same
+    /// as may, the oldest of them loses its place.
+    fn claim(&self, place: u64, identity: &PeerId) {
+        let per_identity = self.limits.max_pending_per_identity;
+        let lost = self.book().pending.claim(place, identity, per_identity);
+        self.tell_evicted(lost);
+    }
+
+    /// Whether `peer` is left alone after a violation.
+    fn is_cooling(&self, peer: &PeerId) -> bool {
+        let now = self.now_ms();
+        let whom = Cooled::Identity(peer.clone());
+        self.book().cooling.active(&whom, now)
+    }
+
+    /// `peer` wrote something malformed under its own key, or the node's
+    /// state reported it: it is left alone for a while, and so is where
+    /// its connection came from, if it opened it.
+    fn cool_off(&self, peer: &PeerId, source: Option<Source>) {
+        let now = self.now_ms();
+        let cooloff = self.limits.violation_cooloff.as_millis();
+        let until = now.saturating_add(u64::try_from(cooloff).unwrap_or(u64::MAX));
+        let at_most = self.limits.max_remembered;
+        let mut book = self.book();
+        let whom = Cooled::Identity(peer.clone());
+        book.cooling.start(whom, until, now, at_most);
+        if let Some(source) = source {
+            book.cooling
+                .start(Cooled::Source(source), until, now, at_most);
+        }
+        drop(book);
+        self.stats.cooloffs_started.add();
+    }
+
+    /// Whether `peer`, which completed a handshake, may open a session
+    /// now: an identity opens so many in a time and no more. Counted
+    /// either way.
+    fn session_in_rate(&self, peer: &PeerId) -> bool {
+        let now = self.now_ms();
+        let rate = self.limits.session_rate_per_identity;
+        let at_most = self.limits.max_remembered;
+        let may = self.book().sessions.take(peer, rate, now, at_most);
+        if !may {
+            self.stats.sessions_refused_rate.add();
+        }
+        may
+    }
+
     fn next_session_number(&self) -> u64 {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }
@@ -556,10 +670,24 @@ impl Shared {
     }
 }
 
+/// A place among the handshakes under way, from the accept to the end of
+/// the handshake: given back when this is dropped.
+struct Place {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.shared.book().pending.leave(self.id);
+    }
+}
+
 /// The listener's loop: each connection the fabric accepts is given a
-/// place among the handshakes under way, or closed at once when there is
-/// none, and a task of its own that runs its handshake and, if that
-/// completes, its session.
+/// place among the handshakes under way ([`Shared::place_for`]), or
+/// closed at once when it gets none, and a task of its own that runs its
+/// handshake and, if that completes, its session. A connection that loses
+/// its place to a newer one is closed where it is.
 ///
 /// An accept that fails is counted. When the failure is the listener's
 /// own the loop pauses before it asks again; when it is one connection's,
@@ -600,7 +728,7 @@ async fn accept_connections<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>) {
             }
         };
         let accepted = Instant::now();
-        let Ok(place) = Arc::clone(&shared.pending).try_acquire_owned() else {
+        let Some((place, mut evicted)) = shared.place_for(&from) else {
             shared.stats.handshakes_refused_inbound.add();
             tracing::debug!(
                 target: "pubsub_node::network::tcp",
@@ -611,10 +739,15 @@ async fn accept_connections<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>) {
         };
         let session = Arc::clone(&shared);
         shared.spawn(async move {
-            let outcome = accept_session(&session, &mut stream, accepted).await;
+            let outcome = tokio::select! {
+                outcome = accept_session(&session, &mut stream, accepted, place.id) => outcome,
+                // Nothing is sent but the word that the place is lost.
+                Ok(()) = &mut evicted => Err(Refused::Evicted),
+            };
             drop(place);
+            let source = Some(Source::of(&from));
             match outcome {
-                Ok((peer, keys)) => run_session(session, peer, false, stream, keys).await,
+                Ok((peer, keys)) => run_session(session, peer, source, stream, keys).await,
                 Err(refused) => {
                     session.stats.handshakes_failed_inbound.add();
                     // At debug: whoever can open a connection can cause

@@ -135,6 +135,13 @@ impl TokenBucket {
         }
         Err(u64::try_from(short.div_ceil(self.refill)).unwrap_or(u64::MAX))
     }
+
+    /// Whether the bucket holds all it can at `now_ms`: one that does is
+    /// as good as new.
+    pub(crate) fn is_full(&mut self, now_ms: u64) -> bool {
+        self.refilled(now_ms);
+        self.credit >= self.capacity
+    }
 }
 
 /// The bounds of the transport.
@@ -148,9 +155,32 @@ pub struct TransportLimits {
     /// length field says more is refused before its payload is read. Never
     /// above [`MAX_FRAME_PAYLOAD`], which is a constant of the protocol.
     pub max_frame_payload: usize,
-    /// How many accepted connections may be in their handshake at once. A
-    /// connection accepted beyond that is closed at once.
+    /// How many accepted connections may be in their handshake at once.
+    /// When there are as many, the one that has been in it longest is
+    /// closed for the next that is accepted.
     pub max_pending_inbound: usize,
+    /// How many of those may come from one source: an IPv4 address, or
+    /// the first 64 bits of an IPv6 address. A connection beyond that is
+    /// closed at once.
+    pub max_pending_per_source: usize,
+    /// How many of those may claim one identity, of the connections the
+    /// node means to answer. One more takes the place of the oldest of
+    /// them. One at least.
+    pub max_pending_per_identity: usize,
+    /// How often one source may open a connection. A connection beyond
+    /// that is closed at once.
+    pub accept_rate_per_source: Rate,
+    /// How often one identity may open a session: handshakes of it that
+    /// complete. One beyond that is closed without a word.
+    pub session_rate_per_identity: Rate,
+    /// For how long a peer that wrote something malformed under its own
+    /// key is left alone: its connections are not answered, nor any from
+    /// where its connection came, and nothing is sent to it.
+    pub violation_cooloff: Duration,
+    /// How many sources and identities the transport remembers for each
+    /// of its counts of them. What a count does when it is full is said
+    /// where the count is.
+    pub max_remembered: usize,
     /// How long an accepted connection is given to deliver its Hello.
     pub hello_timeout: Duration,
     /// How long a handshake is given: on the accepting side from the
@@ -260,6 +290,16 @@ impl Default for TransportLimits {
         Self {
             max_frame_payload: MAX_FRAME_PAYLOAD,
             max_pending_inbound: 64,
+            max_pending_per_source: 4,
+            max_pending_per_identity: 2,
+            accept_rate_per_source: Rate::per_second(16, 2),
+            session_rate_per_identity: Rate {
+                burst: 8,
+                refill: 1,
+                per: Duration::from_secs(5),
+            },
+            violation_cooloff: Duration::from_secs(60),
+            max_remembered: 4_096,
             hello_timeout: Duration::from_secs(1),
             handshake_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(5),
@@ -316,8 +356,9 @@ impl TransportLimits {
     /// The limits the transport runs with for these.
     ///
     /// - The frame size is at least 1 and at most [`MAX_FRAME_PAYLOAD`].
-    /// - The connections in their handshake and the name lookups in flight
-    ///   are at most what a semaphore counts.
+    /// - The name lookups in flight are at most what a semaphore counts.
+    /// - One identity may be claimed by one connection in its handshake at
+    ///   least.
     /// - Each of a session's three queues holds one frame at least.
     /// - Each queue has room, in bytes, for one frame of the largest size.
     /// - Each rate has a burst of one at least and brings one at least,
@@ -330,7 +371,7 @@ impl TransportLimits {
     #[must_use]
     pub fn effective(mut self) -> Self {
         self.max_frame_payload = self.max_frame_payload.clamp(1, MAX_FRAME_PAYLOAD);
-        self.max_pending_inbound = self.max_pending_inbound.min(Semaphore::MAX_PERMITS);
+        self.max_pending_per_identity = self.max_pending_per_identity.max(1);
         self.max_name_lookups = self.max_name_lookups.min(Semaphore::MAX_PERMITS);
         for queue in [
             &mut self.control_queue,
@@ -351,6 +392,8 @@ impl TransportLimits {
             &mut self.ping_in,
             &mut self.unknown_kind_in,
             &mut self.recovery_out_rate,
+            &mut self.accept_rate_per_source,
+            &mut self.session_rate_per_identity,
         ] {
             *rate = rate.effective();
         }
@@ -432,6 +475,18 @@ pub struct TransportStats {
     /// Frames a session held back, reading nothing meanwhile, because its
     /// peer had sent more of their class than it may in the time.
     pub frames_delayed_inbound: u64,
+    /// Connections in their handshake that were closed for a newer one:
+    /// the oldest when there were as many as there may be, or the oldest
+    /// of those that claimed one identity.
+    pub handshakes_evicted_inbound: u64,
+    /// Handshakes a peer completed more often than an identity may, each
+    /// closed without a word.
+    pub sessions_refused_rate: u64,
+    /// Times a peer was left alone after it wrote something malformed
+    /// under its own key, or the node's state reported it.
+    pub cooloffs_started: u64,
+    /// Frames for a peer that is left alone, dropped.
+    pub dropped_outbound_cooloff: u64,
 }
 
 /// The counts behind a [`TransportStats`], each one an atomic so that every
@@ -462,6 +517,10 @@ pub(crate) struct Counters {
     pub(crate) pongs_sent: Count,
     pub(crate) sessions_timed_out: Count,
     pub(crate) frames_delayed_inbound: Count,
+    pub(crate) handshakes_evicted_inbound: Count,
+    pub(crate) sessions_refused_rate: Count,
+    pub(crate) cooloffs_started: Count,
+    pub(crate) dropped_outbound_cooloff: Count,
 }
 
 impl Counters {
@@ -492,6 +551,10 @@ impl Counters {
             pongs_sent: self.pongs_sent.get(),
             sessions_timed_out: self.sessions_timed_out.get(),
             frames_delayed_inbound: self.frames_delayed_inbound.get(),
+            handshakes_evicted_inbound: self.handshakes_evicted_inbound.get(),
+            sessions_refused_rate: self.sessions_refused_rate.get(),
+            cooloffs_started: self.cooloffs_started.get(),
+            dropped_outbound_cooloff: self.dropped_outbound_cooloff.get(),
         }
     }
 }
@@ -535,6 +598,10 @@ mod tests {
         let limits = TransportLimits::default();
         assert_eq!(limits.max_frame_payload, 1_048_576);
         assert_eq!(limits.max_pending_inbound, 64);
+        assert_eq!(limits.max_pending_per_source, 4);
+        assert_eq!(limits.max_pending_per_identity, 2);
+        assert_eq!(limits.violation_cooloff, Duration::from_secs(60));
+        assert_eq!(limits.max_remembered, 4_096);
         assert_eq!(limits.hello_timeout, Duration::from_secs(1));
         assert_eq!(limits.handshake_timeout, Duration::from_secs(5));
         assert_eq!(limits.connect_timeout, Duration::from_secs(5));
@@ -592,6 +659,8 @@ mod tests {
         assert_eq!(limits.ping_in, rate(4, 1, 5 * second));
         assert_eq!(limits.unknown_kind_in, rate(1_024, 1_024, 60 * second));
         assert_eq!(limits.recovery_out_rate, rate(8_388_608, 4_194_304, second));
+        assert_eq!(limits.accept_rate_per_source, rate(16, 2, second));
+        assert_eq!(limits.session_rate_per_identity, rate(8, 1, 5 * second));
         assert_eq!(limits.clone().effective(), limits);
     }
 
@@ -619,6 +688,8 @@ mod tests {
             ping_in: nothing,
             unknown_kind_in: nothing,
             recovery_out_rate: nothing,
+            accept_rate_per_source: nothing,
+            session_rate_per_identity: nothing,
             ..TransportLimits::default()
         }
         .effective();
@@ -632,6 +703,8 @@ mod tests {
             none.ping_in,
             none.unknown_kind_in,
             none.recovery_out_rate,
+            none.accept_rate_per_source,
+            none.session_rate_per_identity,
         ] {
             assert_eq!(rate, least);
         }
@@ -784,7 +857,9 @@ mod tests {
             let _ = bucket.take(taken, 0);
             // The burst at one token a period, at the slowest.
             let full_by = rate.burst * u64::try_from(rate.per.as_millis()).expect("small");
+            prop_assert!(bucket.is_full(full_by));
             prop_assert_eq!(bucket.take(rate.burst, full_by), Ok(()));
+            prop_assert!(!bucket.is_full(full_by), "and is not while it has less");
             prop_assert!(bucket.take(1, full_by).is_err());
         }
     }
@@ -803,6 +878,9 @@ mod tests {
         let none = TransportLimits {
             max_frame_payload: 0,
             max_pending_inbound: 0,
+            max_pending_per_source: 0,
+            max_pending_per_identity: 0,
+            max_remembered: 0,
             max_name_lookups: 0,
             control_queue: nothing,
             data_queue: nothing,
@@ -813,6 +891,9 @@ mod tests {
         .effective();
         assert_eq!(none.max_frame_payload, 1);
         assert_eq!(none.max_pending_inbound, 0, "none is a setting");
+        assert_eq!(none.max_pending_per_source, 0, "and here");
+        assert_eq!(none.max_remembered, 0, "and here");
+        assert_eq!(none.max_pending_per_identity, 1);
         assert_eq!(none.max_name_lookups, 0, "and here");
         for queue in [none.control_queue, none.data_queue, none.recovery_queue] {
             assert_eq!(
@@ -847,7 +928,11 @@ mod tests {
         }
         .effective();
         assert_eq!(all.max_frame_payload, MAX_FRAME_PAYLOAD);
-        assert_eq!(all.max_pending_inbound, Semaphore::MAX_PERMITS);
+        assert_eq!(
+            all.max_pending_inbound,
+            usize::MAX,
+            "no semaphore counts it"
+        );
         assert_eq!(all.max_name_lookups, Semaphore::MAX_PERMITS);
         let widened = QueueBound {
             frames: usize::MAX,
@@ -893,6 +978,10 @@ mod tests {
         counters.pongs_sent.add_many(23);
         counters.sessions_timed_out.add_many(24);
         counters.frames_delayed_inbound.add_many(25);
+        counters.handshakes_evicted_inbound.add_many(26);
+        counters.sessions_refused_rate.add_many(27);
+        counters.cooloffs_started.add_many(28);
+        counters.dropped_outbound_cooloff.add_many(29);
         assert_eq!(
             counters.snapshot(),
             TransportStats {
@@ -920,6 +1009,10 @@ mod tests {
                 pongs_sent: 23,
                 sessions_timed_out: 24,
                 frames_delayed_inbound: 25,
+                handshakes_evicted_inbound: 26,
+                sessions_refused_rate: 27,
+                cooloffs_started: 28,
+                dropped_outbound_cooloff: 29,
             }
         );
     }

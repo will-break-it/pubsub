@@ -81,6 +81,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
+use super::admission::Source;
 use super::dial::fresh_secret;
 use super::frame::{
     close_payload, parse_payload, ping_payload, pong_payload, CloseReason, FrameError,
@@ -422,6 +423,8 @@ pub(super) struct SessionHandle {
     pub(super) number: u64,
     /// Whether this node opened the session's connection.
     pub(super) dialled: bool,
+    /// Where the connection came from, of a session the peer opened.
+    pub(super) source: Option<Source>,
     /// The frames that wait to be written on it.
     pub(super) outbound: Arc<Outbound>,
     /// Whether it is the session the node holds with its peer.
@@ -935,10 +938,27 @@ impl Drop for Running {
     }
 }
 
+/// What the node makes of a session whose handshake completed: one with a
+/// peer that is left alone after a violation is dropped, and of every
+/// other the table of sessions decides.
+fn take_or_drop(shared: &Shared, peer: &PeerId, session: SessionHandle) -> Installed {
+    if !shared.is_cooling(peer) {
+        return shared.install(peer, session);
+    }
+    if session.dialled {
+        // The dial this session came of is over, and what waited for it
+        // is not written to a peer that is left alone.
+        shared.dial_failed(peer, "cooling_off");
+    }
+    Installed::Dropped
+}
+
 /// Runs the session that a completed handshake gave, until it ends.
 ///
-/// `dialled` says whether this node opened the connection. The table of
-/// sessions decides whether the node holds it
+/// `source` is where the connection came from, of one the peer opened,
+/// and nothing for one this node dialled. A session with a peer that is
+/// left alone after a violation is closed without a word. Otherwise the
+/// table of sessions decides whether the node holds it
 /// ([`Shared::install`](super::Shared)): beside a session it already holds
 /// with `peer`, one of the two goes. A session the node does not take is
 /// told so, `Close(Duplicate)`, and delivers nothing; one that it takes
@@ -951,13 +971,14 @@ impl Drop for Running {
 pub(super) async fn run_session<S>(
     shared: Arc<Shared>,
     peer: PeerId,
-    dialled: bool,
+    source: Option<Source>,
     stream: S,
     keys: SessionKeys,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let _running = Running::new(&shared);
+    let dialled = source.is_none();
     let limit = shared.limits.max_frame_payload;
     let (read_half, write_half): (ReadHalf<S>, WriteHalf<S>) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read_half, Opener::new(keys.recv, limit));
@@ -971,16 +992,15 @@ pub(super) async fn run_session<S>(
     let gate = Arc::new(Gate::default());
     let (decision, mut decision_made) = watch::channel(Decision::Open);
     let number = shared.next_session_number();
-    let installed = shared.install(
-        &peer,
-        SessionHandle {
-            number,
-            dialled,
-            outbound: Arc::clone(&outbound),
-            gate: Arc::clone(&gate),
-            decision,
-        },
-    );
+    let handle = SessionHandle {
+        number,
+        dialled,
+        source,
+        outbound: Arc::clone(&outbound),
+        gate: Arc::clone(&gate),
+        decision,
+    };
+    let installed = take_or_drop(&shared, &peer, handle);
     shared.stats.sessions_established.add();
     // At debug, this and the session's end: nothing yet limits how often a
     // registered peer opens a session, so at a level an operator reads by
@@ -998,6 +1018,8 @@ pub(super) async fn run_session<S>(
         // Not the node's session with the peer: nothing is read from it
         // and nothing is written on it but the reason.
         Installed::Refused(reason) => End::Closing(reason),
+        // Nor this one, and nothing is said on it.
+        Installed::Dropped => End::Lost,
         Installed::Held => {
             // The writer outside the runtime's count of operations: the
             // reader, which is asked first, may have used all of it.
@@ -1055,6 +1077,11 @@ pub(super) async fn run_session<S>(
     if said == Some(CloseReason::Violation) {
         shared.stats.violations.add();
     }
+    if end == End::Violation {
+        // What the session's reader found. What the node's state
+        // reported started its own.
+        shared.cool_off(&peer, source);
+    }
     if let Some(reason) = said {
         let parting = async {
             if writer.say_close(reason).await.is_ok() {
@@ -1107,11 +1134,19 @@ pub(super) enum Refused {
     /// has no use to the node: it shares no topic with the node on which
     /// the pair passes the gate, and the node holds no link with it.
     Inadmissible,
+    /// The identity the Hello claims is left alone after a violation.
+    CoolingOff,
     /// The Reply could not be made or written, or the Finish did not
     /// arrive in time.
     NoFinish,
     /// The Finish does not prove the identity the Hello claimed.
     NotProven,
+    /// The identity proved itself, and has opened more sessions than an
+    /// identity may in the time.
+    TooOften,
+    /// The connection lost its place among the handshakes under way to a
+    /// newer one.
+    Evicted,
 }
 
 /// The accepting side of the handshake over a connection accepted at
@@ -1123,14 +1158,19 @@ pub(super) enum Refused {
 /// 1. Exactly 129 bytes within the deadline of the Hello.
 /// 2. The magic and the version; then the deployment, the responder named
 ///    and that the initiator is not this node. Comparisons of bytes.
-/// 3. The identity claimed is parsed as a key, and must be registered; and,
-///    once the node has given its answers about its peers, a session with
-///    it must have a use to the node
-///    ([`SessionPolicy`](crate::network::SessionPolicy)).
+/// 3. The identity claimed is parsed as a key, and must be registered and
+///    not be left alone after a violation; and, once the node has given
+///    its answers about its peers, a session with it must have a use to
+///    the node ([`SessionPolicy`](crate::network::SessionPolicy)). Then
+///    the connection, which has the place `place` among the handshakes
+///    under way, claims the identity there: of the connections that claim
+///    one identity only so many are answered at once.
 /// 4. One ephemeral key, one signature, and the Reply.
 /// 5. Exactly 64 bytes within the deadline of the handshake, counted from
 ///    `accepted`; the signature must verify under the identity claimed.
 /// 6. Only then the Diffie–Hellman value and the keys.
+/// 7. An identity that proved itself opens so many sessions in a time
+///    and no more.
 ///
 /// The identity a Hello claims is a claim. Nothing here looks at, or
 /// changes, what the node holds for that identity: a session it has, or a
@@ -1139,6 +1179,7 @@ pub(super) async fn accept_session<S>(
     shared: &Shared,
     stream: &mut S,
     accepted: Instant,
+    place: u64,
 ) -> Result<(PeerId, SessionKeys), Refused>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1158,6 +1199,9 @@ where
     if !shared.directory.is_registered(&initiator) {
         return Err(Refused::Unregistered);
     }
+    if shared.is_cooling(&initiator) {
+        return Err(Refused::CoolingOff);
+    }
     // Until the node has given its answers, registration is all that is
     // asked.
     if let Some(policy) = shared.policy() {
@@ -1165,6 +1209,7 @@ where
             return Err(Refused::Inadmissible);
         }
     }
+    shared.claim(place, &initiator);
 
     let (responder, reply) = Responder::reply(
         hello,
@@ -1186,6 +1231,9 @@ where
     let keys = responder
         .on_finish(&finish, shared.verifier.as_ref())
         .map_err(|_| Refused::NotProven)?;
+    if !shared.session_in_rate(&initiator) {
+        return Err(Refused::TooOften);
+    }
     Ok((initiator, keys))
 }
 
@@ -1544,6 +1592,7 @@ mod tests {
     fn handle() -> (SessionHandle, watch::Receiver<Decision>) {
         let (decision, decision_made) = watch::channel(Decision::Open);
         let handle = SessionHandle {
+            source: None,
             number: 0,
             dialled: false,
             outbound: Outbound::new(),
