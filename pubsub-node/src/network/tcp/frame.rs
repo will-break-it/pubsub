@@ -177,6 +177,13 @@ fn nonce(data: &[u8]) -> Result<u64, FrameError> {
 }
 
 /// `kind ‖ nonce`, the nonce big-endian.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no session sends a Ping or answers one until the keep-alive exists"
+    )
+)]
 fn nonce_payload(kind: u8, nonce: u64) -> [u8; 1 + NONCE_LEN] {
     let mut payload = [kind; 1 + NONCE_LEN];
     payload[1..].copy_from_slice(&nonce.to_be_bytes());
@@ -192,11 +199,25 @@ pub(crate) fn protocol_payload(message_bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The payload of a Ping: `0x01 ‖ nonce`, the nonce big-endian.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no session sends a Ping or answers one until the keep-alive exists"
+    )
+)]
 pub(crate) fn ping_payload(nonce: u64) -> [u8; 1 + NONCE_LEN] {
     nonce_payload(TYPE_PING, nonce)
 }
 
 /// The payload of a Pong: `0x02 ‖ nonce`, the nonce big-endian.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no session sends a Ping or answers one until the keep-alive exists"
+    )
+)]
 pub(crate) fn pong_payload(nonce: u64) -> [u8; 1 + NONCE_LEN] {
     nonce_payload(TYPE_PONG, nonce)
 }

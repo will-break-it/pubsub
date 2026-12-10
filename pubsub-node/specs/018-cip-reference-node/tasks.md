@@ -2018,7 +2018,43 @@ under; what the TCP sender does with it is this package's and WP24's (the
 cool-off). The test network `network::probe` gives a test the other end of
 one node's handle, with a window or without.
 
-- [ ] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
+**Note (as built)**: the package has no decision record; what it decides
+is in `deviations.md` (W22-1 to W22-12). In short: the network is
+`TcpNetwork`, a transport over a `Fabric` (`src/network/tcp/fabric.rs`),
+which is the only file that names a TCP socket; the table of sessions is
+a map under a lock in `src/network/tcp/mod.rs` and there is no manager
+task yet (W22-3); the newest authenticated session with a peer replaces
+the one held, whoever opened each (W22-4); the limits that exist are in
+`src/network/tcp/limits.rs` (W22-10); and the tests of everything that
+depends on time are inside the crate, over pipes in memory and a paused
+clock, while `tests/tcp_transport.rs` runs on loopback sockets through
+the public interface (W22-11). The owner's question whether another
+transport than TCP could be supported is answered in W22-2, for ADR 0056
+to record.
+
+**Note (after the review)**: fourteen findings, F225 to F238
+(`analysis.md`, addendum 34; `deviations.md`, W22-13). Twelve are fixed:
+a session's writer runs outside the runtime's count of operations and
+keeps its own; a dropped handle's reason stands; a deadline the clock
+cannot count to is none; the name lookups in flight are bounded
+(`max_name_lookups`); the listener pauses only for a failure of its own;
+a dial that panics is a dial that failed; the transport's decisions have
+events, and a session's two are at debug; four rules gained tests and
+one test lost its wall-clock assertion. Two are one finding about the
+subject line of `46aab56`, which the lead reworded before the push
+with the trailer of `6c3501c`. 106 tests of the package where there were 93; 2,235 pass in
+all.
+
+**Note (after the check of those fixes)**: two findings, F239 and F240
+(`analysis.md`, addendum 35; `deviations.md`, W22-13 and W22-6).
+`dial.failed` is at debug: the node answers a peer's requests, so a peer
+that cannot be dialled had the event said once for each request it sent.
+And the bound on name lookups lowered what it takes to leave names
+unresolved from 512 lookups that never return to eight, which two or
+three registry entries can hold; recorded, and left to the backoff of
+WP24. No test added or changed.
+
+- [x] T081 [US5] Tests first (loopback, ephemeral ports, waits on state not on
       time), failing for the right reason before T082: two networks exchange
       link and dissemination messages; a different deployment yields no
       session; an unregistered initiator is refused; a hello slower than one
@@ -2026,20 +2062,45 @@ one node's handle, with a window or without.
       protocol body closes with `Close(Violation)`; the address policy table;
       endpoints are tried in order and the first success wins; a send before
       the session exists is queued and delivered after the handshake;
-      registering an identity other than the signer's fails.
-- [ ] T082 [US5] Implement. Scope: DESIGN 13.2 (both procedures and their
+      registering an identity other than the signer's fails. Done, with two
+      differences that `deviations.md` records (W22-11). The tests were
+      not written first: the bodies came before them, and in place of a
+      failing first run each rule was broken in the code, one change at a
+      time, to see a test fail: 52 changes, of which 50 fail a test, and
+      the two that fail nothing are explained there. And the tests of
+      every rule that depends on time run inside the crate, over pipes in
+      memory and a paused clock (`src/network/tcp/tests.rs`), not on
+      sockets; `tests/tcp_transport.rs` has twelve tests on loopback
+      sockets through the public interface. 93 tests in all, each of the
+      plan's ten among them by the name W22-11 gives.
+- [x] T082 [US5] Implement. Scope: DESIGN 13.2 (both procedures and their
       deadlines), 13.4 (`TcpConfig`, `TcpNetwork::bind`), 13.5 (send path);
       App C 2.6 (dial procedure, address policy). One session per peer,
       protocol frames in both directions, the registered check. No limits
       beyond the frame size yet. Adds tokio features `net`, `io-util`. Files:
       `Cargo.toml`, `src/network/tcp/{mod,peer,dial}.rs`,
-      `tests/tcp_transport.rs`.
-- [ ] T083 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      `tests/tcp_transport.rs`. Also new: `src/network/tcp/fabric.rs`,
+      `src/network/tcp/limits.rs` and `src/network/tcp/tests.rs`; also
+      changed: `Cargo.lock`, `src/network/mod.rs`, `src/lib.rs`,
+      `src/wire/mod.rs`, and an attribute each on five items of
+      `src/network/tcp/frame.rs` and `src/network/tcp/session.rs`
+      (W22-1). "No limits beyond the frame size" was not kept to the
+      letter: every read, every handshake under way, every deadline and
+      every queue the code has is bounded (W22-5 to W22-8, W22-10), since
+      what arrives before a handshake completes comes from anyone; the
+      limits on sessions and on what a session sends are WP24's.
+- [x] T083 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: new module only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: 2,222 tests pass, 93 of them
+      new (2,005 in the library, 1,924 before, and the twelve of
+      `tests/tcp_transport.rs`); the six pin tests pass with their recorded
+      digests and no other file under `tests/` changed; no file under
+      `src/experiments/` or `src/bin/experiments.rs` names the network.
+      The lock file was resolved once without `--locked` for the two tokio
+      features and is committed with them.
 
 ---
 
@@ -2120,6 +2181,58 @@ ask itself. Three things follow for this package.
    `Node::shutdown` awaits nothing after its loop: the deadline is a limit
    of the transport (`shutdown_flush`), which this package brings.
 
+**Note (from WP22)**: what this package finds built (`deviations.md`,
+W22-3, W22-4, W22-7, W22-9). There is no `manager.rs`: the table is
+`Shared::table` in `src/network/tcp/mod.rs`, a map from peer to an entry
+of an optional session and an optional queue of frames that wait for a
+dial, changed by `offer`, `install`, `dial_failed`, `session_ended` and
+`close_session` and by nothing else. `install` is where a second
+authenticated session with a peer meets the first: today the newest
+replaces the one held and that one is closed with `Close(Duplicate)`,
+its queued frames lost; `resolve_collision` and `Collision`
+(`session.rs`) are not called and expect dead code, as do
+`ping_payload`, `pong_payload` and `nonce_payload` (`frame.rs`) and, in
+`src/network/mod.rs`, `Inbound::PeerDisconnected`: each attribute goes
+with the package that uses the item. `install` is told which side
+opened the session (`dialled`) and does not keep it; the collision rule
+needs it kept. An inbound Hello touches nothing the node holds for the
+identity it claims: the frames that wait for a dial are taken by an
+inbound session only once it is authenticated, and the dial is never
+cancelled, so the forged-Hello test of T084 can be written against the
+code as it is. A session is one task (`peer::run_session`) that waits
+on the node's decision to close, the reading loop and the writing loop;
+the reader is dropped when the session's end is decided, so a frame it
+was waiting to deliver is given up (the first of the three things the
+note from WP21 asks), and the place to say `Inbound::PeerDisconnected`
+is after that point, where `session_ended` is called. A session has one
+queue (`peer::OutboundQueue`, bounded in frames and bytes, the newest
+dropped when full); the writer is safe to stop in the middle of a frame
+(`FrameWriter` keeps how much was written), which the three queues and
+`flush_and_close` can rely on, and `say_close` finishes the frame under
+way before the Close. After its end is decided a session reads and
+discards for at most `close_drain` and delivers nothing. Dropping the
+network and its handles ends every task without a Close;
+`flush_and_close` is this package's. The harness of the in-crate tests
+is `src/network/tcp/tests.rs` (`World`, `Node`, and `Raw`, the test's
+own end of a session, which can say what no node would); the loopback
+tests through the public interface are in `tests/tcp_transport.rs`.
+
+**Note (from the review of WP22)**: three things the session loop needs
+kept (`deviations.md`, W22-7, W22-13). The writing loop runs under
+`tokio::task::unconstrained`, because the reader, asked before it in the
+same task, uses up the runtime's count of operations whenever its peer
+keeps sending; in return the writer gives its turn back after
+`FRAMES_PER_TURN` frames. Whatever the three queues and
+`flush_and_close` make of `write_frames`, both have to stay true, and
+`a_peer_that_floods_is_still_written_to` and
+`a_peer_that_floods_and_reads_nothing_loses_its_session_at_the_write_deadline`
+(`tests.rs`) hold them; a test with a flood steps the clock by hand
+(`until_stepped`), since a runtime that is never idle does not move a
+paused clock. A session that is replaced can see its queue close before
+it sees its reason (`Stopped::HandleGone`, `end_of_writing`): moving the
+queued frames has to work in that order. And `Raw::flood` and
+`DuplexNet::fail_accept` are there for the tests of this package.
+
 - [ ] T084 [US5] Tests first, failing for the right reason before T085: a
       simultaneous open from both sides ends with exactly one session, the one
       initiated by the smaller key, and no queued message is lost; **a forged
@@ -2163,6 +2276,62 @@ of `session_admissible` ("a pending or active dial to the peer") does not
 hold for a peer that reconnects in between; the second clause (a candidate
 that passes the gate) is the one that can admit it, and the truth table
 of this package should have that row.
+
+**Note (from WP22)**: what this package finds built, and what ADR 0056
+has to record of it (`deviations.md`, W22-2, W22-5, W22-6, W22-10).
+
+- *For the ADR.* The tokio features `net` and `io-util` were added by
+  WP22 (`analysis.md`, C2). And W22-2: the owner asked whether the node
+  is bound to TCP. The transport is bound to an ordered, reliable byte
+  stream behind `Fabric`, not to TCP; QUIC with one bidirectional
+  stream for a connection would be a second fabric with nothing above
+  the seam changed; bare UDP would need a new session version. What a
+  second fabric needs and nothing has: the registry endpoint has no
+  protocol tag (a host and a port), so a dialler cannot tell which
+  fabric listens there, and that is a question for the datum and the
+  CIP; the network holds one fabric and is named for TCP; and the
+  limits and the backoff this package keys on a source or a socket
+  address have to include the fabric, and over UDP hold only after the
+  address is validated. The ADR should state the seam as a decision and
+  these as its open ends.
+- *The pending handshakes* are bounded by a count
+  (`max_pending_inbound`, a semaphore in `Shared`): a connection beyond
+  it is closed at once. The table with eviction of the oldest and two
+  per claimed identity (DESIGN 13.2) takes its place; the place is held
+  from the accept to the end of the handshake and not during the
+  session.
+- *After a refused Hello, a violation or a failed dial nothing is
+  remembered*: no cool-off, no backoff. `Shared::dial_failed` drops the
+  waiting frames and the next send dials again; `End::Violation` in
+  `peer::run_session` and `TcpSender::report_violation` are where a
+  cool-off starts. `accept_session` asks `is_registered` and nothing
+  else; `SessionPolicy::admissible` belongs after it.
+- *Ping and Pong* are read and dropped and no Ping is sent; the session
+  has no idle or dead timer. A silent peer is noticed when a write is
+  not taken for `write_timeout`.
+- *The address policy* refuses more than App C 2.6 lists (W22-6); the
+  backoff keyed on a socket address sees addresses after it.
+- *`TransportLimits`* has the fields WP22 reads, `TransportStats` the
+  counts it makes, and `TcpConfig` no `jitter_seed`. `effective()` is
+  where a new limit that could make the code panic is clamped.
+- *From the review of WP22* (`deviations.md`, W22-6, W22-13). The name
+  lookups in flight are bounded by `max_name_lookups` (8), and a lookup
+  the dial gave up on holds its place until the system's resolver
+  returns. Names that never resolve can therefore hold every place
+  while the node keeps sending to their peers: the backoff has to
+  cover a name that did not resolve (keyed on the identity and the
+  endpoint, there being no address), so that it is not looked up again
+  at once. `session.established` and `session.closed` are at debug
+  because nothing limits how often a registered peer opens a session;
+  with the limits of this package they can be at info. `dial.failed`
+  is at debug for the same reason: the node answers a peer's requests,
+  so a peer that cannot be dialled has it said once for each request
+  (F239). With the backoff it is said once for a backoff period and
+  can be at info. Until the backoff exists, two or three registry
+  entries with names that never resolve can hold all eight places
+  (one dial holds up to three), where it took 512 such lookups before
+  the bound (F240, W22-6).
+- The tokio dev feature `test-util` is already in `Cargo.toml`.
 
 - [ ] T087 [US5] Tests first, failing for the right reason before T088: a full
       pending table evicts the oldest and the newest proceeds; a third pending
@@ -3481,9 +3650,107 @@ the epoch; nothing produces either yet.
 
 ---
 
+## WP40 — Signature scheme tags in the registry
+
+**Story**: US10 · **Depends on**: WP30, WP38 · **Size**: M · **ADR**: 0065
+(begun)
+
+**Note**: added on 2026-12-09 with `design/post-quantum-frozen.md` (App F),
+after the owner agreed to post-quantum publisher signatures: one signature
+per message, a scheme per publisher key (Ed25519 or SLH-DSA-SHA2-128s), no
+hybrid, node identity and sessions unchanged. Read App F sections F.1 and
+F.2 first. CIP-0206 gives the identifier and the envelope; read it on the
+CIPs repository's master (an anonymous shallow fetch of
+`https://github.com/cardano-foundation/CIPs.git` works where the network
+allows it) and record the commit in ADR 0065. If it cannot be read, build
+against App F, mark the identifier unverified in the ADR and in
+`src/crypto/scheme.rs`, and report it.
+
+- [ ] T141 [US10] Tests first: the publisher entry's round trip, the skip
+  rules, rule T7 in both orders, the refusal of the bare form, the digest
+  that moves with a scheme, the pinned all-Ed25519 digest (PLAN, WP40)
+- [ ] T142 [US10] `SignatureScheme`; the datum entry, the reader rules, the
+  scheme in `TopicRecord`, the policy and the snapshot digest; devnet tooling
+  and fixtures in the new form
+- [ ] T143 [US10] `docs/contract-requirements.md`: the entry layout, T7, and
+  that nothing proves possession of a listed key; ADR 0065 begun and indexed
+- [ ] T144 [US10] Gates; the experiments pin unedited
+
+## WP41 — Message version 2 and the scheme-aware message path
+
+**Story**: US10 · **Depends on**: WP36, WP40 · **Size**: M · **ADR**: none
+(0065)
+
+**Note**: App F sections F.1.3 and F.3. No new dependency: SLH-DSA
+verification is stood in for by a test-only verifier. State for each drop
+cause whether it is reached before or after the verifier; an SLH-DSA
+verification costs about twenty Ed25519 ones, so what reaches it matters
+(`deviations.md` W31-13 is the same concern for replays).
+
+- [ ] T145 [US10] Tests first: the version 2 vectors, the decoder's
+  refusals, the message path through `apply` with a counting verifier,
+  recovery of a version 2 stream, allocation at the largest frame
+- [ ] T146 [US10] `src/cip/message_v2.rs`, `SchemeVerifiers`, the message
+  path's checks in App F's order, the new drop causes
+- [ ] T147 [US10] Every bound derived from the encoded length restated for
+  version 2: wire, store, tracker, recovery pages, persistence
+- [ ] T148 [US10] Gates; the experiments pin unedited
+
+## WP42 — SLH-DSA behind `pq-signatures`, keys and local publication
+
+**Story**: US10 · **Depends on**: WP28, WP41 · **Size**: M · **ADR**: 0065
+
+**Note**: App F sections F.1.3 and F.4. The choice of crate is this
+package's: when the assessment looked, the pure-Rust crates were unaudited
+and below 1.0. Record the crate, version, licence, minimum Rust and audit
+state in ADR 0065. The NIST known-answer vectors are the acceptance test of
+the dependency; if they cannot be fetched on the machine, say so and do not
+substitute vectors generated by the crate under test.
+
+- [ ] T149 [US10] Tests first: the NIST vectors; key file and text form;
+  two publications on one stream; shutdown while signing
+- [ ] T150 [US10] `src/crypto/slh_dsa.rs` behind the feature; tagged key
+  files; `key generate --scheme`; the devnet tooling lists a tagged
+  publisher; local publication signs off the core's task
+- [ ] T151 [US10] End to end in one process and as a devnet of processes: a
+  topic with one publisher of each scheme, a restart and catch-up; the
+  build without the feature
+- [ ] T152 [US10] ADR 0065 finished; gates with and without the feature at
+  the minimum toolchain
+
+## WP43 — Frozen-snapshot mode
+
+**Story**: US11 · **Depends on**: WP35, WP38 · **Size**: M · **ADR**: 0066
+
+**Note**: App F section F.5, and ADR 0052 for the engine it extends. The
+default policy stays `Hold`, and every existing test of `Hold` and `Stop`
+passes unedited. `Freeze` carries a parameter value forward, which CIP-0201
+forbids; the ADR and the operator documents say that it is outside the CIP.
+The case of an attacker who chooses when the chain stops is not analysed
+(F-D5) and the ADR says so.
+
+- [ ] T153 [US11] Tests first: the derived randomness vector; the frozen
+  install, the late freezer, the return to the chain, the interleaving
+  property, the pin, the epoch store (PLAN, WP43)
+- [ ] T154 [US11] `DegradedPolicy::Freeze`, `src/epoch/frozen.rs`, the
+  engine's frozen installs and the exception that lets chain inputs replace
+  a frozen epoch
+- [ ] T155 [US11] Configuration and the pin; persisted epoch inputs;
+  `ctl snapshot export`, `run --import-snapshot`; status and notifications
+- [ ] T156 [US11] In-process and process scenarios; ADR 0066; gates
+
 ## WP39 — Documentation and correspondence update
 
-**Story**: US9 · **Depends on**: WP36, WP38 · **Size**: M · **ADR**: none
+**Story**: US9 · **Depends on**: WP36, WP38, WP42, WP43 · **Size**: M ·
+**ADR**: none
+
+**Note (with App F)**: WP40 to WP43 were added after this package was
+numbered and are built before it. `docs/cip-feedback.md` also carries what
+a CIP change for publisher signature schemes and for frozen-snapshot mode
+would have to say, the operator documents describe `pq-signatures`, tagged
+keys and the `[degraded]` table, and `correspondence.md` marks both as
+extensions with no CIP MUST behind them. The decisions F-D1 to F-D6 of App
+F.6 join the owner's list of DESIGN 21.
 
 **Note**: one item of CIP feedback beside the 35 of DESIGN 20, from the
 review of WP05 (`analysis.md`, F28; ADR 0050, Consequences). The
@@ -3562,7 +3829,7 @@ age.
 
 ## Dependencies & Execution Order
 
-140 tasks in 39 groups. The dependencies are those of the summary table
+156 tasks in 43 groups. The dependencies are those of the summary table
 of `design/PLAN.md`:
 
 | Package | Story | Depends on | Tasks |
@@ -3605,7 +3872,11 @@ of `design/PLAN.md`:
 | WP36 | US7 | WP30, WP34, WP35 | T127–T129 |
 | WP37 | US8 | WP13 | T130–T133, T133a (open) |
 | WP38 | US8 | WP17, WP28, WP37 | T134–T137 |
-| WP39 | US9 | WP36, WP38 | T138–T140 |
+| WP40 | US10 | WP30, WP38 | T141–T144 |
+| WP41 | US10 | WP36, WP40 | T145–T148 |
+| WP42 | US10 | WP28, WP41 | T149–T152 |
+| WP43 | US11 | WP35, WP38 | T153–T156 |
+| WP39 | US9 | WP36, WP38, WP42, WP43 | T138–T140 |
 
 Within a group the order is fixed: tests, implementation, ADR, gates.
 
@@ -3628,7 +3899,10 @@ works and can be shown (the table in `plan.md`):
 6. **WP25–WP30** — the runtime, the devnet and the process tests.
 7. **WP31–WP36** — recovery.
 8. **WP37–WP38** — the indexer reader and the ledger-nonce beacon.
-9. **WP39** — the documents and the correspondence table; the final
+9. **WP40–WP42** — publisher signature schemes: the tag in the registry,
+   message version 2, SLH-DSA behind a feature (App F).
+10. **WP43** — frozen-snapshot mode (App F).
+11. **WP39** — the documents and the correspondence table; the final
    consistency pass against the code goes into `analysis.md`.
 
 A package that cannot be completed as designed stops at its last green
