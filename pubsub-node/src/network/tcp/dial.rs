@@ -304,6 +304,9 @@ pub(super) struct Attempts {
     reached: Vec<Unreached>,
     /// What the dial is trying now.
     at: Option<Unreached>,
+    /// Whether the dial waits for a place to look a name up in. The name
+    /// is not what the dial is trying: it has not been asked for.
+    waits_for_a_place: bool,
     /// When the first of what the dial passed over may be tried again: a
     /// count of milliseconds, as the transport counts. Passed over is
     /// what waits after a failure, and a name the dial could not ask for.
@@ -325,11 +328,10 @@ impl Attempts {
         true
     }
 
-    /// What the dial is at could not be tried, for no fault of its own,
-    /// and may be tried again from `now_ms` on: it is passed over, and
-    /// has not failed.
-    fn not_tried(&mut self, now_ms: u64) {
-        self.at = None;
+    /// The name the dial waited to ask for could not be asked for, for no
+    /// fault of its own, and may be from `now_ms` on: it is passed over,
+    /// and has not failed.
+    fn not_asked(&mut self, now_ms: u64) {
         let soonest = self
             .passed_over
             .map_or(now_ms, |soonest| soonest.min(now_ms));
@@ -404,7 +406,9 @@ impl Shared {
     /// The dial to `peer` is over, and `attempts` is what it tried. What
     /// it reached has its failures forgotten, and what it did not reach
     /// waits; a dial that stopped in the middle of a step did not reach
-    /// what it was at.
+    /// what it was at. One that stopped while a name waited for a place
+    /// had not asked for the name: it passed the name over, as it would
+    /// have with the wait at its end.
     ///
     /// Without a session the peer waits too, and that is a failure of
     /// the peer, except when the dial tried nothing because everything
@@ -432,6 +436,9 @@ impl Shared {
         let now = self.now_ms();
         let span = (self.limits.backoff_base, self.limits.backoff_max);
         let at_most = self.limits.max_remembered;
+        if std::mem::take(&mut attempts.waits_for_a_place) {
+            attempts.not_asked(now);
+        }
         attempts.failed();
         let twice = !gave_a_session && attempts.more_to_look_at;
         let whom = Unreached::Peer(peer.clone());
@@ -483,6 +490,11 @@ impl Shared {
 /// places are held by the names of other peers, which whoever wrote those
 /// registry entries can have never resolve. The name is passed over, and
 /// the peer is not held to a wait for it.
+///
+/// So the name is what the dial is at only from the moment it has its
+/// place. Until then `attempts` says that the dial waits for one, and a
+/// dial whose time runs out in that wait is told so
+/// ([`Shared::dial_is_over`]).
 async fn addresses_of(
     shared: &Shared,
     peer: &PeerId,
@@ -496,12 +508,14 @@ async fn addresses_of(
             if attempts.passes_over(shared, &asked_for) {
                 return Vec::new();
             }
-            attempts.at = Some(asked_for);
             let at_most = shared.limits.max_addrs_per_name;
             let given = shared.limits.dns_timeout;
             let waiting = Arc::clone(&shared.lookups).acquire_owned();
-            let Ok(Ok(place)) = timeout(given, waiting).await else {
-                attempts.not_tried(shared.now_ms());
+            attempts.waits_for_a_place = true;
+            let place = timeout(given, waiting).await;
+            attempts.waits_for_a_place = false;
+            let Ok(Ok(place)) = place else {
+                attempts.not_asked(shared.now_ms());
                 tracing::debug!(
                     target: "pubsub_node::network::tcp",
                     peer = %peer,
@@ -509,6 +523,7 @@ async fn addresses_of(
                 );
                 return Vec::new();
             };
+            attempts.at = Some(asked_for);
             let asked = (shared.resolver)(name, port, at_most, LookupPlace(place));
             let why = match timeout(given, asked).await {
                 Ok(Ok(mut found)) if !found.is_empty() => {

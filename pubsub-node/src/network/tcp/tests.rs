@@ -25,6 +25,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{timeout, timeout_at, Instant};
 use zeroize::Zeroizing;
 
+use super::admission::Unreached;
 use super::dial::{LookupPlace, Resolver};
 use super::fabric::{DuplexFabric, DuplexNet, Fabric};
 use super::frame::{
@@ -1712,6 +1713,159 @@ async fn the_name_lookups_in_flight_are_bounded() {
     assert_eq!(b.next().await, (a.id.clone(), request));
     assert_eq!(world.names.asked_for(), ["stuck.example", "b.example"]);
     assert_eq!(a.stats().dropped_outbound_backoff, 0);
+}
+
+/// A peer registered with `names` names that all resolve, dialled by a
+/// node whose one place for lookups is held by another peer's name and
+/// whose dials have `budget`: less than the names would wait for a place
+/// together, so each dial's time runs out while one of them waits.
+///
+/// No name was asked for, so none has failed and the peer has not: the
+/// next message dials at once, every time, and nothing is written down
+/// for the peer or its names. When the place is free the first of the
+/// names resolves.
+async fn a_dial_is_cut_off_while_a_name_waits_for_a_place(budget: Duration, names: u8) {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        settings.limits.max_name_lookups = 1;
+        settings.limits.dial_budget = budget;
+        settings.jitter_seed = Some(7);
+    });
+    let mut b = world.start(2);
+    let registered: Vec<String> = (0..names).map(|n| format!("b{n}.example")).collect();
+    for name in &registered {
+        world.names.know(name, &[addr(2)]);
+    }
+    let endpoints = registered.iter().map(|name| named(name, 4000)).collect();
+    world.registry.set(2, endpoints);
+    world.registry.set(3, vec![named("stuck.example", 4000)]);
+    world.names.stick("stuck.example");
+    a.send(&identity(3), &link_message(1, 3)).await;
+    until_time("the dial has failed", || a.stats().dials_failed == 1).await;
+
+    for round in 2..=5 {
+        let started = Instant::now();
+        a.send(&b.id, &link_message(1, 2)).await;
+        assert_eq!(a.stats().dropped_outbound_backoff, 0, "round {round}");
+        until_time("the dial has failed", || a.stats().dials_failed == round).await;
+        assert!(about(started.elapsed(), budget), "round {round}");
+        assert_eq!(world.names.asked_for(), ["stuck.example"]);
+        for name in &registered {
+            let name = Unreached::Name(b.id.clone(), name.clone(), 4000);
+            assert_eq!(a.transport.shared.left_alone(&name), None, "round {round}");
+        }
+        let peer = Unreached::Peer(b.id.clone());
+        assert_eq!(a.transport.shared.left_alone(&peer), None, "round {round}");
+        let waits = a.transport.shared.book().backoff.len();
+        assert_eq!(waits, 2, "the name that was asked for, and its peer");
+    }
+
+    let request = link_message(1, 2);
+    a.send(&b.id, &request).await;
+    settle().await;
+    world.names.unstick();
+    assert_eq!(b.next().await, (a.id.clone(), request));
+    assert_eq!(world.names.asked_for(), ["stuck.example", "b0.example"]);
+    assert_eq!(a.stats().dropped_outbound_backoff, 0);
+    assert!(b.nothing_delivered());
+}
+
+// With the limits as they are by default a dial has the time of three
+// waits for a place: the fourth name is the one that waits when the time
+// runs out. (On the clock of a test the third wait and the dial's time
+// end at one moment, and the wait ends first.)
+#[tokio::test(start_paused = true)]
+async fn a_dial_cut_off_while_a_name_waits_for_a_place_has_failed_nothing() {
+    a_dial_is_cut_off_while_a_name_waits_for_a_place(Duration::from_secs(15), 4).await;
+}
+
+// The same in the middle of a wait: the third name has waited two of its
+// five seconds when the dial's time runs out.
+#[tokio::test(start_paused = true)]
+async fn a_dial_cut_off_in_the_middle_of_a_wait_for_a_place_has_failed_nothing() {
+    a_dial_is_cut_off_while_a_name_waits_for_a_place(Duration::from_secs(12), 3).await;
+}
+
+// And with nothing passed over before: the one name of the peer is the
+// first thing the dial comes to, and the dial's time is shorter than the
+// wait for a place. The dial tried nothing and passed over nothing but
+// the name it could not ask for, and that is no failure of the peer.
+#[tokio::test(start_paused = true)]
+async fn a_dial_cut_off_in_its_first_wait_for_a_place_has_failed_nothing() {
+    a_dial_is_cut_off_while_a_name_waits_for_a_place(Duration::from_secs(3), 1).await;
+}
+
+// A name that has its place is asked for, and the dial waits for a place
+// no longer. One that then resolves to nothing the node may dial leaves a
+// dial that tried no address and passed nothing over: the peer was not
+// reached, and waits as any peer that was not.
+#[tokio::test(start_paused = true)]
+async fn a_name_that_was_asked_for_does_not_wait_for_a_place_any_more() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.allow_private = false);
+    let loopback: SocketAddr = "127.0.0.1:4000".parse().expect("an address");
+    world.registry.set(2, vec![named("b.example", 4000)]);
+    world.names.know("b.example", &[loopback]);
+
+    a.send(&identity(2), &link_message(1, 2)).await;
+    until_time("the dial has failed", || a.stats().dials_failed == 1).await;
+    assert_eq!(world.names.asked_for(), ["b.example"]);
+    assert!(world.net.connects().is_empty());
+    let peer = Unreached::Peer(identity(2));
+    assert!(a.transport.shared.left_alone(&peer).is_some());
+    a.send(&identity(2), &link_message(1, 2)).await;
+    settle().await;
+    assert_eq!(a.stats().dropped_outbound_backoff, 1);
+}
+
+// What a dial did try and did not reach has failed, whatever the dial was
+// waiting for when its time ran out. Two addresses where nothing answers
+// and then a name that waits for a place: the addresses wait, and the peer
+// with them, since nothing of it was reached; the name, which was not
+// asked for, does not.
+#[tokio::test(start_paused = true)]
+async fn a_name_that_waits_for_a_place_when_the_time_runs_out_is_not_among_what_failed() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        settings.limits.max_name_lookups = 1;
+        settings.limits.dial_budget = Duration::from_secs(12);
+        settings.jitter_seed = Some(7);
+    });
+    let _b = world.start(2);
+    world.net.make_silent(addr(70));
+    world.net.make_silent(addr(71));
+    world.names.know("b.example", &[addr(2)]);
+    world.registry.set(
+        2,
+        vec![
+            endpoint(addr(70)),
+            endpoint(addr(71)),
+            named("b.example", 4000),
+        ],
+    );
+    world.registry.set(3, vec![named("stuck.example", 4000)]);
+    world.names.stick("stuck.example");
+    a.send(&identity(3), &link_message(1, 3)).await;
+    until_time("the dial has failed", || a.stats().dials_failed == 1).await;
+
+    let started = Instant::now();
+    a.send(&identity(2), &link_message(1, 2)).await;
+    until_time("the dial has failed", || a.stats().dials_failed == 2).await;
+    assert!(about(started.elapsed(), Duration::from_secs(12)));
+    assert_eq!(world.net.connects(), [addr(70), addr(71)]);
+    assert_eq!(world.names.asked_for(), ["stuck.example"]);
+
+    let shared = &a.transport.shared;
+    let name = Unreached::Name(identity(2), "b.example".to_owned(), 4000);
+    assert_eq!(shared.left_alone(&name), None, "it was not asked for");
+    for tried in [addr(70), addr(71)] {
+        let tried = Unreached::Address(identity(2), tried);
+        assert!(shared.left_alone(&tried).is_some(), "nothing answered");
+    }
+    let peer = Unreached::Peer(identity(2));
+    assert!(shared.left_alone(&peer).is_some(), "nothing was reached");
+    let waits = shared.book().backoff.len();
+    assert_eq!(waits, 5, "the name that waited for a place is not one");
 }
 
 // The time a lookup is given is the resolver's own. A name that waited
