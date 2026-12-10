@@ -3,7 +3,7 @@
 **Status**: Accepted
 **Date**: 2026-12-10
 **Feature**: 018-cip-reference-node (work package WP24; the seam was reshaped by WP21, the listener, the dial and the session by WP22, the table of sessions, the collision rule, the queues and the shutdown by WP23, all under this record)
-**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 6.2, 13.2 to 13.5, 17 and 19; `design/transport-wire.md` decisions D1 to D4 and D10, sections 2.2, 2.6 to 2.8 and 4.3; `specs/018-cip-reference-node/deviations.md`, sections WP21, WP22 and WP23; amended the same day by the review of WP24 (`analysis.md`, addendum 40, F261 to F275; `deviations.md`, W24-4)
+**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 6.2, 13.2 to 13.5, 17 and 19; `design/transport-wire.md` decisions D1 to D4 and D10, sections 2.2, 2.6 to 2.8 and 4.3; `specs/018-cip-reference-node/deviations.md`, sections WP21, WP22 and WP23; amended the same day by the review of WP24 (`analysis.md`, addendum 40, F261 to F275; `deviations.md`, W24-4) and by the check of its fixes (addendum 41, F276; W24-5)
 
 ## Context
 
@@ -267,6 +267,9 @@ message dialled again. Now (`admission::Backoff`, `limits::backoff_delay`):
   next dial asks again. The places are held by the names of other
   peers' entries, and counting that against the name would let those
   who wrote them delay the dials to a peer whose name resolves (F263).
+  The same holds for a name that still waited for a place when the
+  dial's time ran out: a name is what the dial tries only once it has
+  its place, and a dial that ends before has passed it over (F276).
   A name that has its place has `dns_timeout` whole from then, so one
   name can take twice that of a dial's time. An address where nothing
   answered, or where what answered did not prove to be the peer, is
@@ -455,7 +458,10 @@ package that starts a process.
     stands: while every place is held by a lookup that does not
     return, no other name is looked up, and a dial that has nothing
     but names ends without a session. It is no longer made worse by a
-    wait on top.
+    wait on top. That is so wherever the wait for a place ends: at
+    `dns_timeout`, or before it when the dial's time runs out, which
+    the first resolution of F263 still counted as a failure of the
+    name and of its peer (F276).
 
 ### What is put to the owner
 

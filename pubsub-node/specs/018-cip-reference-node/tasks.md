@@ -2624,6 +2624,20 @@ and all features; the tests pass, 2,398 in the library and 15 in
 `tests/tcp_transport.rs`, with the six of the pin and their recorded
 digests. No dependency changed.
 
+**After the check of the fixes** (`analysis.md`, addendum 41, F276;
+`deviations.md`, W24-5; ADR 0056, item 16). One finding, major: F263
+was resolved in part. A dial whose time ran out while a name waited
+for a place for its lookup still counted that name as one that did
+not resolve, and its peer as failed, with waits that double; a peer
+with more names than a dial's time has such waits, or with two
+addresses where nothing answers before a name, was failed so at every
+dial. A name is now what the dial tries only once it has its place,
+and a dial that ends in the wait has passed it over: nothing is held
+against the name or the peer. Four tests failed first and a fifth
+holds the mark that was added; the gates pass, 2,403 tests in the
+library and 15 in `tests/tcp_transport.rs`, with the six of the pin
+and their recorded digests. No dependency changed.
+
 ---
 
 ## WP25 — Configuration, command skeleton, key commands

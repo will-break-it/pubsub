@@ -8146,9 +8146,10 @@ it leaves to the owner are recorded there and not repeated here. This
 section has what a decision record does not: the files, the tests and
 how each was shown able to fail, and what later packages find. The
 review of the package changed four of its rules and added four items
-to the ADR's list (W24-4; addendum 40, F261 to F275); W24-1 to W24-3
-are as the package left them, but for the lines marked as of the
-review.
+to the ADR's list (W24-4; addendum 40, F261 to F275), and the check of
+its fixes completed one of them (W24-5; addendum 41, F276); W24-1 to
+W24-3 are as the package left them, but for the lines marked as of
+the review.
 
 The TCP network now answers a registered peer only when a session with
 it has a use to the node, holds the handshakes under way in a table that
@@ -8512,3 +8513,57 @@ the records in the one after them.
   nineteen more, four of them in `admission.rs`, one in `tests.rs`,
   and four, three and seven in `tests/backoff.rs`, `tests/limits.rs`
   and `tests/room.rs`. 15 in `tests/tcp_transport.rs`, none changed.
+
+### W24-5 — the check of the fixes: a dial cut off while a name waits for a place
+
+One finding from the check of the fixes for F261 to F275 (`d3dc183` to
+`f12493e`): F276 in `analysis.md` (addendum 41), major. F263 was
+resolved in part. Checked against the code and by tests written first:
+confirmed.
+
+- **What was wrong.** `addresses_of` set `Attempts::at` to the name
+  before it waited for a place. A wait that ran to its end took the
+  name out again (`Attempts::not_tried`); a dial whose time ran out
+  during the wait did not, and `dial_is_over` counts what a dial was
+  at as not reached. The name was written into the book as failed
+  without the resolver having been asked, and its peer with it.
+- **What is built.** `Attempts::at` is set when the place is had.
+  `Attempts::waits_for_a_place` is true for the wait and for nothing
+  else. `dial_is_over` reads it and, when it is set, passes the name
+  over as of now (`Attempts::not_asked`, which is what `not_tried`
+  was, and no longer touches `at`). With nothing failed, the peer is
+  then held to no wait and has not failed, whatever was passed over
+  before; with something failed, the peer fails for that as ever and
+  the name is not among it. ADR 0056, item 16.
+- **Not changed.** The dial that follows a dial cut off in this wait
+  looks at the peer's endpoints from the first again: the rule for a
+  dial whose time ran out with more to come to (F264) is for what the
+  dial did not come to, and a name it came to and could not ask for
+  is passed over like one whose wait ran to its end. Such a dial
+  still takes its whole time, counts in `dials_failed` and drops what
+  waited for it (F240).
+- **Written first.** Four tests, each failing on the code as it was:
+  `a_dial_cut_off_while_a_name_waits_for_a_place_has_failed_nothing`
+  (four names, the default budget of 15 s),
+  `a_dial_cut_off_in_the_middle_of_a_wait_for_a_place_has_failed_nothing`
+  (three names, 12 s),
+  `a_dial_cut_off_in_its_first_wait_for_a_place_has_failed_nothing`
+  (one name, 3 s: nothing passed over before) and
+  `a_name_that_waits_for_a_place_when_the_time_runs_out_is_not_among_what_failed`
+  (two addresses where nothing answers, then the name, 12 s). Under
+  the paused clock of the tests a wait for a place and a budget that
+  end at one moment end with the wait first, so the cut falls in the
+  fourth wait with the default limits and in the middle of a wait
+  with the shorter budgets.
+- **Shown to fail.** Five single changes to the fix were made in the
+  checkout and undone, and each fails a test: the name made what the
+  dial is at before the wait (five tests, the bound on lookups among
+  them); `dial_is_over` not reading the mark (the test with one
+  name: with more names, one passed over earlier hides it); the mark
+  never set (the same test); the mark not taken off once the wait is
+  over (`a_name_that_was_asked_for_does_not_wait_for_a_place_any_more`,
+  written for it with the change); the mark read the wrong way round
+  (three tests).
+- **Counts.** 2,403 tests in the library where there were 2,398: five
+  more, all in `tests.rs`. 15 in `tests/tcp_transport.rs`, none
+  changed.

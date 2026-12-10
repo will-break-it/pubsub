@@ -4288,3 +4288,66 @@ Gates after the changes: formatting clean; clippy clean with all
 targets and all features; 2,398 tests pass in the library (2,379
 before), 15 in `tests/tcp_transport.rs`, and the six of the pin with
 their recorded digests.
+
+## Addendum 41 — 2026-12-10 (the check of the WP24 fixes: F276)
+
+Numbered in the lane that built WP24, like addenda 39 and 40.
+
+The check of the fixes for F261–F275 (`d3dc183` to `f12493e`) found
+one of them, F263, resolved in part: one finding, major. It was
+checked against the code and reproduced by tests written before the
+code changed. Confirmed. What changed is in `deviations.md`, W24-5,
+and in ADR 0056, item 16.
+
+- **F276 (MAJOR; a dial whose time ran out while a name waited for a
+  place counted the name, and its peer, as failed)** — F263 passed
+  over a name whose wait for a place ran to the end of `dns_timeout`.
+  But `addresses_of` made the name what the dial was at before that
+  wait began, and a dial whose time runs out in the middle of a step
+  did not reach what it was at (`dial_is_over`). So when the dial's
+  budget ended while a name waited for a place, the name, which the
+  resolver was never asked for, was written into the book as failed,
+  and because something had failed the peer was failed too, with
+  waits that double. It takes a peer with more names than the dial's
+  time has waits for a place: four with the limits as they are by
+  default on the clock of a test, where the third wait ends at the
+  moment the budget does and ends first, and by the check's reasoning
+  three on a clock that runs; or two addresses where nothing answers
+  and then a name. The places are held by the names of other peers'
+  entries, as in F263. The package's tests had a peer with one name
+  only. Checked: confirmed. The check's figures for the code as it
+  was (dials of 15 s, the book growing from two entries to four, the
+  wait after each dial growing from 0.8 s to 11.3 s) were not measured
+  again; the mechanism was reproduced by four tests, each of which
+  fails on that code. **Resolution**: a name is what the dial is at
+  only from the moment it has its place. Until then the dial's record
+  says that it waits for one (`Attempts::waits_for_a_place`), and a
+  dial that ends in that wait has passed the name over, exactly as it
+  would have with the wait at its end: the name has not failed, the
+  peer has not failed for it and is held to no wait, also when the
+  dial had passed nothing over before, and nothing is written into
+  the book. What the dial did try before and did not reach has failed
+  as ever, and then the peer with it.
+  (`a_dial_cut_off_while_a_name_waits_for_a_place_has_failed_nothing`,
+  four names and the default budget;
+  `a_dial_cut_off_in_the_middle_of_a_wait_for_a_place_has_failed_nothing`,
+  three names and 12 s;
+  `a_dial_cut_off_in_its_first_wait_for_a_place_has_failed_nothing`,
+  one name and 3 s, where nothing was passed over before; each sends
+  to the peer four times with no wait between, finds it dialled each
+  time, nothing dropped for a wait and nothing in the book for the
+  peer or its names, and the first name resolved once the place is
+  free.
+  `a_name_that_waits_for_a_place_when_the_time_runs_out_is_not_among_what_failed`,
+  two addresses where nothing answers and then the name.
+  `a_name_that_was_asked_for_does_not_wait_for_a_place_any_more`,
+  written with the change: a name that had its place and resolved to
+  nothing the node may dial leaves its peer to wait.) What F240 and
+  F263 recorded stands: while every place is held no other name is
+  looked up, and such a dial takes its whole time, ends without a
+  session, is counted in `dials_failed` and drops what waited for it.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,403 tests pass in the library (2,398
+before), 15 in `tests/tcp_transport.rs`, and the six of the pin with
+their recorded digests.
