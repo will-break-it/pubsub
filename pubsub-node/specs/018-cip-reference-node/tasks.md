@@ -2250,7 +2250,9 @@ queued frames has to work in that order. And `Raw::flood` and
       clauses are not held as worded: "no queued message is lost" does
       not hold in a simultaneous open and the test asserts what is lost
       (W23-5, F246), and `PeerDisconnected` is said on a replacement
-      too (W23-2).
+      too (W23-2). The first is also the last clause of acceptance
+      scenario 3 of User Story 5 in `spec.md`, which is not met as
+      built (F255).
 - [X] T085 [US5] Implement. Scope: DESIGN 13.2 (collision and replacement
       rule), 13.5 (`PeerDisconnected` emission, `flush_and_close`); App C
       2.7.1 to 2.7.3. Files: `src/network/tcp/{manager,peer,mod}.rs`,
@@ -2277,7 +2279,10 @@ afterwards (W23-10). Four things are not as the tasks word them.
   it dialled, the other node refuses that session unread, and those
   frames are lost: 3 of 6 in the test of it, which asserts exactly
   that. What holds is that the frames that still waited on a session
-  another one replaces are moved to that one (W23-5, F246).
+  another one replaces are moved to that one (W23-5, F246). The
+  clause is also the last of acceptance scenario 3 of User Story 5 in
+  `spec.md`, so a scenario of the spec is not met as built, not only
+  a test of the plan; put to the owner with the rest (W23-11, F255).
 - Files beyond the list: `limits.rs`, `dial.rs`, `session.rs` and
   `tests.rs` under `src/network/tcp/`, `src/network/{mod,probe}.rs`,
   `src/node.rs`, the texts in `src/event.rs` and `src/state/link.rs`,
@@ -2316,6 +2321,14 @@ targets and all features; `cargo test --all-targets --all-features
 --locked` passes, 2,283 tests in the library and 13 in
 `tests/tcp_transport.rs`, with the six of the pin and their recorded
 digests. No dependency changed.
+
+**After the check of the fixes** (`analysis.md`, addendum 38, F255;
+`deviations.md`, W23-14). One finding, of the record only: "no queued
+message is lost" is also the last clause of acceptance scenario 3 of
+User Story 5 in `spec.md`, and no entry of this package named it. The
+entries name it now, and what is put to the owner says that a scenario
+of the spec is not met as built if the loss stands. No code and no
+test changed; the gates pass with the same counts.
 
 ---
 
@@ -2446,8 +2459,10 @@ has to record of it (`deviations.md`, W23-2 to W23-9).
   it is built, the backoff must not count such a dial as failed.
 - *What a simultaneous open loses* (W23-5, F246): everything the
   larger key's node had waiting for its dial, in the usual order. The
-  two ways to keep the plan's "no queued message is lost" are in
-  W23-5, neither built; the ADR records which stands.
+  two ways to keep "no queued message is lost", which the plan's
+  test and acceptance scenario 3 of User Story 5 in `spec.md` both
+  have, are in W23-5, neither built; the ADR records which stands,
+  and if the loss stands the scenario's text changes with it (F255).
 - *Sessions that are closing* (F253). A session that was replaced or
   refused says its `Close` and then reads and discards for up to
   `close_drain` (2 s). It is not in the table any more and its place

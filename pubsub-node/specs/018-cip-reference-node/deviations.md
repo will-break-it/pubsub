@@ -7675,10 +7675,21 @@ keep-alive is that package's.
 
 The plan's test has a simultaneous open end with no queued message
 lost, and App C 4.3 has every frame queued on either side before the
-collision delivered exactly once. **That does not hold as built, and
-in the plan's own scenario half of what was queued is lost** (F246,
-from the review; this section first gave the loss as a possibility
-and named a test that is not of this scenario).
+collision delivered exactly once. `spec.md` promises the same as
+acceptance scenario 3 of User Story 5: when both sides dial at once
+and both handshakes complete, "exactly one session remains, the one
+initiated by the smaller key, and no queued message is lost". **That
+does not hold as built, and in the plan's own scenario half of what
+was queued is lost** (F246, from the review; this section first gave
+the loss as a possibility and named a test that is not of this
+scenario).
+
+So what is not met as built is an acceptance scenario of the spec, in
+its last clause, and not only a test of the plan (F255, from the check
+of the fixes; until then no entry of this package named the scenario).
+Its first two clauses hold: one session remains, and it is the one the
+smaller key opened. `spec.md` is not edited here: whether the scenario
+or the code changes is the owner's (W23-11).
 
 **What is lost, measured.** Two nodes each send the other three
 messages while neither holds a session, and each dials
@@ -7738,8 +7749,8 @@ key's node arrive and are answered over the session that stays, so
 that direction forms at once. A published message among those lost is
 one the recovery exchange brings.
 
-**The two ways to keep the plan's promise, neither built** (put to the
-owner, W23-11).
+**The two ways to keep the promise of the plan and the spec, neither
+built** (put to the owner, W23-11).
 
 - *The node that gives up the session it dialled writes again, on the
   session that stays, what it wrote on the one that goes.* It needs
@@ -7988,15 +7999,21 @@ of which 12 in `tests.rs`, 6 in `peer.rs`, 4 in `cip_session_pairs.rs`,
 - **"No queued message is lost" does not hold** (W23-5, F246). In a
   simultaneous open, in the order two dials at the same moment take,
   everything the larger key's node had waiting for its dial is lost:
-  3 of 6 in the plan's scenario, as its test now asserts. The plan and
-  App C 4.3 promise otherwise. Two ways to keep the promise are
-  described in W23-5 with what each costs: the node that gives up its
-  own session writes again on the one that stays, or the refused
-  session goes on delivering. Neither is built. Under the rule of
-  W23-2 the first changes nothing for a link request, which is asked
-  again at the next dial pass either way, and saves the published
-  messages the recovery exchange would bring. Whether one of them is
-  wanted, or the loss stands, is the owner's.
+  3 of 6 in the plan's scenario, as its test now asserts. The plan,
+  App C 4.3 and acceptance scenario 3 of User Story 5 in `spec.md`
+  ("exactly one session remains, the one initiated by the smaller
+  key, and no queued message is lost") promise otherwise (F255). Two
+  ways to keep the promise are described in W23-5 with what each
+  costs: the node that gives up its own session writes again on the
+  one that stays, or the refused session goes on delivering. Neither
+  is built. Under the rule of W23-2 the first changes nothing for a
+  link request, which is asked again at the next dial pass either
+  way, and saves the published messages the recovery exchange would
+  bring. Whether one of them is wanted, or the loss stands, is the
+  owner's. If the loss stands, an acceptance scenario of the spec is
+  not met as built in its last clause, not only a test of the plan,
+  and the text of that scenario has to change with the decision;
+  `spec.md` keeps its text until then.
 - **The node's own dial runs on beside a session the peer opened**
   (W23-2, F249), and with the smaller key its late session replaces
   the working one. Whether a dial that has not written its Finish is
@@ -8101,3 +8118,20 @@ records in the one after them.
 - **Counts.** 2,283 tests in the library where there were 2,279: four
   more, all in `tests.rs`. 13 in `tests/tcp_transport.rs`, one of
   them changed.
+
+### W23-14 — the check of the fixes: the spec's scenario was not named
+
+One finding from the check of the fixes for F246 to F254 (`cd5aa64`
+to `91bc6ad`): F255 in `analysis.md` (addendum 38), minor and of the
+record only. Checked against `spec.md` and the entries of this
+package: confirmed.
+
+W23-5, W23-11 and F246 gave "no queued message is lost" as a clause of
+the plan's test (T084) and of App C 4.3. It is also acceptance
+scenario 3 of User Story 5 in `spec.md`, and no entry of this package
+said so. What was put to the owner therefore understated what the loss
+departs from: if it stands, a scenario of the spec is not met as
+built in its last clause. W23-5 and W23-11 say it now, F246 names the
+scenario, and the lines of this package in `tasks.md` do too. Nothing
+a node does is changed, no test is changed, and `spec.md` keeps its
+text: which of the two changes is the owner's.

@@ -3809,7 +3809,9 @@ design and the CIP. All nine are confirmed. What changed is in
 - **F246 (MAJOR; a simultaneous open loses half of what was queued,
   and its test did not look)** — found twice. T084 and PLAN have
   "no queued message is lost", App C 4.3 "every frame queued on either
-  side before the collision is delivered exactly once".
+  side before the collision is delivered exactly once", and `spec.md`
+  has the clause in acceptance scenario 3 of User Story 5 (*added by
+  the check of the fixes, F255, addendum 38*).
   `a_simultaneous_open_ends_with_the_one_session_the_smaller_key_opened`
   asserted that no count of dropped frames moved and that what arrived
   was a part, in order, of what was sent; with nothing arriving it
@@ -3915,3 +3917,31 @@ Gates after the changes: formatting clean; clippy clean with all
 targets and all features; 2,283 tests pass in the library (2,279
 before), 13 in `tests/tcp_transport.rs`, and the six of the pin with
 their recorded digests.
+
+## Addendum 38 — 2026-12-10 (the check of the WP23 fixes: F255)
+
+Numbered in the lane that built WP23, like addenda 36 and 37.
+
+The check of the fixes for F246–F254 (`cd5aa64` to `91bc6ad`) made one
+finding, minor and of the record only. It was checked against
+`spec.md` and `deviations.md`, W23-5 and W23-11. Confirmed. No code
+and no test changed.
+
+- **F255 (MINOR; what is put to the owner about "no queued message is
+  lost" understates what it departs from)** — W23-5, W23-11 and F246
+  cite the clause of the plan's test (T084) and App C 4.3. The same
+  promise is acceptance scenario 3 of User Story 5 in `spec.md`:
+  "exactly one session remains, the one initiated by the smaller key,
+  and no queued message is lost". No entry of WP23 named it. Checked:
+  confirmed; the scenario is there in those words, and it is the
+  scenario T084 serves. If the owner lets the loss stand, an
+  acceptance scenario of the spec is not met as built in its last
+  clause, not only a test of the plan. **Resolution**: W23-5 and
+  W23-11 say so, F246 names the scenario, and so do the lines of WP23
+  in `tasks.md` (`deviations.md`, W23-14). `spec.md` is not edited:
+  the scenario stays as written until the owner decides whether it or
+  the code changes, and the ADR of WP24 records which.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; the tests pass with the counts of addendum
+37 and the six of the pin with their recorded digests.
