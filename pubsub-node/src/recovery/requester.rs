@@ -287,6 +287,19 @@
 //! the line, so the looks that follow come to every stream. It wakes the
 //! ranges whose rest is over at this tick, and no other. An epoch install
 //! goes through every range once.
+//!
+//! The price of that bound is paid by a stream that can be asked about
+//! behind streams that cannot. A stream that waits and cannot be asked
+//! about takes its turn all the same: its allowance covers no recovered
+//! message, no peer is free for any of its ranges, the node holds no
+//! link on its topic, or every linked peer was asked while the links of
+//! the epoch form. A look turns to [`LOOK_SPAN`] of them and stops, so
+//! behind `n` such streams a stream that can be asked about is reached
+//! at look `n / LOOK_SPAN + 1`: the first behind 31, the 32nd behind
+//! 1,000, and the 2,049th behind 65,536, which is as many streams as a
+//! topic may have under the default settings. A look is made at every
+//! tick and after every answer to a range request, so with no request
+//! pending that is as many ticks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1585,7 +1598,10 @@ impl Requester {
 /// How many streams one look at the ranges turns to without a request to
 /// show for it, at the most. A stream that cannot be asked about at the
 /// moment passes its turn, and the look goes on with the next; this bounds
-/// what a look costs when many streams wait. A constant of the
+/// what a look costs when many streams wait. Its price: a stream that
+/// can be asked about waits one look for every `LOOK_SPAN` streams
+/// before it that cannot, so it is reached at the 32nd look behind 1,000
+/// of them and at the 2,049th behind 65,536. A constant of the
 /// implementation, not a setting.
 const LOOK_SPAN: usize = 32;
 
@@ -4982,6 +4998,59 @@ mod tests {
             Some(20),
             "one turn of each of the twenty streams, and not behind every older range"
         );
+    }
+
+    // What the bound on a look costs. Streams that wait and cannot be
+    // asked about take a turn each all the same, thirty-two of them at a
+    // look. Behind `n` of them a stream that can be asked about is
+    // reached at look `n / 32 + 1`: the first behind 31, the second
+    // behind 32, and the thirty-second behind a thousand.
+    #[test]
+    fn a_stream_behind_others_that_cannot_be_asked_about_waits_a_look_for_every_thirty_two() {
+        let peers = Picks(vec![peer_of(1)]);
+        let limits = AskLimits::of(&RecoveryConfig::default());
+        let epoch = EpochIndex::new(7);
+        // The look at which the stream behind `before` others is asked
+        // about, none of which can be.
+        let reached_at = |before: usize| {
+            let mut requester = Requester::default();
+            let stock: Vec<Sought> = (1..=4_u8)
+                .flat_map(|on| (1..=250_u8).map(move |by| (on, by)))
+                .take(before)
+                .map(|(on, by)| {
+                    let stream = StreamKey {
+                        topic: topic(on),
+                        publisher: publisher(by),
+                    };
+                    sought(stream, &[(0, 0)])
+                })
+                .collect();
+            assert_eq!(stock.len(), before);
+            requester.survey(&stock);
+            let wanted = StreamKey {
+                topic: topic(5),
+                publisher: publisher(1),
+            };
+            requester.survey(&[sought(wanted.clone(), &[(0, 0)])]);
+            let one_ready = |stream: &StreamKey| *stream == wanted;
+            (1..=40_usize)
+                .find(|_| {
+                    let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &one_ready);
+                    !sweep.asks.is_empty()
+                })
+                .expect("asked within forty looks")
+        };
+        assert_eq!(LOOK_SPAN, 32);
+        assert_eq!(reached_at(31), 1);
+        assert_eq!(reached_at(32), 2);
+        assert_eq!(reached_at(1_000), 32);
+        for before in [0, 63, 64, 999] {
+            assert_eq!(reached_at(before), before / LOOK_SPAN + 1, "{before}");
+        }
+        // Behind as many as a topic may have streams by default, by the
+        // same count: the number the documentation gives.
+        let most = RecoveryConfig::default().max_streams_per_topic;
+        assert_eq!(most / LOOK_SPAN + 1, 2_049);
     }
 
     // A look goes on to the streams that wait when the pass of a stream
