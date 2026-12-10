@@ -19,29 +19,37 @@
 //! answered `busy` and closed without a task being started for it. A
 //! subscriber that reads slowly holds no notifications but those the hub
 //! keeps for everyone: it waits in its own task, and is told how many it
-//! missed. A TCP connection that does not state the token within
-//! [`TOKEN_DEADLINE`] is closed, so that connections that are not let in
-//! cannot hold the places of those that are.
+//! missed.
+//!
+//! A TCP connection is asked to prove that it knows the token before it
+//! is given a place among those served ([`token`]). Until it has, it is
+//! one of at most [`MAX_UNPROVEN_CONNECTIONS`], of which the oldest is
+//! closed for a new one, and it is closed when [`TOKEN_DEADLINE`] has
+//! passed: connections that are not let in hold no place of those that
+//! are, however many there are and however long they stay.
 //!
 //! # Stopping
 //!
 //! The request `shutdown` stops nothing here: it is answered, and
 //! [`ControlServer::shutdown_requested`] resolves for whoever runs the
-//! node. [`ControlServer::stop`] ends the tasks, closes every connection
-//! and removes the socket file this server created.
+//! node, whether or not the answer could be written.
+//! [`ControlServer::stop`] ends the tasks, closes every connection and
+//! removes the socket file this server created.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::codec::{
@@ -49,7 +57,7 @@ use super::codec::{
     message_to_cbor, payload_of, refusal_of, render, status_view, topic_of, Decoded, Line,
     LineReader,
 };
-use super::token::{self, TokenCheck, TokenFileError};
+use super::token::{self, Challenge, TokenCheck, TokenFileError};
 use super::{
     code, Ack, EquivocationReply, GapsReply, Hello, Hex32, Hex8, HexBytes, MessagesReply,
     Published, Refusal, Request, RequestId, StatusReply, StatusView, StreamEvent, Subscribed,
@@ -64,19 +72,25 @@ use crate::runtime::NotificationHub;
 use crate::state::{CoreStatus, PublishOutcome};
 use crate::topic::TopicId;
 
-/// How long a TCP connection has to state the token.
+/// How long a TCP connection has to prove that it knows the token.
 pub const TOKEN_DEADLINE: Duration = Duration::from_secs(5);
 
-/// The longest the line that states the token may be, in bytes.
+/// The longest the line that proves it may be, in bytes.
 pub const MAX_TOKEN_LINE: usize = 512;
+
+/// How many TCP connections that have not proven that they know the
+/// token are kept at once. One more closes the oldest of them.
+pub const MAX_UNPROVEN_CONNECTIONS: usize = 64;
 
 /// How often the part of the status that the node's state does not hold
 /// is compared with what was last shown, while a connection watches.
 pub const SHELL_STATUS_TICK: Duration = Duration::from_millis(250);
 
 /// For how long a change of the node's status is left to be followed by
-/// others before the status is shown. The chain reader reports a trouble
-/// as two changes in one poll, the first of which reads like its end.
+/// others before the status is shown, with them. The chain reader
+/// reports a trouble as two changes in one poll, the first of which reads
+/// like its end. No change waits longer than this to be shown, however
+/// many follow it.
 pub const STATUS_COALESCE: Duration = Duration::from_millis(25);
 
 /// How many notifications a subscriber's task takes from the hub at a
@@ -156,9 +170,6 @@ pub enum ControlError {
     /// The interface is to listen on TCP and no token file is named.
     #[error("the local interface listens on a TCP address and no token file is named")]
     NoTokenFile,
-    /// The system gave no random bytes.
-    #[error("no random bytes for the local interface: {0}")]
-    Random(#[source] rand::Error),
     /// The node's identifier is not a key of the CIP profile, whose
     /// nodes this interface serves.
     #[error(
@@ -178,9 +189,14 @@ struct Shared {
     hub: Arc<NotificationHub>,
     profile_digest: [u8; 32],
     shell: Arc<dyn ShellStatusSource>,
-    /// `Some` on TCP: what a connection's first line is checked by.
+    /// `Some` on TCP: what a connection's proof is checked by.
     token: Option<TokenCheck>,
-    /// Set once a `shutdown` request was answered.
+    /// The places of the connections served at once.
+    places: Arc<Semaphore>,
+    /// The TCP connections that have not proven that they know the
+    /// token.
+    unproven: Mutex<Unproven>,
+    /// Set once a `shutdown` request was read.
     shutdown: watch::Sender<bool>,
     /// Set when the server stops; its tasks end.
     stop: watch::Sender<bool>,
@@ -195,7 +211,81 @@ struct Shared {
     newcomer: Notify,
 }
 
+/// The connections that have yet to prove that they know the token,
+/// oldest first, each with what ends its task.
+#[derive(Default)]
+struct Unproven {
+    /// The number the next of them is given.
+    next: u64,
+    waiting: VecDeque<(u64, AbortHandle)>,
+}
+
+/// The standing of one connection among the unproven ones. It leaves
+/// them when it has proven itself, and at the latest when it ends.
+struct Waiting {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Waiting {
+    /// Takes the connection out of the unproven ones. `false` if it was
+    /// no longer among them: it was closed for a newer one, and its task
+    /// is being ended.
+    fn leave(&self) -> bool {
+        let mut unproven = self.shared.unproven();
+        let before = unproven.waiting.len();
+        unproven.waiting.retain(|(id, _)| *id != self.id);
+        unproven.waiting.len() < before
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// The task of one connection, as it is handed to whoever starts it.
+type ConnectionTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 impl Shared {
+    /// The unproven connections. A poisoned lock is read all the same:
+    /// nothing panics while it is held.
+    fn unproven(&self) -> MutexGuard<'_, Unproven> {
+        self.unproven.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes in a connection that has to prove that it knows the token,
+    /// and has `start` run its task. If there are
+    /// [`MAX_UNPROVEN_CONNECTIONS`] of them already, the oldest is closed
+    /// first, without a word: what has proven nothing is not waited for
+    /// when another comes.
+    fn admit_unproven<S>(
+        self: &Arc<Self>,
+        stream: S,
+        start: impl FnOnce(ConnectionTask) -> AbortHandle,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        // The lock is held until the task's handle is among the others,
+        // so that the task finds itself there when it comes to leave.
+        let mut unproven = self.unproven();
+        while unproven.waiting.len() >= MAX_UNPROVEN_CONNECTIONS {
+            let Some((_, oldest)) = unproven.waiting.pop_front() else {
+                break;
+            };
+            oldest.abort();
+        }
+        let id = unproven.next;
+        unproven.next = unproven.next.wrapping_add(1);
+        let waiting = Waiting {
+            shared: Arc::clone(self),
+            id,
+        };
+        let task = serve(stream, Arc::clone(self), Entry::Unproven(waiting));
+        unproven.waiting.push_back((id, start(Box::pin(task))));
+    }
+
     /// The status of this moment, as a request for it is answered.
     fn status_now(&self) -> StatusView {
         self.status_of(&self.node.status())
@@ -244,9 +334,12 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 ///
 /// Every status the watchers are shown is computed here, one after the
 /// other, so that none of them is shown an older one after a newer one.
-/// A change of the node's status is shown [`STATUS_COALESCE`] after it
-/// was told, with whatever followed it; nothing is shown inside that
-/// time, to a watcher that just came either.
+/// A change of the node's status that comes while none is settling is
+/// shown [`STATUS_COALESCE`] after it was told, with whatever followed it
+/// in that time. Nothing is shown inside that time, to a watcher that
+/// just came either. When the time has passed the status is shown as it
+/// then is: what changed meanwhile does not put it off, so a node whose
+/// status never stops changing is still shown, once in each such time.
 async fn pump_status(shared: Arc<Shared>) {
     let mut core = shared.node.watch_status();
     let mut core_open = true;
@@ -258,7 +351,8 @@ async fn pump_status(shared: Arc<Shared>) {
     let mut tick = tokio::time::interval(SHELL_STATUS_TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
+        // Whether this round is the end of a settling time.
+        let settled = tokio::select! {
             () = stopped(&mut stop) => return,
             changed = core.changed(), if core_open && settles_at.is_none() => {
                 if changed.is_ok() {
@@ -274,10 +368,14 @@ async fn pump_status(shared: Arc<Shared>) {
                 if settles_at.is_some() =>
             {
                 settles_at = None;
+                true
             }
-            _ = tick.tick() => {}
-            () = shared.newcomer.notified() => newcomer = true,
-        }
+            _ = tick.tick() => false,
+            () = shared.newcomer.notified() => {
+                newcomer = true;
+                false
+            }
+        };
         if settles_at.is_some() {
             continue;
         }
@@ -301,9 +399,11 @@ async fn pump_status(shared: Arc<Shared>) {
                 let told = core.borrow_and_update();
                 (Arc::clone(&told), told.has_changed())
             };
-            if new {
-                // Woken by something else at the moment of a change: the
-                // change settles like any other before it is shown.
+            if new && !settled {
+                // Woken by a tick or a watcher at the moment of a
+                // change: the change settles like any other before it
+                // is shown. At the end of a settling time what came
+                // during it is shown with the rest, and starts no other.
                 settles_at = Some(Instant::now() + STATUS_COALESCE);
                 continue;
             }
@@ -404,9 +504,7 @@ impl ControlServer {
                     .token_file
                     .as_deref()
                     .ok_or(ControlError::NoTokenFile)?;
-                let token = token::load_or_create(token_file)?;
-                let check = TokenCheck::new(&token).map_err(ControlError::Random)?;
-                drop(token);
+                let check = TokenCheck::new(token::load_or_create(token_file)?);
                 let bind_error = |source| ControlError::Bind { source };
                 let listener = TcpListener::bind(configured.get())
                     .await
@@ -432,6 +530,8 @@ impl ControlServer {
             profile_digest: parts.profile_digest,
             shell: parts.shell,
             token,
+            places: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            unproven: Mutex::new(Unproven::default()),
             shutdown: watch::Sender::new(false),
             stop: watch::Sender::new(false),
             watched: watch::Sender::new(None),
@@ -454,9 +554,10 @@ impl ControlServer {
         &self.addr
     }
 
-    /// Resolves once a `shutdown` request was answered. The server goes
-    /// on serving: stopping the node, and then this server, is for
-    /// whoever runs them.
+    /// Resolves once a `shutdown` request was read, whether or not its
+    /// answer reached whoever asked. The server goes on serving:
+    /// stopping the node, and then this server, is for whoever runs
+    /// them.
     pub async fn shutdown_requested(&self) {
         let mut requested = self.shared.shutdown.subscribe();
         if requested.wait_for(|requested| *requested).await.is_err() {
@@ -493,6 +594,44 @@ impl Drop for ControlServer {
     }
 }
 
+/// How many connections that came to a Unix socket before its mode was
+/// narrowed are closed before the socket is given up. Far more than a
+/// system keeps waiting on one socket; the bound is what ends the
+/// closing if connections keep coming as fast as they are closed.
+#[cfg(unix)]
+const MAX_EARLY_CONNECTIONS: usize = 1 << 20;
+
+/// Closes, unserved, every connection that waits to be accepted on
+/// `listener`, which does not wait. It returns once none waits: every
+/// connection made before then has been closed, however many there were.
+/// If `most` were closed and still one waits, it is an error, and the
+/// socket is not served: a connection of before could be among those
+/// left.
+#[cfg(unix)]
+fn close_early_connections(
+    listener: &std::os::unix::net::UnixListener,
+    most: usize,
+) -> io::Result<()> {
+    let mut closed = 0usize;
+    loop {
+        match listener.accept() {
+            Ok((early, _)) => {
+                if closed >= most {
+                    return Err(io::Error::other(
+                        "connections came to the socket faster than those of before its mode \
+                         was set could be closed",
+                    ));
+                }
+                drop(early);
+                closed = closed.saturating_add(1);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Opens a Unix socket at `path` with mode `0600`.
 #[cfg(unix)]
 fn bind_unix(path: &Path) -> Result<(Listener, SocketFile), ControlError> {
@@ -520,14 +659,7 @@ fn bind_unix(path: &Path) -> Result<(Listener, SocketFile), ControlError> {
         // The file was created with the mode the process's mask leaves,
         // and whoever that mode let in before it was narrowed may wait
         // to be accepted. None of them is served.
-        for _ in 0..4096 {
-            match listener.accept() {
-                Ok((early, _)) => drop(early),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error),
-            }
-        }
+        close_early_connections(&listener, MAX_EARLY_CONNECTIONS)?;
         Ok(socket)
     })();
     let socket = match prepared {
@@ -551,28 +683,21 @@ fn bind_unix(_: &Path) -> Result<(Listener, SocketFile), ControlError> {
     Err(ControlError::NoUnixSockets)
 }
 
-/// The line that tells a connection beyond the limit that it is not
-/// served.
-fn busy_line() -> Vec<u8> {
-    let mut line = encode_refusal(
-        None,
-        &Refusal::new(
-            code::BUSY,
-            format!("the interface serves {MAX_CONNECTIONS} connections at once; try again"),
-        ),
+/// What a connection beyond the limit is told.
+fn busy() -> Refusal {
+    Refusal::new(
+        code::BUSY,
+        format!("the interface serves {MAX_CONNECTIONS} connections at once; try again"),
     )
-    .into_bytes();
-    line.push(b'\n');
-    line
 }
 
 /// Accepts connections until the server stops, and serves each in a
 /// task of its own while there is a place for it.
 async fn accept(listener: Listener, shared: Arc<Shared>) {
-    let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
     let mut stop = shared.stop.subscribe();
-    let busy = busy_line();
+    let mut busy = encode_refusal(None, &busy()).into_bytes();
+    busy.push(b'\n');
     loop {
         tokio::select! {
             () = stopped(&mut stop) => break,
@@ -583,16 +708,30 @@ async fn accept(listener: Listener, shared: Arc<Shared>) {
                     tokio::time::sleep(ACCEPT_BACKOFF).await;
                     continue;
                 };
-                match Arc::clone(&places).try_acquire_owned() {
+                if shared.token.is_some() {
+                    // It takes its place when it has proven itself.
+                    match stream {
+                        #[cfg(unix)]
+                        Accepted::Unix(stream) => {
+                            shared.admit_unproven(stream, |task| connections.spawn(task));
+                        }
+                        Accepted::Tcp(stream) => {
+                            shared.admit_unproven(stream, |task| connections.spawn(task));
+                        }
+                    }
+                    continue;
+                }
+                match Arc::clone(&shared.places).try_acquire_owned() {
                     Ok(place) => {
                         let shared = Arc::clone(&shared);
+                        let entry = Entry::Placed(place);
                         match stream {
                             #[cfg(unix)]
                             Accepted::Unix(stream) => {
-                                connections.spawn(serve(stream, shared, place));
+                                connections.spawn(serve(stream, shared, entry));
                             }
                             Accepted::Tcp(stream) => {
-                                connections.spawn(serve(stream, shared, place));
+                                connections.spawn(serve(stream, shared, entry));
                             }
                         }
                     }
@@ -651,18 +790,17 @@ async fn accept_one(listener: &Listener) -> io::Result<Accepted> {
     }
 }
 
-/// The first line of a TCP connection.
+/// The line a TCP connection answers the node's challenge with.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TokenLine {
-    token: String,
+struct ProofLine {
+    proof: String,
 }
 
-/// Whether `line` states the token.
-fn states_the_token(check: &TokenCheck, line: &[u8]) -> bool {
-    serde_json::from_slice::<TokenLine>(line)
-        .map(|stated| zeroize::Zeroizing::new(stated.token))
-        .is_ok_and(|token| check.accepts(token.as_bytes()))
+/// Whether `line` is the proof of `challenge` under the node's token.
+fn proves_the_token(check: &TokenCheck, challenge: &Challenge, line: &[u8]) -> bool {
+    serde_json::from_slice::<ProofLine>(line)
+        .is_ok_and(|stated| check.accepts(challenge, stated.proof.as_bytes()))
 }
 
 /// Writes the lines of one connection.
@@ -680,9 +818,17 @@ impl<W: AsyncWrite + Unpin> LineWriter<W> {
     }
 }
 
-/// Serves one connection until it ends. `_place` is its place among the
-/// connections served at once, given back when this returns.
-async fn serve<S>(stream: S, shared: Arc<Shared>, _place: OwnedSemaphorePermit)
+/// How a connection comes to its place among those served at once.
+enum Entry {
+    /// It was given one when it was accepted.
+    Placed(OwnedSemaphorePermit),
+    /// It is given one when it has proven that it knows the token.
+    Unproven(Waiting),
+}
+
+/// Serves one connection until it ends. Its place among the connections
+/// served at once is given back when this returns.
+async fn serve<S>(stream: S, shared: Arc<Shared>, entry: Entry)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -690,8 +836,77 @@ where
     let mut lines = LineReader::new(read);
     let mut out = LineWriter { inner: write };
     // A failed write ends the connection: the other side is gone.
-    let _ = converse(&shared, &mut lines, &mut out).await;
+    let _: io::Result<()> = async {
+        let _place = match entry {
+            Entry::Placed(place) => place,
+            Entry::Unproven(waiting) => {
+                match prove(&shared, &mut lines, &mut out, waiting).await? {
+                    Some(place) => place,
+                    None => return Ok(()),
+                }
+            }
+        };
+        converse(&shared, &mut lines, &mut out).await
+    }
+    .await;
     let _ = out.inner.shutdown().await;
+}
+
+/// Has a TCP connection prove that it knows the token, and gives it a
+/// place among the connections served if it does and there is one.
+/// `None` once the connection was told why it is not served.
+///
+/// The node writes a challenge drawn for this connection, and the
+/// connection's first line is the proof of it. The token itself is
+/// never asked for: whoever listens in the node's place would be told
+/// it.
+async fn prove<R, W>(
+    shared: &Shared,
+    lines: &mut LineReader<R>,
+    out: &mut LineWriter<W>,
+    waiting: Waiting,
+) -> io::Result<Option<OwnedSemaphorePermit>>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // Without random bytes there is no challenge, and nobody is let in.
+    let challenge = Challenge::draw().ok();
+    let proven = match (&shared.token, &challenge) {
+        (Some(check), Some(challenge)) => {
+            let asked = async {
+                out.line(format!(r#"{{"challenge":"{}"}}"#, challenge.as_str()))
+                    .await?;
+                lines.next(MAX_TOKEN_LINE).await
+            };
+            let first = tokio::time::timeout(TOKEN_DEADLINE, asked).await;
+            matches!(
+                &first,
+                Ok(Ok(Line::Complete(line))) if proves_the_token(check, challenge, line)
+            )
+        }
+        _ => false,
+    };
+    if !proven {
+        let refusal = Refusal::new(
+            code::UNAUTHORIZED,
+            "a TCP connection first answers the node's challenge with the proof of its token",
+        );
+        // Still among the unproven while this is written: a connection
+        // that does not take the line holds nothing a newer one cannot
+        // have.
+        out.line(encode_refusal(None, &refusal)).await?;
+        return Ok(None);
+    }
+    if !waiting.leave() {
+        // Closed for a newer connection at this very moment.
+        return Ok(None);
+    }
+    if let Ok(place) = Arc::clone(&shared.places).try_acquire_owned() {
+        return Ok(Some(place));
+    }
+    out.line(encode_refusal(None, &busy())).await?;
+    Ok(None)
 }
 
 /// The requests of one connection and their answers.
@@ -704,18 +919,6 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    if let Some(check) = &shared.token {
-        let first = tokio::time::timeout(TOKEN_DEADLINE, lines.next(MAX_TOKEN_LINE)).await;
-        let let_in =
-            matches!(&first, Ok(Ok(Line::Complete(line))) if states_the_token(check, line));
-        if !let_in {
-            let refusal = Refusal::new(
-                code::UNAUTHORIZED,
-                "the first line of a TCP connection states the token of the node's token file",
-            );
-            return out.line(encode_refusal(None, &refusal)).await;
-        }
-    }
     loop {
         let line = match lines.next(MAX_REQUEST_LINE).await? {
             Line::Complete(line) => line,
@@ -746,8 +949,11 @@ where
             }
             Request::WatchStatus => return stream_status(shared, lines, out, id).await,
             Request::Shutdown => {
-                out.line(encode_ok(id, &Ack {})).await?;
+                // The request is told whatever becomes of its answer:
+                // whoever asked may have closed without waiting for it.
+                let answered = out.line(encode_ok(id, &Ack {})).await;
                 shared.shutdown.send_replace(true);
+                answered?;
             }
             request => {
                 let answer = match answer(shared, request).await {
@@ -1013,11 +1219,13 @@ mod tests {
     use crate::control::{ChainView, PhaseView};
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
     use crate::epoch::ChainStatus;
+    use crate::epoch::EpochIndex;
     use crate::event::Event;
     use crate::network::InMemoryNetwork;
     use crate::node::{Node, NodeParts};
     use crate::profile::{CipProfile, DeploymentId};
     use crate::recovery::RecoveryConfig;
+    use crate::recovery::{AppNotification, NotificationSink};
     use crate::state::{EpochConfig, PopulationRange};
     use crate::strategies::config::{CipStrategyParams, NodeStrategies};
     use crate::strategies::fanout::ForwardToAll;
@@ -1066,9 +1274,9 @@ mod tests {
             hub: Arc::new(NotificationHub::new(16)),
             profile_digest: [0xd1; 32],
             shell: Arc::new(ShellStatus::default),
-            token: token.map(|token| {
-                TokenCheck::new(&Token::parse(token).expect("a token")).expect("random bytes")
-            }),
+            token: token.map(|token| TokenCheck::new(Token::parse(token).expect("a token"))),
+            places: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            unproven: Mutex::new(Unproven::default()),
             shutdown: watch::Sender::new(false),
             stop: watch::Sender::new(false),
             watched: watch::Sender::new(None),
@@ -1083,17 +1291,29 @@ mod tests {
         out: WriteHalf<DuplexStream>,
     }
 
+    /// A connection as the server takes one in: with a place at once, or
+    /// among the unproven ones if the server has a token.
     fn connect(shared: &Arc<Shared>) -> Peer {
         let (ours, theirs) = tokio::io::duplex(1 << 20);
-        let place = Arc::new(Semaphore::new(1))
-            .try_acquire_owned()
-            .expect("a place");
-        tokio::spawn(serve(theirs, Arc::clone(shared), place));
+        if shared.token.is_some() {
+            shared.admit_unproven(theirs, |task| tokio::spawn(task).abort_handle());
+        } else {
+            let place = Arc::clone(&shared.places)
+                .try_acquire_owned()
+                .expect("a place");
+            tokio::spawn(serve(theirs, Arc::clone(shared), Entry::Placed(place)));
+        }
         let (read, out) = tokio::io::split(ours);
         Peer {
             lines: LineReader::new(read),
             out,
         }
+    }
+
+    /// The line that proves `token` to whoever asked `challenge`.
+    fn proof_line(token: &str, challenge: &Challenge) -> String {
+        let token = Token::parse(token).expect("a token");
+        format!(r#"{{"proof":"{}"}}"#, token.proof(challenge))
     }
 
     impl Peer {
@@ -1119,6 +1339,31 @@ mod tests {
             }
         }
 
+        /// The challenge a server with a token begins a connection with.
+        async fn challenge(&mut self) -> Challenge {
+            let line = self.line().await.expect("a challenge");
+            let digits = line
+                .strip_prefix(r#"{"challenge":""#)
+                .and_then(|rest| rest.strip_suffix(r#""}"#))
+                .unwrap_or_else(|| panic!("a challenge: {line}"));
+            Challenge::parse(digits).expect("64 digits")
+        }
+
+        /// Answers the server's challenge with the proof of `token`.
+        async fn prove(&mut self, token: &str) {
+            let challenge = self.challenge().await;
+            self.send(&proof_line(token, &challenge)).await;
+        }
+
+        /// Whether the server has written nothing more and has not
+        /// closed, a moment from now.
+        async fn is_open_and_quiet(&mut self) -> bool {
+            let moment = Duration::from_millis(1);
+            tokio::time::timeout(moment, self.lines.next(1 << 20))
+                .await
+                .is_err()
+        }
+
         async fn reply<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, Refusal> {
             let line = self.line().await.expect("an answer");
             let reply: Result<Reply<T>, DecodeError> = decode_reply(&line);
@@ -1141,81 +1386,232 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_connection_that_states_the_token_is_served() {
+    async fn a_connection_that_proves_the_token_is_served() {
         let node = idle_node().await;
         let shared = shared(&node, Some(TOKEN));
         let mut peer = connect(&shared);
-        peer.send(&format!(r#"{{"token":"{TOKEN}"}}"#)).await;
+        let challenge = peer.challenge().await;
+        let proof = proof_line(TOKEN, &challenge);
+        // What crosses the connection is not the token.
+        assert!(!proof.contains(TOKEN));
+        peer.send(&proof).await;
         peer.send(r#"{"cmd":"hello"}"#).await;
         let hello: Hello = peer.reply().await.expect("served");
         assert_eq!(hello.node_id, shared.node_id);
         assert_eq!(hello.profile_digest, Hex32([0xd1; 32]));
         assert_eq!(hello.protocol, 1);
-        // The token is stated once. A second such line is a request like
+        // The proof is given once. A second such line is a request like
         // any other, and no request has that form.
-        peer.send(&format!(r#"{{"token":"{TOKEN}"}}"#)).await;
+        peer.send(&proof).await;
         refused(peer.reply::<Hello>().await, code::BAD_REQUEST);
+        // It left the unproven ones and has a place.
+        assert!(shared.unproven().waiting.is_empty());
+        assert_eq!(shared.places.available_permits(), MAX_CONNECTIONS - 1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_connection_that_does_not_state_the_token_first_is_refused_and_closed() {
+    async fn a_connection_that_does_not_prove_the_token_first_is_refused_and_closed() {
+        /// What a connection sends first, given the challenge it was
+        /// asked.
+        type FirstLine = fn(&Challenge) -> String;
+        fn proof(challenge: &Challenge) -> String {
+            Token::parse(TOKEN).expect("a token").proof(challenge)
+        }
         let node = idle_node().await;
         let shared = shared(&node, Some(TOKEN));
         let other = TOKEN.replace('0', "1");
-        let long = format!(r#"{{"token":"{TOKEN}"{}}}"#, " ".repeat(MAX_TOKEN_LINE));
-        let first_lines = [
-            // No token, a wrong one, one of another length.
-            r#"{"cmd":"hello"}"#.to_owned(),
-            format!(r#"{{"token":"{other}"}}"#),
-            format!(r#"{{"token":"{}"}}"#, &TOKEN[..63]),
-            format!(r#"{{"token":"{TOKEN}0"}}"#),
-            format!(r#"{{"token":" {TOKEN}"}}"#),
-            r#"{"token":""}"#.to_owned(),
-            r#"{"token":7}"#.to_owned(),
-            // The token with something beside it, or not in an object.
-            format!(r#"{{"token":"{TOKEN}","cmd":"hello"}}"#),
-            format!(r#"{{"token":"{TOKEN}","token":"{TOKEN}"}}"#),
-            format!(r#""{TOKEN}""#),
-            TOKEN.to_owned(),
-            String::new(),
-            // The token on a line longer than its line may be.
-            long,
+        let first_lines: [FirstLine; 17] = [
+            // No proof, the token itself, the token as its own proof.
+            |_| r#"{"cmd":"hello"}"#.to_owned(),
+            |_| format!(r#"{{"token":"{TOKEN}"}}"#),
+            |_| format!(r#"{{"proof":"{TOKEN}"}}"#),
+            // The challenge sent back, and the proof under another token.
+            |challenge| format!(r#"{{"proof":"{}"}}"#, challenge.as_str()),
+            |challenge| proof_line(&TOKEN.replace('0', "1"), challenge),
+            // The proof cut short, drawn out, and with a space before it.
+            |challenge| format!(r#"{{"proof":"{}"}}"#, &proof(challenge)[..63]),
+            |challenge| format!(r#"{{"proof":"{}0"}}"#, proof(challenge)),
+            |challenge| format!(r#"{{"proof":" {}"}}"#, proof(challenge)),
+            |_| r#"{"proof":""}"#.to_owned(),
+            |_| r#"{"proof":7}"#.to_owned(),
+            // The proof with something beside it, twice, or not in an
+            // object.
+            |challenge| format!(r#"{{"proof":"{}","cmd":"hello"}}"#, proof(challenge)),
+            |challenge| {
+                let proof = proof(challenge);
+                format!(r#"{{"proof":"{proof}","proof":"{proof}"}}"#)
+            },
+            |challenge| format!(r#""{}""#, proof(challenge)),
+            proof,
+            |_| String::new(),
+            // The proof of a challenge the node did not ask this
+            // connection.
+            |_| {
+                proof_line(
+                    TOKEN,
+                    &Challenge::parse(&"ab".repeat(32)).expect("64 digits"),
+                )
+            },
+            // The proof on a line longer than its line may be.
+            |challenge| {
+                format!(
+                    r#"{{"proof":"{}"{}}}"#,
+                    proof(challenge),
+                    " ".repeat(MAX_TOKEN_LINE)
+                )
+            },
         ];
-        for first in &first_lines {
+        for (at, first) in first_lines.iter().enumerate() {
             let mut peer = connect(&shared);
-            peer.send(first).await;
+            let challenge = peer.challenge().await;
+            peer.send(&first(&challenge)).await;
             peer.send(r#"{"cmd":"hello"}"#).await;
             let refusal = refused(peer.reply::<Hello>().await, code::UNAUTHORIZED);
             assert!(!refusal.message.contains(TOKEN));
             assert!(!refusal.message.contains(&other));
-            assert_eq!(peer.line().await, None, "{first}: the connection goes on");
+            assert_eq!(
+                peer.line().await,
+                None,
+                "first line {at}: the connection goes on"
+            );
         }
+        // None of them was given a place, and none is waited for.
+        tokio::task::yield_now().await;
+        assert!(shared.unproven().waiting.is_empty());
+        assert_eq!(shared.places.available_permits(), MAX_CONNECTIONS);
+    }
+
+    // What one connection proved lets no other in: each is asked a
+    // challenge of its own.
+    #[tokio::test(start_paused = true)]
+    async fn the_proof_of_one_connection_is_none_on_another() {
+        let node = idle_node().await;
+        let shared = shared(&node, Some(TOKEN));
+        let mut first = connect(&shared);
+        let asked_first = first.challenge().await;
+        let mut second = connect(&shared);
+        let asked_second = second.challenge().await;
+        assert_ne!(asked_first, asked_second);
+
+        let proof = proof_line(TOKEN, &asked_first);
+        second.send(&proof).await;
+        refused(second.reply::<Hello>().await, code::UNAUTHORIZED);
+        assert_eq!(second.line().await, None);
+        // On its own connection it is the proof.
+        first.send(&proof).await;
+        first.send(r#"{"cmd":"hello"}"#).await;
+        first.reply::<Hello>().await.expect("served");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_connection_that_states_nothing_is_closed_when_its_time_is_up() {
+    async fn a_connection_that_proves_nothing_is_closed_when_its_time_is_up() {
         let node = idle_node().await;
         let shared = shared(&node, Some(TOKEN));
         let mut peer = connect(&shared);
         let connected = Instant::now();
+        peer.challenge().await;
         refused(peer.reply::<Hello>().await, code::UNAUTHORIZED);
         assert_eq!(connected.elapsed(), TOKEN_DEADLINE);
         assert_eq!(peer.line().await, None);
 
         // A line begun and not ended in time is no better.
         let mut peer = connect(&shared);
+        let connected = Instant::now();
+        let challenge = peer.challenge().await;
         let _ = peer
             .out
-            .write_all(format!(r#"{{"token":"{TOKEN}"}}"#).as_bytes())
+            .write_all(proof_line(TOKEN, &challenge).as_bytes())
             .await;
-        let connected = Instant::now();
         refused(peer.reply::<Hello>().await, code::UNAUTHORIZED);
         assert_eq!(connected.elapsed(), TOKEN_DEADLINE);
 
-        // A server without a token sets no such time.
+        // A server without a token asks nothing and sets no such time.
         let open = super::tests::shared(&node, None);
         let mut peer = connect(&open);
         tokio::time::sleep(10 * TOKEN_DEADLINE).await;
+        peer.send(r#"{"cmd":"hello"}"#).await;
+        peer.reply::<Hello>().await.expect("served");
+    }
+
+    // Connections that prove nothing take no place of those served, and
+    // when there are as many of them as are kept the oldest is closed
+    // for the next: nobody who knows the token is kept out by them.
+    #[tokio::test(start_paused = true)]
+    async fn connections_that_prove_nothing_keep_nobody_out() {
+        let node = idle_node().await;
+        let shared = shared(&node, Some(TOKEN));
+        let mut silent = std::collections::VecDeque::new();
+        for _ in 0..MAX_UNPROVEN_CONNECTIONS {
+            let mut peer = connect(&shared);
+            peer.challenge().await;
+            silent.push_back(peer);
+        }
+        assert_eq!(shared.places.available_permits(), MAX_CONNECTIONS);
+        assert_eq!(shared.unproven().waiting.len(), MAX_UNPROVEN_CONNECTIONS);
+
+        // One more: it is asked and served, and the oldest of the silent
+        // ones was closed for it without a word. The others stay.
+        let mut served = Vec::new();
+        let mut peer = connect(&shared);
+        peer.prove(TOKEN).await;
+        peer.send(r#"{"cmd":"hello"}"#).await;
+        peer.reply::<Hello>().await.expect("served");
+        served.push(peer);
+        let mut oldest = silent.pop_front().expect("the first");
+        assert_eq!(oldest.line().await, None);
+        for peer in &mut silent {
+            assert!(peer.is_open_and_quiet().await);
+        }
+        assert_eq!(
+            shared.unproven().waiting.len(),
+            MAX_UNPROVEN_CONNECTIONS - 1
+        );
+
+        // Every place is taken by a connection that proved itself, with
+        // silent ones coming all the while.
+        while served.len() < MAX_CONNECTIONS {
+            let mut quiet = connect(&shared);
+            quiet.challenge().await;
+            silent.push_back(quiet);
+            let mut peer = connect(&shared);
+            peer.prove(TOKEN).await;
+            peer.send(r#"{"cmd":"hello"}"#).await;
+            peer.reply::<Hello>().await.expect("served");
+            served.push(peer);
+        }
+        assert_eq!(shared.places.available_permits(), 0);
+        // A served connection is none of those that give way.
+        for _ in 0..2 * MAX_UNPROVEN_CONNECTIONS {
+            let mut quiet = connect(&shared);
+            quiet.challenge().await;
+            silent.push_back(quiet);
+        }
+        assert_eq!(shared.unproven().waiting.len(), MAX_UNPROVEN_CONNECTIONS);
+        for peer in &mut served {
+            peer.send(r#"{"cmd":"hello"}"#).await;
+            peer.reply::<Hello>().await.expect("still served");
+        }
+
+        // With every place taken, one that proves itself is told so, and
+        // only then: `busy` says nothing to who does not know the token.
+        let mut one_more = connect(&shared);
+        one_more.prove(TOKEN).await;
+        let refusal = refused(one_more.reply::<Hello>().await, code::BUSY);
+        assert_eq!(
+            refusal.message,
+            "the interface serves 64 connections at once; try again"
+        );
+        assert_eq!(one_more.line().await, None);
+        let mut unproven = connect(&shared);
+        unproven.challenge().await;
+        unproven.send(r#"{"cmd":"hello"}"#).await;
+        refused(unproven.reply::<Hello>().await, code::UNAUTHORIZED);
+
+        // A place that is given back is the next one's.
+        served.pop();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut peer = connect(&shared);
+        peer.prove(TOKEN).await;
         peer.send(r#"{"cmd":"hello"}"#).await;
         peer.reply::<Hello>().await.expect("served");
     }
@@ -1285,6 +1681,178 @@ mod tests {
         peer.send(r#"{"cmd":"status"}"#).await;
         let status: StatusReply = peer.reply().await.expect("served");
         assert_eq!(status.status.phase, PhaseView::Idle);
+    }
+
+    // A script that writes the request and exits has closed before the
+    // answer is written. The request was made all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_to_shut_down_is_told_though_whoever_asked_has_gone() {
+        let node = idle_node().await;
+        let shared = shared(&node, None);
+        let mut requested = shared.shutdown.subscribe();
+        let mut peer = connect(&shared);
+        peer.send(r#"{"cmd":"shutdown"}"#).await;
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(3600), requested.wait_for(|told| *told))
+            .await
+            .expect("the request is told")
+            .expect("the server lives");
+    }
+
+    fn a_round(epoch: u64) -> AppNotification {
+        AppNotification::CatchUpCompleted {
+            topic: crate::topic::TopicId::from_id([7; 32]),
+            epoch: EpochIndex::new(epoch),
+            asked: 0,
+            answered: 0,
+        }
+    }
+
+    // After `subscribe` and after `watch_status` the node only writes.
+    // What the application sends is read and dropped, whatever it is and
+    // however much, and the stream goes on.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_sent_on_a_stream_is_ignored_and_the_stream_goes_on() {
+        let node = idle_node().await;
+        let shared = shared(&node, None);
+        let much = vec![b'x'; 300_000];
+        let noise: [&[u8]; 5] = [
+            b"{\"cmd\":\"hello\",\"id\":1}\n",
+            b"[]\n",
+            b"\n",
+            b"a line without its end",
+            &much,
+        ];
+
+        let mut subscriber = connect(&shared);
+        subscriber.send(r#"{"cmd":"subscribe"}"#).await;
+        subscriber.reply::<Subscribed>().await.expect("subscribed");
+        for (cursor, sent) in (1u64..).zip(noise) {
+            let _ = subscriber.out.write_all(sent).await;
+            shared.hub.notify(a_round(cursor));
+            let line = subscriber.line().await.expect("the stream goes on");
+            assert_eq!(
+                decode_event(&line),
+                Ok(render(cursor, &a_round(cursor))),
+                "after {} bytes were sent",
+                sent.len()
+            );
+        }
+        assert!(subscriber.is_open_and_quiet().await);
+
+        let mut watcher = connect(&shared);
+        watcher.send(r#"{"cmd":"watch_status"}"#).await;
+        watcher.reply::<Ack>().await.expect("watching");
+        assert_eq!(watcher.status().await.horizon_height, None);
+        for (height, sent) in (1u64..).zip(noise) {
+            let _ = watcher.out.write_all(sent).await;
+            node.events().push(Event::ChainStatus(healthy_at(height)));
+            assert_eq!(watcher.status().await.horizon_height, Some(height));
+        }
+        assert!(watcher.is_open_and_quiet().await);
+    }
+
+    fn healthy_at(height: u64) -> ChainStatus {
+        ChainStatus::Healthy {
+            horizon: crate::chain::BlockRef {
+                height,
+                slot: crate::chain::Slot(10 * height),
+                hash: [9; 32],
+            },
+        }
+    }
+
+    // A node that accepts messages all the time reports another status
+    // after each. Its watchers are shown a status all the same, and none
+    // that is older than the settling time.
+    #[tokio::test(start_paused = true)]
+    async fn a_status_that_never_stops_changing_is_shown_within_the_settling_time() {
+        const GAP: Duration = Duration::from_millis(10);
+        const CHANGES: u64 = 500;
+        let node = idle_node().await;
+        let shared = shared(&node, None);
+        let mut peer = connect(&shared);
+        peer.send(r#"{"cmd":"watch_status"}"#).await;
+        peer.reply::<Ack>().await.expect("watching");
+        assert_eq!(peer.status().await.horizon_height, None);
+
+        // The change to height `n` is told `n - 1` gaps from now.
+        let began = Instant::now();
+        let events = node.events();
+        let changing = tokio::spawn(async move {
+            for height in 1..=CHANGES {
+                events.push(Event::ChainStatus(healthy_at(height)));
+                tokio::time::sleep(GAP).await;
+            }
+        });
+        let told_at = |height: u64| GAP * u32::try_from(height - 1).expect("a few hundred");
+
+        let mut shown = 0u64;
+        let mut late: Option<Peer> = None;
+        let mut statuses = 0u32;
+        while shown < CHANGES {
+            let status = tokio::time::timeout(2 * STATUS_COALESCE, peer.status())
+                .await
+                .expect("a status while the changes go on");
+            let height = status.horizon_height.expect("a height");
+            assert!(height > shown, "{height} after {shown}");
+            // The first change that is not shown yet was told less than
+            // the settling time ago.
+            let now = began.elapsed();
+            assert!(
+                height == CHANGES || now < told_at(height + 1) + STATUS_COALESCE + GAP,
+                "at {now:?} the status of height {height} is shown"
+            );
+            shown = height;
+            statuses += 1;
+
+            // A watcher that comes while the changes go on is shown its
+            // first status as soon as the others.
+            if late.is_none() && now > Duration::from_secs(1) {
+                let mut comer = connect(&shared);
+                comer.send(r#"{"cmd":"watch_status"}"#).await;
+                comer.reply::<Ack>().await.expect("watching");
+                let came = Instant::now();
+                let first = tokio::time::timeout(2 * STATUS_COALESCE, comer.status())
+                    .await
+                    .expect("a first status while the changes go on");
+                assert!(came.elapsed() <= STATUS_COALESCE, "{:?}", came.elapsed());
+                assert!(first.horizon_height.expect("a height") >= shown);
+                late = Some(comer);
+            }
+        }
+        changing.await.expect("the changes were told");
+        assert!(late.is_some(), "the changes ended within a second");
+        // Changes ten milliseconds apart are shown some at a time, and
+        // not one by one.
+        assert!(
+            (100..CHANGES).contains(&u64::from(statuses)),
+            "{statuses} statuses for {CHANGES} changes"
+        );
+    }
+
+    // Three changes inside one settling time are shown together when the
+    // time that began with the first has passed, not when the last has
+    // settled.
+    #[tokio::test(start_paused = true)]
+    async fn changes_are_shown_when_the_first_of_them_has_settled() {
+        let node = idle_node().await;
+        let shared = shared(&node, None);
+        let mut peer = connect(&shared);
+        peer.send(r#"{"cmd":"watch_status"}"#).await;
+        peer.reply::<Ack>().await.expect("watching");
+        peer.status().await;
+
+        let told = Instant::now();
+        for height in 1..=3 {
+            node.events().push(Event::ChainStatus(healthy_at(height)));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(peer.status().await.horizon_height, Some(3));
+        // The reading began 30 ms after the first change; the status was
+        // written 25 ms after it.
+        assert_eq!(told.elapsed(), Duration::from_millis(30));
+        assert!(peer.is_open_and_quiet().await);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1427,5 +1995,54 @@ mod tests {
         shared.stop.send_replace(true);
         assert_eq!(watcher.line().await, None);
         assert_eq!(subscriber.line().await, None);
+    }
+
+    // A socket file is created with the mode the process's mask leaves,
+    // and narrowed after. Whoever connected in between is closed
+    // unserved, all of them, before the first connection is taken.
+    #[cfg(unix)]
+    #[test]
+    fn connections_made_before_the_socket_was_the_owners_alone_are_closed_unserved() {
+        use std::io::Read;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("early.sock");
+        let listener = UnixListener::bind(&path).expect("bound");
+        listener.set_nonblocking(true).expect("set");
+        let wait = Some(Duration::from_secs(20));
+        let closed = |early: &mut UnixStream| {
+            early.set_read_timeout(wait).expect("set");
+            // The end, or the reset of a connection that was never
+            // accepted by anyone who read it; not a wait.
+            match early.read(&mut [0u8; 8]) {
+                Ok(read) => read == 0,
+                Err(error) => !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ),
+            }
+        };
+
+        // None waits: nothing to do.
+        close_early_connections(&listener, 0).expect("none waits");
+
+        let mut early: Vec<UnixStream> = (0..40)
+            .map(|_| UnixStream::connect(&path).expect("queued"))
+            .collect();
+        close_early_connections(&listener, 1 << 20).expect("all of them closed");
+        for (at, early) in early.iter_mut().enumerate() {
+            assert!(closed(early), "connection {at} was left waiting");
+        }
+        let none = listener.accept().expect_err("none waits");
+        assert_eq!(none.kind(), io::ErrorKind::WouldBlock);
+
+        // More than are closed before the socket is given up: an error,
+        // and no socket that is served with one of them still waiting.
+        let _more: Vec<UnixStream> = (0..5)
+            .map(|_| UnixStream::connect(&path).expect("queued"))
+            .collect();
+        close_early_connections(&listener, 3).expect_err("more than three");
+        close_early_connections(&listener, 5).expect("the rest");
     }
 }

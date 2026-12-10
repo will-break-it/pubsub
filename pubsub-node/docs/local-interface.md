@@ -26,9 +26,10 @@ The node's configuration says where the interface listens
   users as well.
 - `tcp:127.0.0.1:<port>` (or `[::1]`): a TCP socket on the loopback
   interface. Every user of the machine can connect to it, so a connection
-  has to state the node's token first (below). Prefer the Unix socket
-  where the machine has other users: connections that are not let in can
-  still keep the interface busy for the few seconds each is given.
+  first has to prove that it knows the node's token (below). Prefer the
+  Unix socket where the machine has other users: a port is held by
+  whichever process binds it first, and another user's process can bind
+  it while the node is not running.
 
 Both sides write JSON objects, one to a line, each line ended by a line
 feed, in UTF-8. With `socat`:
@@ -49,20 +50,55 @@ you write yourself holds one line of 32 to 256 printable ASCII characters
 without spaces, quotation marks or backslashes, and must grant nothing to
 group or other.
 
-The first line of a TCP connection is
+The token itself is never written on a connection. On a TCP connection
+the node writes the first line, a challenge of 64 hexadecimal digits that
+it draws anew for every connection:
 
 ```
-{"token":"<the content of the token file, without its line end>"}
+{"challenge":"<64 digits>"}
 ```
 
-and nothing else. The node writes nothing in answer to the right token:
-the connection is then served like one on the Unix socket. Anything else
-as the first line, or no line within five seconds, is answered with one
-line and the connection is closed:
+The client answers with one line and nothing else:
 
 ```
-{"ok":false,"code":"unauthorized","message":"the first line of a TCP connection states the token of the node's token file"}
+{"proof":"<64 digits>"}
 ```
+
+The proof is HMAC-SHA-256 in hexadecimal digits. Its key is the content
+of the token file without its line end, as the bytes that are in the
+file. Its message is the 64 digits of the challenge as they stand in the
+line, as ASCII text, not the 32 bytes they stand for. With the token
+`0123456789abcdef` written four times and the challenge `ab` written 32
+times the proof is
+`ecfc5a0f9e456d5e45d33f36e263de150f49c4f336ff35b2d909a4a85763ae0f`.
+
+The node writes nothing in answer to the right proof: the connection is
+then served like one on the Unix socket. Anything else as the answer, or
+no line within five seconds, is answered with one line and the
+connection is closed:
+
+```
+{"ok":false,"code":"unauthorized","message":"a TCP connection first answers the node's challenge with the proof of its token"}
+```
+
+A proof holds for the connection whose challenge it answers and for no
+other. Because the token is not sent, a process that has taken the
+node's port while the node is not running learns nothing from a client
+that connects to it that would let it in to the node later. A client
+must wait for the challenge and never send the token. The proof shows
+the node that the client knows the token. It does not show the client
+that what answers is the node: check `node_id` in the answer to `hello`
+if that matters, and use the Unix socket where it must hold.
+
+The node holds at most 64 connections that have not yet proved the
+token. When one more comes, the one that has waited longest is closed
+without a line, so connections that prove nothing keep nobody out; a
+client that is closed before its proof was read connects again. (A
+user of the machine who opens connections very fast can still have a
+client closed in this way time after time. The Unix socket has no such
+neighbour.) A
+connection takes one of the places of the interface (Limits, below) only
+when it has proved the token, and only then is it told `busy`.
 
 The node never prints the token and never writes it to its log. Do not
 put it on a command line, where other users can read it.
@@ -154,8 +190,9 @@ before and did nothing.
 A message that fails another check of the message path is refused with
 the name of that check. The interface itself refuses with `bad_request`
 (the line is not a request: a field is missing, of the wrong form, or not
-one the command takes), `unknown_command`, `busy`, `unauthorized` and
-`internal`.
+one the command takes), `unknown_command` (the `cmd` is not one of this
+version of the protocol, whatever else the request holds), `busy`,
+`unauthorized` and `internal`.
 
 ### `gaps`, `equivocation`, `messages`
 
@@ -182,13 +219,15 @@ registration say. What it no longer holds it does not answer with.
 ### `shutdown`
 
 Asks the node to stop. The answer comes first; the node then closes its
-links and ends.
+links and ends. The node stops also if the connection was closed before
+the answer could be written.
 
 ## The notification stream
 
 After `subscribe` is answered the node only writes on the connection, one
 event to a line, and ignores what the application sends. The stream ends
-when the application closes the connection.
+when the application closes the connection, and the connection's place
+is then free for another, whether or not the node has anything to tell.
 
 ```
 {"cmd":"subscribe","topics":["1111…"],"after":17}
@@ -220,8 +259,8 @@ started again: its cursors begin again, and what it told before is gone.
 ### A reader that falls behind
 
 The node keeps its latest notifications (`control.notification_buffer` of
-them, and at most 64 MiB of message payloads between them) and never
-waits for a reader. A subscriber that reads more slowly than the node
+them, and at most 64 MiB of memory between them, counting each
+notification with what it holds) and never waits for a reader. A subscriber that reads more slowly than the node
 tells, or that names an old cursor, is sent
 
 ```
@@ -302,8 +341,11 @@ connection into a stream: the node writes
 ```
 
 at once, and again whenever what the status shows has changed. Changes
-that follow one another within a few hundredths of a second are shown as
-one. The stream ends when the application closes the connection.
+that follow one another within 25 milliseconds are shown as one, and no
+change waits longer than that to be shown: a status that keeps changing
+is shown every 25 milliseconds as it then is. The node ignores what the
+application sends on the stream, which ends when the application closes
+the connection.
 
 ```
 {"node_id":"…","phase":"running",
@@ -356,18 +398,22 @@ is refused with a code that says to ask again.
 | A request line | 140,000 bytes | `bad_request`, and the connection is closed |
 | A line that is not a JSON object | none is accepted | `bad_request`, and the connection is closed |
 | Connections served at once | 64 | one more is answered `busy` and closed; try again |
+| TCP connections that have not proved the token | 64 | the one that has waited longest is closed without a line |
 | `id` | an integer, or a text of 128 bytes | `bad_request` |
 | `topics` of a `subscribe` | 256 | `bad_request` |
 | A payload | 65,536 bytes | `payload_too_large` |
 | One answer to `messages` | 64 messages, about 1 MiB of payload | `next` says where to go on |
-| The first line of a TCP connection | 512 bytes, within 5 seconds | `unauthorized`, and the connection is closed |
+| The proof line of a TCP connection | 512 bytes, within 5 seconds of connecting | `unauthorized`, and the connection is closed |
 
 A client should be ready for a line of up to 16 MiB from the node. The
 longest the node writes are far shorter: an answer to `messages` at its
 limits is about 2.4 million bytes.
 
 An object that is not a valid request is refused with `bad_request` or
-`unknown_command`, and the connection stays open for the next line.
+`unknown_command`, and the connection stays open for the next line. A
+`cmd` this version does not have is answered `unknown_command` even if
+the request also has fields this version does not know, so a client can
+tell a node that is older than itself.
 
 ## From Rust
 
@@ -394,4 +440,12 @@ while let Some(event) = events.next().await? {
 ```
 
 For a TCP address, `connect` takes the path of the token file as its
-second argument and states the token itself.
+second argument and answers the node's challenge itself. `connect` waits
+for the challenge for as long as whatever listens at the address takes;
+put it under a deadline of your own.
+
+`next` of the two streams can be put under a deadline or into a
+`select!`: a call that is dropped loses nothing, and the next call goes
+on where it stopped, also in the middle of a line. `request` and the
+methods that send one cannot: a call that is dropped may have sent its
+request, and the connection is then of no further use.

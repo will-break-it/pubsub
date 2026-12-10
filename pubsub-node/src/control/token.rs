@@ -3,24 +3,36 @@
 //!
 //! A TCP socket on the loopback interface is reachable by every user of
 //! the machine, and whoever is served by the interface can make the node
-//! sign with its identity key. So the first line of such a connection
-//! states a token, which is the content of a file only the node's user
-//! can read. The node creates the file when it first starts, with mode
+//! sign with its identity key. So such a connection first proves that it
+//! knows a token, which is the content of a file only the node's user can
+//! read. The node creates the file when it first starts, with mode
 //! `0600`, and reads it at every later start.
+//!
+//! # The token never crosses a connection
+//!
+//! Any user of the machine can listen on the node's port while the node
+//! does not run, and a client cannot tell that listener from the node.
+//! So a client does not state the token. The node writes a
+//! [`Challenge`], 32 random bytes drawn for the connection, and the
+//! client answers with a [proof](Token::proof): HMAC-SHA-256, keyed with
+//! the token, of the challenge. Whoever listens in the node's place
+//! learns a proof of a challenge of its own, which answers no challenge
+//! the node will draw.
 //!
 //! # What is kept and what is shown
 //!
 //! A [`Token`] is never printed: it has no `Display`, and its `Debug`
 //! shows nothing of it. Its bytes are overwritten when it is dropped. The
-//! node's side does not keep the token at all: a [`TokenCheck`] holds a
-//! digest of it under a key drawn for the process, and compares digests,
-//! so that how long a comparison takes says nothing about the token.
+//! node's side keeps the token for as long as it listens, in a
+//! [`TokenCheck`], to compute the proof it expects; no line of a
+//! connection holds it. Two proofs are compared in every byte, so that
+//! how long a comparison takes says nothing of where they differ.
 //!
 //! A refusal of a token file repeats neither what is in the file nor the
 //! file's path. The path is a value of the node's configuration, and the
 //! token itself may have been written there where the path belongs. A
-//! file that holds a secret key is told apart, because naming one here
-//! by mistake would otherwise send the key over a socket.
+//! file that holds a secret key is told apart: it is the file most
+//! likely to be named here by mistake, and its refusal says what it is.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -118,12 +130,94 @@ impl Token {
     }
 }
 
-/// What the node keeps of its token: enough to tell whether a text is the
-/// token, and not the token.
+/// How many random bytes a challenge is drawn from. A line holds them as
+/// hexadecimal digits.
+pub const CHALLENGE_BYTES: usize = 32;
+
+/// What the node asks a TCP connection to answer: 64 hexadecimal digits,
+/// drawn anew for every connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Challenge(String);
+
+impl Challenge {
+    /// A new challenge, from the system's random bytes.
+    pub fn draw() -> Result<Self, rand::Error> {
+        let mut bytes = [0u8; CHALLENGE_BYTES];
+        OsRng.try_fill_bytes(&mut bytes)?;
+        Ok(Self(hex::encode(bytes)))
+    }
+
+    /// `text` as a challenge, if it has the form of one: what a client
+    /// reads from a line. Nothing else is given a proof.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let is_challenge =
+            text.len() == 2 * CHALLENGE_BYTES && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        is_challenge.then(|| Self(text.to_owned()))
+    }
+
+    /// The challenge as a line states it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// HMAC-SHA-256 of `message` under `key` (RFC 2104).
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    // The key as one block of the hash: itself, or its digest if it is
+    // longer than a block, with zeros after it.
+    let mut block = Zeroizing::new([0u8; BLOCK]);
+    if key.len() > BLOCK {
+        let digest = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(key)));
+        for (to, from) in block.iter_mut().zip(digest.iter()) {
+            *to = *from;
+        }
+    } else {
+        for (to, from) in block.iter_mut().zip(key) {
+            *to = *from;
+        }
+    }
+    let mut inner_pad = Zeroizing::new([0u8; BLOCK]);
+    let mut outer_pad = Zeroizing::new([0u8; BLOCK]);
+    for ((inner, outer), byte) in inner_pad
+        .iter_mut()
+        .zip(outer_pad.iter_mut())
+        .zip(block.iter())
+    {
+        *inner = byte ^ 0x36;
+        *outer = byte ^ 0x5c;
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad.as_ref());
+    inner.update(message);
+    let mut outer = Sha256::new();
+    outer.update(outer_pad.as_ref());
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+impl Token {
+    /// What answers `challenge` for whoever knows this token: HMAC-SHA-256,
+    /// keyed with the token's characters, of the challenge's 64 digits as
+    /// its line has them; 64 hexadecimal digits. A proof answers its own
+    /// challenge and no other, and says nothing of the token.
+    #[must_use]
+    pub fn proof(&self, challenge: &Challenge) -> String {
+        hex::encode(self.proof_bytes(challenge))
+    }
+
+    fn proof_bytes(&self, challenge: &Challenge) -> [u8; 32] {
+        hmac_sha256(self.0.as_bytes(), challenge.as_str().as_bytes())
+    }
+}
+
+/// What the node checks a TCP connection by: the token, kept to compute
+/// the proof of each challenge, and never shown.
 #[derive(Clone)]
 pub struct TokenCheck {
-    key: [u8; 32],
-    digest: [u8; 32],
+    token: Token,
 }
 
 impl fmt::Debug for TokenCheck {
@@ -134,30 +228,26 @@ impl fmt::Debug for TokenCheck {
 
 impl TokenCheck {
     /// The check of `token`.
-    pub fn new(token: &Token) -> Result<Self, rand::Error> {
-        let mut key = [0u8; 32];
-        OsRng.try_fill_bytes(&mut key)?;
-        let digest = Self::digest(&key, token.expose().as_bytes());
-        Ok(Self { key, digest })
-    }
-
-    fn digest(key: &[u8; 32], text: &[u8]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(key);
-        hasher.update(text);
-        hasher.finalize().into()
-    }
-
-    /// Whether `presented` is the token. The two are compared as digests
-    /// under the process's key, every byte of them, so that the time the
-    /// comparison takes does not depend on where they differ.
     #[must_use]
-    pub fn accepts(&self, presented: &[u8]) -> bool {
-        same(&self.digest, &Self::digest(&self.key, presented))
+    pub fn new(token: Token) -> Self {
+        Self { token }
+    }
+
+    /// Whether `presented` is the proof of `challenge` under the token:
+    /// its 64 hexadecimal digits, of either case. The two proofs are
+    /// compared in every byte, so that the time the comparison takes
+    /// does not depend on where they differ.
+    #[must_use]
+    pub fn accepts(&self, challenge: &Challenge, presented: &[u8]) -> bool {
+        let mut theirs = [0u8; 32];
+        if hex::decode_to_slice(presented, &mut theirs).is_err() {
+            return false;
+        }
+        same(&self.token.proof_bytes(challenge), &theirs)
     }
 }
 
-/// Whether two digests are the same. Every byte of both is looked at,
+/// Whether two proofs are the same. Every byte of both is looked at,
 /// whatever the bytes before it were.
 fn same(ours: &[u8; 32], theirs: &[u8; 32]) -> bool {
     let difference = ours
@@ -465,9 +555,9 @@ mod tests {
         }
     }
 
-    // Two digests are the same only if every byte of them is.
+    // Two proofs are the same only if every byte of them is.
     #[test]
-    fn digests_that_differ_in_any_one_bit_are_told_apart() {
+    fn proofs_that_differ_in_any_one_bit_are_told_apart() {
         let ours: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).expect("below 32"));
         assert!(same(&ours, &ours));
         for at in 0..32 {
@@ -476,6 +566,68 @@ mod tests {
                 theirs[at] ^= 1 << bit;
                 assert!(!same(&ours, &theirs), "byte {at}, bit {bit}");
             }
+        }
+    }
+
+    // RFC 4231, test cases 1, 2 and 6: a short key, a key shorter than
+    // the digest, and a key longer than a block of the hash.
+    #[test]
+    fn the_keyed_hash_is_hmac_sha_256() {
+        let cases: [(&[u8], &[u8], &str); 3] = [
+            (
+                &[0x0b; 20],
+                b"Hi There",
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            ),
+            (
+                b"Jefe",
+                b"what do ya want for nothing?",
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            ),
+            (
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First",
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+            ),
+        ];
+        for (key, message, expected) in cases {
+            assert_eq!(hex::encode(hmac_sha256(key, message)), expected);
+        }
+    }
+
+    // What a client in another language computes: the token's characters
+    // as the key, the challenge's 64 digits as the message.
+    #[test]
+    fn a_proof_is_the_keyed_hash_of_the_challenge_under_the_token() {
+        let token = Token::parse(&"0123456789abcdef".repeat(4)).expect("a token");
+        let challenge = Challenge::parse(&"ab".repeat(32)).expect("a challenge");
+        assert_eq!(
+            token.proof(&challenge),
+            "ecfc5a0f9e456d5e45d33f36e263de150f49c4f336ff35b2d909a4a85763ae0f"
+        );
+    }
+
+    #[test]
+    fn a_challenge_is_64_digits_and_no_two_are_drawn_alike() {
+        let a = Challenge::draw().expect("random bytes");
+        let b = Challenge::draw().expect("random bytes");
+        assert_ne!(a, b);
+        assert_eq!(a.as_str().len(), 2 * CHALLENGE_BYTES);
+        assert_eq!(Challenge::parse(a.as_str()), Some(a));
+        let digits = "0123456789abcdefABCDEF0123456789".repeat(2);
+        assert_eq!(
+            Challenge::parse(&digits).expect("64 digits").as_str(),
+            digits
+        );
+        for no_challenge in [
+            String::new(),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            format!("{}g", "a".repeat(63)),
+            format!("{} ", "a".repeat(63)),
+            "ab".repeat(4096),
+        ] {
+            assert_eq!(Challenge::parse(&no_challenge), None, "{no_challenge}");
         }
     }
 
@@ -497,32 +649,91 @@ mod tests {
         ));
     }
 
+    // A named pipe at the path would have `open` wait for a writer that
+    // never comes. What the path names is looked at before it is opened.
+    #[test]
+    fn a_named_pipe_is_refused_without_being_opened() {
+        let dir = dir();
+        let path = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&path)
+            .status()
+            .expect("the system has `mkfifo`");
+        assert!(made.success(), "a named pipe was made");
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let read = load(&path);
+            let created = load_or_create(&path);
+            let _ = done.send((read, created));
+        });
+        // A reader that opened the pipe waits for good, and is left
+        // behind when the test fails.
+        let (read, created) = waited
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the pipe was opened and waited on");
+        assert!(matches!(read, Err(TokenFileError::Io { .. })), "{read:?}");
+        assert!(
+            matches!(created, Err(TokenFileError::Io { .. })),
+            "{created:?}"
+        );
+    }
+
     #[test]
     fn a_token_is_not_shown() {
         let token = Token::parse(A_TOKEN).expect("a token");
         assert_eq!(format!("{token:?}"), "Token(..)");
-        let check = TokenCheck::new(&token).expect("random bytes");
+        let check = TokenCheck::new(token.clone());
         assert_eq!(format!("{check:?}"), "TokenCheck(..)");
+        // A proof is no secret, and does not hold the token.
+        let challenge = Challenge::draw().expect("random bytes");
+        assert!(!token.proof(&challenge).contains(A_TOKEN));
     }
 
     #[test]
-    fn the_check_accepts_the_token_and_nothing_else() {
+    fn the_check_accepts_the_proof_of_its_challenge_under_its_token_and_nothing_else() {
         let token = Token::parse(A_TOKEN).expect("a token");
-        let check = TokenCheck::new(&token).expect("random bytes");
-        assert!(check.accepts(A_TOKEN.as_bytes()));
-        assert!(!check.accepts(b""));
-        assert!(!check.accepts(&A_TOKEN.as_bytes()[..31]));
-        assert!(!check.accepts(format!("{A_TOKEN}0").as_bytes()));
-        assert!(!check.accepts(format!("{A_TOKEN}\n").as_bytes()));
-        // Every single changed character is told, wherever it is.
+        let check = TokenCheck::new(token.clone());
+        let challenge = Challenge::draw().expect("random bytes");
+        let proof = token.proof(&challenge);
+        assert!(check.accepts(&challenge, proof.as_bytes()));
+        assert!(check.accepts(&challenge, proof.to_uppercase().as_bytes()));
+
+        // The token itself, nothing, and a proof cut short or drawn out.
+        assert!(!check.accepts(&challenge, A_TOKEN.as_bytes()));
+        assert!(!check.accepts(&challenge, b""));
+        assert!(!check.accepts(&challenge, &proof.as_bytes()[..63]));
+        assert!(!check.accepts(&challenge, format!("{proof}0").as_bytes()));
+        assert!(!check.accepts(&challenge, format!("{proof}\n").as_bytes()));
+        assert!(!check.accepts(&challenge, &[0xff; 64]));
+        // Every single changed digit is told, wherever it is.
+        for at in 0..proof.len() {
+            let mut other = proof.clone().into_bytes();
+            other[at] = if other[at] == b'0' { b'1' } else { b'0' };
+            assert!(
+                !check.accepts(&challenge, &other),
+                "a change at {at} went unnoticed"
+            );
+        }
+        // The proof of another challenge, and the proof under a token
+        // that differs in one character.
+        let another = Challenge::draw().expect("random bytes");
+        assert!(!check.accepts(&another, proof.as_bytes()));
+        assert!(check.accepts(&another, token.proof(&another).as_bytes()));
         for at in 0..A_TOKEN.len() {
             let mut other = A_TOKEN.as_bytes().to_vec();
             other[at] ^= 1;
-            assert!(!check.accepts(&other), "a change at {at} went unnoticed");
+            let other = Token::parse(std::str::from_utf8(&other).expect("text")).expect("a token");
+            assert!(
+                !check.accepts(&challenge, other.proof(&challenge).as_bytes()),
+                "a token changed at {at} was taken"
+            );
         }
-        // Two checks of one token are under different keys.
-        let again = TokenCheck::new(&token).expect("random bytes");
-        assert_ne!(check.digest, again.digest);
-        assert!(again.accepts(A_TOKEN.as_bytes()));
+        // A token longer than a block of the hash is a key like any other.
+        let long = Token::parse(&"k".repeat(MAX_TOKEN_LEN)).expect("a token");
+        let check = TokenCheck::new(long.clone());
+        assert!(check.accepts(&challenge, long.proof(&challenge).as_bytes()));
+        assert!(!check.accepts(&challenge, proof.as_bytes()));
     }
 }

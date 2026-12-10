@@ -29,13 +29,14 @@ use pubsub_node::control::codec::{
     encode_request, message_to_cbor, refusal_of, render, status_view, Decoded, Line, LineReader,
     Reply,
 };
+use pubsub_node::control::token::{Challenge, Token};
 use pubsub_node::control::{
     code, Ack, ChainView, ClientError, ControlClient, ControlError, ControlServer,
     EquivocationReply, EventStream, EvidenceView, GapView, GapsReply, Hello, Hex32, Hex8, HexBytes,
     LinkStateView, MessageEvent, MessagesReply, OriginView, PhaseView, Published, ReasonView,
     Refusal, Request, RequestId, ServerParts, ShellStatus, SourceView, StatusReply, StatusView,
-    StreamEvent, Subscribed, TokenFileError, TopicList, MAX_CONNECTIONS, MAX_REQUEST_LINE,
-    MAX_RESPONSE_LINE,
+    StreamEvent, Subscribed, TokenFileError, TopicList, MAX_CONNECTIONS,
+    MAX_MESSAGES_PAYLOAD_BYTES, MAX_REQUEST_LINE, MAX_RESPONSE_LINE,
 };
 use pubsub_node::epoch::ChainStatus;
 use pubsub_node::recovery::{Delivery, DeliverySource};
@@ -749,9 +750,18 @@ const THREE: [u8; 3] = [0, 1, 2];
 /// each other in epoch 0, and each has asked its peers what they hold of
 /// the topic, so that it numbers its own publications.
 async fn ready() -> World {
+    let mut world = linked(DatumPolicy::Open).await;
+    caught_up(&mut world).await;
+    world
+}
+
+/// A world in which the three nodes are registered and run on a topic
+/// under `policy`, and have just come to be linked with each other in
+/// epoch 0.
+async fn linked(policy: DatumPolicy) -> World {
     let mut world = World::new(ChainKind::Memory);
     world.advance_to(1).await;
-    world.deploy(DatumPolicy::Open, &THREE);
+    world.deploy(policy, &THREE);
     for n in THREE {
         world.start_node(n).await;
     }
@@ -762,6 +772,12 @@ async fn ready() -> World {
         })
         .await;
     world
+}
+
+/// Lets slots pass until every node has asked its peers what they hold
+/// of the topic.
+async fn caught_up(world: &mut World) {
+    world
         .until("a catch-up round at every node", SOON, |world| {
             let topic = world.topic();
             THREE
@@ -769,7 +785,6 @@ async fn ready() -> World {
                 .all(|n| world.member(*n).hub.caught_up().contains(&topic))
         })
         .await;
-    world
 }
 
 fn topic_bytes(world: &World) -> [u8; 32] {
@@ -955,6 +970,107 @@ async fn a_publication_the_node_refuses_is_answered_with_the_refusal() {
     assert_eq!(refused(answer), "not_participating");
 }
 
+// A node that has its links and has not yet asked its peers what they
+// hold of its stream does not number a publication: the number could be
+// one it has used. It says to ask again, and takes the request when it
+// has asked.
+#[tokio::test(start_paused = true)]
+async fn a_publication_before_the_first_catch_up_round_is_told_to_ask_again() {
+    let mut world = linked(DatumPolicy::Open).await;
+    let topic = topic_bytes(&world);
+    assert!(
+        !world.member(0).hub.caught_up().contains(&world.topic()),
+        "the round ended with the links: there is no time before it to test"
+    );
+    let served = serve_member(world.member(0)).await;
+    let mut client = served.client().await;
+
+    let answer = within("publish", client.publish(topic, b"early", None)).await;
+    let error = answer.expect_err("refused");
+    assert_eq!(error.code(), Some("catch_up_pending"));
+    assert_eq!(
+        refusal_of(&PublishRejection::Blocked(PublishBlocked::CatchUpPending)).code,
+        "catch_up_pending"
+    );
+    // The refusal used no sequence number.
+    caught_up(&mut world).await;
+    let first = within("publish", client.publish(topic, b"first", None))
+        .await
+        .expect("published");
+    assert_eq!((first.sequence, first.duplicate), (0, false));
+    let second = within("publish", client.publish(topic, b"second", None))
+        .await
+        .expect("published");
+    assert_eq!(second.sequence, 1);
+    let held = within("messages", client.messages(topic, key_bytes(0), 0, 1))
+        .await
+        .expect("answered");
+    let parents: Vec<Option<MessageHash>> = held
+        .messages
+        .iter()
+        .map(|message| {
+            pubsub_node::control::codec::message_from_cbor(&message.0)
+                .expect("a message in its CBOR form")
+                .plain
+                .parent_hash
+        })
+        .collect();
+    assert_eq!(
+        parents,
+        vec![None, Some(MessageHash::new(first.hash.0))],
+        "the second names the first as its parent"
+    );
+}
+
+// On a topic whose registration lists the keys that may publish, a
+// message signed by another key is refused at the interface as it is
+// from a peer.
+#[tokio::test(start_paused = true)]
+async fn a_signed_message_of_a_key_the_topic_does_not_list_is_refused() {
+    let listed = BTreeSet::from([key_bytes(0), key_bytes(1)]);
+    let mut world = linked(DatumPolicy::Restricted(listed)).await;
+    caught_up(&mut world).await;
+    let topic = topic_bytes(&world);
+    let served = serve_member(world.member(0)).await;
+    let mut client = served.client().await;
+    let cbor = |message: &SignedMessage| message_to_cbor(message).expect("a CBOR form");
+
+    // Node 2 is a member and its key is not listed.
+    let unlisted = world.message(2, 0, None, b"not listed");
+    let answer = within("publish_signed", client.publish_signed(&cbor(&unlisted))).await;
+    assert_eq!(
+        answer.expect_err("refused").code(),
+        Some("publisher_not_authorized")
+    );
+    // Nothing of it was kept or told.
+    assert_eq!(
+        within(
+            "messages",
+            client.messages(topic, key_bytes(2), 0, u64::MAX)
+        )
+        .await
+        .expect("answered")
+        .messages,
+        Vec::new()
+    );
+    // The keys that are listed publish: node 1's through a signed
+    // message, the node's own through `publish`.
+    let listed = world.message(1, 0, None, b"listed");
+    let answer = within("publish_signed", client.publish_signed(&cbor(&listed)))
+        .await
+        .expect("published");
+    assert_eq!((answer.sequence, answer.duplicate), (0, false));
+    let own = within("publish", client.publish(topic, b"own", None))
+        .await
+        .expect("published");
+    assert_eq!(own.sequence, 0);
+    let status = within("status", client.status()).await.expect("answered");
+    assert_eq!(
+        status.topics.first().map(|topic| topic.policy),
+        Some(pubsub_node::control::PolicyView::Restricted)
+    );
+}
+
 #[tokio::test(start_paused = true)]
 #[allow(clippy::too_many_lines)] // One stream, followed from its first message to its evidence.
 async fn a_signed_message_is_published_once_and_its_stream_is_answered_for() {
@@ -1135,6 +1251,60 @@ async fn the_messages_of_a_stream_are_answered_a_page_at_a_time() {
         .expect("answered");
     assert_eq!(held(&some), hashes[10..=12]);
     assert_eq!(some.next, None);
+}
+
+// One answer holds a mebibyte of payload at the most, whatever the
+// count: eighteen messages of the longest payload are two answers.
+#[tokio::test(start_paused = true)]
+async fn an_answer_to_messages_holds_a_mebibyte_of_payload_at_the_most() {
+    let mut world = ready().await;
+    let topic = topic_bytes(&world);
+    let served = serve_member(world.member(0)).await;
+    let mut client = served.client().await;
+    let payload = vec![0xa5; 65_536];
+    let longest = MAX_MESSAGES_PAYLOAD_BYTES / payload.len();
+    let published = u64::try_from(longest + 2).expect("eighteen");
+    for sequence in 0..published {
+        // A publisher is allowed one such message for each slot that
+        // passes, beyond the first few.
+        let next = world.slot() + 1;
+        world.advance_to(next).await;
+        let answer = within("publish", client.publish(topic, &payload, None))
+            .await
+            .expect("published");
+        assert_eq!(answer.sequence, sequence);
+    }
+    let payload_of = |page: &MessagesReply| -> usize {
+        page.messages
+            .iter()
+            .map(|message| {
+                pubsub_node::control::codec::message_from_cbor(&message.0)
+                    .expect("a message in its CBOR form")
+                    .plain
+                    .payload
+                    .opaque_bytes()
+                    .len()
+            })
+            .sum()
+    };
+
+    let first = within(
+        "messages",
+        client.messages(topic, key_bytes(0), 0, u64::MAX),
+    )
+    .await
+    .expect("answered");
+    assert_eq!(first.messages.len(), longest);
+    assert_eq!(payload_of(&first), MAX_MESSAGES_PAYLOAD_BYTES);
+    assert_eq!(first.next, Some(u64::try_from(longest).expect("sixteen")));
+    let rest = within(
+        "messages",
+        client.messages(topic, key_bytes(0), first.next.expect("more"), u64::MAX),
+    )
+    .await
+    .expect("answered");
+    assert_eq!(rest.messages.len(), 2);
+    assert_eq!(rest.next, None);
 }
 
 fn round(topic: [u8; 32], epoch: u64) -> AppNotification {
@@ -1473,6 +1643,65 @@ async fn the_65th_connection_is_told_busy_and_closed() {
     assert_eq!(another.refusal().await.code, code::BUSY);
 }
 
+// A stream that the application closes gives its place back when it is
+// closed, not when the node next has something to write on it.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_is_closed_gives_its_place_back_though_nothing_is_told() {
+    let (node, hub) = idle_node().await;
+    let served = serve(&node, &hub).await;
+    let mut subscribers = Vec::new();
+    let mut watchers = Vec::new();
+    for _ in 0..MAX_CONNECTIONS / 2 {
+        let stream = within("subscribe", served.client().await.subscribe(&[], None))
+            .await
+            .expect("subscribed");
+        subscribers.push(stream);
+        let mut stream = within("watch_status", served.client().await.watch_status())
+            .await
+            .expect("watching");
+        within("a status", stream.next())
+            .await
+            .expect("read")
+            .expect("the stream goes on");
+        watchers.push(stream);
+    }
+    let cursor = hub.latest_cursor();
+    for _ in 0..2 {
+        let mut one_more = served.raw().await;
+        assert_eq!(one_more.refusal().await.code, code::BUSY);
+
+        // A subscriber leaves, and nothing is told meanwhile.
+        subscribers.pop();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut client = served.client().await;
+        within("hello", client.hello()).await.expect("served");
+        let mut one_more = served.raw().await;
+        assert_eq!(one_more.refusal().await.code, code::BUSY);
+
+        // A watcher leaves, and the status stays as it is.
+        watchers.pop();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        subscribers.push(
+            within("subscribe", served.client().await.subscribe(&[], None))
+                .await
+                .expect("subscribed"),
+        );
+        // The connection that said hello ends, and a watcher has its
+        // place.
+        drop(client);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut stream = within("watch_status", served.client().await.watch_status())
+            .await
+            .expect("watching");
+        within("a status", stream.next())
+            .await
+            .expect("read")
+            .expect("the stream goes on");
+        watchers.push(stream);
+    }
+    assert_eq!(hub.latest_cursor(), cursor, "a notification was told");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_socket_is_the_owners_alone_and_is_removed_when_the_server_stops() {
     let (node, hub) = idle_node().await;
@@ -1716,6 +1945,18 @@ async fn a_request_to_shut_down_is_told_to_whoever_runs_the_node() {
     assert!(node.epoch_context().is_none());
 }
 
+// Whoever writes the request and closes without reading the answer has
+// asked all the same.
+#[tokio::test(start_paused = true)]
+async fn a_request_to_shut_down_is_told_though_nobody_reads_its_answer() {
+    let (node, hub) = idle_node().await;
+    let served = serve(&node, &hub).await;
+    let mut raw = served.raw().await;
+    raw.send(b"{\"cmd\":\"shutdown\"}\n").await;
+    drop(raw);
+    within("the request is told", served.server.shutdown_requested()).await;
+}
+
 // ---- the TCP socket ---------------------------------------------------------------------
 
 /// A wait in real time: the tests of the TCP socket run on the system's
@@ -1735,6 +1976,39 @@ fn tcp(token_file: &Path) -> ControlSection {
         token_file: Some(token_file.to_path_buf()),
         notification_buffer: 4096,
     }
+}
+
+/// The challenge a node begins a TCP connection with.
+async fn challenge_of(raw: &mut Raw<TcpStream>) -> Challenge {
+    let line = soon("a challenge", raw.lines.next(MAX_RESPONSE_LINE))
+        .await
+        .expect("read");
+    let Line::Complete(line) = line else {
+        panic!("a challenge: {line:?}");
+    };
+    let line = String::from_utf8(line).expect("text");
+    let digits = line
+        .strip_prefix(r#"{"challenge":""#)
+        .and_then(|rest| rest.strip_suffix(r#""}"#))
+        .unwrap_or_else(|| panic!("a challenge: {line}"));
+    Challenge::parse(digits).expect("64 digits")
+}
+
+/// The refusal a connection is told and closed after.
+async fn refused_and_closed(raw: &mut Raw<TcpStream>) -> Refusal {
+    let line = soon("an answer", raw.lines.next(MAX_RESPONSE_LINE))
+        .await
+        .expect("read");
+    let Line::Complete(line) = line else {
+        panic!("a refusal: {line:?}");
+    };
+    let refusal = decode_reply::<Hello>(std::str::from_utf8(&line).expect("text"))
+        .expect("an answer")
+        .result
+        .expect_err("not let in");
+    let end = soon("the end", raw.lines.next(MAX_RESPONSE_LINE)).await;
+    assert!(matches!(end, Ok(Line::End) | Err(_)), "{end:?}");
+    refusal
 }
 
 fn mode_of(path: &Path) -> u32 {
@@ -1786,27 +2060,44 @@ async fn a_tcp_connection_is_let_in_by_the_token_of_the_token_file() {
     assert_eq!(hello.node_id, Hex32(key_bytes(0)));
     assert_eq!(hello.protocol, 1);
 
-    // Without one: the first line is a request.
-    let mut raw = Raw::over(
-        soon("connect", TcpStream::connect(addr.get()))
-            .await
-            .expect("connected"),
-    );
+    // Without a proof: the first line is a request.
+    let raw_connection = || async {
+        Raw::over(
+            soon("connect", TcpStream::connect(addr.get()))
+                .await
+                .expect("connected"),
+        )
+    };
+    let mut raw = raw_connection().await;
+    let asked = challenge_of(&mut raw).await;
     raw.send(b"{\"cmd\":\"hello\"}\n").await;
+    let refusal = refused_and_closed(&mut raw).await;
+    assert_eq!(refusal.code, code::UNAUTHORIZED);
+    assert!(!refusal.message.contains(token));
+
+    // The token itself is no proof, stated as it is or as one.
+    for stated in ["token", "proof"] {
+        let mut raw = raw_connection().await;
+        assert_ne!(challenge_of(&mut raw).await, asked, "a challenge twice");
+        raw.send(format!("{{\"{stated}\":\"{token}\"}}\n{{\"cmd\":\"hello\"}}\n").as_bytes())
+            .await;
+        assert_eq!(refused_and_closed(&mut raw).await.code, code::UNAUTHORIZED);
+    }
+
+    // The proof, written by hand: the keyed hash of the challenge under
+    // the token.
+    let mut raw = raw_connection().await;
+    let asked = challenge_of(&mut raw).await;
+    let proof = Token::parse(token).expect("a token").proof(&asked);
+    raw.send(format!("{{\"proof\":\"{proof}\"}}\n{{\"cmd\":\"hello\"}}\n").as_bytes())
+        .await;
     let line = soon("an answer", raw.lines.next(MAX_RESPONSE_LINE))
         .await
         .expect("read");
     let Line::Complete(line) = line else {
-        panic!("a refusal: {line:?}");
+        panic!("an answer: {line:?}");
     };
-    let refusal = decode_reply::<Hello>(std::str::from_utf8(&line).expect("text"))
-        .expect("an answer")
-        .result
-        .expect_err("not let in");
-    assert_eq!(refusal.code, code::UNAUTHORIZED);
-    assert!(!refusal.message.contains(token));
-    let end = soon("the end", raw.lines.next(MAX_RESPONSE_LINE)).await;
-    assert!(matches!(end, Ok(Line::End) | Err(_)), "{end:?}");
+    assert!(line.starts_with(br#"{"ok":true,"protocol":1,"#));
 
     // With a wrong one.
     let other_file = dir.path().join("other.token");
@@ -1905,6 +2196,143 @@ async fn a_token_file_that_is_not_the_owners_alone_or_holds_a_key_opens_nothing(
         .await
         .expect_err("no token file");
     assert!(matches!(error, ControlError::NoTokenFile), "{error:?}");
+}
+
+// Any user of the machine can open connections to the port. Those that
+// prove nothing take no place of the connections served, so they keep
+// nobody out who knows the token, however many they are and however
+// often they come again.
+#[tokio::test]
+async fn tcp_connections_that_prove_nothing_keep_no_client_with_the_token_out() {
+    let (node, hub) = idle_node().await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let token_file = dir.path().join("control.token");
+    let server = ControlServer::bind(&tcp(&token_file), parts(&node, &hub, &shell()))
+        .await
+        .expect("bound");
+    let ControlAddr::Tcp(addr) = server.local_addr().clone() else {
+        panic!("a TCP address");
+    };
+
+    let mut silent = Vec::new();
+    for round in 0..3 {
+        // More than the interface serves at once, each accepted and
+        // asked, none answering.
+        for _ in 0..MAX_CONNECTIONS + 8 {
+            let mut raw = Raw::over(
+                soon("connect", TcpStream::connect(addr.get()))
+                    .await
+                    .expect("connected"),
+            );
+            challenge_of(&mut raw).await;
+            silent.push(raw);
+        }
+        let mut client = soon(
+            "connect",
+            ControlClient::connect(server.local_addr(), Some(&token_file)),
+        )
+        .await
+        .expect("connected");
+        soon("hello", client.hello())
+            .await
+            .unwrap_or_else(|error| panic!("round {round}: kept out: {error}"));
+    }
+}
+
+// Whoever listens on the node's port while the node does not run is
+// connected to by the node's clients. What it is told there lets it in
+// nowhere: the token does not cross the connection, and the proof it is
+// given answers its own challenge only.
+#[tokio::test]
+async fn what_another_listener_is_told_by_a_client_lets_nobody_in() {
+    let (node, hub) = idle_node().await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let token_file = dir.path().join("control.token");
+    let token = "0123456789abcdef".repeat(4);
+    private_file(&token_file, &format!("{token}\n"));
+
+    // Another listener where the node's client looks for the node.
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let port = other.local_addr().expect("an address").port();
+    let there: ControlAddr = format!("tcp:127.0.0.1:{port}").parse().expect("an address");
+    let its_challenge = "5a".repeat(32);
+    let listening = {
+        let line = format!("{{\"challenge\":\"{its_challenge}\"}}\n");
+        tokio::spawn(async move {
+            let (stream, _) = other.accept().await.expect("a connection");
+            let mut raw = Raw::over(stream);
+            raw.send(line.as_bytes()).await;
+            let told = raw.lines.next(MAX_RESPONSE_LINE).await.expect("read");
+            let Line::Complete(told) = told else {
+                panic!("a line: {told:?}");
+            };
+            String::from_utf8(told).expect("text")
+        })
+    };
+    let client = soon("connect", ControlClient::connect(&there, Some(&token_file)))
+        .await
+        .expect("connected");
+    let told = soon("the listener", listening).await.expect("it ran");
+    drop(client);
+    assert!(!told.contains(&token), "the token was told: {told}");
+    // It was told the proof of its own challenge, and nothing else.
+    let proof = Token::parse(&token)
+        .expect("a token")
+        .proof(&Challenge::parse(&its_challenge).expect("64 digits"));
+    assert_eq!(told, format!("{{\"proof\":\"{proof}\"}}"));
+
+    // The node starts, with the token it had.
+    let server = ControlServer::bind(&tcp(&token_file), parts(&node, &hub, &shell()))
+        .await
+        .expect("bound");
+    let ControlAddr::Tcp(addr) = server.local_addr().clone() else {
+        panic!("a TCP address");
+    };
+    // What the listener was told, said to the node as it was told and
+    // as if it were the token.
+    for first in [told.clone(), format!("{{\"token\":\"{proof}\"}}")] {
+        let mut raw = Raw::over(
+            soon("connect", TcpStream::connect(addr.get()))
+                .await
+                .expect("connected"),
+        );
+        assert_ne!(challenge_of(&mut raw).await.as_str(), its_challenge);
+        raw.send(format!("{first}\n{{\"cmd\":\"hello\"}}\n").as_bytes())
+            .await;
+        assert_eq!(refused_and_closed(&mut raw).await.code, code::UNAUTHORIZED);
+    }
+    // The client that holds the token file is let in as ever.
+    let mut client = soon(
+        "connect",
+        ControlClient::connect(server.local_addr(), Some(&token_file)),
+    )
+    .await
+    .expect("connected");
+    soon("hello", client.hello()).await.expect("let in");
+
+    // A listener that asks for something else is told nothing at all.
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let port = other.local_addr().expect("an address").port();
+    let there: ControlAddr = format!("tcp:127.0.0.1:{port}").parse().expect("an address");
+    let listening = tokio::spawn(async move {
+        let (stream, _) = other.accept().await.expect("a connection");
+        let mut raw = Raw::over(stream);
+        raw.send(b"{\"token\":\"?\"}\n").await;
+        raw.lines.next(MAX_RESPONSE_LINE).await.expect("read")
+    });
+    let answer = soon("connect", ControlClient::connect(&there, Some(&token_file))).await;
+    assert!(
+        matches!(answer, Err(ClientError::NoChallenge)),
+        "{answer:?}"
+    );
+    assert_eq!(
+        soon("the listener", listening).await.expect("it ran"),
+        Line::End
+    );
 }
 
 /// What an error says and holds, with what it was made from.

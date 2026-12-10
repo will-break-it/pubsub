@@ -582,7 +582,7 @@ pub struct ControlSection {
     /// Where the interface listens: stated, or the socket `control.sock`
     /// in the node's directory.
     pub listen: ControlAddr,
-    /// The file of the token a TCP connection has to present.
+    /// The file of the token a TCP connection has to prove it knows.
     pub token_file: Option<PathBuf>,
     /// How many notifications are kept for subscribers that read slowly:
     /// within [`NOTIFICATION_BUFFER_RANGE`].

@@ -26,9 +26,9 @@
 //!
 //! Whoever reaches the socket can make the node sign with its identity
 //! key. A Unix socket is created with mode `0600`. A TCP socket listens
-//! on a loopback address only, and a connection to it begins with a line
-//! that states the token of the node's token file, which is created with
-//! mode `0600` ([`token`]).
+//! on a loopback address only, and a connection to it first proves that
+//! it knows the token of the node's token file, which is created with
+//! mode `0600` and is never written on a connection ([`token`]).
 
 use std::fmt;
 
@@ -88,7 +88,7 @@ pub mod code {
     pub const UNKNOWN_COMMAND: &str = "unknown_command";
     /// The interface serves as many connections as it does at once.
     pub const BUSY: &str = "busy";
-    /// A TCP connection did not begin with the node's token.
+    /// A TCP connection did not prove that it knows the node's token.
     pub const UNAUTHORIZED: &str = "unauthorized";
     /// The payload is longer than a message may carry.
     pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";

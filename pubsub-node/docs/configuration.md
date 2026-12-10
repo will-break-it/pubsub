@@ -262,8 +262,8 @@ publishes and is told what arrives.
 | Key | Default | Takes |
 | --- | --- | --- |
 | `listen` | `unix:<data_dir>/control.sock` | `unix:<path>` for a Unix socket, or `tcp:<address>:<port>` for TCP on a loopback address (`tcp:127.0.0.1:4200`, `tcp:[::1]:4200`). Any other address is refused. The socket's path is not the path of a secret key file. |
-| `token_file` | none | The path of the file that holds the token a TCP connection has to present. Required with `tcp:`. Refused with `unix:`, where the mode of the socket's file is the protection. Never a secret key file: what this file holds is sent by every client that connects. |
-| `notification_buffer` | 4,096 | How many notifications are kept for an application that reads slowly. 16 to 1,048,576. |
+| `token_file` | none | The path of the file that holds the token a TCP connection has to prove it knows. Required with `tcp:`. Refused with `unix:`, where the mode of the socket's file is the protection. Never a secret key file: what this file holds is shared with every application that connects. |
+| `notification_buffer` | 4,096 | How many notifications are kept for an application that reads slowly. 16 to 1,048,576. The node also keeps at most 64 MiB of them, counting each with what it holds, whatever this says: of messages it keeps fewer than 200,000 even if their payloads are empty, and about 1,000 if each has the largest payload. |
 
 ## `[[publisher]]`
 
