@@ -9619,22 +9619,34 @@ longest line the node writes near 2.4 million bytes; without `next` the
 application could not tell an answer that was cut from a range that
 ended.
 
-### W27-5 — the hub's ring is bounded by payload bytes as well
+### W27-5 — the hub's ring is bounded by bytes as well
 
 **Design** (E7, appendix E 2.5): a ring of `notification_buffer`
 entries, `NotificationHub::new(capacity)`.
 
-**Built**: the same, and a second bound on the payload bytes of the
-messages the ring holds, 64 MiB (`DEFAULT_RING_PAYLOAD_BYTES`,
-`NotificationHub::with_payload_bound`). The oldest entries go while
-either bound is passed; the newest is always kept, so a ring of capacity
-0 holds one. A reader is told the exact count of what it missed whichever
-bound let it go.
+**Built**: the same, and a second bound on the bytes the ring's
+notifications hold, 64 MiB (`DEFAULT_RING_BYTES`,
+`NotificationHub::with_byte_bound`). A notification counts for what
+keeping it costs in memory, near enough (`held_bytes`): its own size and
+its place in the ring, and for a message its delivery, its payload, its
+publisher's key, its signature and the key of the peer that handed it
+over; the lists of a `gap_updated` and of a `chain_conflict` count for
+their entries. The oldest entries go while either bound is passed; the
+newest is always kept, so a ring of capacity 0 holds one. A reader is
+told the exact count of what it missed whichever bound let it go.
 
 **Why**: `notification_buffer` may be 1,048,576 by the configuration's
 range, and that many deliveries of full payloads are 64 GiB held for a
 subscriber that may not exist. The bound is not a key of the
 configuration: adding one is the owner's to decide.
+
+The first form counted the payloads alone (`DEFAULT_RING_PAYLOAD_BYTES`,
+`with_payload_bound`), so a message without a payload counted for
+nothing, and a ring of 1,048,576 of them held several hundred megabytes
+that no bound saw. The review of the package found it (W27-18, 15). With
+every notification counted, a ring keeps fewer than 200,000 messages
+whatever `notification_buffer` says; `docs/configuration.md` says so at
+the key. A payload the message store also holds is counted in both.
 
 ### W27-6 — a request is read into typed values, and its counts are bounded
 
@@ -9650,25 +9662,37 @@ derived with `#[serde(tag = "cmd", deny_unknown_fields)]`; `topics` is a
 - `topics` holds at most 256 topics (`TopicList`, `MAX_SUBSCRIBE_TOPICS`);
   the list is refused at the 257th entry, before more is kept. A line of
   140,000 bytes could name 2,100.
-- A request is read in three steps: that the line is one JSON object
+- A request is read in four steps: that the line is one JSON object
   (nothing is built from it, and the reader's depth limit holds for
-  nesting); its `id`; then one flat reader of every field of every
-  command, with `deny_unknown_fields`, from which the command takes its
-  own fields. A field the command does not take is refused, as one the
-  protocol does not have is. The derived tagged enum reads the whole
-  line into a buffered tree before it knows the command.
-- A refusal repeats nothing of the line (F320 for this package). The
-  reader's sentence is kept from its last "expected" on, as WP25's
-  `without_the_value` does, and where it has none the refusal says only
-  which kind of mistake it was. A property puts a marked value at any
-  field of any request and finds the mark in no refusal.
+  nesting); its `id`; its `cmd`; then one flat reader of every field of
+  every command, with `deny_unknown_fields`, from which the command
+  takes its own fields. A field the command does not take is refused,
+  as one the protocol does not have is. The derived tagged enum reads
+  the whole line into a buffered tree before it knows the command.
+- A `cmd` this version does not have is answered `unknown_command`
+  whatever else the line holds. Before the review (W27-18, 3) the flat
+  reader came first, and a later version's command with a field of its
+  own was answered `bad_request`: a client could not tell a node older
+  than itself from a mistake of its own.
+- A refusal repeats nothing of the line (F320 for this package). Of the
+  reader's sentence what is kept is what it expected: the sentence
+  whole where it begins with "expected ", and otherwise from its last
+  ", expected " on. A field the protocol does not have is told in a
+  sentence of the interface's own. Where neither holds, the refusal
+  says only that a field is stated twice or is not of its form, and at
+  which column. The first form cut at the last "expected" wherever it
+  stood, and so inside "unexpected": the sentence began in the middle
+  of a word, and the reader's "unknown field" sentence, which lists the
+  fields it expected, was told as "a field is not of its form" (W27-18,
+  3 and 4). A property puts a marked value at any field of any request
+  and finds the mark in no refusal.
 - `Messages` carries a `SeqRange`, so a range whose last is below its
   first is refused where the line is read.
 - An object that is no valid request is refused and the connection
   stays, as the design has it; what is not an object closes it. No
   line that is not UTF-8 is a request.
 
-### W27-7 — TCP: one refusal line, a deadline, and what a token is
+### W27-7 — TCP: a challenge and its proof, one refusal line, a deadline, and what a token is
 
 **Design** (DESIGN 15.4): the first line must be
 `{"token":"<content of token_file>"}`; "anything else closes the
@@ -9677,21 +9701,52 @@ in hexadecimal.
 
 **Built**:
 
-- A connection that does not state the token is written one line,
+- The token never crosses a connection. The node writes the first line
+  of a TCP connection, `{"challenge":"<64 hexadecimal digits>"}`, 32
+  bytes of the system's random source drawn for that connection. The
+  client answers `{"proof":"<64 hexadecimal digits>"}`: HMAC-SHA-256
+  with the token's characters as the key and the challenge's 64 digits,
+  as text, as the message. HMAC is written out over `sha2` in
+  `src/control/token.rs` (RFC 2104), held by three test cases of RFC
+  4231; no dependency was added. This departs from the design's line, and
+  `analysis.md` has why (F339): the design's line hands the token to
+  whoever listens on the port, and on the loopback interface any user
+  of the machine can listen on it while the node is not running. The
+  package first built the design's line; the review found it (W27-18,
+  13). Drawing a new token at every start, the other remedy the review
+  names, would replace a file the operator may have written and would
+  put the token into every client's file again at each start; it is the
+  owner's to choose it instead.
+- A connection that does not prove the token is written one line,
   `{"ok":false,"code":"unauthorized",…}`, and closed. The code is new.
-  The line is the same for no token, a wrong one, a line that is no
-  object and no line in time, so it tells nothing about the token; it
-  lets a client tell "not let in" from "the node is gone".
-- The first line has 5 seconds (`TOKEN_DEADLINE`) and 512 bytes
-  (`MAX_TOKEN_LINE`). Without a deadline 64 idle connections from any
-  user of the machine hold every place for good. With it they still
-  hold the places for 5 seconds at a time: this is left, and the page
-  says to prefer the Unix socket where the machine has other users.
-- The server keeps no token. It keeps SHA-256 of a key drawn at start
-  and the token, computes the same of what a connection states, and
-  compares the two digests byte by byte without leaving early
-  (`TokenCheck`). The comparison's time does not depend on where the
-  two differ, and what is compared is not the token.
+  The line is the same for no answer, a wrong proof, a line that is no
+  object, the token itself and no line in time, so it tells nothing
+  about the token; it lets a client tell "not let in" from "the node is
+  gone".
+- The proof has 5 seconds from the connection's start (`TOKEN_DEADLINE`)
+  and 512 bytes (`MAX_TOKEN_LINE`).
+- A connection takes one of the 64 places only when it has proven the
+  token. Until then it is one of at most 64 unproven connections
+  (`MAX_UNPROVEN_CONNECTIONS`), and when one more comes the oldest of
+  them is closed without a line. So connections that prove nothing keep
+  nobody out, however many they are and however long they stay; what
+  they can do is have one another closed, and a client with the token
+  that is closed among them connects again. `busy` is told only after
+  the proof: it says nothing to who does not know the token. The first
+  form gave a connection its place when it was accepted, and 64 idle
+  connections of any user held every place for 5 seconds at a time, for
+  as long as they were made again (W27-18, 12). The review proposed a
+  deadline of about one second as well. It is left at 5: with the pool
+  its length no longer decides who is served, and a client on a loaded
+  machine has to be given the time to read its file and answer.
+- The server keeps the token, in memory that is cleared when it is
+  dropped (`TokenCheck`): it has to, to compute the proof it expects.
+  The proof stated and the proof expected are compared byte by byte
+  without leaving early. The first form kept SHA-256 of a key drawn at
+  start and the token, and the record said "the server keeps no token";
+  the review found that this did not hold for the process's memory,
+  where the line a connection stated the token in stayed in the reader's
+  buffers (W27-18, 16). No line of a connection holds the token now.
 - A token is 32 to 256 printable ASCII characters without a space, a
   quotation mark or a backslash, so that it stands in a line of JSON as
   it is. The file may end with one line end. The node writes 64
@@ -9699,7 +9754,7 @@ in hexadecimal.
 - A token file is refused, before it is read, if it is no regular file
   or its mode grants anything to group or other; it is read through a
   bound; and content that begins with `pubsub_sk` is refused as a secret
-  key and never sent (WP25's note, F324). The token is held in memory
+  key and never used (WP25's note, F324). The token is held in memory
   that is cleared when it is dropped, its debug form is `Token(..)`, and
   no line of the log and no refusal has it.
 
@@ -9778,8 +9833,9 @@ every change".
 the server, from the node's `watch_status` and from the shell's part
 read every 250 ms (`SHELL_STATUS_TICK`), and shown when it differs from
 the one shown before. A change is shown 25 ms after the first of the
-changes it follows (`STATUS_COALESCE`), and a watcher that comes while a
-change settles waits with the others. The task runs while a connection
+changes it follows (`STATUS_COALESCE`), with whatever the status is at
+that moment, and a watcher that comes while a change settles waits with
+the others. The task runs while a connection
 watches and ends when none does, so `Node::watch_status`'s cost (a
 status after each transition) is paid only then. A `status` request is
 answered from the state of the moment.
@@ -9801,6 +9857,17 @@ failed with the question taken out (W27-16). Since `0aeccaa` the status
 and whether the task has seen it before are read under one borrow, and
 a status it has not seen starts the settling time.
 
+That last rule had no end: a status the task had not seen started a
+settling time also when the task was woken by the end of the one
+before, so a status that changed more often than every 25 ms was never
+shown, for as long as it kept changing (the review, W27-18, 1). Now the
+end of a settling time shows the status as it then is, seen before or
+not. A change that arrives at that very moment is shown with it and
+does not wait; one that the task meets when a tick or a watcher wakes
+it still starts a settling time, as above. No change waits longer than
+25 ms to be shown, and a status that changes without end is shown every
+25 ms.
+
 ### W27-12 — `shutdown` tells the runtime and stops nothing
 
 **Design**: "`ok`; the node then stops gracefully".
@@ -9808,7 +9875,11 @@ a status it has not seen starts the settling time.
 **Built**: the request is answered and `ControlServer::shutdown_requested`
 resolves. Stopping the node, the transport and the server in their order
 is `RunningNode::shutdown`, WP28's; the server has `stop()`, which ends
-its tasks and removes its socket file.
+its tasks and removes its socket file. The signal is given whether or
+not the answer could be written: a client that sends the request and
+closes at once has asked all the same. The first form gave the signal
+only after a successful write, and such a request was lost (the review,
+W27-18, 5).
 
 ### W27-13 — the Unix socket: never in place of a file, and removed only if still the server's
 
@@ -9819,14 +9890,22 @@ leftover socket before binding.
 if anything is at the path and removes nothing; E9's check (connect,
 ask `hello`, remove a leftover) is `run`'s, WP28's. The socket is bound,
 its mode set to 0600, and whatever connected between the two is closed
-unserved before the first connection is taken: `bind` creates the file
+unserved before the first connection is taken
+(`close_early_connections`: until none waits, however many there were;
+if 1,048,576 were closed and one still waits, `bind` fails and removes
+the socket, since one of before could be among those left). The first
+form stopped after 4,096 and served what was left (the review, W27-18,
+14). `bind` creates the file
 with the mode the process's mask leaves, and the crate may not call
 `umask` (`#![forbid(unsafe_code)]`, no new dependency). The directory's
 mode is what protects that moment in full, and the page says to keep it
-closed; the 0700 of the data directory is WP28's. When the server stops
-it removes the file at the path only if it is a socket with the device
-and inode numbers of the one it bound, so a file or another node's
-socket that took the path is left.
+closed; the 0700 of the data directory is WP28's. `bind` does not look
+at the mode of the directory the socket is in: `run` creates the data
+directory itself, and what it does about a socket path in a directory
+that is open to others is an acceptance item of WP28 (W27-17). When the
+server stops it removes the file at the path only if it is a socket
+with the device and inode numbers of the one it bound, so a file or
+another node's socket that took the path is left.
 
 ### W27-14 — the 65th connection, and a subscriber that does not read
 
@@ -9834,12 +9913,20 @@ socket that took the path is left.
   closed". **Built**: the 65th is written the line once, without waiting
   and without a task, and closed. If the line does not fit the socket's
   buffer at once the connection is closed without it. A connection that
-  is refused costs the node no memory and no place.
+  is refused costs the node no memory and no place. On TCP the line is
+  written after the proof, by the connection's own task (W27-7).
+- A stream's task watches for the end of its connection while it has
+  nothing to write, so a subscriber or a watcher that closes gives its
+  place back at once, and what it sends in the meantime is read and
+  dropped.
 - A subscriber that stops reading holds its connection and its place
   until it closes: a write has no deadline. It holds nothing of the
   node's: the hub never waits, and what the subscriber did not take is
   counted as missed when it reads again. Whether a stalled stream
-  should be closed after a time is a proposal for the owner.
+  should be closed after a time is a proposal for the owner. An
+  unproven TCP connection that does not take its refusal line is not
+  waited for with a deadline either; it holds no place, and is closed
+  for the 65th of its kind.
 - The accept loop waits 50 ms after an error of `accept` (a process out
   of file descriptors), so it does not spin.
 - The interface writes no line to the log. What an operator should be
@@ -9853,9 +9940,11 @@ socket that took the path is left.
 **Design** (appendix E 2.6): `connect(addr)`, six requests and the two
 streams; `ClientError { Io, Refused, Protocol(String) }`.
 
-**Built**: `connect(addr, token_file)`, which states the token of a TCP
-address itself; `equivocation`, `messages`, `request` (any request, for
-`ctl`) and `over` (any stream, for tests) beside the design's methods;
+**Built**: `connect(addr, token_file)`, which answers the challenge of a
+TCP address itself and never writes the token (`ClientError::NoChallenge`
+if what listens there asks for anything else); `equivocation`,
+`messages`, `request` (any request, for `ctl`) and `over` (any stream,
+for tests) beside the design's methods;
 `EventStream::cursor`, the cursor to go on from after the last event
 read. `ClientError` has more variants and none holds a line of the
 node: `Closed`, `LineTooLong`, `WrongAnswer` (the answer repeats another
@@ -9863,6 +9952,13 @@ node: `Closed`, `LineTooLong`, `WrongAnswer` (the answer repeats another
 `NoTokenFile`, `TooManyTopics`, `EmptyRange`, `NoUnixSockets`. A client
 reads a line of at most 16 MiB (`MAX_RESPONSE_LINE`) and holds no more
 of a longer one.
+
+`EventStream::next` and `StatusStream::next` are cancel safe: the part
+of a line a dropped call had read stays in the reader (`LineReader`
+keeps it), and the next call goes on from it. Before the review (W27-18,
+2) the part was in the call, and a stream read under a deadline lost
+it and read the rest of the line as a line. `request` is not cancel
+safe and says so.
 
 `subscribe` with an `after` above the node's latest cursor begins at the
 latest, and the answer's `cursor` says so: a cursor of a process that
@@ -9901,7 +9997,9 @@ for an unrelated notification.
   Unix socket in a temporary directory and TCP on a loopback port the
   system chose. 2,494 tests pass in the library where 2,418 did; the
   other test binaries are as they were, and the six of the pin pass
-  with their recorded digests.
+  with their recorded digests. These are the counts of the build; the
+  tests of the review, and the tests of the token's line that were
+  rewritten for the challenge, are in W27-18.
 - **Shown to fail.** 53 single changes were made to the code of
   `ca8104d`, one at a time, by a script kept outside the checkout that
   restored each file after its run: 5 to the hub, 17 to the lines, 6
@@ -9957,10 +10055,149 @@ for an unrelated notification.
   degraded flag); selects on `shutdown_requested()` in `wait`; calls
   `stop()` in `shutdown`. `ControlError` names no path (W27-8): what
   `run` prints of a refusal is `run`'s to word, under the same rule
-  (`analysis.md`, F338).
+  (`analysis.md`, F338). From the review (W27-18): E9's check puts
+  `ControlClient::connect` under a deadline, because on TCP it waits
+  for the challenge of whatever listens; and **an acceptance item**,
+  the directory of a Unix socket's path, which `bind` does not look at:
+  `run` refuses a `control.listen` whose directory grants anything to
+  group or other, or WP28 records why it does not, with a test of
+  whichever it is (`analysis.md`, F352; the note at WP28 in
+  `tasks.md`).
 - **WP29.** `ctl` is `ControlClient`: `connect(addr, token_file)` and
-  the request methods; `request` sends any `Request`. The plan and
+  the request methods; `request` sends any `Request`. `connect` answers
+  the challenge of a TCP address and waits for it without a deadline of
+  its own, so `ctl` sets one; `ClientError::NoChallenge` says that what
+  listens at the address is not a node of this protocol. The plan and
   `tasks.md` (T105) have `ctl` in WP29; the head of ADR 0060 and its
   table of commands name WP30 for it (`analysis.md`, F337).
 - **WP36.** The three queries answer in full (W27-3); the scenarios may
   rely on `next` of `messages` (W27-4).
+
+### W27-18 — the review of the package, and what was changed for it
+
+The review read the commits `92a9f61..94e102d` and found sixteen things,
+four of them graded major. Each was checked against the code, the design
+and these records before anything was changed. Each holds, and none was
+rejected. `analysis.md`, addendum 56, has them as F339 to F354 with how
+each was checked; here is what was changed, in the review's order.
+
+1. **A status that keeps changing was never shown** (F339, major). The
+   end of a settling time now shows the status as it then is (W27-11).
+2. **A stream's `next` lost the part of a line a dropped call had read**
+   (F340). `LineReader` keeps the part, and the client says which of its
+   calls may be dropped (W27-15).
+3. **A later version's command with a field of its own was
+   `bad_request`** (F341). The `cmd` is read before the fields, and a
+   field the protocol does not have has a sentence of its own (W27-6).
+4. **"expected" was found inside "unexpected"** (F342). The cut is at
+   ", expected " or at a sentence that begins with "expected " (W27-6).
+5. **A `shutdown` whose answer could not be written was lost** (F343,
+   major). The signal is given before the write's result is looked at
+   (W27-12).
+6. **Four things the code did had no test** (F344). Each has one now:
+   a stream that is closed gives its place back while the node tells
+   nothing (64 streams, half of them of the status, and a 65th
+   connection served after each one that leaves); a page of `messages`
+   ends at a mebibyte of payload at the interface, with `next` (18
+   publications of 65,536 bytes: 16 in the first page); the connections
+   made to the socket before its mode was set are closed unserved
+   (`close_early_connections`, a function of its own: 40 that wait are
+   each closed, and with five waiting and a bound of three it is an
+   error); what an application sends on a stream is ignored and the
+   stream goes on.
+7. **The client's bound on a line and the refusal of a named pipe had no
+   test** (F345). A line that does not end is `LineTooLong` after 16 MiB
+   and one byte; a token file that is a named pipe is refused without
+   being opened (a test that would wait for a writer otherwise, under a
+   deadline).
+8. **The property of the rendering went one way only, and no answer or
+   status was generated** (F346). The property now builds the
+   notification back from the line it was rendered to, by a function
+   written for the test, and compares it with the one it began with, in
+   every field; two more properties render any answer of every request
+   and any status and read them back.
+9. **Two scenarios were missing** (F347). A publication before the
+   node's first catch-up round is refused `catch_up_pending`, and is
+   accepted after the round; a signed message under a key the topic's
+   list does not hold is refused `publisher_not_authorized`.
+10. **A test held a constant to its own literal** (F348). It is gone.
+    In its place a test fills a hub made by `new` and finds the oldest
+    let go at the default number of bytes, and not before.
+11. **ADR 0060 said one test was written first, this record two**
+    (F349). Two is right (W27-8), and the ADR says two.
+12. **A TCP connection had its place before it had stated the token**
+    (F350, major). A place is taken after the proof; the unproven are a
+    pool of their own of which the oldest goes (W27-7).
+13. **The token was written to whoever listened on the port** (F351,
+    major). A challenge and its proof; the token crosses no connection
+    (W27-7). This departs from DESIGN 15.4 and is put to the owner in
+    the finding.
+14. **The closing of early connections stopped at 4,096, and the mode of
+    the socket's directory is not looked at** (F352). The first is
+    changed (W27-13). The second is not built here: it is an acceptance
+    item of WP28, which creates the directory (W27-17).
+15. **The hub's bound in bytes counted payloads only** (F353). It counts
+    every notification with what it holds (W27-5).
+16. **"The server keeps no token" did not hold for its memory** (F354).
+    The sentence is gone with the mechanism it described; no line of a
+    connection holds the token (W27-7).
+
+**What else changed with these.** `ControlError::Random` is gone: the
+server draws no key at start. A challenge that cannot be drawn lets
+nobody in. `ClientError::NoChallenge` is new. `TokenCheck::new` takes a
+`Token` and cannot fail; `Token::proof` and `Challenge` are new.
+`DEFAULT_RING_PAYLOAD_BYTES` and `with_payload_bound` are
+`DEFAULT_RING_BYTES` and `with_byte_bound`, and `held_bytes` is public.
+`Cargo.lock` is as it was.
+
+**What is left as it is, with the reason.** The deadline of the proof
+stays at 5 seconds where the review proposed about one (W27-7). A new
+token at every start was not chosen (W27-7; the owner's). The mode of
+the socket's directory is WP28's (14). Two things the changes do not
+reach are recorded in the findings and on the page: a user who opens
+TCP connections faster than a client can answer its challenge, 64 in
+that time, can still have the client's connection closed before it is
+proven (F350); and the proof shows the node that the client knows the
+token, not the client that what answers is the node (F351). Neither
+exists on the Unix socket.
+
+**Tests.** 20 more in the library (2,514 where 2,494 were) and 7 more in
+`tests/control_interface.rs` (30): 13 of the hub (11 before; one
+removed, one renamed, three new), 31 of the lines (27; six properties
+where four were), 16 of the token (12), 17 of the server (10), 7 of the
+client (4). The tests of the token's line were rewritten for the
+challenge: without a proof, with a wrong one, with the token itself,
+with the proof of another connection's challenge, with the right one,
+and with nothing in time.
+
+**Their order.** For 2 and 3 the tests were written first and run
+against the lines of `94e102d`, where two failed (the dropped call, and
+the command told apart from the field); with the change they pass. The
+other tests were written with their changes and not before them, as
+W27-16 records for the package. Each was then held against the fault it
+is there for, put back by a single change to the code, by a script kept
+outside the checkout that restored each file after its run. 25 single
+changes, and each made at least one test fail:
+
+- the settling time begun again at its own end; the signal of
+  `shutdown` given only after a successful write;
+- a stream ended by any byte the application sends; a stream's task not
+  watching for the end of its connection; the bound in bytes of a page
+  taken out where the interface asks; the early connections not closed,
+  and the bound of that closing never reached;
+- the client's line unbounded; the token's path not looked at before it
+  is opened; `gap_updated` rendered with two of its ranges only;
+- a place taken before the proof, as it was; no unproven connection
+  closed for a new one, and the newest closed in place of the oldest; a
+  place given without asking the 64; a connection that has proven
+  itself left among the unproven;
+- any proof taken; one challenge for every connection; the proof
+  computed without the token; the client writing the token where the
+  proof belongs;
+- the hub counting payloads only, and `new` without the default bound;
+- the command not looked at first; "expected" found inside
+  "unexpected"; the reader's unknown-field sentence not recognised; the
+  part of a line a dropped call read thrown away.
+
+The files proptest wrote for the failing properties were removed after
+the runs, and none is in the tree.

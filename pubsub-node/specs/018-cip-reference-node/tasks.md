@@ -2872,11 +2872,11 @@ dependency of every build since this package.
       the node for the server's tasks (W27-2); the three queries answered
       in full (W27-3); a page of `messages` and the hub's ring bounded by
       bytes as well (W27-4, W27-5); `id` and `topics` bounded and a
-      request read into typed values (W27-6); on TCP the code
-      `unauthorized`, a deadline, a keyed digest in place of the token
-      and the rule for a token file (W27-7); no error names a path or an
-      address (W27-8); the status flat, and watched through one task
-      (W27-10, W27-11); `shutdown` tells the runtime and stops nothing
+      request read into typed values (W27-6); on TCP a challenge and
+      its proof in place of the token's line, the code `unauthorized`,
+      a deadline and the rule for a token file (W27-7); no error names
+      a path or an address (W27-8); the status flat, and watched
+      through one task (W27-10, W27-11); `shutdown` tells the runtime and stops nothing
       (W27-12); the socket never takes the place of a file (W27-13); the
       files beyond this list (W27-1). No command binds the interface
       yet: that is `run`, WP28.
@@ -2891,6 +2891,20 @@ dependency of every build since this package.
       the six pin tests with their recorded digests; no dependency
       changed. The corrections are in `deviations.md`, section WP27, and
       two findings for later packages in `analysis.md`, addendum 55.
+
+**Note (the review of WP27)**: the review found sixteen things, four of
+them major, and each was confirmed and dealt with (`analysis.md`,
+addendum 56, F339 to F354; `deviations.md`, W27-18). What changed for
+whoever uses the interface: a TCP connection answers a challenge with
+the proof of its token and never writes the token (F351, which departs
+from DESIGN 15.4 and is the owner's to confirm); it takes a place only
+once it has proven the token (F350); a watched status is shown within
+25 ms however often it changes (F339); `shutdown` is told though its
+answer could not be written (F343); a `cmd` this version does not have
+is `unknown_command` whatever else the request holds (F341); the hub's
+64 MiB count every notification with what it holds (F353). The library
+has 2,514 tests where it had 2,494, and `tests/control_interface.rs` 30
+where it had 23.
 
 ---
 
@@ -3035,13 +3049,22 @@ node.handle(), hub, profile_digest, shell })`, called inside the
 runtime; it refuses with `ControlError::SocketExists` when anything is
 at the socket's path and removes nothing, so E9's check (connect, ask
 `hello`, remove a leftover) comes before it, with
-`control::ControlClient`. The data directory's mode 0700 is what
-protects the socket between its creation and its `chmod` (W27-13).
+`control::ControlClient`. For a TCP address `ControlClient::connect`
+waits for the node's challenge for as long as whatever listens there
+takes, so E9's check puts it under a deadline; a listener that asks for
+anything but the proof is `ClientError::NoChallenge`, and is not the
+node. The data directory's mode 0700 is what protects the socket between
+its creation and its `chmod` (W27-13). **Acceptance item from the
+review of WP27** (`analysis.md`, F352): `ControlServer::bind` does not
+look at the directory a Unix socket is in. `run` either refuses a
+`control.listen` whose directory grants anything to group or other, or
+this package records why it does not; a test holds whichever it is.
 `shell` is the runtime's `ShellStatusSource`: `starting` until the clock
 anchor is read, the transport's bound address and connected peers, and
 whether persistence was given up; it is read at every status and must
 not wait. `wait` selects on `server.shutdown_requested()`, which
-resolves once a `shutdown` request was answered and stops nothing;
+resolves once a `shutdown` request was read, whether or not its answer
+could be written, and stops nothing;
 `shutdown` calls `server.stop()`, which closes every connection and
 removes the socket if it is still the server's own. The server's tasks
 hold a `NodeHandle`, not the node: `Node::shutdown(self)` is the
