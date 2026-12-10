@@ -130,20 +130,22 @@ pub struct ServerParts {
 }
 
 /// Why the local interface could not be opened.
+///
+/// No variant holds or prints the socket's path, the address or the token
+/// file's path. They are values of the node's configuration, where a
+/// secret may have been written by mistake, and no refusal repeats one.
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
     /// Something is at the path of the Unix socket already. It is not
     /// replaced here: it may be the socket of a node that runs.
-    #[error("the local interface's socket {} exists already", path.display())]
-    SocketExists {
-        /// The path.
-        path: PathBuf,
-    },
+    #[error(
+        "a file is already at the path of the local interface's socket (`control.listen`); \
+         it may be the socket of a node that runs, and is not replaced"
+    )]
+    SocketExists,
     /// The socket could not be opened.
-    #[error("the local interface could not listen on {addr}: {source}")]
+    #[error("the local interface could not listen where `control.listen` says: {source}")]
     Bind {
-        /// Where the interface was to listen.
-        addr: ControlAddr,
         /// What the system said.
         #[source]
         source: io::Error,
@@ -279,11 +281,6 @@ async fn pump_status(shared: Arc<Shared>) {
         if settles_at.is_some() {
             continue;
         }
-        // A change that was told and not yet taken up here is not shown
-        // before it has settled.
-        if core_open && core.has_changed().unwrap_or(false) {
-            continue;
-        }
         {
             let mut runs = shared
                 .pump_runs
@@ -297,8 +294,19 @@ async fn pump_status(shared: Arc<Shared>) {
         }
         let view = if core_open {
             // The `Arc` is taken out and the borrow given back at once:
-            // the node's loop waits for it.
-            let told = Arc::clone(&core.borrow_and_update());
+            // the node's loop waits for it. Whether the status is one
+            // this task has not taken up yet is read under the same
+            // borrow, so no change slips in between the two.
+            let (told, new) = {
+                let told = core.borrow_and_update();
+                (Arc::clone(&told), told.has_changed())
+            };
+            if new {
+                // Woken by something else at the moment of a change: the
+                // change settles like any other before it is shown.
+                settles_at = Some(Instant::now() + STATUS_COALESCE);
+                continue;
+            }
             shared.status_of(&told)
         } else {
             shared.status_now()
@@ -362,9 +370,9 @@ pub struct ControlServer {
 
 impl std::fmt::Debug for ControlServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ControlServer")
-            .field("addr", &self.addr)
-            .finish_non_exhaustive()
+        // Where it listens is a value of the configuration, and is not
+        // shown.
+        f.debug_struct("ControlServer").finish_non_exhaustive()
     }
 }
 
@@ -399,10 +407,7 @@ impl ControlServer {
                 let token = token::load_or_create(token_file)?;
                 let check = TokenCheck::new(&token).map_err(ControlError::Random)?;
                 drop(token);
-                let bind_error = |source| ControlError::Bind {
-                    addr: section.listen.clone(),
-                    source,
-                };
+                let bind_error = |source| ControlError::Bind { source };
                 let listener = TcpListener::bind(configured.get())
                     .await
                     .map_err(bind_error)?;
@@ -493,15 +498,10 @@ impl Drop for ControlServer {
 fn bind_unix(path: &Path) -> Result<(Listener, SocketFile), ControlError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let bind_error = |source| ControlError::Bind {
-        addr: ControlAddr::Unix(path.to_path_buf()),
-        source,
-    };
+    let bind_error = |source| ControlError::Bind { source };
     let listener = std::os::unix::net::UnixListener::bind(path).map_err(|source| {
         if source.kind() == io::ErrorKind::AddrInUse {
-            ControlError::SocketExists {
-                path: path.to_path_buf(),
-            }
+            ControlError::SocketExists
         } else {
             bind_error(source)
         }
@@ -1378,6 +1378,38 @@ mod tests {
         // is the one it has.
         let quiet = tokio::time::timeout(Duration::from_secs(60), peer.lines.next(1 << 20));
         assert!(quiet.await.is_err(), "the status in between was shown");
+    }
+
+    // A watcher that comes at the moment the node's status changes wakes
+    // the task as the change does. Whichever of the two the task takes
+    // up first, the change is shown when it has settled and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_at_the_moment_a_watcher_comes_settles_before_it_is_shown() {
+        let node = idle_node().await;
+        let shared = shared(&node, None);
+        let mut peer = connect(&shared);
+        peer.send(r#"{"cmd":"watch_status"}"#).await;
+        peer.reply::<Ack>().await.expect("watching");
+        assert_eq!(peer.status().await.chain, None);
+
+        for height in 1..=32 {
+            let told = Instant::now();
+            node.events().push(Event::ChainStatus(ChainStatus::Healthy {
+                horizon: crate::chain::BlockRef {
+                    height,
+                    slot: crate::chain::Slot(10 * height),
+                    hash: [9; 32],
+                },
+            }));
+            shared.newcomer.notify_one();
+            let status = peer.status().await;
+            assert_eq!(status.horizon_height, Some(height));
+            assert_eq!(
+                told.elapsed(),
+                STATUS_COALESCE,
+                "the change at height {height}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

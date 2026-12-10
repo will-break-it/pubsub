@@ -151,8 +151,9 @@ impl NotificationHub {
         let ring = self.ring();
         let oldest = ring.oldest();
         // The first cursor the reader has not seen, and how far below the
-        // oldest kept it lies.
-        let wanted = after.min(ring.latest).saturating_add(1);
+        // oldest kept it lies. Above the latest cursor nothing is kept
+        // and nothing was missed, whatever `after` is.
+        let wanted = after.saturating_add(1);
         let missed = oldest.saturating_sub(wanted);
         let from = wanted.max(oldest);
         let skip = usize::try_from(from - oldest).unwrap_or(usize::MAX);

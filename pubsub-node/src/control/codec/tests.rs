@@ -172,6 +172,27 @@ fn what_is_not_a_json_object_is_refused_and_ends_the_connection() {
     }
 }
 
+// A text that is not UTF-8 is no value of a request, wherever it stands:
+// an `id` is repeated in the answer, and a line the node writes is UTF-8.
+#[test]
+fn no_line_that_is_not_utf8_is_a_request() {
+    let lines: [&[u8]; 6] = [
+        b"{\"cmd\":\"hello\",\"id\":\"\xff\"}",
+        b"{\"cmd\":\"hel\xfflo\"}",
+        b"{\"cmd\":\"hello\",\"\xc3\":1}",
+        b"{\"cmd\":\"subscribe\",\"topics\":[\"\xff\"]}",
+        b"{\"cmd\":\"publish_signed\",\"message_hex\":\"\xe2\x82\"}",
+        b"{\"cmd\":\"hello\"}\xff",
+    ];
+    for line in lines {
+        let Decoded::Refused { refusal, .. } = decode_request(line) else {
+            panic!("a line that is not UTF-8 was taken for a request");
+        };
+        assert_eq!(refusal.code, code::BAD_REQUEST);
+        assert!(refusal.message.is_ascii(), "{}", refusal.message);
+    }
+}
+
 #[test]
 fn an_object_may_stand_among_spaces() {
     assert_eq!(

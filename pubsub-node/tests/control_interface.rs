@@ -1489,10 +1489,7 @@ async fn the_socket_is_the_owners_alone_and_is_removed_when_the_server_stops() {
     let error = ControlServer::bind(&unix(&served.socket), parts(&node, &hub, &shell()))
         .await
         .expect_err("the path is taken");
-    assert!(
-        matches!(&error, ControlError::SocketExists { path } if *path == served.socket),
-        "{error:?}"
-    );
+    assert!(matches!(&error, ControlError::SocketExists), "{error:?}");
     within("hello", served.client().await.hello())
         .await
         .expect("the first server serves");
@@ -1520,7 +1517,7 @@ async fn the_socket_is_the_owners_alone_and_is_removed_when_the_server_stops() {
     let error = ControlServer::bind(&unix(&socket), parts(&node, &hub, &shell()))
         .await
         .expect_err("the path is taken");
-    assert!(matches!(error, ControlError::SocketExists { .. }));
+    assert!(matches!(error, ControlError::SocketExists));
     assert_eq!(std::fs::read(&socket).expect("the file"), b"not a socket");
     std::fs::remove_file(&socket).expect("removed");
 
@@ -1879,10 +1876,7 @@ async fn a_token_file_that_is_not_the_owners_alone_or_holds_a_key_opens_nothing(
         .await
         .expect_err("a secret key");
     assert!(
-        matches!(
-            &error,
-            ControlError::Token(TokenFileError::SecretKey { .. })
-        ),
+        matches!(&error, ControlError::Token(TokenFileError::SecretKey)),
         "{error:?}"
     );
     assert!(!error.to_string().contains("qqqsyqcyq5"));
@@ -1896,7 +1890,7 @@ async fn a_token_file_that_is_not_the_owners_alone_or_holds_a_key_opens_nothing(
     let answer = ControlClient::connect(server.local_addr(), Some(&key_file)).await;
     assert!(matches!(
         answer,
-        Err(ClientError::Token(TokenFileError::SecretKey { .. }))
+        Err(ClientError::Token(TokenFileError::SecretKey))
     ));
 
     // A TCP address without a token file is no interface.
@@ -1911,4 +1905,117 @@ async fn a_token_file_that_is_not_the_owners_alone_or_holds_a_key_opens_nothing(
         .await
         .expect_err("no token file");
     assert!(matches!(error, ControlError::NoTokenFile), "{error:?}");
+}
+
+/// What an error says and holds, with what it was made from.
+fn all_of(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut said = vec![format!("{error} / {error:?}")];
+    let mut source = error.source();
+    while let Some(inner) = source {
+        said.push(format!("{inner} / {inner:?}"));
+        source = inner.source();
+    }
+    said.join(" / ")
+}
+
+// The socket's path, the TCP address and the token file's path are values
+// of the configuration, and a secret may have been written where a name
+// belongs. No refusal repeats one, and the server does not show where it
+// listens when it is printed.
+#[tokio::test]
+async fn no_refusal_to_listen_or_to_connect_repeats_a_path_or_an_address() {
+    const MARK: &str = "M4RK-0f-a-path";
+    let (node, hub) = idle_node().await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let marked = dir.path().join(MARK);
+    std::fs::create_dir(&marked).expect("a directory");
+
+    let taken = marked.join("taken.sock");
+    private_file(&taken, "not a socket");
+    let open = marked.join("open.token");
+    std::fs::write(&open, "0123456789abcdef".repeat(4)).expect("written");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    let key = marked.join("node.sk");
+    private_file(
+        &key,
+        "pubsub_sk1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sm6xqj5\n",
+    );
+    let short = marked.join("short.token");
+    private_file(&short, "short\n");
+
+    let sections = [
+        unix(&taken),
+        unix(&marked.join("absent").join("control.sock")),
+        tcp(&marked.join("absent").join("control.token")),
+        tcp(&open),
+        tcp(&key),
+        tcp(&short),
+    ];
+    let mut refusals = Vec::new();
+    for section in &sections {
+        refusals.push(
+            ControlServer::bind(section, parts(&node, &hub, &shell()))
+                .await
+                .expect_err("nothing to listen on"),
+        );
+    }
+    assert!(
+        matches!(refusals.first(), Some(ControlError::SocketExists)),
+        "{refusals:?}"
+    );
+    assert!(
+        matches!(refusals.get(1), Some(ControlError::Bind { .. })),
+        "{refusals:?}"
+    );
+    for refusal in &refusals {
+        let said = all_of(refusal);
+        assert!(!said.contains(MARK), "{said}");
+    }
+
+    // A port that is taken.
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = holder.local_addr().expect("an address").port();
+    let section = ControlSection {
+        listen: format!("tcp:127.0.0.1:{port}").parse().expect("an address"),
+        token_file: Some(dir.path().join("control.token")),
+        notification_buffer: 4096,
+    };
+    let refusal = ControlServer::bind(&section, parts(&node, &hub, &shell()))
+        .await
+        .expect_err("the port is taken");
+    assert!(matches!(refusal, ControlError::Bind { .. }), "{refusal:?}");
+    let said = all_of(&refusal);
+    assert!(
+        !said.contains(&port.to_string()) && !said.contains("127.0.0.1"),
+        "{said}"
+    );
+
+    // A server that listens.
+    let server = ControlServer::bind(
+        &unix(&marked.join("control.sock")),
+        parts(&node, &hub, &shell()),
+    )
+    .await
+    .expect("bound");
+    let shown = format!("{server:?}");
+    assert!(!shown.contains(MARK), "{shown}");
+
+    // A client that cannot connect, or cannot read its token file.
+    let nowhere = ControlAddr::Unix(marked.join("nobody.sock"));
+    let ControlAddr::Tcp(_) = &section.listen else {
+        panic!("a TCP address");
+    };
+    let attempts = [
+        ControlClient::connect(&nowhere, None).await,
+        ControlClient::connect(&section.listen, Some(&open)).await,
+        ControlClient::connect(&section.listen, Some(&key)).await,
+        ControlClient::connect(&section.listen, Some(&marked.join("absent.token"))).await,
+    ];
+    for attempt in attempts {
+        let Err(refusal) = attempt else {
+            panic!("connected");
+        };
+        let said = all_of(&refusal);
+        assert!(!said.contains(MARK), "{said}");
+    }
 }

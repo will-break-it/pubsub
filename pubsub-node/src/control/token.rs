@@ -16,14 +16,16 @@
 //! digest of it under a key drawn for the process, and compares digests,
 //! so that how long a comparison takes says nothing about the token.
 //!
-//! A refusal of a token file names the file and never repeats what is in
-//! it. A file that holds a secret key is told apart, because naming one
-//! here by mistake would otherwise send the key over a socket.
+//! A refusal of a token file repeats neither what is in the file nor the
+//! file's path. The path is a value of the node's configuration, and the
+//! token itself may have been written there where the path belongs. A
+//! file that holds a secret key is told apart, because naming one here
+//! by mistake would otherwise send the key over a socket.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -46,49 +48,34 @@ pub const MAX_TOKEN_LEN: usize = 256;
 const MAX_FILE_LEN: usize = MAX_TOKEN_LEN + 2;
 
 /// Why a token file was not read or not created. Nothing here repeats
-/// what a file holds.
+/// what a file holds, or where the file is.
 #[derive(Debug, thiserror::Error)]
 pub enum TokenFileError {
     /// The file could not be read or created.
-    #[error("token file {}: {source}", path.display())]
+    #[error("the token file could not be read or created: {source}")]
     Io {
-        /// The file.
-        path: PathBuf,
         /// What the system said.
         #[source]
         source: io::Error,
     },
     /// The file's mode lets others than its owner read or write it.
     #[error(
-        "token file {} has mode {mode:04o}, which grants access to group or other; \
-         a token file must be readable by its owner only (chmod 600)",
-        path.display()
+        "the token file has mode {mode:04o}, which grants access to group or other; \
+         a token file must be readable by its owner only (chmod 600)"
     )]
     Permissions {
-        /// The file.
-        path: PathBuf,
         /// Its permission bits.
         mode: u32,
     },
     /// The file holds a secret key.
-    #[error(
-        "token file {} holds a secret key, not a token; name another file",
-        path.display()
-    )]
-    SecretKey {
-        /// The file.
-        path: PathBuf,
-    },
+    #[error("the token file holds a secret key, not a token; name another file")]
+    SecretKey,
     /// The file's content is not a token.
     #[error(
-        "token file {} does not hold a token: one line of {MIN_TOKEN_LEN} to {MAX_TOKEN_LEN} \
-         printable ASCII characters without spaces, quotation marks or backslashes",
-        path.display()
+        "the token file does not hold a token: one line of {MIN_TOKEN_LEN} to {MAX_TOKEN_LEN} \
+         printable ASCII characters without spaces, quotation marks or backslashes"
     )]
-    NotAToken {
-        /// The file.
-        path: PathBuf,
-    },
+    NotAToken,
     /// The system gave no random bytes to make a token from.
     #[error("no random bytes for a new token: {0}")]
     Random(#[source] rand::Error),
@@ -166,30 +153,31 @@ impl TokenCheck {
     /// comparison takes does not depend on where they differ.
     #[must_use]
     pub fn accepts(&self, presented: &[u8]) -> bool {
-        let digest = Self::digest(&self.key, presented);
-        let difference = self
-            .digest
-            .iter()
-            .zip(digest.iter())
-            .fold(0u8, |difference, (ours, theirs)| {
-                difference | (ours ^ theirs)
-            });
-        difference == 0
+        same(&self.digest, &Self::digest(&self.key, presented))
     }
 }
 
-fn io_error(path: &Path, source: io::Error) -> TokenFileError {
-    TokenFileError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
+/// Whether two digests are the same. Every byte of both is looked at,
+/// whatever the bytes before it were.
+fn same(ours: &[u8; 32], theirs: &[u8; 32]) -> bool {
+    let difference = ours
+        .iter()
+        .zip(theirs.iter())
+        .fold(0u8, |difference, (ours, theirs)| {
+            difference | (ours ^ theirs)
+        });
+    difference == 0
 }
 
-fn not_a_regular_file(path: &Path) -> TokenFileError {
-    io_error(
-        path,
-        io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
-    )
+fn io_error(source: io::Error) -> TokenFileError {
+    TokenFileError::Io { source }
+}
+
+fn not_a_regular_file() -> TokenFileError {
+    io_error(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "not a regular file",
+    ))
 }
 
 /// The permission bits of a file that grant anything to group or other,
@@ -207,12 +195,9 @@ fn open_to_others(_: &fs::Metadata) -> Option<u32> {
     None
 }
 
-fn refuse_open_to_others(metadata: &fs::Metadata, path: &Path) -> Result<(), TokenFileError> {
+fn refuse_open_to_others(metadata: &fs::Metadata) -> Result<(), TokenFileError> {
     match open_to_others(metadata) {
-        Some(mode) => Err(TokenFileError::Permissions {
-            path: path.to_path_buf(),
-            mode,
-        }),
+        Some(mode) => Err(TokenFileError::Permissions { mode }),
         None => Ok(()),
     }
 }
@@ -227,20 +212,18 @@ pub fn load(path: &Path) -> Result<Token, TokenFileError> {
     // What the path names is looked at before it is opened: opening a
     // named pipe would wait for a writer. The open file is looked at
     // again, because the path can name something else by then.
-    let named = fs::metadata(path).map_err(|source| io_error(path, source))?;
+    let named = fs::metadata(path).map_err(io_error)?;
     if !named.is_file() {
-        return Err(not_a_regular_file(path));
+        return Err(not_a_regular_file());
     }
-    let mut file = File::open(path).map_err(|source| io_error(path, source))?;
-    let opened = file.metadata().map_err(|source| io_error(path, source))?;
+    let mut file = File::open(path).map_err(io_error)?;
+    let opened = file.metadata().map_err(io_error)?;
     if !opened.is_file() {
-        return Err(not_a_regular_file(path));
+        return Err(not_a_regular_file());
     }
-    refuse_open_to_others(&opened, path)?;
+    refuse_open_to_others(&opened)?;
 
-    let not_a_token = || TokenFileError::NotAToken {
-        path: path.to_path_buf(),
-    };
+    let not_a_token = || TokenFileError::NotAToken;
     let mut buffer = Zeroizing::new([0u8; MAX_FILE_LEN + 1]);
     let mut len = 0usize;
     while let Some(free) = buffer.get_mut(len..).filter(|free| !free.is_empty()) {
@@ -248,16 +231,14 @@ pub fn load(path: &Path) -> Result<Token, TokenFileError> {
             Ok(0) => break,
             Ok(read) => len = len.saturating_add(read),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(source) => return Err(io_error(path, source)),
+            Err(source) => return Err(io_error(source)),
         }
     }
     let content = buffer.get(..len).ok_or_else(not_a_token)?;
     // Told before the length is: a secret key file is shorter than the
     // longest token file, and one that is not is still better named.
     if content.starts_with(SECRET_HRP.as_bytes()) {
-        return Err(TokenFileError::SecretKey {
-            path: path.to_path_buf(),
-        });
+        return Err(TokenFileError::SecretKey);
     }
     if len > MAX_FILE_LEN {
         return Err(not_a_token());
@@ -284,9 +265,9 @@ pub fn load_or_create(path: &Path) -> Result<Token, TokenFileError> {
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return load(path),
-        Err(source) => return Err(io_error(path, source)),
+        Err(source) => return Err(io_error(source)),
     };
-    let written = fill(&mut file, path);
+    let written = fill(&mut file);
     if written.is_err() {
         // The file is this call's own: `create_new` made it.
         drop(file);
@@ -297,20 +278,21 @@ pub fn load_or_create(path: &Path) -> Result<Token, TokenFileError> {
 
 /// Writes a new token to the open, empty `file`, after its mode was read
 /// back: no token reaches a file that is open to others.
-fn fill(file: &mut File, path: &Path) -> Result<Token, TokenFileError> {
-    let metadata = file.metadata().map_err(|source| io_error(path, source))?;
-    refuse_open_to_others(&metadata, path)?;
+fn fill(file: &mut File) -> Result<Token, TokenFileError> {
+    let metadata = file.metadata().map_err(io_error)?;
+    refuse_open_to_others(&metadata)?;
     let token = Token::generate().map_err(TokenFileError::Random)?;
     file.write_all(token.expose().as_bytes())
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.sync_all())
-        .map_err(|source| io_error(path, source))?;
+        .map_err(io_error)?;
     Ok(token)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     use tempfile::TempDir;
 
@@ -421,12 +403,12 @@ mod tests {
         for (i, content) in bad.iter().enumerate() {
             let path = file_with(&dir, &format!("bad{i}"), content, 0o600);
             assert!(
-                matches!(load(&path), Err(TokenFileError::NotAToken { .. })),
+                matches!(load(&path), Err(TokenFileError::NotAToken)),
                 "content {i} is not a token"
             );
         }
         let path = file_with(&dir, "bytes", &[0xff; 40], 0o600);
-        assert!(matches!(load(&path), Err(TokenFileError::NotAToken { .. })));
+        assert!(matches!(load(&path), Err(TokenFileError::NotAToken)));
     }
 
     #[test]
@@ -436,7 +418,7 @@ mod tests {
         for content in [key.to_owned(), format!("{key}\n"), key.repeat(8)] {
             let path = file_with(&dir, "node.sk", content.as_bytes(), 0o600);
             let error = load(&path).expect_err("a secret key is no token");
-            assert!(matches!(error, TokenFileError::SecretKey { .. }));
+            assert!(matches!(error, TokenFileError::SecretKey));
             let said = error.to_string();
             assert!(!said.contains("qqqsyqcyq5"), "the refusal repeats the key");
             let _ = fs::remove_file(&path);
@@ -453,6 +435,47 @@ mod tests {
             assert!(!said.contains("this-is-what"), "{said}");
             let debugged = format!("{:?}", load(&path).expect_err("refused"));
             assert!(!debugged.contains("this-is-what"), "{debugged}");
+        }
+    }
+
+    // The path of a token file is a value of the configuration, and the
+    // token itself may have been written where the path belongs.
+    #[test]
+    fn no_refusal_names_the_file() {
+        const MARK: &str = "M4RK-0f-a-path";
+        let dir = dir();
+        fs::create_dir(dir.path().join(MARK)).expect("a directory");
+        let within = |name: &str| format!("{MARK}/{name}");
+        let key = b"pubsub_sk1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sm6xqj5";
+        let refusals = [
+            load(&dir.path().join(within("absent"))).expect_err("nothing there"),
+            load(&dir.path().join(MARK)).expect_err("a directory"),
+            load_or_create(&dir.path().join(within("absent/t"))).expect_err("no directory"),
+            load(&file_with(&dir, &within("open"), A_TOKEN.as_bytes(), 0o644))
+                .expect_err("open to others"),
+            load_or_create(&file_with(&dir, &within("open2"), b"", 0o604))
+                .expect_err("open to others"),
+            load(&file_with(&dir, &within("key"), key, 0o600)).expect_err("a key"),
+            load(&file_with(&dir, &within("short"), b"short", 0o600)).expect_err("no token"),
+        ];
+        for refusal in refusals {
+            let source = std::error::Error::source(&refusal);
+            let said = format!("{refusal} / {refusal:?} / {source:?}");
+            assert!(!said.contains(MARK), "{said}");
+        }
+    }
+
+    // Two digests are the same only if every byte of them is.
+    #[test]
+    fn digests_that_differ_in_any_one_bit_are_told_apart() {
+        let ours: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).expect("below 32"));
+        assert!(same(&ours, &ours));
+        for at in 0..32 {
+            for bit in 0..8 {
+                let mut theirs = ours;
+                theirs[at] ^= 1 << bit;
+                assert!(!same(&ours, &theirs), "byte {at}, bit {bit}");
+            }
         }
     }
 
