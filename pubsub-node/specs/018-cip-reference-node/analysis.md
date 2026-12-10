@@ -3767,19 +3767,24 @@ is a decision the owner has to confirm.
   peer out)** — DESIGN 13.2 decides between two authenticated sessions
   by the keys alone. A session the smaller key opened, dead at the
   other end and not seen to be at this one, wins against every dial
-  of the peer for as long as this node writes nothing on it; no
-  keep-alive exists before WP24. Checked: by reading `install` and
+  of the peer for as long as this node writes nothing on it, and for
+  minutes when it writes and nothing answers (F248); no keep-alive
+  exists before WP24. Checked: by reading `install` and
   `keeps_new`; the model of F241 has the case among its schedules and
   comes to rest only because it lets every end see a dead connection
   in the end. **Not changed, and recorded** (W23-4): the rule is the
   design's and is right for a simultaneous open; `dead_after` is
   WP24's, and the note there says what would bound it sooner.
-- **F245 (MINOR; "no queued message is lost" cannot be had as
-  worded)** — T084 asks it of a simultaneous open. A frame written on
-  the session that goes, and not read before the peer gave that
-  session up, is lost, and nothing in session version 1 tells the
-  writer. **Resolution**: the frames that still waited are moved, and
-  the test is of that (W23-5).
+- **F245 (MINOR; "no queued message is lost" is not had as worded)**
+  — T084 asks it of a simultaneous open. A frame written on the
+  session that goes, and not read before the peer gave that session
+  up, is lost, and nothing in session version 1 tells the writer.
+  **Resolution**: the frames that still waited are moved, and the
+  test is of that (W23-5). *Corrected by the review (F246, addendum
+  37)*: this entry first said "cannot be had", and gave as a
+  possibility what is the outcome of the plan's own scenario. It can
+  be had, in two ways W23-5 names, and is not, by decision; and the
+  test named here is of a reconnect and not of a simultaneous open.
 
 DESIGN 13.5 gives `flush_and_close` a `deadline` argument; the time is
 the transport's `shutdown_flush` (W23-8). No finding: WP21 had already
@@ -3789,3 +3794,124 @@ Gates after the package: formatting clean; clippy clean with all
 targets and all features; 2,279 tests pass in the library (2,253
 before), 13 in `tests/tcp_transport.rs` (12 before), and the six of the
 pin with their recorded digests.
+
+## Addendum 37 — 2026-12-10 (the review of WP23: F246–F254)
+
+Numbered in the lane that built WP23, like addendum 36.
+
+The review of WP23 (`f65c6b4` to `0c671e8`) made twelve findings.
+Several say the same thing from different reviewers; counted once they
+are nine, two of them major. Each was checked against the code, the
+design and the CIP. All nine are confirmed. What changed is in
+`deviations.md`, W23-13, and in the commits `cd5aa64` (F247) and
+`a2e133c` (F246, F248, F250, F251).
+
+- **F246 (MAJOR; a simultaneous open loses half of what was queued,
+  and its test did not look)** — found twice. T084 and PLAN have
+  "no queued message is lost", App C 4.3 "every frame queued on either
+  side before the collision is delivered exactly once".
+  `a_simultaneous_open_ends_with_the_one_session_the_smaller_key_opened`
+  asserted that no count of dropped frames moved and that what arrived
+  was a part, in order, of what was sent; with nothing arriving it
+  passed. Checked: confirmed by reading and by the test. Each node's
+  dial completes at its own end first and writes there what waited for
+  it (`install`); the smaller key's node refuses the other session
+  when it is authenticated (`keeps_new`) and reads nothing from a
+  refused session (`run_session`); so the three frames of the larger
+  key's node are lost and no count moves. W23-5 and F245 gave this as
+  a possibility and named a test of a reconnect as the test of the
+  clause. **Resolution**: nothing a node does is changed. The test
+  asserts the two mailboxes exactly (the word and three frames at the
+  larger key's node, nothing at the smaller key's), W23-5 and F245
+  say what is lost and in which order of events, and the two ways to
+  keep the promise are put to the owner (W23-11) with the reason
+  neither was built: writing again on the session that stays forms no
+  link sooner while W23-2 stands and needs a store of written frames;
+  a refused session that goes on delivering is what W23-3 decided
+  against.
+- **F247 (MAJOR; a shutdown does not wait for a dial that was asked
+  for and has not run)** — found three times. `Running::new` was in the
+  dial's task (`dial.rs`), which runs after `offer` has sent the
+  request and `serve_dials` has spawned it; `flush_and_close` waits
+  for the count to be zero, and it was. `Node::shutdown` calls the
+  flush straight after its loop's last sends, so a notice for a peer
+  with no session was not waited for (App C 2.7.6, G16). Checked:
+  confirmed by a test written first, which fails on the code as it
+  was: nothing written and no session over when the call returned.
+  The review saw it on a runtime of four threads in 15 of 200 runs
+  of the shape of `Node::shutdown`; that was not run again here.
+  **Resolution**: the table counts a dial where `offer` asks for it,
+  under its lock, and until `install` or `dial_failed` takes its
+  entry; the dial's task counts nothing; the comment that said
+  otherwise is gone (W23-8).
+- **F248 (MINOR; `write_timeout` does not bound a dead session)** —
+  W23-4, F244 and the note at WP24 said that a dead session this node
+  opened is seen to fail after `write_timeout` when something is
+  written and nothing answers. Checked: confirmed. `write_frames`
+  bounds `finish_frame`, which returns when the socket has taken the
+  bytes, and a socket takes a few hundred bytes at once. The transport
+  tests reach that deadline with frames of 40,000 bytes on a small
+  pipe only. **Resolution**: the three texts corrected. The case is
+  bounded by the operating system giving up when the node writes, and
+  by nothing when it does not; a Ping at the refusal needs a deadline
+  for its Pong.
+- **F249 (MINOR; the node's own dial can replace a working session
+  the peer opened)** — `install` leaves the dial under way when it
+  takes a session the peer opened. With the smaller key the dial's
+  session then takes that session's place, and under W23-2 both ends
+  drop the links formed over it until the next dial pass. Under the
+  design's rule the replacement cost nothing. It needs no simultaneous
+  open: a slow dial is enough. Checked: confirmed;
+  `of_two_sessions_opened_from_opposite_sides_the_one_the_smaller_key_opened_stays`
+  has the case and expects the word. **Not changed, and recorded**
+  beside W23-2, with the remedy (give up a dial that has not written
+  its Finish once an authenticated session is held), which changes a
+  sentence of DESIGN 13.2 and is put to the owner (W23-11).
+- **F250 (MINOR; the socket test of a simultaneous open asserts an
+  order)** — it had each node either replace or refuse one session,
+  and told exactly when it replaced one. A node that reads its peer's
+  `Close(Duplicate)` on its own session before the peer's session is
+  there does neither and is told. Checked: confirmed by reading; the
+  reviewer drove that order by hand in the crate and could not make
+  the socket test fail in 900 runs. **Resolution**: the test asserts
+  at most one of the two, and that the node was told exactly when the
+  session that went was not refused; the assertion that nothing was
+  dropped at a session's end is gone, since in that order something
+  can be. The exact counts stay in the test on the paused clock.
+- **F251 (MINOR; three behaviours no test held)** — the recovery
+  queue's own bound in `Shared::queue`; the queue a frame keeps while
+  it waits for a dial, at `install` (W23-6 claims it; only `DialQueue`
+  was tested); the early return of `begin_flush` (the text of
+  `flush_and_close` claims it). Checked: confirmed, each change left
+  every test of the transport passing. **Resolution**: a test for
+  each (W23-13); each change now fails its test.
+- **F252 (MINOR; T084 is ticked and says "tests first")** — the tests
+  were written after the code (W23-10). Constitution Principle II and
+  the plan's rule 2 have them first. Checked: confirmed; the record
+  said so and the task line did not. **Resolution**: the line of T084
+  says it, W23-10 names the departure, and it is put to the owner
+  (W23-11). Nothing is redone.
+- **F253 (MINOR; sessions that are closing are outside every count)**
+  — a replaced or refused session reads and discards for up to
+  `close_drain` after its `Close`, out of the table and with its
+  handshake place given back; each replacement also puts one word in
+  the mailbox without a place in the window. Checked: confirmed. 300
+  sessions opened one after the other as one identity, the old
+  connections kept open, on the paused clock: 300 established, none
+  closed, 299 replaced, 299 words in the mailbox, one entry in the
+  table. **Not changed, and recorded** at WP24: the cap on sessions
+  has to count a session until its task ends, and the rate of
+  authenticated sessions has to be bounded for an identity. Before
+  this package a registered identity could already open sessions
+  without limit (F236).
+- **F254 (MINOR; the pace of the recovery exchange has no task)** —
+  App C 2.7.3's `recovery_out_rate` is in WP23's scope in the plan,
+  was left to WP24 (W23-6, W23-12), and is in neither the scope nor
+  the tests of WP24 in `PLAN.md` and `tasks.md`. Checked: confirmed.
+  **Resolution**: T087 has the test and T088 the scope. `PLAN.md` is
+  the design's and is not edited.
+
+Gates after the changes: formatting clean; clippy clean with all
+targets and all features; 2,283 tests pass in the library (2,279
+before), 13 in `tests/tcp_transport.rs`, and the six of the pin with
+their recorded digests.
