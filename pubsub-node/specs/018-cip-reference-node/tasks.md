@@ -2500,7 +2500,7 @@ has to record of it (`deviations.md`, W23-2 to W23-9).
   `disconnects_reported` exist; a session refused for want of room
   wants a count of its own beside `sessions_refused`.
 
-- [ ] T087 [US5] Tests first, failing for the right reason before T088: a full
+- [X] T087 [US5] Tests first, failing for the right reason before T088: a full
       pending table evicts the oldest and the newest proceeds; a third pending
       hello for one claimed identity evicts the oldest of the three; a
       registered but inadmissible peer is refused; a linked peer and a young
@@ -2514,7 +2514,7 @@ has to record of it (`deviations.md`, W23-2 to W23-9).
       **recovery frames are paced node-wide (`recovery_out_rate`) and never
       delay a data frame on another session** (deferred from WP23: W23-6,
       F254).
-- [ ] T088 [US5] Implement. Scope: DESIGN 13.2 (pending-handshake table), 13.3
+- [X] T088 [US5] Implement. Scope: DESIGN 13.2 (pending-handshake table), 13.3
       (`Close(Busy)` rule), 13.4 (`SessionPolicy`, `session_admissible`,
       `linked_peers`, eviction, backoff, `jitter_seed`); App C 2.7.4, 2.7.5,
       2.8, and of 2.7.3 the node-wide pace of the recovery exchange, which
@@ -2522,23 +2522,82 @@ has to record of it (`deviations.md`, W23-2 to W23-9).
       `src/network/tcp/{limits,manager,dial}.rs`, `src/network/directory.rs`,
       `src/state.rs`, `src/node.rs`, `tests/tcp_transport.rs`,
       `docs/decisions/0056-connection-manager-admission-policy-network-seam.md`.
-- [ ] T089 [US5] Write ADR 0056 (Connection manager, admission policy and the
+- [X] T089 [US5] Write ADR 0056 (Connection manager, admission policy and the
       network seam) in
       `docs/decisions/0056-connection-manager-admission-policy-network-seam.md`,
       in the existing ADR format, with the decision summarised in DESIGN 19,
       and add it to `docs/decisions/README.md`.
-- [ ] T090 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [X] T090 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: two read-only getters on
       `NodeState`. Record any correction to the design in this package's ADR,
       or in `deviations.md` if it has none; `git status` clean.
 
+**As built** (ADR 0056; `deviations.md`, W24-1 to W24-3; `analysis.md`,
+addendum 39, F256 to F260). Every test the tasks list exists, by the
+names in W24-2, each limit at its bound and one past it and each time
+a millisecond before its end and at its end. Where the design's
+documents differ from one another or from what was built is in the ADR
+("Where the design documents differ, and what was built"), twelve
+items. The ones a later package or the owner meets:
+
+- The backoff is keyed under the peer: a peer, each socket address of
+  it and each host name of it wait apart, and the same address under
+  another peer is another entry, so that one registry entry cannot
+  delay the dials to another peer (F258). The failures of one dial
+  share one random part; the addresses of a dial whose time ran out
+  before it had come to every endpoint wait twice as long as the peer
+  (F259). A session that ended before `stable_after` is a failure of
+  the peer, whoever ended it.
+- An evicted session is told `Close(Busy)`, as DESIGN 13.3 has it and
+  App C 2.7.4 does not (F256); the session that gives way is one a
+  peer opened when the bound on those is the one reached (F257); a
+  linked peer and a session the node dialled are taken over the bound
+  by `session_headroom` and closed without a word beyond it (F260).
+- The sessions that are closing (F253) are bounded by a rate of
+  sessions for an identity and by `max_closing_sessions`, not counted
+  among the sessions held.
+- The recovery classes take two at once (DESIGN 13.4), not App C's 32
+  and 64.
+- Files beyond the list: `admission.rs`, `peer.rs`, `mod.rs`,
+  `frame.rs`, the text of `fabric.rs` and the tests under
+  `src/network/tcp/`, `src/network/{mod,probe}.rs`,
+  `src/state/epoch.rs`, the tests of the state, `src/lib.rs` (W24-1).
+- Not written first: the tests of the bounds on sessions, whose code
+  an interrupted run had left written; the tests of the backoff were
+  written before its code. Each rule was changed alone and shown to
+  fail a test (W24-2).
+- Not decided here and put to the owner, as WP23 left them: the rule
+  for `PeerDisconnected`, the loss in a simultaneous open against
+  acceptance scenario 3 of User Story 5, the node's own dial beside a
+  session the peer opened, a Ping at a refusal (ADR 0056, "What is put
+  to the owner"). The tokio feature `process` is not added: nothing
+  starts a process yet.
+
+Gates: formatting clean; clippy clean with all targets and all
+features; `cargo test --all-targets --all-features --locked` passes,
+2,379 tests in the library and 15 in `tests/tcp_transport.rs`, with the
+six of the pin and their recorded digests. No dependency changed.
+
 ---
 
 ## WP25 — Configuration, command skeleton, key commands
 
 **Story**: US6 · **Depends on**: WP18, WP24 · **Size**: M · **ADR**: 0060
+
+**Note (from WP24)**: what the configuration finds in the transport
+(`deviations.md`, W24-3; ADR 0056). `TcpConfig` has `jitter_seed:
+Option<u64>`, the seed of the random part of the waits between dials:
+the `jitter_seed` of DESIGN 15.2 goes there, and a node that runs leaves
+it out. `TransportLimits` has every bound as a field with the value the
+reference implementation runs with as its default, and `effective()`
+turns a value the code could not run with into the nearest it can; the
+ones an operator is most likely to set are `max_sessions` (512 covers
+fifteen topics at the candidate profile), `max_inbound_sessions`,
+`backoff_base` and `backoff_max`. `eviction_min_age` is not an
+operator's setting: it follows the interval the node polls the chain
+with (see the note at WP28).
 
 **Note (from WP26)**: `NodeParts` has two more fields (`deviations.md`,
 W26-5 and W26-7). `population` is a `PopulationRange`, made with
@@ -2788,6 +2847,20 @@ the same batch of effects.
 
 **Story**: US6 · **Depends on**: WP24, WP27 · **Size**: M · **ADR**: none
 (0060)
+
+**Note (from WP24)**: what the runtime finds in the transport
+(`deviations.md`, W24-3; ADR 0056). A session younger than
+`TransportLimits::eviction_min_age` never gives way to another, because
+it may be about to carry a link the core has not recorded: the default
+is 5 s, the poll interval of a Cardano chain, and the runtime sets it to
+the interval it polls with (200 ms on a devnet), as DESIGN 13.4 words
+the rule. The node gives its network the answers about its peers when
+it starts (`attach_session_policy`, in `src/node.rs`); until then a
+registered peer is answered as it is. A send to a peer the node waits
+to dial again is dropped without an error and counted in
+`dropped_outbound_backoff`; `TransportStats` has twelve counts more
+than WP23 left, for a status that names them. `session.established`,
+`session.closed` and `dial.failed` are logged at info.
 
 **Note (from WP18)**: the runtime attaches two producers to the node it
 builds with `Node::from_parts`, as `tests/common/cip.rs` does

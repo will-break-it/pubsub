@@ -63,6 +63,7 @@ its package.
 | [0053](0053-epoch-randomness-beacons.md) | Epoch randomness: deterministic test beacon and ledger epoch nonce | Accepted |
 | [0054](0054-chain-access-reader-rules-devnet-indexer.md) | Chain access: source trait, reader rules, devnet file chain, indexer reader | Accepted |
 | [0055](0055-wire-codec-envelope-and-kinds.md) | Wire codec: deterministic CBOR envelope and message kinds | Accepted |
+| [0056](0056-connection-manager-admission-policy-network-seam.md) | Connection manager, admission policy and the network seam | Accepted |
 | [0057](0057-session-authentication-and-frame-integrity.md) | Session authentication and frame integrity | Accepted |
 | [0058](0058-message-store-stream-tracking-equivocation-ceiling.md) | Message store, stream tracking and the equivocation ceiling | Accepted |
 | [0059](0059-catch-up-range-recovery-serving-persistence.md) | Catch-up, range recovery, serving budgets and persistence | Accepted |

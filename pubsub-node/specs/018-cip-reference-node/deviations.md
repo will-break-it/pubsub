@@ -8135,3 +8135,243 @@ built in its last clause. W23-5 and W23-11 say it now, F246 names the
 scenario, and the lines of this package in `tasks.md` do too. Nothing
 a node does is changed, no test is changed, and `spec.md` keeps its
 text: which of the two changes is the owner's.
+
+## WP24 — TCP network III: limits, admission policy, eviction, backoff
+
+Starting commit `54ae122`. The package has a decision record, ADR 0056
+(`docs/decisions/0056-connection-manager-admission-policy-network-seam.md`),
+and what it decides, where it departs from the design's documents
+(twelve items, with F256 to F260 of `analysis.md`, addendum 39) and what
+it leaves to the owner are recorded there and not repeated here. This
+section has what a decision record does not: the files, the tests and
+how each was shown able to fail, and what later packages find.
+
+The TCP network now answers a registered peer only when a session with
+it has a use to the node, holds the handshakes under way in a table that
+evicts its oldest, bounds how often a source and an identity come and
+what a peer may send class by class, closes a session of which nothing
+is heard, paces the recovery exchange for the node as a whole, leaves a
+peer alone after a violation, holds so many sessions and has one more
+take the place of the longest idle and never that of a linked peer, and
+leaves alone for a doubling time what a dial did not reach. Nothing
+builds a node on it yet: `Node::new`, `NodeState::new`, the in-memory
+network and the experiments are as they were, and the six pin tests pass
+with their recorded digests. No dependency changed and the lock file is
+as it was.
+
+### W24-1 — files beyond the plan's list
+
+The plan lists `src/network/tcp/{limits,manager,dial}.rs`,
+`src/network/directory.rs`, `src/state.rs`, `src/node.rs`,
+`tests/tcp_transport.rs` and the ADR. Also changed or new:
+
+- `src/network/tcp/admission.rs`, new: what is remembered of those the
+  node holds no session with (`Source`, `Pending`, `Rates`, `CoolOffs`,
+  `Unreached`, `Backoff`, `Book`), with no I/O and no clock.
+- `src/network/tcp/peer.rs`: the accepting side asks the policy, the
+  cool-off and the rate of sessions; the reader counts what the peer
+  sends by class and answers a Ping; the writer writes a Ping and asks
+  the node's pace for the recovery queue; a session's handle keeps when
+  it was established and when a protocol message last went either way;
+  the parting of a session the node does not hold.
+- `src/network/tcp/mod.rs`: `TcpConfig::jitter_seed`, the book and the
+  maintenance task, the listener's loop with places in the table.
+- `src/network/tcp/frame.rs`: the three attributes that expected dead
+  code on the Ping and Pong payloads are gone; no other line changed.
+- `src/network/tcp/fabric.rs`: the text of `Fabric::accept` says what
+  the address it reports has to be (ADR 0056, "What a second fabric
+  would need of these limits"). No line of code changed.
+- `src/network/tcp/tests.rs`, and new beside it
+  `src/network/tcp/tests/{limits,room,backoff}.rs`: the in-crate tests
+  of the package; five tests of WP22 and WP23 that sent again to a peer
+  a moment after a dial to it had failed now wait the peer's wait out
+  first (W24-2).
+- `src/network/mod.rs`, `src/network/probe.rs`:
+  `NetworkSender::attach_session_policy`; the probe keeps the policy it
+  was given.
+- `src/state/epoch.rs`: `share_a_prepared_topic`, read-only.
+- `src/state/tests/cip_session_policy.rs`, new, with its line in
+  `src/state/tests/mod.rs`, and a helper in `cip_link.rs`.
+- `src/lib.rs`: the paragraph on `TcpNetwork`.
+- `docs/decisions/README.md`, `specs/018-cip-reference-node/tasks.md`,
+  `analysis.md` and this file.
+
+EXP: two read-only getters on `NodeState` (`session_admissible`,
+`linked_peers`) and one on the epoch state; nothing the experiments run
+reads them.
+
+### W24-2 — the tests: the plan's list, which were written first, shown to fail
+
+**The plan's list, and the test for each** (in
+`src/network/tcp/tests/limits.rs` unless a file is named):
+
+- a full pending table evicts the oldest and the newest proceeds:
+  `a_full_table_of_handshakes_evicts_the_oldest_and_the_newest_proceeds`,
+  and on the table alone
+  `a_full_table_evicts_the_oldest_and_the_newest_proceeds` and the
+  property `the_table_stays_within_its_bounds` (`admission.rs`); a
+  source's own bound, at four and at a fifth,
+  `a_source_has_four_handshakes_at_once_and_a_fifth_is_closed`.
+- a third pending hello for one claimed identity evicts the oldest of
+  the three: `a_third_hello_for_one_identity_evicts_the_oldest_of_the_three`,
+  and `a_third_claim_of_one_identity_evicts_the_oldest_of_the_three`
+  (`admission.rs`).
+- a registered but inadmissible peer is refused:
+  `a_registered_but_inadmissible_peer_is_refused`, with
+  `before_the_node_gives_its_answers_a_registered_peer_is_answered`.
+- a linked peer and a young session are never evicted (`tests/room.rs`):
+  `a_linked_peer_is_never_evicted_in_favour_of_a_stranger`,
+  `a_young_session_is_never_evicted` (a millisecond before
+  `eviction_min_age` and at it), and what does give way,
+  `a_full_table_of_sessions_evicts_the_longest_idle_and_the_newcomer_proceeds`.
+- with nothing evictable the newcomer gets `Close(Busy)`, and a linked
+  peer never does (`tests/room.rs`):
+  `a_linked_peer_is_taken_over_the_bound_and_never_told_busy` (at the
+  headroom and one past it), `a_session_the_node_dialled_is_taken_over_the_bound`,
+  `the_sessions_peers_opened_have_a_bound_of_their_own`,
+  `a_session_with_no_link_for_a_minute_is_closed_with_close_unlinked`,
+  `so_many_sessions_take_the_time_to_say_why_they_close`; on sockets
+  `a_node_with_no_room_does_not_take_one_more_session`
+  (`tests/tcp_transport.rs`).
+- per-class inbound limits: the eleven tests from
+  `link_messages_beyond_their_burst_wait_and_arrive_in_order` to
+  `the_bytes_of_an_unknown_kind_count_as_published_bytes`, each at its
+  burst and one past it; the bucket itself in `limits.rs`, with three
+  properties.
+- cool-off after a violation:
+  `a_peer_is_left_alone_for_a_minute_after_a_violation` (a millisecond
+  before the minute and at it),
+  `a_reported_peer_is_left_alone_and_a_bad_tag_is_held_against_nobody`,
+  `a_dial_that_reaches_a_peer_left_alone_meanwhile_gives_no_session`;
+  how often a source and an identity come,
+  `a_source_opens_sixteen_connections_at_once_and_two_more_a_second`,
+  `an_identity_opens_so_many_sessions_in_a_time`.
+- the backoff sequence is repeatable under `jitter_seed` and keyed by
+  identity and address (`tests/backoff.rs`):
+  `the_sequence_of_waits_is_repeatable_under_the_seed`,
+  `a_peer_that_was_not_reached_is_left_alone_for_its_wait`,
+  `a_wait_is_kept_for_each_address_of_each_peer`,
+  `a_name_that_did_not_resolve_is_not_asked_for_again_while_it_waits`,
+  `a_name_that_gives_no_address_did_not_resolve`,
+  `a_session_that_did_not_last_is_a_failure_of_the_peer`,
+  `a_session_the_peer_opens_is_taken_while_the_node_waits_to_dial_it`,
+  `a_dial_that_could_try_nothing_is_no_failure_of_the_peer`,
+  `a_peer_whose_addresses_all_wait_is_left_alone_until_the_first_may_be_tried`,
+  `a_dial_whose_time_ran_out_comes_to_the_other_endpoints_next_time`,
+  `the_addresses_of_a_dial_that_tried_them_all_wait_as_long_as_the_peer`,
+  `an_address_that_was_reached_starts_again_from_the_first_wait`,
+  `a_dial_that_reached_the_peer_is_no_failure_of_it`,
+  `a_dial_to_nothing_it_may_dial_is_a_failure_of_the_peer`,
+  `a_failure_is_forgotten_two_minutes_after_its_wait`,
+  `a_node_that_shuts_down_holds_nothing_against_its_peers`; each wait
+  is tried a millisecond before its end and at its end. On the book
+  alone, five tests and two properties in `admission.rs`; the function,
+  `the_wait_doubles_with_every_failure_up_to_the_most` and a property
+  in `limits.rs`; on sockets
+  `a_peer_that_was_not_reached_is_not_dialled_again_at_once`.
+- a ping timeout closes with `Close(Timeout)`:
+  `a_peer_that_sends_nothing_for_a_minute_is_closed_with_close_timeout`,
+  with `a_session_that_wrote_nothing_for_twenty_seconds_writes_a_ping`,
+  `a_ping_is_answered_and_pings_beyond_the_count_are_not`,
+  `any_frame_of_the_peer_starts_the_minute_again`,
+  `the_time_a_frame_waits_for_the_node_is_not_the_peers_silence`,
+  `two_nodes_with_nothing_to_say_keep_their_session`.
+- two outstanding recovery requests per peer:
+  `two_requests_of_the_recovery_exchange_pass_at_once_and_the_third_waits`,
+  `the_answers_of_the_recovery_exchange_are_bounded_in_number_and_in_bytes`.
+- `session_admissible` truth table through the core
+  (`src/state/tests/cip_session_policy.rs`): a pending dial, a candidate
+  that passes the gate and one that does not, a topic without a gate, a
+  selected peer whose session was lost (the row the note from WP21
+  asked for), a node with no room for one more link, a member of a
+  prepared epoch, a prepared epoch in which
+  the node is withdrawing, none, and the phase; every linked peer
+  admissible, as a property.
+- recovery frames are paced node-wide and never delay a data frame on
+  another session:
+  `recovery_frames_are_paced_for_the_whole_node_and_delay_no_other_frame`,
+  `by_default_a_burst_of_answers_is_not_held`.
+
+**Written first, and not.** The package was built in two runs. The
+tests of the backoff were written and placed before any of its code and
+failed to build for want of it (`Backoff`, `backoff_delay`,
+`jitter_seed`, the three limits, the count); the code followed. The
+first run left the code for the bounds on sessions written and
+uncommitted with no test of it: its tests (`tests/room.rs`) were written
+after, which departs from the constitution's Principle II as W22-11 and
+W23-10 did. For the four commits of the first run the order in which
+tests and code were written is not recorded.
+
+**Shown to fail.** Every rule was changed alone, the tests of its file
+were run, and the change was undone:
+
+- the bounds on sessions and the eviction: 25 changes (a linked peer
+  evictable, a young session evictable, each bound off by one, the most
+  recent evicted, no headroom, a linked peer told busy, the node not
+  told, the grace off by one, and so on); each failed at least one test
+  of `tests/room.rs`. One of them is the rule of F257.
+- the backoff: 57 changes in `limits.rs`, `admission.rs`,
+  `dial.rs`, `manager.rs` and `mod.rs` (the doubling, the most, the
+  random part and its seed, each wait a millisecond longer and shorter,
+  what is forgotten and when, what a dial passes over, what counts as
+  failed, the rule for a dial whose time ran out, the shutdown); each
+  failed at least one test. Three of them failed none at first: the
+  peer left alone until the last and not the first of what a dial
+  passed over, an address that was reached keeping its failures, and a
+  dial that reached the peer counting against it all the same. Each
+  has a test now and fails it:
+  `a_peer_whose_addresses_all_wait_is_left_alone_until_the_first_may_be_tried`,
+  `an_address_that_was_reached_starts_again_from_the_first_wait` and
+  `a_dial_that_reached_the_peer_is_no_failure_of_it`.
+- the rules of the first run (the truth table, the policy, the table of
+  handshakes, the rates, the cool-off, each class's count, the Ping, the
+  time without a frame, the pace): 31 changes, each of which failed
+  at least one test but one. A member whose pair passes the gate, at a
+  node with no room for one more link, could be made inadmissible and
+  no test failed: the truth table had no row for it.
+  `a_node_with_no_room_for_a_link_still_admits_the_session` is that
+  row, and fails under the change.
+
+**Tests of earlier packages that changed.** Five tests of WP22 and WP23
+sent a peer a message a moment after a dial to it had failed, and found
+it dialled: `a_peer_with_no_endpoint_is_a_peer_that_does_not_answer`,
+`a_dial_that_panics_is_a_dial_that_failed`,
+`a_session_the_peer_opens_takes_the_frames_that_wait_for_the_dial`,
+`an_unregistered_initiator_is_refused` and
+`the_name_lookups_in_flight_are_bounded`. Each now lets the longest wait
+the peer can have pass before it sends again (`wait_out`); the first
+also asserts that a send before that is dropped and starts no dial.
+What each of them tests is unchanged. On sockets
+`an_unregistered_initiator_is_refused` runs its dialler with no wait
+between dials (`backoff_base` of nothing).
+
+### W24-3 — what later packages find
+
+- **`TcpConfig::jitter_seed`** is a field, `None` in every literal but
+  the tests'. The configuration of DESIGN 15.2 has `jitter_seed = 7 #
+  optional; tests only`; the package that reads the configuration
+  passes it through.
+- **`eviction_min_age`** is 5 s by default; the package that builds a
+  node from its configuration sets it from the interval it polls the
+  chain with (ADR 0056, item 10), so that on a devnet that polls every
+  200 ms a session is not held against eviction for five seconds, and
+  on a chain polled more slowly it is held long enough.
+- **`TransportStats`** has twelve counts more: `pings_sent`,
+  `pongs_sent`, `sessions_timed_out`, `frames_delayed_inbound`,
+  `handshakes_evicted_inbound`, `sessions_refused_rate`,
+  `cooloffs_started`, `dropped_outbound_cooloff`,
+  `sessions_refused_capacity`, `sessions_evicted`, `sessions_unlinked`
+  and `dropped_outbound_backoff`. A status report that names counts
+  names these.
+- **The logs**: `session.established`, `session.closed` and
+  `dial.failed` are at info. `session.short` (debug) says that a session
+  ended before `stable_after` and how long the peer waits.
+- **A send to a peer that waits is dropped** and returns no error, like
+  a send to a peer that cannot be reached. A caller that wants to know
+  reads `dropped_outbound_backoff`.
+- **The tokio feature `process`** is not added (ADR 0056,
+  "Dependencies").
+- **What is put to the owner** is in the ADR's section of that name:
+  the rule for `PeerDisconnected`, the loss in a simultaneous open and
+  the scenario of `spec.md` it departs from, the node's own dial beside
+  a session the peer opened, the Ping at a refusal, the oldest dropped.

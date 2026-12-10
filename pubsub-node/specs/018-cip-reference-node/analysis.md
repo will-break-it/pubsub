@@ -3945,3 +3945,98 @@ and no test changed.
 Gates after the change: formatting clean; clippy clean with all
 targets and all features; the tests pass with the counts of addendum
 37 and the six of the pin with their recorded digests.
+
+## Addendum 39 — 2026-12-10 (WP24: what the build found in the design, F256–F260)
+
+Numbered in the lane that built WP24. Like addendum 36 these are
+findings of the build itself, not of a review: places where the
+design's documents disagree with one another, do not say what is to be
+built, or say something that cannot be built as written without a
+fault. Each is recorded with what was built in ADR 0056 ("Where the
+design documents differ, and what was built").
+
+- **F256 (MINOR; the two documents give an evicted session different
+  reasons)** — App C 2.7.4: "close (with `Unlinked`) the session whose
+  peer is not in the link view and whose `last_protocol_frame` is
+  oldest". DESIGN 13.3: "`Close(Busy)` is sent only when refusing or
+  evicting a session that carries no link." Checked: confirmed, both
+  texts as quoted. **Resolution**: DESIGN stands. An evicted session is
+  told `Close(Busy)`, which is what happened to it: the node had no
+  room. `Close(Unlinked)` is said to a session that carried no link for
+  `unlinked_grace`
+  (`a_full_table_of_sessions_evicts_the_longest_idle_and_the_newcomer_proceeds`,
+  `a_session_with_no_link_for_a_minute_is_closed_with_close_unlinked`).
+
+- **F257 (MINOR; the eviction rule does not say which session goes when
+  the bound reached is that of the sessions peers opened)** — Both
+  documents say that a session which "would exceed a cap" evicts the
+  unlinked session that was idle the longest. There are two caps
+  (`max_sessions`, and `max_inbound_sessions` of them), and when the
+  second is the one reached the longest idle can be a session the node
+  dialled: it goes, and the sessions peers opened are one more than
+  they may be. Checked: by test. With three sessions allowed, one of
+  them opened by a peer, a node that holds one it dialled (the idler)
+  and one a peer opened, and is opened a third to, ends with two that
+  peers opened under the rule as worded
+  (`the_sessions_peers_opened_have_a_bound_of_their_own`, which fails
+  when the one line that tells the two cases apart is taken out).
+  **Resolution**: when the sessions peers opened are as many as there
+  may be and the newcomer is one more of them, the one that gives way
+  is one a peer opened. A session the node dials is not held to that
+  bound and can make any unlinked session give way.
+
+- **F258 (MAJOR; a backoff keyed on a socket address lets one registry
+  entry delay the dials to another peer)** — DESIGN 13.4: "backoff is
+  keyed on the identity and on each resolved socket address". Read as
+  two keys, the second is shared by every peer whose registry entry
+  names that address, and a registry entry is written by its operator.
+  A registered peer M names the address of a peer V as its own
+  endpoint. Each time the node's state addresses M, the dial to M
+  connects to V's address and fails there (V answers no Hello that
+  names M), the address waits, twice as long each time and up to a
+  minute, and the node's own dials to V pass V's address over for that
+  time. M pays one deposit and needs to share one topic with the node.
+  Checked: by reasoning on the design's text; nothing was built that
+  way. **Resolution**: an address, and a name, is remembered under the
+  peer the dial was for (`admission::Unreached`), so the failures of
+  one entry's endpoints touch the dials for that entry and no other
+  (`a_wait_is_kept_for_each_address_of_each_peer`, in which the same
+  address is dialled for a second peer while it waits under the first,
+  and `a_wait_is_keyed_by_identity_and_by_address`). What is left: a
+  registry entry can still point a node's dials at somebody else's
+  address, once for each wait of that entry, which is what the address
+  policy and the backoff of the peer bound.
+
+- **F259 (MINOR; with waits of one length a dial whose time is used up
+  by endpoints that never answer does not come to the peer's others)**
+  — A dial looks at four endpoints in fifteen seconds and gives a
+  connection five. Three endpoints that never answer use up the dial's
+  time before the fourth. The per-address backoff is there to pass
+  those over, and does not: the addresses and the peer fail in the
+  same dial, wait from the same moment, and are free again together,
+  so the dial that follows the peer's wait tries the same three. (With
+  a random part drawn for each, as the design's text suggests, the
+  three are passed over only when all three happened to draw longer
+  than the peer.) Checked: by test,
+  `a_dial_whose_time_ran_out_comes_to_the_other_endpoints_next_time`,
+  which fails without the rule below. **Resolution**: when a dial's
+  time ran out with endpoints of the peer it had not come to, the
+  addresses it tried wait twice as long as the peer; the dial that
+  follows passes them over and comes to the others. A dial that came
+  to every endpoint has them wait as long as the peer
+  (`the_addresses_of_a_dial_that_tried_them_all_wait_as_long_as_the_peer`).
+
+- **F260 (MINOR; DESIGN 13.4 refuses with `Close(Busy)` where 13.3
+  forbids it, and neither document says what happens beyond the
+  headroom)** — DESIGN 13.4: "If nothing is evictable the new session
+  is refused with `Close(Busy)`." DESIGN 13.3: "A session with a linked
+  peer is never closed for capacity". App C 2.7.4 admits a linked
+  newcomer and a session the node dialled "over the cap by at most 64"
+  and is silent on the 65th. Checked: confirmed, the texts as quoted.
+  **Resolution**: a session of a linked peer and one the node dialled
+  is taken over the bound by at most `session_headroom`; beyond that
+  it is closed without a word and never told that the node is busy,
+  and a session the node dialled that found no room is a failure of
+  the peer for the backoff
+  (`a_linked_peer_is_taken_over_the_bound_and_never_told_busy`,
+  `a_session_the_node_dialled_is_taken_over_the_bound`).
