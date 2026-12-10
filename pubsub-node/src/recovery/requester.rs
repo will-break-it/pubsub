@@ -245,8 +245,13 @@
 //! requests at the most are lost so: three among nineteen. A request
 //! that comes back at once has cost nothing and leaves the row as long
 //! as it was, and one that ends with its peer's session is not held to
-//! have come back late. A request that brings a message makes its peer
-//! the one asked first, with a row of two. The price is paid where the
+//! have come back late. A request to another peer that brings a message
+//! makes that peer the one asked first, with a row of two. An answer of
+//! the peer asked first that brings all that was asked ends a row and
+//! leaves its rows as long as they had become: the answers of an honest
+//! peer are parts for some requests and whole for others, and it would
+//! lose a request's time for every two parts again if each whole answer
+//! made its rows two parts long. The price is paid where the
 //! peer that brings the parts is one that hands the range over a
 //! message at a time: beside `m` other peers that answer late or not
 //! at all it brings `m * (m + 1)` messages at the most before the
@@ -1814,7 +1819,8 @@ struct Hunt {
     /// How many parts in a row that peer may bring before a request goes
     /// by the turns in its stead: [`PART_ANSWERS`], and as many more for
     /// each such request that ended late and without a message of the
-    /// range, since the peer became the one asked first.
+    /// range, since the peer became the one asked first. An answer of
+    /// that peer which brings all that was asked leaves it as it is.
     row: u8,
     /// The peers the range was asked of since its turns last began
     /// anew. A request by the turns goes to a peer that can be asked and
@@ -1880,9 +1886,9 @@ impl Hunt {
         self.attempt = Attempt::Idle;
     }
 
-    /// `peer` is the one asked first from here on, or nobody is: a row
-    /// of parts, and how long it had become, was that of the peer asked
-    /// first before.
+    /// `peer`, which was not, is the one asked first from here on, or
+    /// nobody is: a row of parts, and how long it had become, was that
+    /// of the peer asked first before.
     fn prefer(&mut self, peer: Option<&PeerId>) {
         self.hint = peer.cloned();
         self.parts = 0;
@@ -1942,17 +1948,23 @@ impl Hunt {
                 self.asked.clear();
                 self.pass = 0;
                 self.reported = false;
-                if whole {
-                    self.prefer(Some(peer));
-                } else if prompt {
-                    // A part, and at once: one more of the row of the
-                    // peer asked first, or the first of this peer's. A
-                    // request to another peer than that one went by the
-                    // turns, and the row began anew with it.
+                if whole || prompt {
+                    // The peer is asked for what is left. A request to
+                    // another peer than the one asked first went by the
+                    // turns: its peer is the one asked first from here
+                    // on, with rows of its own, two parts long. Of the
+                    // peer that was asked first already the rows stay
+                    // as long as they had become.
                     if self.hint.as_ref() != Some(peer) {
                         self.prefer(Some(peer));
                     }
-                    self.parts = self.parts.saturating_add(1);
+                    // All that was asked ends a row of parts; a part
+                    // that came at once is one more of it.
+                    self.parts = if whole {
+                        0
+                    } else {
+                        self.parts.saturating_add(1)
+                    };
                 } else {
                     // A peer that brought little and late is not asked
                     // for the rest ahead of the others: the turn passes.
@@ -4897,6 +4909,18 @@ mod tests {
             self.left -= 1;
         }
 
+        /// The next look asks `peer`, which answers `after` ticks later
+        /// with one message, which the test takes to be all that was
+        /// asked: the outcome says so, and that is what a range goes by.
+        fn all_from(&mut self, peer: &PeerId, after: u64) {
+            let (asked, sweep) = self.asked();
+            assert_eq!(asked, *peer);
+            self.now += after;
+            let all = RangeOutcome::Progress { whole: true };
+            end_each_at(&mut self.requester, &sweep, all, self.now);
+            self.left -= 1;
+        }
+
         /// The next `count` looks each ask `peer`, which answers each at
         /// once with one message.
         fn parts_from(&mut self, peer: &PeerId, count: usize) {
@@ -4974,6 +4998,98 @@ mod tests {
         range.left -= 1;
         range.part_from(&a);
         range.part_from(&a);
+        range.nothing_from(&b, RangeOutcome::Nothing);
+    }
+
+    // An answer of the peer asked first that brings all that was asked
+    // ends a row, and leaves the rows of that peer as long as they had
+    // become: the requests that came back late were lost beside this
+    // peer, and it is the peer asked first as it was. An honest peer
+    // whose answers are parts for some requests and all for others would
+    // pay the time of a request for every two of its parts again if each
+    // of its whole answers made its rows two parts long. So it is for an
+    // answer that comes at once and for one that comes late.
+    #[test]
+    fn a_whole_answer_of_the_peer_asked_first_leaves_its_rows_as_long_as_they_were() {
+        let [a, b] = [peer_of(1), peer_of(2)];
+        for after in [0, 2] {
+            let mut range = Dripped::of(40, vec![a.clone(), b.clone()]);
+            range.parts_from(&a, 2);
+            range.late_from(&b, RangeOutcome::Nothing);
+            range.parts_from(&a, 2);
+            range.all_from(&a, after);
+            // Four parts in a row, counted from the whole answer.
+            range.parts_from(&a, 4);
+            range.late_from(&b, RangeOutcome::Nothing);
+            range.parts_from(&a, 3);
+            range.all_from(&a, after);
+            range.parts_from(&a, 6);
+            range.nothing_from(&b, RangeOutcome::Nothing);
+        }
+    }
+
+    // What the rule costs a long range: 1,000 positions that come one
+    // for each answer, at once, beside five peers that do not answer,
+    // under the defaults. The requests after the rows of two, four, six
+    // parts and so on run out, ten ticks each. A peer that does not
+    // answer is left alone for twice as long each time: after its
+    // fourth request that ran out for eighty ticks, which is longer
+    // than the turns take to come back to it. So when twenty requests
+    // have run out nobody else can be asked, the peer that brings the
+    // parts is asked on, and the range is filled at that tick: the
+    // 201st. The rows alone would have cost thirty-one requests.
+    #[test]
+    fn a_long_range_that_comes_a_part_at_a_time_loses_twenty_requests_to_silent_peers() {
+        let peers: Vec<PeerId> = (1..=6).map(peer_of).collect();
+        let honest = peers[0].clone();
+        let mut range = Dripped::of(1_000, peers);
+        let limits = range.limits;
+        let part = RangeOutcome::Progress { whole: false };
+        let mut ran_out = 0;
+        // Where the range was when each of the first requests ran out.
+        let mut left_then = Vec::new();
+        loop {
+            range.requester.expire_ranges(range.now, &limits);
+            let lapses = range.requester.take_range_lapses().len();
+            ran_out += lapses;
+            if lapses > 0 && left_then.len() < 3 {
+                left_then.push(range.left);
+            }
+            // The looks of this tick: the peer that brings the parts
+            // answers at once, and a request to another stays pending.
+            while range.left > 0 {
+                let ranges = [sought(stream(), &[(0, range.left - 1)])];
+                let (now, limits) = (range.now, range.limits);
+                let sweep = look(&mut range.requester, &ranges, now, &limits, &range.peers);
+                if !matches!(sweep.asks.as_slice(), [(peer, _)] if *peer == honest) {
+                    break;
+                }
+                end_each_at(&mut range.requester, &sweep, part, now);
+                range.left -= 1;
+            }
+            if range.left == 0 {
+                break;
+            }
+            range.now += 1;
+        }
+        assert_eq!(left_then, [998, 994, 988], "after two, four and six parts");
+        assert_eq!((range.now, ran_out), (201, 20));
+    }
+
+    // A whole answer of another peer than the one asked first makes that
+    // peer the one asked first, and its rows are two parts long: what
+    // the rows of the peer before it had become is not its own.
+    #[test]
+    fn a_whole_answer_of_another_peer_begins_rows_of_two() {
+        let [a, b, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let mut range = Dripped::of(40, vec![a.clone(), b.clone(), c.clone()]);
+        range.parts_from(&a, 2);
+        range.late_from(&b, RangeOutcome::Nothing);
+        range.parts_from(&a, 4);
+        range.all_from(&c, 0);
+        range.parts_from(&c, 2);
+        range.nothing_from(&a, RangeOutcome::Nothing);
+        range.parts_from(&c, 2);
         range.nothing_from(&b, RangeOutcome::Nothing);
     }
 

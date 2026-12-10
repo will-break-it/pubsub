@@ -1321,7 +1321,7 @@ fn a_peer_that_drips_two_ranges_of_a_topic_out_keeps_neither_from_the_peer_that_
 fn beside_silent_peers(
     settings: RecoveryConfig,
     missing: u64,
-    most: u64,
+    shares: &[u64],
     slots: u64,
 ) -> (Option<u64>, usize) {
     let linked = [1, 2, 3, 5, 6, 7];
@@ -1329,8 +1329,11 @@ fn beside_silent_peers(
     let chain = chained(4, missing + 1);
     let mut state = seeker(settings, &linked);
     bring(&mut state, honest_peer, chain.last().expect("a chain"));
+    let mut answers = 0;
     let mut script = |peer: u16, request: &RangeRequest| {
         if peer == honest_peer {
+            let most = shares[answers % shares.len()];
+            answers += 1;
             Reply::AtOnce(share_of(request, &chain, most))
         } else {
             Reply::Never
@@ -1352,20 +1355,43 @@ fn beside_silent_peers(
 #[test]
 fn an_honest_peer_that_answers_in_parts_loses_few_requests_to_peers_that_do_not_answer() {
     assert_eq!(
-        beside_silent_peers(prompt(), 150, 8, 100),
+        beside_silent_peers(prompt(), 150, &[8], 100),
         (Some(31), 3),
         "nineteen answers: three requests of ten ticks ran out between them"
     );
     assert_eq!(
-        beside_silent_peers(prompt(), 150, 32, 100),
+        beside_silent_peers(prompt(), 150, &[32], 100),
         (Some(11), 1),
         "five answers: one request ran out"
     );
     // One position for each answer under short times: seven requests of
     // two ticks ran out between sixty-five answers.
     assert_eq!(
-        beside_silent_peers(paced(2, 3, 8), 65, 1, 100),
+        beside_silent_peers(paced(2, 3, 8), 65, &[1], 100),
         (Some(15), 7)
+    );
+}
+
+// The answers of an honest peer are not all parts or all whole: a chunk
+// of small messages fits a response and one of large messages does not.
+// A whole answer of the peer asked first leaves its rows as long as
+// they had become, so the requests such a peer loses to peers that do
+// not answer are as few as its longest run of parts makes them, and not
+// one for every two parts: of 1,000 positions that come one, one and
+// sixty-four at a time one request runs out, and of those that come
+// one, one, one, one and sixty-four at a time two, whatever the length
+// of the range.
+#[test]
+fn an_honest_peer_whose_answers_are_parts_and_whole_ones_loses_few_requests_too() {
+    assert_eq!(
+        beside_silent_peers(prompt(), 1_000, &[1, 1, 64], 400),
+        (Some(11), 1),
+        "its rows are four parts long after the one request that ran out"
+    );
+    assert_eq!(
+        beside_silent_peers(prompt(), 1_000, &[1, 1, 1, 1, 64], 400),
+        (Some(21), 2),
+        "and six after the second"
     );
 }
 
@@ -2607,8 +2633,9 @@ fn dripping() -> impl Strategy<Value = Dripping> {
 
 /// The node asks for the positions below `missing` of the stream of node
 /// 4, which node `honest_peer` holds. It answers for them as a node
-/// does; or, with `most`, at once with the highest of the messages asked
-/// for, as many as that, which are all a response of it has room for.
+/// does; or, with `shares`, at once with the highest of the messages
+/// asked for, as many as its response has room for: `shares` has that
+/// number for its answers in turn, the pattern repeated.
 /// The other peers answer as `manners` say, each its requests in turn,
 /// the pattern repeated. Returns the first slot of the epoch by which
 /// the range is filled, if it is within `slots`.
@@ -2617,7 +2644,7 @@ fn filled_within(
     honest_peer: u16,
     revealed_by: Option<u16>,
     missing: u64,
-    most: Option<u64>,
+    shares: &[u64],
     manners: &BTreeMap<u16, Vec<Manner>>,
     slots: u64,
 ) -> Option<u64> {
@@ -2631,11 +2658,14 @@ fn filled_within(
         None => reveal(&mut state, &chain[chain.len() - 1]),
     };
     let mut turns: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut answers = 0;
     for slot in 1..=slots {
         apply(&mut serving, tick(START + slot));
         let mut queue = range_asks(&at(&mut state, slot));
         while let Some((peer, request)) = queue.pop() {
-            let response = if let (true, Some(most)) = (peer == honest_peer, most) {
+            let response = if peer == honest_peer && !shares.is_empty() {
+                let most = shares[answers % shares.len()];
+                answers += 1;
                 Some(share_of(&request, &chain, most))
             } else if peer == honest_peer {
                 let answers = apply(
@@ -2674,6 +2704,27 @@ fn filled_within(
     None
 }
 
+/// How many answers fill `missing` positions that are asked for from the
+/// highest down, sixty-four at the most at once, if the answers bring
+/// as many messages as `shares` says in turn, the pattern repeated. One
+/// if `shares` is empty, which stands for a peer that answers as a node
+/// does: the bound of the property then allows for no request that ran
+/// out between its answers.
+fn answers_for(missing: u64, shares: &[u64]) -> u64 {
+    if shares.is_empty() {
+        return 1;
+    }
+    let (mut left, mut answers) = (missing, 0);
+    for most in shares.iter().cycle() {
+        if left == 0 {
+            break;
+        }
+        left -= left.min(MAX_RANGE_LEN).min(*most);
+        answers += 1;
+    }
+    answers
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -2687,12 +2738,15 @@ proptest! {
     // revealed the gap; and whatever the length of the range.
     //
     // And whether the honest peer answers with all that is asked or
-    // with a part, the few messages a response of it has room for. Then
+    // with a part, the few messages a response of it has room for, or
+    // with the one for some requests and the other for others. Then
     // the request after a row of its parts goes to another peer, and
     // one that is silent costs the time of a request once more. The
     // rows are two parts long, then four, then six, each two longer
-    // after a request that ran out: `n` such requests come before the
-    // answer numbered `(n + 1) * (n + 2)` and not before an earlier.
+    // after a request that ran out, and an answer of the peer that
+    // brings all that was asked leaves them so: `n` such requests come
+    // before the answer numbered `(n + 1) * (n + 2)` and not before an
+    // earlier.
     #[test]
     fn with_one_honest_peer_the_range_is_filled_within_a_bounded_number_of_ticks(
         // Node 4 is the publisher and is not linked.
@@ -2702,8 +2756,12 @@ proptest! {
         // Short for the most part, and now and then longer than one
         // request may name.
         missing in prop_oneof![3 => 1_u64..12, 1 => 60_u64..70],
-        // All that is asked, or so many messages for each answer.
-        most in proptest::option::of(1_u64..=8),
+        // As a node answers; or so many messages for each answer in
+        // turn, where sixty-four are all that a request may name.
+        shares in prop_oneof![
+            Just(Vec::new()),
+            proptest::collection::vec(prop_oneof![3 => 1_u64..=8, 1 => Just(MAX_RANGE_LEN)], 1..4),
+        ],
         patterns in proptest::collection::vec(proptest::collection::vec(manner(), 1..4), 5),
     ) {
         let honest_peer = linked[honest_at % linked.len()];
@@ -2719,7 +2777,7 @@ proptest! {
         let reached = 5 * 2 + 2 * 3 + 2;
         // The requests that run out between the answers of a peer that
         // answers in parts, at two ticks each.
-        let answers = most.map_or(1, |most| missing.div_ceil(most));
+        let answers = answers_for(missing, &shares);
         let ran_out = (0..answers)
             .find(|n| (n + 1) * (n + 2) >= answers)
             .expect("fewer than there are answers");
@@ -2730,7 +2788,7 @@ proptest! {
             honest_peer,
             revealed_by,
             missing,
-            most,
+            &shares,
             &manners,
             bound,
         );
@@ -2849,7 +2907,7 @@ fn the_honest_peer_is_reached_behind_five_silent_ones() {
         .collect();
     // The fixture's honest peer is node 7 or another: the stream is node
     // 4's either way, and node 4 is not linked.
-    let filled = filled_within(&all, honest_peer, None, 100, None, &manners, 18)
+    let filled = filled_within(&all, honest_peer, None, 100, &[], &manners, 18)
         .expect("filled within the bound");
     assert!(filled > 10, "five requests ran out first: slot {filled}");
 
@@ -2857,7 +2915,7 @@ fn the_honest_peer_is_reached_behind_five_silent_ones() {
     // sixty-five answers, between which seven requests may run out at
     // two ticks each.
     let bound = 18 + 2 * 7;
-    let filled = filled_within(&all, honest_peer, None, 65, Some(1), &manners, bound)
+    let filled = filled_within(&all, honest_peer, None, 65, &[1], &manners, bound)
         .expect("filled within the bound");
     assert!(
         filled > 18,
