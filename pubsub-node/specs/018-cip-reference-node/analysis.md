@@ -3354,7 +3354,7 @@ fail, five of them new and each for the defect it holds (F211, F212
 with F223, F213, F224); the other new tests hold behaviour that was
 right and unheld, or cannot be run against that code, and each fails
 under a single change (`deviations.md`, W34-18). The code and the tests
-of the fixes are `05c8c6d`. ADR 0059 is amended.
+of the fixes are `d44878f`. ADR 0059 is amended.
 
 - **F211 (BLOCKER; range recovery stalls at every epoch install)** — the
   tick that installs an epoch lets go of the links and looks at the
