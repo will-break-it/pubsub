@@ -3261,6 +3261,16 @@ its allowance meanwhile.
       against it; the tenth was written after, when a single change
       was found to fail no test. W34-22 has that, and the single
       change each fails under.
+      After the check of those fixes (addendum 52, F315–F318): twelve
+      tests are added, three through `apply` and nine beside the
+      requester, one of which takes the place of a test that held the
+      rule the check found wrong; the two properties are changed, so
+      that the honest peer of the first answers with parts and whole
+      answers in turn and the holder of the second is kept at its
+      limit of requests in half of its cases. Ten were written before
+      the code was changed, and six of them were seen to fail against
+      it; two were written after. W34-24 has that, and the single
+      change each fails under.
 - [x] T122 [US7] Implement. Scope: DESIGN 14.7; the scheduling, range-response
       and timeout algorithms of App D section 3. Files:
       `src/recovery/requester.rs`, `src/state/recovery.rs`,
@@ -3305,6 +3315,14 @@ its allowance meanwhile.
       each request in its stead that came back late (W34-4). The
       fourteen things for the owner stand, two of them reworded (items
       13 and 14).
+      After the check of those fixes (W34-23): a whole answer of the
+      peer asked first leaves its rows as long as they had become; and
+      a peer that lacks nothing but room is asked over
+      `max_inflight_per_peer` where the range would otherwise be asked
+      of another peer a second time, which DESIGN 14.7 does not
+      provide for (W34-4). The fourteen things for the owner stand;
+      item 13 has that request over the limit in the place of a
+      question that was a defect, and the figures for a long range.
 - [x] T123 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
@@ -3325,6 +3343,9 @@ its allowance meanwhile.
       tests with their recorded digests.
       After the review of that check (addendum 51): all three pass at
       each of its commits; 2275 tests in the library (2265), and the
+      six pin tests with their recorded digests.
+      After the check of those fixes (addendum 52): all three pass at
+      each of its commits; 2286 tests in the library (2275), and the
       six pin tests with their recorded digests.
 
 ---
