@@ -2041,8 +2041,8 @@ cannot count to is none; the name lookups in flight are bounded
 a dial that panics is a dial that failed; the transport's decisions have
 events, and a session's two are at debug; four rules gained tests and
 one test lost its wall-clock assertion. Two are one finding about the
-subject line of `3e64c7b`, left to the lead with the trailer of
-`ab58f2f`. 106 tests of the package where there were 93; 2,235 pass in
+subject line of `46aab56`, which the lead reworded before the push
+with the trailer of `6c3501c`. 106 tests of the package where there were 93; 2,235 pass in
 all.
 
 **Note (after the check of those fixes)**: two findings, F182 and F183

@@ -2869,13 +2869,13 @@ six of the pin with their recorded digests.
 
 Numbered in the lane that built WP22.
 
-The review of WP22 (`3e64c7b` to `98567e9`) made fourteen findings, two
+The review of WP22 (`46aab56` to `0be81fe`) made fourteen findings, two
 major and twelve minor; two of the minor ones are the same finding from
 two reviewers (F171 and F177), and two more are one defect seen from
 two sides (F170 and F178). Each was checked against the code, DESIGN
 13.2 to 13.5, appendix C 2.6 and 2.7, and the source of tokio 1.52.3.
-All fourteen are confirmed. Twelve are fixed in `ab58f2f`, `70b6405`,
-`5d2a171`, `da34dbb`, `72f521f` and `03247ee`; F171 and F177 are about
+All fourteen are confirmed. Twelve are fixed in `6c3501c`, `c26e80d`,
+`45da0dd`, `a7d33fb`, `6db240d` and `9817590`; F171 and F177 are about
 a commit message and are left to the lead. The package has no ADR of
 its own; what changed is in `deviations.md`, W22-5 to W22-7, W22-10,
 W22-11 and W22-13.
@@ -2913,12 +2913,12 @@ W22-11 and W22-13.
   has 512 threads and the chain follower's poll uses it too). The
   sentence of W22-6 that a registry entry "costs the node one attempt
   at a time" did not hold for lookups. **Resolution**: with F178.
-- **F171 (MINOR; the subject of `3e64c7b`)** — the commit has no blank
+- **F171 (MINOR; the subject of `46aab56`)** — the commit has no blank
   line after its subject, so git reads its first paragraph as the
   subject. Checked: confirmed; the body and both trailers are intact
-  and the commit is local only. **Not changed here**: this lane does
-  not amend or rebase. For the lead to reword before the push, or to
-  accept; W22-13 records it.
+  and the commit was local only. **Resolution**: the lane does not
+  amend or rebase; the lead reworded the message before the push, and
+  the hashes in this addendum are the ones after it.
 - **F172 (MAJOR; a handshake deadline of `Duration::MAX` refuses every
   connection)** — the accepting side added the deadline to the moment
   of the accept and read an overflow as that moment. Checked:
@@ -2959,7 +2959,7 @@ W22-11 and W22-13.
   **Resolution**: the clause is cut and the comment names the two
   tests that hold the bound. Asserting the reader's capacity in the
   property would pin how the runtime grows a buffer.
-- **F177 (MINOR; the subject of `3e64c7b`, again)** — the same as
+- **F177 (MINOR; the subject of `46aab56`, again)** — the same as
   F171, from a second reviewer, with CONTRIBUTING.md's rule on the
   summary line. As F171.
 - **F178 (MINOR; lookups that outlive their deadline are not
@@ -3008,20 +3008,20 @@ recorded digests.
 
 Numbered in the lane that built WP22, like addendum 29.
 
-The check of the fixes for F168–F181 (`ab58f2f` to `bccffde`) made two
+The check of the fixes for F168–F181 (`6c3501c` to `df222f3`) made two
 findings, one minor and one a trade-off to be recorded. Each was checked
 against the code and `deviations.md`, W22-6 and W22-13. Both are
 confirmed. One log level was changed; nothing else a node does.
 
 - **F182 (MINOR; a registered peer sets the rate of `dial.failed`, at
-  info)** — `03247ee` put the event at info, and its comment and W22-13
+  info)** — `9817590` put the event at info, and its comment and W22-13
   said that a dial is started by a message of the node's own. The node
   answers a peer's requests (`accepted_reply` and `reject_over_capacity`
   in `src/state/handlers/mod.rs` send to the emitter). A peer registered
   with no endpoint, or with one the address policy refuses, opens a
   session, sends requests and closes; each answer finds no session and
   starts a dial, `reach` returns at its first poll, and one line is
-  written. Two lines at info for a session before `03247ee`, one for a
+  written. Two lines at info for a session before `9817590`, one for a
   request after it, and nothing limits requests until WP24: F179 half
   undone. Checked: confirmed by reading `offer`, `dial_failed`, `reach`
   and `accept_session`, which asks only whether the peer is registered;

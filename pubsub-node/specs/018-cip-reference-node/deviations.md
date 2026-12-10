@@ -5228,7 +5228,7 @@ in `tasks.md`. In one place:
 Fourteen findings, F168 to F181 in `analysis.md` (addendum 29), two of
 them major. Each was checked against the code, the design and tokio's
 source before anything was changed. Twelve are fixed in six commits
-(`ab58f2f` to `03247ee`); two are one finding about a commit message,
+(`6c3501c` to `9817590`); two are one finding about a commit message,
 which this lane does not rewrite.
 
 - **The two majors.** A session's writer could be starved by its
@@ -5283,15 +5283,16 @@ which this lane does not rewrite.
   library (51 in `tests.rs`, 27 in `peer.rs`, one more in `fabric.rs`)
   and the twelve of `tests/tcp_transport.rs`, of which two are changed.
   2,235 tests pass in all, 2,018 of them in the library.
-- **Two commit messages, for the lead before the branch is pushed**
-  (F171, F177). `3e64c7b`, the commit that adds the transport, has no
-  blank line between its subject and its body, so git reads the first
-  paragraph as the subject; the body and both trailers are intact.
-  And `ab58f2f`, the first commit of the review's fixes, has a
-  `Co-Authored-By` trailer that is not in the form every other commit
-  of the branch uses. Neither is rewritten here: this lane does not
-  amend or rebase. Both are local only, so a reword before the push
-  rewrites nothing published; after it they stay as they are.
+- **Two commit messages, reworded before the branch was pushed**
+  (F171, F177). The commit that adds the transport (`46aab56`) had no
+  blank line between its subject and its body, so git read the first
+  paragraph as the subject. And the first commit of the review's fixes
+  (`6c3501c`) had a `Co-Authored-By` trailer that was not in the form
+  every other commit of the branch uses. The lane does not amend or
+  rebase, so it left both. The lead reworded the two messages before
+  the push, while the commits were local only: no file changed, the
+  eleven commits of the package have new hashes, and the hashes in
+  these records are the new ones.
 - **The check of the fixes** (`analysis.md`, addendum 30, F182 and
   F183). Two findings, both confirmed. `dial.failed` was put at info
   on the ground that a dial is started by a message of the node's own.
@@ -5300,7 +5301,7 @@ which this lane does not rewrite.
   endpoint, or with one the address policy refuses, can open a
   session, send requests and close; each answer then finds no session
   and starts a dial that fails at once, and one line was written for
-  each. Before `03247ee` that peer had two lines at info for a
+  each. Before `9817590` that peer had two lines at info for a
   session; after it, one for a request, and nothing limits requests
   until WP24. The event is at debug now, like the two of a session,
   and the count `dials_failed` is as it was (F182). No test goes with
