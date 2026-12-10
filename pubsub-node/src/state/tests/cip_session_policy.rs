@@ -130,6 +130,25 @@ fn a_candidate_is_admissible_exactly_when_its_pair_passes_the_gate() {
     assert!(!state.session_admissible(&id(NODE)), "the node itself");
 }
 
+// A node with no room for one more link still has a use for a session
+// with a member whose pair passes the gate: that it has no room is an
+// answer of the link handshake, and the peer has to be able to hear it.
+// A pair that fails the gate is not admissible, room or none.
+#[test]
+fn a_node_with_no_room_for_a_link_still_admits_the_session() {
+    let peers = 24;
+    let (passing, failing) = by_gate(peers);
+    // The node dials nobody, and its admission budget is nothing.
+    let (state, effects) = on_topic(strategies(Some(0), Some(BUCKETS), Some(0)), peers);
+    assert!(effects.is_empty() && state.linked_peers().is_empty());
+    for n in &passing {
+        assert!(state.session_admissible(&id(*n)), "node {n} passes");
+    }
+    for n in &failing {
+        assert!(!state.session_admissible(&id(*n)), "node {n} fails");
+    }
+}
+
 // A topic that is not gated admits every member, as the small-topic rule
 // has it, and nobody else.
 #[test]
