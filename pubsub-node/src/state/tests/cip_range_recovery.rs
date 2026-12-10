@@ -936,16 +936,35 @@ fn the_peer_that_brought_a_message_above_the_head_is_asked_first() {
 }
 
 // A range of `missing` positions among three peers. One of them reveals
-// it and answers each request nine ticks later, a tick before the
-// request's time, with the run `brings` names of the sequence numbers
-// asked for, its first and its last. The others answer at once with all
-// that is asked. Returns the slot at which the range was filled, within
-// sixty, and how often the slow peer answered until then.
-fn beside_a_slow_peer(missing: u64, brings: fn(&RangeRequest) -> (u64, u64)) -> (Option<u64>, u32) {
-    let chain = chained(4, missing + 1);
+// it and answers each request `delay` ticks later, with the run `brings`
+// names of the sequence numbers asked for, its first and its last. The
+// others answer at once with all that is asked. Returns the slot at
+// which the range was filled, within sixty, and how often the slow peer
+// answered until then.
+fn beside_a_slow_peer(
+    missing: u64,
+    delay: u64,
+    brings: fn(&RangeRequest) -> (u64, u64),
+) -> (Option<u64>, u32) {
     let linked = [1, 2, 3];
-    let dripper = ring(&linked)[2];
-    let mut state = seeker(prompt(), &linked);
+    let holders = &ring(&linked)[..2];
+    beside_a_dripper(&linked, holders, missing, delay, brings)
+}
+
+// [`beside_a_slow_peer`] among the peers `linked`. The slow peer is the
+// last of them by its key. Of the others those in `holders` answer at
+// once with all that is asked, and the rest at once that they hold
+// nothing.
+fn beside_a_dripper(
+    linked: &[u16],
+    holders: &[u16],
+    missing: u64,
+    delay: u64,
+    brings: fn(&RangeRequest) -> (u64, u64),
+) -> (Option<u64>, u32) {
+    let chain = chained(4, missing + 1);
+    let dripper = *ring(linked).last().expect("a peer");
+    let mut state = seeker(prompt(), linked);
     bring(&mut state, dripper, chain.last().expect("a chain"));
 
     // The requests the dripper holds back, each with the slot at which
@@ -971,9 +990,13 @@ fn beside_a_slow_peer(missing: u64, brings: fn(&RangeRequest) -> (u64, u64)) -> 
         }
         while let Some((peer, request)) = queue.pop() {
             if peer == dripper {
-                held.push((slot + 9, request));
+                held.push((slot + delay, request));
             } else {
-                let answer = honest(&request, &chain);
+                let answer = if holders.contains(&peer) {
+                    honest(&request, &chain)
+                } else {
+                    empty(&request)
+                };
                 queue.extend(range_asks(&respond(&mut state, peer, answer)));
             }
         }
@@ -984,14 +1007,15 @@ fn beside_a_slow_peer(missing: u64, brings: fn(&RangeRequest) -> (u64, u64)) -> 
     (None, drops)
 }
 
-// A peer that answers each request at the last moment, with the highest
-// message asked for and no more, has brought something every time. It is
-// not asked for the rest ahead of the others for that: the turn passes,
-// and a peer that holds the range fills it.
+// A peer that answers each request nine ticks later, a tick before the
+// request's time, with the highest message asked for and no more, has
+// brought something every time. It is not asked for the rest ahead of
+// the others for that: the turn passes, and a peer that holds the range
+// fills it.
 #[test]
 fn a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others() {
     assert_eq!(
-        beside_a_slow_peer(150, |request| (request.last, request.last)),
+        beside_a_slow_peer(150, 9, |request| (request.last, request.last)),
         (Some(10), 1),
         "filled when its first answer had come, by the others"
     );
@@ -1003,10 +1027,54 @@ fn a_peer_that_drips_a_range_out_does_not_keep_it_from_the_others() {
 #[test]
 fn a_peer_that_drips_a_range_out_from_below_does_not_keep_it_either() {
     assert_eq!(
-        beside_a_slow_peer(30, |request| (request.first, request.first)),
+        beside_a_slow_peer(30, 9, |request| (request.first, request.first)),
         (Some(10), 1),
         "filled when its first answer had come, by the others"
     );
+}
+
+// A peer that answers each request a tick later has answered at once, as
+// the node counts it, and one that brings the highest message asked for
+// and no more has brought something every time. It is asked for the rest
+// twice in a row and no more often: the request after its second answer
+// goes to the peer whose turn it is, which holds the range and fills it.
+// The range is filled at the third slot, where the one peer alone would
+// have had it for a slot more for every position.
+#[test]
+fn a_peer_that_drips_a_range_out_a_tick_at_a_time_is_asked_twice_and_then_another() {
+    assert_eq!(
+        beside_a_slow_peer(150, 1, |request| (request.last, request.last)),
+        (Some(3), 2),
+        "filled when its second answer had come, by the others"
+    );
+}
+
+// The same for a peer that brings the lowest message asked for, a tick
+// after each request.
+#[test]
+fn a_peer_that_drips_a_range_out_from_below_a_tick_at_a_time_is_asked_twice_too() {
+    assert_eq!(
+        beside_a_slow_peer(30, 1, |request| (request.first, request.first)),
+        (Some(3), 2),
+        "filled when its second answer had come, by the others"
+    );
+}
+
+// The bound, with one peer that holds the range and is the last the
+// turns come to, behind four that hold nothing of it. Every third
+// request for the range goes by the turns and to another peer than the
+// one that brings a message for each tick, so that peer has the range
+// for two slots for each of the others: five of them, and the range of
+// 150 positions is filled at the eleventh slot, when ten answers of the
+// one peer have filled ten.
+#[test]
+fn a_peer_that_drips_a_range_out_has_it_for_two_slots_for_each_other_peer() {
+    let linked = [1, 2, 3, 5, 6, 7];
+    let others = &ring(&linked)[..5];
+    let filled = beside_a_dripper(&linked, &others[4..], 150, 1, |request| {
+        (request.last, request.last)
+    });
+    assert_eq!(filled, (Some(11), 10), "by the one peer that holds it");
 }
 
 // A peer that answers as late with all that was asked for is asked for
@@ -1015,7 +1083,7 @@ fn a_peer_that_drips_a_range_out_from_below_does_not_keep_it_either() {
 #[test]
 fn a_slow_peer_that_brings_all_that_was_asked_is_asked_for_the_rest() {
     assert_eq!(
-        beside_a_slow_peer(150, |request| (request.first, request.last)),
+        beside_a_slow_peer(150, 9, |request| (request.first, request.last)),
         (Some(28), 3),
         "by the slow peer alone"
     );

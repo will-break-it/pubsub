@@ -191,12 +191,27 @@
 //! brought every sequence number asked for. A peer that brought a part
 //! and brought it late is not preferred: without that rule a peer that
 //! answers every request at the last moment with one message, the
-//! highest or the lowest asked for, would be the only one asked. Else the peers the node holds a link with on
-//! the topic take turns, in the order of their keys, the turn passing
-//! from range to range. A peer is asked if it is not struck, has not been
-//! asked for this range since the range last made progress, has room for
-//! a request, did not fail to answer a moment ago and did not say `Busy`
-//! a moment ago (below).
+//! highest or the lowest asked for, would be the only one asked. Else
+//! the peers the node holds a link with on the topic take turns, in the
+//! order of their keys, the turn passing from range to range. A peer is
+//! asked if it is not struck, has not been asked for this range since
+//! the range last made progress, has room for a request, did not fail to
+//! answer a moment ago and did not say `Busy` a moment ago (below).
+//!
+//! **Parts in a row.** Nor is a peer preferred without end for parts
+//! that come at once: a peer that answers every request a tick later
+//! with one message would have a range to itself for a tick for each of
+//! its positions. After [`PART_ANSWERS`] answers in a row that each
+//! brought a part, the next request for the range goes by the turns, to
+//! another peer than the one that brought them. If that peer brings
+//! nothing the first is asked again, as often, and then the peer the
+//! turns come to next. Only while no other peer can be asked is the
+//! first asked on. So of the requests for a range one in three at the
+//! least goes by the turns, which pass over no peer: a peer that hands a
+//! range over a message at a time, a tick for each, has it for two ticks
+//! for each of the other peers, and for as long as each of them takes to
+//! answer, before the turns have come to all of them. The turns are
+//! those of the topic: the requests for its other ranges move them too.
 //!
 //! **A pass.** The peers asked for a range one after the other, without
 //! any bringing a message of it, are a *pass*. A pass ends when
@@ -1556,6 +1571,15 @@ const LOOK_SPAN: usize = 32;
 /// next. A constant of the implementation, not a setting.
 const PROMPT_TICKS: u64 = 1;
 
+/// How many answers in a row that came at once and brought a part of what
+/// was asked keep their peer the one asked first for a range. The request
+/// after them goes to the peer whose turn it is. One part can be where a
+/// response ended for its size or where the peer holds no more, and a
+/// second where what it holds goes on below a gap of its own; a peer that
+/// hands a range over a message at a time brings as many as it likes. A
+/// constant of the implementation, not a setting.
+const PART_ANSWERS: u8 = 2;
+
 /// A request for a range the node sent and has no answer to yet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RangeAsk {
@@ -1686,8 +1710,14 @@ struct Hunt {
     /// The peer that is asked first: the one whose delivery revealed the
     /// range, until an answer of it brings nothing; then the one whose
     /// answer last brought a message, if that answer was prompt or
-    /// brought all it was asked for.
+    /// brought all it was asked for. The turns come before it once its
+    /// answers were parts [`PART_ANSWERS`] times in a row.
     hint: Option<PeerId>,
+    /// How many answers of that peer in a row brought a part of what was
+    /// asked, since the last request for the range that went to the peer
+    /// whose turn it was. At [`PART_ANSWERS`] the next request goes by
+    /// the turns.
+    parts: u8,
     attempt: Attempt,
 }
 
@@ -1702,6 +1732,7 @@ impl Hunt {
             reported: false,
             alone: false,
             hint,
+            parts: 0,
             attempt: Attempt::Idle,
         }
     }
@@ -1722,17 +1753,29 @@ impl Hunt {
         self.busy = 0;
         self.reported = false;
         self.alone = false;
-        self.hint = None;
+        self.prefer(None);
         self.attempt = Attempt::Idle;
+    }
+
+    /// `peer` is the one asked first from here on, or nobody is: a row
+    /// of parts was that of the peer asked first before.
+    fn prefer(&mut self, peer: Option<&PeerId>) {
+        self.hint = peer.cloned();
+        self.parts = 0;
+    }
+
+    /// `peer` is not the one asked first any more, if it was.
+    fn prefer_no_longer(&mut self, peer: &PeerId) {
+        if self.hint.as_ref() == Some(peer) {
+            self.prefer(None);
+        }
     }
 
     /// `peer` was asked and brought nothing.
     fn nothing_from(&mut self, peer: &PeerId) {
         self.asked.insert(peer.clone());
         self.pass = self.pass.saturating_add(1);
-        if self.hint.as_ref() == Some(peer) {
-            self.hint = None;
-        }
+        self.prefer_no_longer(peer);
     }
 
     /// The request to `peer` ended as `outcome` says. `prompt` says that
@@ -1748,9 +1791,21 @@ impl Hunt {
                 self.asked.clear();
                 self.pass = 0;
                 self.reported = false;
-                // A peer that brought little and late is not asked for
-                // the rest ahead of the others: the turn passes.
-                self.hint = (whole || prompt).then(|| peer.clone());
+                if whole {
+                    self.prefer(Some(peer));
+                } else if prompt {
+                    // A part, and at once: one more of the row of the
+                    // peer asked first, or the first of this peer's. A
+                    // request to another peer than that one went by the
+                    // turns, and the row began anew with it.
+                    let row = self.parts.saturating_add(1);
+                    self.prefer(Some(peer));
+                    self.parts = row;
+                } else {
+                    // A peer that brought little and late is not asked
+                    // for the rest ahead of the others: the turn passes.
+                    self.prefer(None);
+                }
             }
             RangeOutcome::Nothing | RangeOutcome::Failed(Lapse::TimedOut | Lapse::Refused) => {
                 self.nothing_from(peer);
@@ -1765,11 +1820,7 @@ impl Hunt {
             RangeOutcome::Later => {}
             // The peer is gone, or its link is: it said nothing of the
             // range, and is not there to be asked first.
-            RangeOutcome::Failed(_) => {
-                if self.hint.as_ref() == Some(peer) {
-                    self.hint = None;
-                }
-            }
+            RangeOutcome::Failed(_) => self.prefer_no_longer(peer),
         }
     }
 }
@@ -2152,31 +2203,44 @@ impl Requester {
             return Step::Rested;
         }
         let free = |peer: &&PeerId| !hunt.asked.contains(*peer) && self.is_free(peer, now, limits);
-        let hinted = hunt
+        let preferred = hunt
             .hint
             .as_ref()
-            .filter(|hint| linked.contains(hint) && free(hint))
-            .cloned();
-        // Without a hint the peers take turns, in the order of their
-        // keys: the next is the first after the one asked last.
+            .filter(|hint| linked.contains(hint) && free(hint));
+        // The peers take turns, in the order of their keys: the next is
+        // the first after the one asked last, `skipped` left out.
         let turn = self.turns.get(&stream.topic);
-        let next = hinted.clone().or_else(|| {
+        let in_turn = |skipped: Option<&PeerId>| {
+            let may = |peer: &&PeerId| free(peer) && Some(*peer) != skipped;
             linked
                 .iter()
-                .filter(free)
+                .filter(may)
                 .find(|peer| turn.is_none_or(|turn| *peer > turn))
-                .or_else(|| linked.iter().find(free))
-                .cloned()
-        });
+                .or_else(|| linked.iter().find(may))
+        };
+        // The peer to ask, and whether the turns named it. The peer
+        // asked first comes before the turns, until its answers were
+        // parts as often in a row as they may be: then the turns come
+        // before it, and name another if another can be asked.
+        let next = if hunt.parts >= PART_ANSWERS {
+            in_turn(hunt.hint.as_ref())
+                .map(|peer| (peer, true))
+                .or(preferred.map(|peer| (peer, false)))
+        } else {
+            preferred
+                .map(|peer| (peer, false))
+                .or_else(|| in_turn(None).map(|peer| (peer, true)))
+        };
         // Somebody is left who cannot be asked at this tick: the range
         // waits for the next look.
-        let Some(peer) = next else {
+        let Some((peer, by_turn)) = next else {
             return Step::Waits;
         };
+        let peer = peer.clone();
         let Some(chunk) = top_chunk(first, range.last()) else {
             return Step::Waits;
         };
-        if hinted.is_none() {
+        if by_turn {
             self.turns.insert(stream.topic.clone(), peer.clone());
         }
         let request_id = self.next_request_id;
@@ -2194,6 +2258,11 @@ impl Requester {
         if let Some(hunt) = self.hunt_mut(stream, first) {
             hunt.attempt = Attempt::InFlight(request_id);
             hunt.alone = false;
+            if by_turn {
+                // The turns had their request: a row of parts begins
+                // anew.
+                hunt.parts = 0;
+            }
         }
         sweep.asks.push((
             peer,
@@ -2672,7 +2741,7 @@ mod tests {
     use super::{
         bound_below, check_heads, check_run, pages_ahead, top_chunk, AskLimits, Completed, Gate,
         GivenUp, Lapse, Neighbours, OwnKeys, PageEnd, PassEnded, RangeAsk, RangeOutcome, Requester,
-        Settled, Sought, Sweep, Violation, BUSY_RETRIES, LOOK_SPAN,
+        Settled, Sought, Sweep, Violation, BUSY_RETRIES, LOOK_SPAN, PART_ANSWERS,
     };
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
@@ -4581,6 +4650,133 @@ mod tests {
         assert_eq!(next_after(part, 3), [(b.clone(), 0, 8)], "late");
         assert_eq!(next_after(part, 10), [(b, 0, 8)], "at the last moment");
         assert_eq!(next_after(all, 10), [(a, 0, 8)], "late, and all of it");
+    }
+
+    /// A range of ten positions of which each answer that brings
+    /// something brings the highest, and the looks at it at tick 1.
+    struct Dripped {
+        requester: Requester,
+        limits: AskLimits,
+        peers: Picks,
+        left: u64,
+    }
+
+    impl Dripped {
+        fn among(peers: Vec<PeerId>) -> Self {
+            Self {
+                requester: Requester::default(),
+                limits: AskLimits::of(&RecoveryConfig::default()),
+                peers: Picks(peers),
+                left: 10,
+            }
+        }
+
+        /// The peer the next look asks for what is left, and the request.
+        fn asked(&mut self) -> (PeerId, Sweep) {
+            let ranges = [sought(stream(), &[(0, self.left - 1)])];
+            let sweep = look(&mut self.requester, &ranges, 1, &self.limits, &self.peers);
+            let [(peer, request)] = sweep.asks.as_slice() else {
+                panic!("one request: {:?}", asks_of(&sweep));
+            };
+            assert_eq!((request.first, request.last), (0, self.left - 1));
+            (peer.clone(), sweep)
+        }
+
+        /// The next look asks `peer`, which answers at once with one
+        /// message, a part of what was asked.
+        fn part_from(&mut self, peer: &PeerId) {
+            let (asked, sweep) = self.asked();
+            assert_eq!(asked, *peer);
+            let part = RangeOutcome::Progress { whole: false };
+            end_each_at(&mut self.requester, &sweep, part, 1);
+            self.left -= 1;
+        }
+
+        /// The next look asks `peer`, which ends the request as `outcome`
+        /// says without a message.
+        fn nothing_from(&mut self, peer: &PeerId, outcome: RangeOutcome) {
+            let (asked, sweep) = self.asked();
+            assert_eq!(asked, *peer);
+            end_each_at(&mut self.requester, &sweep, outcome, 1);
+        }
+    }
+
+    // A peer whose answer came at once and brought a part of what was
+    // asked is asked for the rest, twice in a row. The request after its
+    // second part goes to the peer whose turn it is, and not to it. If
+    // that peer brings nothing, the first is asked again, twice.
+    #[test]
+    fn after_two_parts_in_a_row_of_one_peer_the_turn_passes_for_one_request() {
+        let [a, b, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let mut range = Dripped::among(vec![a.clone(), b.clone(), c.clone()]);
+        assert_eq!(PART_ANSWERS, 2);
+
+        range.part_from(&a);
+        range.part_from(&a);
+        range.nothing_from(&b, RangeOutcome::Nothing);
+        range.part_from(&a);
+        range.part_from(&a);
+        // The turns go on from the peer asked last by them.
+        range.nothing_from(&c, RangeOutcome::Nothing);
+        range.part_from(&a);
+        range.part_from(&a);
+        // The peer that brings the parts is passed over when the turn
+        // comes to it: it is the one the request is kept from.
+        range.nothing_from(&b, RangeOutcome::Nothing);
+    }
+
+    // The other peer brings a part itself: it is the one asked for the
+    // rest from then on, twice in a row like the first.
+    #[test]
+    fn the_peer_the_turn_passed_to_is_asked_for_the_rest_if_it_brings_a_message() {
+        let [a, b, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let mut range = Dripped::among(vec![a.clone(), b.clone(), c.clone()]);
+        range.part_from(&a);
+        range.part_from(&a);
+        range.part_from(&b);
+        range.part_from(&b);
+        range.part_from(&c);
+    }
+
+    // An answer that brings all that was asked ends the row: the parts
+    // are counted anew after it.
+    #[test]
+    fn an_answer_that_brings_all_that_was_asked_ends_a_row_of_parts() {
+        let [a, b] = [peer_of(1), peer_of(2)];
+        let mut range = Dripped::among(vec![a.clone(), b.clone()]);
+        range.part_from(&a);
+        let (asked, sweep) = range.asked();
+        assert_eq!(asked, a);
+        let all = RangeOutcome::Progress { whole: true };
+        end_each_at(&mut range.requester, &sweep, all, 1);
+        range.left -= 1;
+        range.part_from(&a);
+        range.part_from(&a);
+        range.nothing_from(&b, RangeOutcome::Nothing);
+    }
+
+    // With nobody else to ask at the look, the peer that brings the
+    // parts is asked again: the range is not kept waiting for a peer
+    // that cannot be asked. The row goes on, so the first look at which
+    // another peer can be asked asks that one.
+    #[test]
+    fn a_peer_that_brings_parts_is_asked_on_while_nobody_else_can_be() {
+        let [a, b] = [peer_of(1), peer_of(2)];
+        let mut alone = Dripped::among(vec![a.clone()]);
+        for _ in 0..5 {
+            alone.part_from(&a);
+        }
+
+        let mut range = Dripped::among(vec![a.clone(), b.clone()]);
+        let limits = range.limits;
+        range.part_from(&a);
+        range.part_from(&a);
+        // The other said `Busy` at this tick, to a request for another
+        // range.
+        range.requester.ranges_busy(&b, 1, &limits);
+        range.part_from(&a);
+        range.requester.busy_until.clear();
+        range.nothing_from(&b, RangeOutcome::Nothing);
     }
 
     // A range whose pass ended without it is from then on the youngest of
