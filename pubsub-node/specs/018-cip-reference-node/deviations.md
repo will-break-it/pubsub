@@ -9551,7 +9551,7 @@ The plan lists `src/control/{mod,codec,server,client}.rs`,
 page. Changed or created beside them:
 
 - `src/node.rs`: `NodeHandle` and `Node::handle` (W27-2), and the three
-  queries as methods of both.
+  queries as methods of the handle.
 - `src/state/queries.rs` (new), `src/state.rs` (the module's line),
   `src/recovery/store.rs` (`MessageStore::lowest_held`),
   `src/state/tests/cip_queries.rs` (new) and `src/state/tests/mod.rs`:
@@ -9571,9 +9571,11 @@ and `RunningNode::shutdown(self)` calls `node.shutdown().await`.
 
 **Built**: `Node::handle() -> NodeHandle`, a value that can be cloned and
 that asks what the node's methods of the same names ask
-(`publish_local`, `publish_signed`, `status`, `watch_status`,
-`gap_report`, `equivocation`, `retained_messages`, `id`). The node's own
-methods go through the handle it keeps, so there is one implementation.
+(`publish_local`, `publish_signed`, `status`, `watch_status`, `id`).
+The node's own methods go through the handle it keeps, so there is one
+implementation. The three queries of W27-3 (`gap_report`,
+`equivocation`, `retained_messages`) are methods of the handle alone:
+nothing but the interface asks them.
 
 **Why**: `Node::shutdown(self)` consumes the node, so the node cannot be
 shared behind an `Arc` with the tasks of the connections, each of which

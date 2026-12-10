@@ -15,7 +15,7 @@ use crate::message::SignedMessage;
 use crate::recovery::{EquivocationEvidence, GapEntry, SeqRange, StreamKey, StreamTrack};
 
 /// Messages a node holds of one stream, in ascending order of their
-/// sequence numbers ([`NodeState::retained_messages`]).
+/// sequence numbers ([`NodeHandle::retained_messages`](crate::NodeHandle::retained_messages)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetainedPage {
     /// The messages. The two of one sequence number are in the order the

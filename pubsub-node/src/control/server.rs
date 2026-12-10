@@ -14,7 +14,7 @@
 //! Every line of a connection is input from outside the program. A line
 //! is read up to [`MAX_REQUEST_LINE`] bytes and no further, and what it
 //! asks for is bounded before anything is built from it
-//! ([`codec::decode_request`](super::codec::decode_request)). At most
+//! ([`codec::decode_request`]). At most
 //! [`MAX_CONNECTIONS`] connections are served at once; one more is
 //! answered `busy` and closed without a task being started for it. A
 //! subscriber that reads slowly holds no notifications but those the hub
