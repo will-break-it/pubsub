@@ -24,12 +24,16 @@
 //!
 //! # Bounds
 //!
-//! The ring keeps a number of notifications, and of payload bytes between
-//! them, and lets the oldest go when either is exceeded. A notification of
-//! a message holds the message's payload, which it shares with the node's
-//! message store while the store holds the message; the bound on the
-//! bytes is what a ring of large messages can hold beyond the store. The
-//! newest notification is always kept, whatever its size.
+//! The ring keeps a number of notifications, and a number of bytes
+//! between them, and lets the oldest go when either is exceeded. A
+//! notification counts for what it holds in memory, near enough: itself
+//! and its place in the ring, and for a message its payload, its keys and
+//! its signature as well ([`held_bytes`]). So the bound in bytes is one on
+//! the memory of the ring, whatever its notifications are: many small
+//! ones reach it as a few large ones do. A message's payload is shared
+//! with the node's message store while the store holds the message, and
+//! is counted here all the same. The newest notification is always kept,
+//! whatever its size.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,12 +41,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rand::RngCore;
 use tokio::sync::watch;
 
-use crate::recovery::{AppNotification, NotificationSink};
+use crate::crypto::MessageHash;
+use crate::received::Origin;
+use crate::recovery::{AppNotification, Delivery, NotificationSink, SeqRange};
 use crate::topic::TopicId;
 
-/// The payload bytes a hub made with [`NotificationHub::new`] keeps
-/// between its notifications.
-pub const DEFAULT_RING_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// The bytes a hub made with [`NotificationHub::new`] keeps between its
+/// notifications.
+pub const DEFAULT_RING_BYTES: usize = 64 * 1024 * 1024;
+
+/// What a notification costs the ring beside itself: the two counts of
+/// its shared pointer, and the pointer and the number the ring keeps for
+/// it.
+const ENTRY_OVERHEAD: usize = 4 * size_of::<usize>();
 
 /// The ring of a node's latest notifications, with their cursors.
 pub struct NotificationHub {
@@ -56,13 +67,13 @@ pub struct NotificationHub {
 /// What the hub keeps.
 struct Ring {
     capacity: usize,
-    max_payload_bytes: usize,
-    /// The notifications kept, oldest first, each with the payload bytes
-    /// it counts for. The last has the cursor `latest`, and the cursors
-    /// are consecutive.
+    max_bytes: usize,
+    /// The notifications kept, oldest first, each with the bytes it
+    /// counts for. The last has the cursor `latest`, and the cursors are
+    /// consecutive.
     entries: VecDeque<(Arc<AppNotification>, usize)>,
-    /// The payload bytes of `entries`.
-    payload_bytes: usize,
+    /// The bytes `entries` count for together.
+    bytes: usize,
     /// The cursor of the latest notification; 0 before the first.
     latest: u64,
     /// The topics a catch-up round has ended on.
@@ -78,34 +89,64 @@ impl Ring {
     }
 }
 
-/// The payload bytes a notification counts for in the ring.
-fn payload_bytes(notification: &AppNotification) -> usize {
-    match notification {
-        AppNotification::Delivered(delivery) => delivery.message.plain.payload.opaque_bytes().len(),
+/// The bytes a notification counts for in the ring: what keeping it
+/// costs in memory, near enough.
+///
+/// Every notification counts for its own size and its place in the ring.
+/// A message counts for its delivery, its payload, its publisher's key,
+/// its signature and the key of the peer that handed it over as well;
+/// the lists of the other notifications count for their entries. What a
+/// notification holds beside that, the key of its stream, is a few dozen
+/// bytes and is not counted.
+#[must_use]
+pub fn held_bytes(notification: &AppNotification) -> usize {
+    let more = match notification {
+        AppNotification::Delivered(delivery) => {
+            let message = &delivery.message;
+            let from = match &delivery.origin {
+                Origin::Local => 0,
+                Origin::Peer(peer) => peer.as_public_key().as_bytes().len(),
+            };
+            size_of::<Delivery>()
+                .saturating_add(message.plain.payload.opaque_bytes().len())
+                .saturating_add(message.plain.publisher_id.as_public_key().as_bytes().len())
+                .saturating_add(message.signature.as_bytes().len())
+                .saturating_add(from)
+        }
+        AppNotification::GapUpdated { after, .. } => {
+            after.len().saturating_mul(size_of::<SeqRange>())
+        }
+        AppNotification::ChainConflict { predecessors, .. } => {
+            predecessors.len().saturating_mul(size_of::<MessageHash>())
+        }
         _ => 0,
-    }
+    };
+    size_of::<AppNotification>()
+        .saturating_add(ENTRY_OVERHEAD)
+        .saturating_add(more)
 }
 
 impl NotificationHub {
     /// A hub that keeps the latest `capacity` notifications, one at the
-    /// least, and [`DEFAULT_RING_PAYLOAD_BYTES`] of payload.
+    /// least, as long as they count for no more than
+    /// [`DEFAULT_RING_BYTES`] together.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
-        Self::with_payload_bound(capacity, DEFAULT_RING_PAYLOAD_BYTES)
+        Self::with_byte_bound(capacity, DEFAULT_RING_BYTES)
     }
 
     /// A hub that keeps the latest `capacity` notifications, one at the
-    /// least, as long as their payloads are no more than
-    /// `max_payload_bytes` together.
+    /// least, as long as they count for no more than `max_bytes`
+    /// together ([`held_bytes`]).
     #[must_use]
-    pub fn with_payload_bound(capacity: usize, max_payload_bytes: usize) -> Self {
+    pub fn with_byte_bound(capacity: usize, max_bytes: usize) -> Self {
         let (wake, _) = watch::channel(0);
         Self {
             ring: Mutex::new(Ring {
                 capacity: capacity.max(1),
-                max_payload_bytes,
+                max_bytes,
                 entries: VecDeque::new(),
-                payload_bytes: 0,
+                bytes: 0,
                 latest: 0,
                 caught_up: BTreeSet::new(),
             }),
@@ -191,18 +232,17 @@ impl NotificationSink for NotificationHub {
             if let AppNotification::CatchUpCompleted { topic, .. } = &notification {
                 ring.caught_up.insert(topic.clone());
             }
-            let bytes = payload_bytes(&notification);
+            let bytes = held_bytes(&notification);
             ring.entries.push_back((Arc::new(notification), bytes));
-            ring.payload_bytes = ring.payload_bytes.saturating_add(bytes);
+            ring.bytes = ring.bytes.saturating_add(bytes);
             ring.latest = ring.latest.saturating_add(1);
             // The oldest go while the ring is over either bound, the
             // newest never.
             while ring.entries.len() > 1
-                && (ring.entries.len() > ring.capacity
-                    || ring.payload_bytes > ring.max_payload_bytes)
+                && (ring.entries.len() > ring.capacity || ring.bytes > ring.max_bytes)
             {
                 if let Some((_, gone)) = ring.entries.pop_front() {
-                    ring.payload_bytes = ring.payload_bytes.saturating_sub(gone);
+                    ring.bytes = ring.bytes.saturating_sub(gone);
                 }
             }
             ring.latest
@@ -235,11 +275,13 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{NotificationHub, DEFAULT_RING_PAYLOAD_BYTES};
+    use super::{held_bytes, NotificationHub, DEFAULT_RING_BYTES, ENTRY_OVERHEAD};
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
     use crate::message::{MessagePayload, PlainMessage, PublisherId, SignedMessage};
+    use crate::peer::PeerId;
     use crate::received::Origin;
+    use crate::recovery::ChainCheck;
     use crate::recovery::{
         AppNotification, Delivery, DeliverySource, NotificationSink, SeqRange, StreamKey,
     };
@@ -263,6 +305,12 @@ mod tests {
     /// A notification of a message that names `n` and carries `len`
     /// payload bytes.
     fn carrying(n: u64, len: usize) -> AppNotification {
+        sharing(n, &Arc::from(vec![0u8; len]))
+    }
+
+    /// A notification of a message published here that names `n` and
+    /// carries `payload`, which it shares.
+    fn sharing(n: u64, payload: &Arc<[u8]>) -> AppNotification {
         AppNotification::Delivered(Box::new(Delivery {
             message: SignedMessage {
                 plain: PlainMessage {
@@ -271,7 +319,7 @@ mod tests {
                     parent_hash: None,
                     sequence: n,
                     timestamp: Timestamp::from_millis(0),
-                    payload: MessagePayload::Opaque(Arc::from(vec![0u8; len])),
+                    payload: MessagePayload::Opaque(Arc::clone(payload)),
                 },
                 signature: Signature::new(vec![0; 64]),
             },
@@ -282,6 +330,12 @@ mod tests {
             conflicts_with: None,
             first_epoch: EpochIndex::new(0),
         }))
+    }
+
+    /// What a message without a payload counts for, and a notification
+    /// that is none.
+    fn costs() -> (usize, usize) {
+        (held_bytes(&carrying(0, 0)), held_bytes(&numbered(0)))
     }
 
     /// The number a notification of these tests names.
@@ -373,38 +427,134 @@ mod tests {
         assert_eq!(entries[0].0, 2);
     }
 
+    // What a notification counts for is stated here from the sizes of
+    // its parts, apart from the function that counts.
     #[test]
-    fn the_payload_bound_lets_the_oldest_go_and_keeps_the_newest() {
-        let hub = NotificationHub::with_payload_bound(100, 250);
+    fn a_notification_counts_for_what_it_holds() {
+        let own = size_of::<AppNotification>() + ENTRY_OVERHEAD;
+        assert_eq!(ENTRY_OVERHEAD, 4 * size_of::<usize>());
+        assert_eq!(held_bytes(&numbered(1)), own);
+        assert_eq!(held_bytes(&caught_up(1)), own);
+
+        // A message: its delivery, 32 bytes of key and 64 of signature,
+        // and its payload byte for byte.
+        let message = own + size_of::<Delivery>() + 32 + 64;
+        assert_eq!(held_bytes(&carrying(1, 0)), message);
+        assert_eq!(held_bytes(&carrying(1, 1)), message + 1);
+        assert_eq!(held_bytes(&carrying(1, 65_536)), message + 65_536);
+        // From a peer, the peer's key as well.
+        let AppNotification::Delivered(mut delivery) = carrying(1, 10) else {
+            panic!("a delivery");
+        };
+        delivery.origin = Origin::Peer(PeerId::new(PublicKey::new(vec![3; 32])));
+        assert_eq!(
+            held_bytes(&AppNotification::Delivered(delivery)),
+            message + 10 + 32
+        );
+
+        // A list counts for its entries.
+        let range = SeqRange::new(1, 2).expect("a range");
+        let updated = |after: usize| AppNotification::GapUpdated {
+            stream: stream(),
+            before: range,
+            after: vec![range; after],
+            chain: ChainCheck::Verified,
+        };
+        assert_eq!(held_bytes(&updated(0)), own);
+        assert_eq!(held_bytes(&updated(3)), own + 3 * 16);
+        let conflict = |predecessors: usize| AppNotification::ChainConflict {
+            stream: stream(),
+            sequence: 1,
+            message: MessageHash::new([1; 32]),
+            parent_claimed: None,
+            predecessors: vec![MessageHash::new([2; 32]); predecessors],
+        };
+        assert_eq!(held_bytes(&conflict(0)), own);
+        assert_eq!(held_bytes(&conflict(2)), own + 2 * 32);
+    }
+
+    #[test]
+    fn the_byte_bound_lets_the_oldest_go_and_keeps_the_newest() {
+        let (message, other) = costs();
+        // Room for two messages of 100 bytes and not for three.
+        let hub = NotificationHub::with_byte_bound(100, 2 * (message + 100) + 50);
         hub.notify(carrying(1, 100));
         hub.notify(carrying(2, 100));
-        // 200 bytes: both are kept.
         assert_eq!(hub.read_after(0, 10).0.len(), 2);
         hub.notify(carrying(3, 100));
-        // 300 would be over: the oldest went.
+        // A third would be over: the oldest went.
         let (entries, missed) = hub.read_after(0, 10);
         assert_eq!(missed, 1);
         let cursors: Vec<u64> = entries.iter().map(|(cursor, _)| *cursor).collect();
         assert_eq!(cursors, vec![2, 3]);
         // One notification larger than the bound is kept all the same,
         // alone.
-        hub.notify(carrying(4, 1_000));
+        hub.notify(carrying(4, 3 * (message + 100)));
         let (entries, missed) = hub.read_after(0, 10);
         assert_eq!(missed, 3);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, 4);
-        // Notifications without a payload count for nothing.
-        for n in 5..=9 {
+
+        // Notifications without a payload count as well: a ring with
+        // room for ten of them keeps the last ten of thirty.
+        let hub = NotificationHub::with_byte_bound(100, 10 * other + other / 2);
+        for n in 1..=30 {
             hub.notify(numbered(n));
         }
-        assert_eq!(hub.read_after(4, 10).0.len(), 5);
-        assert_eq!(hub.read_after(3, 10).1, 1);
+        let (entries, missed) = hub.read_after(0, 100);
+        assert_eq!(missed, 20);
+        assert_eq!(entries.len(), 10);
+        // And so do messages that carry none.
+        let hub = NotificationHub::with_byte_bound(100, 10 * message);
+        for n in 1..=30 {
+            hub.notify(carrying(n, 0));
+        }
+        assert_eq!(hub.read_after(0, 100).0.len(), 10);
     }
 
     #[test]
-    fn the_default_payload_bound_is_that_of_a_few_hundred_largest_messages() {
-        // Stated so that a change of the constant is a change of a test.
-        assert_eq!(DEFAULT_RING_PAYLOAD_BYTES, 67_108_864);
+    fn a_hub_made_without_a_bound_of_its_own_keeps_the_default_number_of_bytes() {
+        let (message, _) = costs();
+        // Two messages that count for the default bound exactly, between
+        // them.
+        let payload: Arc<[u8]> = Arc::from(vec![0u8; DEFAULT_RING_BYTES / 2 - message]);
+        let hub = NotificationHub::new(100);
+        hub.notify(sharing(1, &payload));
+        hub.notify(sharing(2, &payload));
+        let (entries, missed) = hub.read_after(0, 10);
+        assert_eq!((entries.len(), missed), (2, 0));
+        // The smallest notification beyond it lets the oldest go.
+        hub.notify(numbered(3));
+        let (entries, missed) = hub.read_after(0, 10);
+        assert_eq!(missed, 1);
+        assert_eq!(entries.len(), 2);
+    }
+
+    // The configuration lets the ring keep up to 1,048,576 notifications.
+    // Whoever may publish can have the node tell that many messages
+    // without a payload; the ring's memory is bounded all the same.
+    #[test]
+    fn a_ring_of_the_largest_capacity_filled_with_empty_messages_stays_within_its_bytes() {
+        const CAPACITY: usize = 1_048_576;
+        const TOLD: u64 = 200_000;
+        let hub = NotificationHub::new(CAPACITY);
+        let payload: Arc<[u8]> = Arc::from(Vec::new());
+        for n in 1..=TOLD {
+            hub.notify(sharing(n, &payload));
+        }
+        let (entries, missed) = hub.read_after(0, CAPACITY);
+        let kept = entries.len();
+        assert!(missed > 0, "all {TOLD} were kept");
+        assert_eq!(u64::try_from(kept).expect("small") + missed, TOLD);
+        // Counted apart from the hub: each of them is a notification and
+        // a delivery at the least.
+        let each = size_of::<AppNotification>() + size_of::<Delivery>();
+        assert!(
+            kept * each <= DEFAULT_RING_BYTES,
+            "{kept} messages of at least {each} bytes are kept"
+        );
+        // And the ring is not kept smaller than its bound allows.
+        assert!((kept + 1) * held_bytes(&sharing(1, &payload)) > DEFAULT_RING_BYTES);
     }
 
     #[test]
@@ -467,14 +617,14 @@ mod tests {
     }
 
     /// What a hub with these bounds keeps of the notifications told so
-    /// far, whose payload bytes are `told`: the cursor of the oldest.
-    /// Stated apart from the hub: the longest tail of them that is within
-    /// both bounds, and one notification at the least.
-    fn oldest_kept(told: &[usize], capacity: usize, max_payload_bytes: usize) -> u64 {
+    /// far, which count for the bytes in `told`: the cursor of the
+    /// oldest. Stated apart from the hub: the longest tail of them that
+    /// is within both bounds, and one notification at the least.
+    fn oldest_kept(told: &[usize], capacity: usize, max_bytes: usize) -> u64 {
         let mut kept = 0usize;
         let mut bytes = 0usize;
         for size in told.iter().rev() {
-            let fits = kept < capacity.max(1) && bytes + size <= max_payload_bytes;
+            let fits = kept < capacity.max(1) && bytes.saturating_add(*size) <= max_bytes;
             if kept > 0 && !fits {
                 break;
             }
@@ -495,11 +645,14 @@ mod tests {
         #[test]
         fn a_reader_sees_each_notification_once_in_order_or_its_exact_count_as_missed(
             capacity in 0usize..9,
-            max_payload_bytes in prop_oneof![Just(usize::MAX), 0usize..400],
+            max_bytes in prop_oneof![Just(usize::MAX), 0usize..4_000],
             steps in proptest::collection::vec(step(), 0..120),
         ) {
-            let hub = NotificationHub::with_payload_bound(capacity, max_payload_bytes);
-            // The payload bytes of each notification told, by cursor less one.
+            let hub = NotificationHub::with_byte_bound(capacity, max_bytes);
+            // What a message without a payload counts for, and a
+            // notification that is none.
+            let (message, other) = costs();
+            // The bytes each notification told counts for, by cursor less one.
             let mut told: Vec<usize> = Vec::new();
             // The reader: the cursor it has read up to, how many it saw
             // and how many it was told it missed.
@@ -512,7 +665,7 @@ mod tests {
                              told: &[usize]|
              -> Result<(u64, u64, u64), TestCaseError> {
                 let latest = u64::try_from(told.len()).expect("small");
-                let oldest = oldest_kept(told, capacity, max_payload_bytes);
+                let oldest = oldest_kept(told, capacity, max_bytes);
                 let (entries, missed) = hub.read_after(after, max);
                 let wanted = after.min(latest) + 1;
                 prop_assert_eq!(missed, oldest.saturating_sub(wanted), "the count missed");
@@ -537,7 +690,7 @@ mod tests {
                             Some(len) => hub.notify(carrying(n, len)),
                             None => hub.notify(numbered(n)),
                         }
-                        told.push(size.unwrap_or(0));
+                        told.push(size.map_or(other, |len| message + len));
                         prop_assert_eq!(hub.latest_cursor(), n);
                     }
                     Step::Read(max) => {

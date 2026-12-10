@@ -7,4 +7,4 @@
 
 pub mod hub;
 
-pub use hub::{NotificationHub, DEFAULT_RING_PAYLOAD_BYTES};
+pub use hub::{NotificationHub, DEFAULT_RING_BYTES};
