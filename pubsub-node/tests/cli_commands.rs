@@ -18,8 +18,19 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Runs the binary with `args` and waits for it to end. A command that does
 /// not end is stopped, and the test fails.
 fn run(args: &[&str]) -> Output {
-    let mut child = binary()
-        .args(args)
+    finish(binary().args(args), args, |_| {})
+}
+
+/// The same, started in the directory `dir`.
+fn run_in(dir: &Path, args: &[&str]) -> Output {
+    finish(binary().args(args).current_dir(dir), args, |_| {})
+}
+
+/// Starts `command` and waits for it to end, calling `meanwhile` with the
+/// process's id every few milliseconds until it has. A command that does
+/// not end is stopped, and the test fails.
+fn finish(command: &mut Command, args: &[&str], mut meanwhile: impl FnMut(u32)) -> Output {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -39,6 +50,7 @@ fn run(args: &[&str]) -> Output {
             child.wait().expect("the child ended");
             panic!("`pubsub-node {}` did not end", args.join(" "));
         }
+        meanwhile(child.id());
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -58,6 +70,19 @@ fn fixture(name: &str) -> String {
         .to_str()
         .expect("the fixture path is UTF-8")
         .to_owned()
+}
+
+// What the program says it is, to whoever asks for its help.
+#[test]
+fn the_help_begins_with_what_the_program_is() {
+    let output = run(&["--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = stdout(&output);
+    assert_eq!(
+        help.lines().next(),
+        Some("The pubsub node: its key files, and the single-process prototype")
+    );
+    assert!(help.contains("Usage: pubsub-node <COMMAND>"), "{help}");
 }
 
 mod prototype {
@@ -142,6 +167,78 @@ mod prototype {
         assert!(stderr(&output).contains("no-such-file.toml"));
     }
 
+    // The same for the second file the command reads, once the first was
+    // read: the topic registry.
+    #[test]
+    fn a_missing_topic_registry_exits_with_the_usage_code() {
+        let output = run(&[
+            "prototype",
+            "--self-id",
+            "alice",
+            "--subscription-list",
+            &fixture("subscription-list.toml"),
+            "--topic-registry",
+            "no-such-registry.toml",
+        ]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stdout(&output).is_empty());
+        let said = stderr(&output);
+        assert!(said.contains("no-such-registry.toml"), "{said}");
+    }
+
+    // Started with files it can read, the prototype runs until it is
+    // interrupted, and then ends by itself with the code of success.
+    //
+    // The interrupt is sent once the process has installed its handler,
+    // which `/proc` shows: one sent earlier would end the process the way
+    // the system ends any, and say nothing of the command.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interrupt_ends_the_running_prototype_with_success() {
+        use std::process::Command;
+
+        /// Whether the process catches the interrupt signal, which is
+        /// number 2 and the second bit of the mask `SigCgt`.
+        fn catches_interrupt(pid: u32) -> bool {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigCgt:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+                .is_some_and(|mask| mask & 0b10 != 0)
+        }
+
+        let (subscriptions, topics) = (
+            fixture("subscription-list.toml"),
+            fixture("topic-registry.toml"),
+        );
+        let args = [
+            "prototype",
+            "--self-id",
+            "alice",
+            "--subscription-list",
+            &subscriptions,
+            "--topic-registry",
+            &topics,
+        ];
+        let mut interrupts = 0_u32;
+        let output = super::finish(super::binary().args(args), &args, |pid| {
+            // Again while it runs: the handler stays, and a signal that
+            // came between its installation and the command's wait for
+            // it is not the last.
+            if catches_interrupt(pid) {
+                let sent = Command::new("kill")
+                    .args(["-INT", &pid.to_string()])
+                    .status()
+                    .expect("kill runs");
+                interrupts += u32::from(sent.success());
+            }
+        });
+        assert!(interrupts >= 1, "the process never waited for an interrupt");
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+    }
+
     // Without a subcommand nothing runs, and the usage names the commands.
     #[test]
     fn a_missing_subcommand_is_a_usage_error() {
@@ -210,6 +307,38 @@ mod key {
             stderr(&second)
         );
         assert_eq!(std::fs::read(&path).expect("the key file"), before);
+    }
+
+    // The two files of `generate` are one file by two spellings: nothing
+    // is written, where the secret key file would be left without its
+    // public file.
+    #[test]
+    fn generate_writes_nothing_when_its_two_files_are_one() {
+        let dir = tempfile::tempdir().expect("a directory for the test");
+        for (out, public_out) in [("a.sk", "./a.sk"), ("./a.sk", "a.sk"), ("a.sk", "a.sk")] {
+            let output = super::run_in(
+                dir.path(),
+                &["key", "generate", "--out", out, "--public-out", public_out],
+            );
+            assert_eq!(output.status.code(), Some(2), "{out} and {public_out}");
+            assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+            assert!(stderr(&output).contains("same file"), "{}", stderr(&output));
+            assert!(!dir.path().join("a.sk").exists(), "{out} and {public_out}");
+        }
+        // Two files are written.
+        let output = super::run_in(
+            dir.path(),
+            &[
+                "key",
+                "generate",
+                "--out",
+                "a.sk",
+                "--public-out",
+                "./a.pub",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(dir.path().join("a.sk").exists() && dir.path().join("a.pub").exists());
     }
 
     #[test]

@@ -149,8 +149,11 @@
 //!   kept for the transport to take up
 //!   ([`config::PendingTransportLimits`]) and the seed of its waits.
 //! - [`cli`] — the commands of the `pubsub-node` binary, as functions the
-//!   binary's `main` dispatches to: `prototype`, the single-process
-//!   command of the prototype profile with the flags it always had.
+//!   binary's `main` dispatches to: `key` (`generate`, `show` and
+//!   `registration-proof`: a new secret key file, the public key of one,
+//!   and the proof that binds a key to an operator credential), and
+//!   `prototype`, the single-process command of the prototype profile
+//!   with the flags it always had.
 
 pub mod chain;
 pub mod cip;

@@ -140,7 +140,7 @@ fn generate(
     out: &mut dyn Write,
 ) -> Result<(), KeyCommandError> {
     if let Some(public) = public {
-        if public == secret {
+        if same_file(public, secret) {
             return Err(KeyCommandError::SameFile);
         }
         // Looked at before the secret is made, so that a path that is
@@ -166,6 +166,30 @@ fn generate(
         secret: secret.to_path_buf(),
         source,
     })
+}
+
+/// Whether the two paths name one file, which need not exist: they are
+/// one path, or the same file name in one directory once each directory
+/// is resolved, so that `a.sk` and `./a.sk`, a path through `..` and a
+/// path through a link to the directory are found.
+///
+/// A path whose directory does not exist names no file that could be
+/// written, and is the same as no other.
+fn same_file(one: &Path, other: &Path) -> bool {
+    one == other
+        || matches!((resolved(one), resolved(other)), (Some(one), Some(other)) if one == other)
+}
+
+/// `path` with its directory as the system resolves it. `None` if the
+/// path ends in no file name or its directory cannot be resolved.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let directory = match path.parent() {
+        Some(directory) if !directory.as_os_str().is_empty() => directory,
+        // A bare file name is in the directory the command runs in.
+        _ => Path::new("."),
+    };
+    Some(directory.canonicalize().ok()?.join(name))
 }
 
 fn show(key: &Path, out: &mut dyn Write) -> Result<(), KeyCommandError> {
@@ -325,6 +349,41 @@ mod tests {
         assert_eq!(same.code, EXIT_USAGE);
         assert!(same.out.is_empty());
         assert!(!secret.exists());
+    }
+
+    // The two files are one file however the two paths are written: no
+    // key is made, where a check of the spelling alone would write the
+    // secret key file and then find the public file's path taken by it.
+    #[cfg(unix)]
+    #[test]
+    fn generate_makes_no_key_when_the_two_paths_reach_one_file() {
+        let dir = tempfile::tempdir().expect("a directory for the test");
+        let secret = dir.path().join("node.sk");
+        std::fs::create_dir(dir.path().join("sub")).expect("a directory");
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).expect("a link");
+        for public in [
+            dir.path().join("sub").join("..").join("node.sk"),
+            dir.path().join("link").join("node.sk"),
+            dir.path()
+                .join("link")
+                .join("sub")
+                .join("..")
+                .join("node.sk"),
+        ] {
+            assert_ne!(public, secret, "another spelling");
+            for (out, public_out) in [(&secret, &public), (&public, &secret)] {
+                let same = ran(&generate(out, Some(public_out)));
+                assert_eq!(same.code, EXIT_USAGE, "{}", public.display());
+                assert!(same.out.is_empty(), "no key is printed: {}", same.out);
+                assert!(same.err.contains("same file"), "{}", same.err);
+                assert!(!secret.exists(), "{}", public.display());
+            }
+        }
+        // Two files of one name in two directories are two files.
+        let public = dir.path().join("sub").join("node.sk");
+        let done = ran(&generate(&secret, Some(&public)));
+        assert_eq!(done.code, EXIT_OK, "{}", done.err);
+        assert!(secret.exists() && public.exists());
     }
 
     // A public file that cannot be written once the key exists: the key is

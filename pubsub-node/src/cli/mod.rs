@@ -20,8 +20,16 @@ pub use key::KeyCommand;
 pub use prototype::PrototypeArgs;
 
 /// The command line of `pubsub-node`.
+// What `--help` begins with is stated here and not taken from the line
+// above, which describes the type to a reader of the code. It names what
+// the binary can do, and grows with the commands.
 #[derive(clap::Parser)]
-#[command(name = "pubsub-node", version, about, long_about = None)]
+#[command(
+    name = "pubsub-node",
+    version,
+    about = "The pubsub node: its key files, and the single-process prototype",
+    long_about = None
+)]
 pub struct Cli {
     /// What to do.
     #[command(subcommand)]
