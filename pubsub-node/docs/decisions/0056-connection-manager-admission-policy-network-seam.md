@@ -3,7 +3,7 @@
 **Status**: Accepted
 **Date**: 2026-12-10
 **Feature**: 018-cip-reference-node (work package WP24; the seam was reshaped by WP21, the listener, the dial and the session by WP22, the table of sessions, the collision rule, the queues and the shutdown by WP23, all under this record)
-**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 6.2, 13.2 to 13.5, 17 and 19; `design/transport-wire.md` decisions D1 to D4 and D10, sections 2.2, 2.6 to 2.8 and 4.3; `specs/018-cip-reference-node/deviations.md`, sections WP21, WP22 and WP23
+**Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 6.2, 13.2 to 13.5, 17 and 19; `design/transport-wire.md` decisions D1 to D4 and D10, sections 2.2, 2.6 to 2.8 and 4.3; `specs/018-cip-reference-node/deviations.md`, sections WP21, WP22 and WP23; amended the same day by the review of WP24 (`analysis.md`, addendum 40, F261 to F275; `deviations.md`, W24-4)
 
 ## Context
 
@@ -131,7 +131,7 @@ time a handshake is given.
 | --- | --- | --- |
 | `max_pending_inbound` | 64 handshakes under way | the oldest loses its place to the newest |
 | `max_pending_per_source` | 4 for one source | the connection is closed; nobody is evicted |
-| `max_pending_per_identity` | 2 that claim one identity | a third takes the place of the oldest of them |
+| `max_pending_per_identity` | 2 from one source that claim one identity | a third from that source takes the place of the oldest of them |
 | `accept_rate_per_source` | 16 at once, 2 more a second | the connection is closed |
 | `hello_timeout`, `handshake_timeout` | 1 s, 5 s from the accept | closed, nothing said |
 
@@ -141,6 +141,14 @@ handshake must not keep out one that would; a source's own bound evicts
 nobody because otherwise one source could turn everybody else out.
 Nothing is said to a connection that is refused before authentication.
 
+A Hello is a claim that anyone can write, or write again from what it
+read on the path, so the handshakes that claim one identity are counted
+for the source they came from and for no other: a Hello displaces only a
+connection from where it came from itself. Counted for the identity
+alone, as DESIGN 13.2 words the rule, two Hellos from anywhere closed
+the handshake the named peer had under way, as often as it tried
+(F261; item 13 below).
+
 ### After authentication
 
 | Limit | Default | When it is reached |
@@ -149,8 +157,9 @@ Nothing is said to a connection that is refused before authentication.
 | `max_sessions` | 512 held | one more makes room for itself (below) |
 | `max_inbound_sessions` | 384 of them opened by a peer | the same, and the one that goes is one a peer opened |
 | `session_headroom` | 64 over `max_sessions` | a wanted session beyond it is closed without a word |
-| `eviction_min_age` | 5 s | a younger session is never evicted |
-| `unlinked_grace` | 60 s without a link | `Close(Unlinked)` |
+| `eviction_min_age` | 5 s | a peer whose stay is younger is never evicted |
+| `stay_gap` | 60 s | a peer that was away for longer begins a new stay |
+| `unlinked_grace` | 60 s that a session is seen without a link | `Close(Unlinked)` |
 | `max_closing_sessions` | 64 saying why they close | one beyond is closed without a word |
 
 **Making room.** A session that would be one more than the node may
@@ -161,6 +170,17 @@ those the one on which no protocol message went either way for the
 longest. A session with a linked peer is never evicted, and neither is a
 young one: it may be about to carry a link the core has not recorded
 yet.
+
+Young is said of the peer's stay and not of a session. A session that
+takes the place of another, or that follows the end of the last within
+`stay_gap`, is as old as the first of them, also when the last was
+evicted; the ends are remembered in a bounded map (`admission::Stays`)
+for that long. Otherwise a peer with no link that opened its session
+again every few seconds would never be old enough to give way, and what
+protects a session about to carry a link would keep a place taken for
+ever (F262; item 14). The minute for a link, on the other hand, is each
+session's own, counted from the first look that finds that session
+without one.
 
 **When none can go.** A session a peer opened, of a peer the node holds
 no link with, is refused with `Close(Busy)`, after authentication and on
@@ -223,7 +243,7 @@ what the node would send it is dropped and starts no dial, and a dial
 that reaches it meanwhile gives no session. So is the source its
 connection came from, when it opened the connection. A frame whose tag
 does not verify is held against nobody: anybody on the path can cause
-it.
+it. Neither the cool-off nor the backoff counts it (F265).
 
 ### What was not reached
 
@@ -241,9 +261,17 @@ message dialled again. Now (`admission::Backoff`, `limits::backoff_delay`):
   one socket address of it, one host name of it with its port. A name
   that did not resolve, or resolved to nothing, is not looked up again
   while it waits, so names that never resolve cannot hold the places for
-  lookups (F240). An address where nothing answered, or where what
-  answered did not prove to be the peer, is passed over by the dials to
-  that peer that follow, which go on to its other endpoints. A peer that
+  lookups (F240). A name that found every place for lookups held, for
+  as long as a lookup may take, was not asked for and has not failed:
+  it is passed over, its peer is not held to a wait for it, and the
+  next dial asks again. The places are held by the names of other
+  peers' entries, and counting that against the name would let those
+  who wrote them delay the dials to a peer whose name resolves (F263).
+  A name that has its place has `dns_timeout` whole from then, so one
+  name can take twice that of a dial's time. An address where nothing
+  answered, or where what answered did not prove to be the peer, is
+  passed over by the dials to that peer that follow, which go on to its
+  other endpoints. A peer that
   no dial reached is not dialled at all: what the node sends it is
   dropped and counted (`dropped_outbound_backoff`), exactly as for a
   peer that does not answer, and no connection is opened. A session the
@@ -256,21 +284,31 @@ message dialled again. Now (`admission::Backoff`, `limits::backoff_delay`):
   under the peer, one entry's failures touch the dials for that entry
   and no other.
 - **A session that did not last** is a failure of the peer like a dial
-  that did not reach it: a session the node held that ended before
-  `stable_after` (30 s), whoever ended it and whoever opened it, unless
-  another session took its place or the node is shutting down. A peer
-  that completes handshakes and closes at once is therefore dialled less
-  and less often. A session the node dialled and had no room for is a
-  failure of the peer too: the node has no more room a moment later. A
-  session that lasted has the peer's failures forgotten.
+  that did not reach it, when the peer ended it: a session the node
+  held that ended before `stable_after` (30 s) by the peer's `Close` or
+  by a connection that was lost, whoever opened it, unless another
+  session took its place or the node is shutting down. A peer that
+  completes handshakes and closes at once is therefore dialled less and
+  less often. An end the node decided (a violation, a timeout, no link,
+  no room) and an end for a tag that did not verify are no failure of
+  the peer: what the node decided says nothing of whether the peer can
+  be reached, and a bad tag anybody on the path can cause (F265). A
+  session the node dialled and had no room for is a failure of the
+  peer and a dial that failed (`dials_failed`, with
+  the cause `no_room` in the log): the node has no more room a moment
+  later. A session that lasted has the peer's failures forgotten,
+  whoever ended it.
 - **One dial, one random part.** The failures of one dial and the
   peer's share one draw, so a peer with one address may be dialled again
   at the moment its address may. When a dial's time ran out with
-  endpoints of the peer it had not come to, the addresses it did try
-  wait twice as long as the peer: the dial that follows the peer's wait
-  passes them over and comes to the others. Without that, three
-  endpoints that never answer would use up every dial's time before the
-  fourth, for ever.
+  endpoints of the peer, or addresses of a name, it had not come to,
+  what it did try waits twice as long as the peer waits now, however
+  often either failed before: the dial that follows the peer's wait
+  passes it over and comes to the others. Without that, three endpoints
+  that never answer would use up every dial's time before the fourth,
+  for ever. (Twice the address's own wait, as first built, is no longer
+  than the peer's once the peer has failed more often than its
+  addresses, which a short session brings about; F264.)
 - **A dial that could try nothing**, because everything it could try
   waits, is no failure of the peer: the peer is left alone until the
   first of them may be tried again. An address the node may not dial is
@@ -363,8 +401,8 @@ package that starts a process.
    read as two independent keys lets one registry entry delay the dials
    to another peer (F258). A name is a third key, as the review of WP22
    asked (W22-13).
-6. **The addresses of a dial whose time ran out wait twice as long**
-   (above; F259). Not in the documents.
+6. **The addresses of a dial whose time ran out wait twice as long as
+   the peer** (above; F259, F264). Not in the documents.
 7. **`backoff_delay(failures, permille, base, max)`** in whole
    thousandths, with `backoff_base`, `backoff_max` and `stable_after`
    as limits, where App C 2.7.5 has `backoff_delay(attempt, jitter:
@@ -390,6 +428,34 @@ package that starts a process.
     wait for it.
 12. **`TcpConfig::jitter_seed`** is as designed. Nothing reads it from a
     configuration file yet.
+13. **The handshakes that claim one identity are counted for each
+    source.** DESIGN 13.2 step 3 has "fewer than two pending inbound
+    handshakes already claim this initiator identity (a third closes
+    the oldest of them)", whatever their source. That lets two Hellos
+    from anywhere close another party's handshake, against DESIGN 17,
+    "Unauthenticated input never affects another connection". DESIGN 17
+    stands (F261). From many sources an identity can be claimed by as
+    many handshakes as the table has places; the table and each
+    source's bounds are what holds them, as for any Hello.
+14. **A session is young by its peer's stay** (above; F262), with
+    `stay_gap` as a limit. DESIGN 13.4 says "young sessions"; read as
+    the age of a session, the protection is renewed by opening the
+    session again.
+15. **A session that did not last counts against the peer only when
+    the peer ended it** (above; F265). App C 2.7.5 has every session
+    that "ends without replacement" before `stable_after` count, and
+    gives as its reason "a peer that completes handshakes and
+    immediately closes"; App C 2.5 has a tag failure "not attributed to
+    the peer". Counting every end holds a bad tag, and the node's own
+    decisions, against the peer.
+16. **A name that found no place for its lookup has not failed**
+    (above; F263), and the time a lookup is given begins when it has
+    its place. The bound on lookups in flight came of the review of
+    WP22 (F227, F235); neither document has it. What F240 recorded
+    stands: while every place is held by a lookup that does not
+    return, no other name is looked up, and a dial that has nothing
+    but names ends without a session. It is no longer made worse by a
+    wait on top.
 
 ### What is put to the owner
 
@@ -414,6 +480,29 @@ Each is recorded as built.
   is not built; `dead_after` bounds the case at a minute.
 - **The published messages a full queue drops are the oldest** (W23-6).
 
+Raised by the review of WP24, and not decided by this record either:
+
+- **The cool-off of a source** (F266). A violation on a session a peer
+  opened leaves alone the identity and the source of the connection.
+  An admissible identity that shares an IPv4 address or an IPv6 /64
+  with other peers (a carrier's address translation, a provider's
+  shared prefix, several nodes on one host) can so keep them from
+  opening a connection to the node, with one malformed frame a minute,
+  or without pause with two identities in turn. The node still dials
+  those peers. DESIGN 13.2 step 3 asks that "the identity and the remote
+  address are not in cool-off" and no document says when an address
+  enters one; App C names the identity only. As built, the source is
+  left alone with the identity. The ways out: no cool-off of a source
+  (the violation is bound to the identity by the session's tag in any
+  case, and a host with several identities can then spend them one
+  after the other, each at the price of a registration and of being
+  admissible); a cool-off of the exact address, which changes nothing
+  for IPv4 and all but removes it for IPv6, where a host has a prefix
+  to choose from; or one that ends when another identity from the
+  source completes a handshake, which an attacker with two identities
+  ends at will. Not changed: which threat weighs more is the design's
+  to say.
+
 ## Consequences
 
 - A stranger can make a node hold 64 handshakes, each for five seconds
@@ -423,8 +512,18 @@ Each is recorded as built.
 - A registered identity with a use can hold one session, open eight at
   once and one more every five seconds, and cause as many
   `PeerDisconnected` in the mailbox; it cannot evict a linked peer or a
-  young session, and it loses its own session after a minute without a
-  link.
+  peer whose stay is young, and a session of it that carries no link
+  for a minute is closed. It can open the next; its stay is as old as
+  it is, so it gives way when room is needed.
+- A Hello, which anyone can write, closes no connection but one from
+  the source it came from.
+- Several nodes behind one address are one source: together they have
+  four handshakes under way at a node and sixteen connections at once
+  and two more a second, and a violation by one of them keeps all of
+  them from opening a connection to that node for a minute. A network
+  of several nodes on one host, as a devnet on the loopback address is,
+  raises `max_pending_per_source` and `accept_rate_per_source` in its
+  settings and has to reckon with the cool-off (see F266).
 - A node with every place taken by linked peers still takes a linked
   peer and its own dials, up to 576 sessions, and tells nobody but an
   unlinked stranger that it is busy.
@@ -434,10 +533,11 @@ Each is recorded as built.
   pass of the core make good, as for any peer that does not answer.
   Operators see `dropped_outbound_backoff` rise and `dial.failed` at
   info with the wait.
-- A node waits before it dials a peer whose session just ended, also
-  when the peer ended it for a reason of its own (a restart, a shutdown,
-  a duplicate in a simultaneous open). In a simultaneous open the node
-  with the larger key can find its own session closed as a duplicate a
+- A node waits before it dials a peer that ended a session before it
+  had lasted, also when the peer ended it for a reason of its own (a
+  restart, a shutdown, a duplicate in a simultaneous open). In a
+  simultaneous open the node with the larger key can find its own
+  session closed as a duplicate a
   moment before the peer's arrives; what it sends in that moment is
   dropped where it used to wait for a dial. The peer's session is taken
   regardless.

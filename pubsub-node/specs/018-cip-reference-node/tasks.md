@@ -2514,6 +2514,10 @@ has to record of it (`deviations.md`, W23-2 to W23-9).
       **recovery frames are paced node-wide (`recovery_out_rate`) and never
       delay a data frame on another session** (deferred from WP23: W23-6,
       F254).
+      **Since the review**: the second clause holds as tested for three
+      Hellos from one source, and a Hello from another source evicts
+      nobody, which corrects DESIGN 13.2 step 3 (F261; `deviations.md`,
+      W24-4; ADR 0056, item 13).
 - [X] T088 [US5] Implement. Scope: DESIGN 13.2 (pending-handshake table), 13.3
       (`Close(Busy)` rule), 13.4 (`SessionPolicy`, `session_admissible`,
       `linked_peers`, eviction, backoff, `jitter_seed`); App C 2.7.4, 2.7.5,
@@ -2549,7 +2553,8 @@ items. The ones a later package or the owner meets:
   share one random part; the addresses of a dial whose time ran out
   before it had come to every endpoint wait twice as long as the peer
   (F259). A session that ended before `stable_after` is a failure of
-  the peer, whoever ended it.
+  the peer when the peer ended it (changed by the review, F265; it was
+  "whoever ended it").
 - An evicted session is told `Close(Busy)`, as DESIGN 13.3 has it and
   App C 2.7.4 does not (F256); the session that gives way is one a
   peer opened when the bound on those is the one reached (F257); a
@@ -2580,6 +2585,45 @@ features; `cargo test --all-targets --all-features --locked` passes,
 2,379 tests in the library and 15 in `tests/tcp_transport.rs`, with the
 six of the pin and their recorded digests. No dependency changed.
 
+**After the review** (`analysis.md`, addendum 40, F261 to F275;
+`deviations.md`, W24-4; ADR 0056, items 13 to 16). Fifteen findings,
+one a blocker and three major; all confirmed. Four are faults in what
+a node does, each fixed with tests that failed first:
+
+- Two Hellos that only named an identity closed the handshake that
+  identity had under way, from anywhere and with no key (F261, the
+  blocker). The rule was the design's (DESIGN 13.2 step 3) and
+  contradicts DESIGN 17; the handshakes that claim one identity are
+  now counted for each source, and a Hello displaces only a connection
+  from where it came from itself. The plan's line "a third pending
+  hello for one claimed identity evicts the oldest of the three" holds
+  for three from one source; T087's test of it says so.
+- A session's age, where a young session never gives way, was that of
+  the session, so a peer that opened its session again every few
+  seconds never gave way (F262). It is the age of the peer's stay,
+  which goes on across a replacement and across an absence shorter
+  than the new limit `stay_gap` (60 s).
+- A name that found every place for lookups held counted as a name
+  that did not resolve, and its peer waited (F263). It is passed over
+  and has not failed.
+- The rule of F259 did not hold when the peer had failed more often
+  than its addresses, nor among the addresses of one name (F264).
+
+Also changed: a session that did not last counts against the peer only
+when the peer ended it, and the minute for a link is each session's own
+(F265); a dial whose session found no room counts in `dials_failed`
+(F267). Six rules that no test held have one each (F268 to F273). Kept
+and recorded: one test that asserts on what the operating system drew
+(F274). **Put to the owner and not changed**: the cool-off of a source,
+with which one admissible identity keeps the other peers behind its
+address from opening a connection to the node (F266; ADR 0056, "What
+is put to the owner").
+
+Gates after the review: formatting clean; clippy clean with all targets
+and all features; the tests pass, 2,398 in the library and 15 in
+`tests/tcp_transport.rs`, with the six of the pin and their recorded
+digests. No dependency changed.
+
 ---
 
 ## WP25 — Configuration, command skeleton, key commands
@@ -2597,7 +2641,12 @@ ones an operator is most likely to set are `max_sessions` (512 covers
 fifteen topics at the candidate profile), `max_inbound_sessions`,
 `backoff_base` and `backoff_max`. `eviction_min_age` is not an
 operator's setting: it follows the interval the node polls the chain
-with (see the note at WP28).
+with (see the note at WP28). **Several nodes on one address are one
+source** (the review of WP24, F275): `max_pending_per_source` (4) and
+`accept_rate_per_source` (16 at once, 2 a second) are counted for an
+IPv4 address or an IPv6 /64, so a configuration for several nodes on
+one host has to be able to raise them, and the two belong among the
+settings the file can carry.
 
 **Note (from WP26)**: `NodeParts` has two more fields (`deviations.md`,
 W26-5 and W26-7). `population` is a `PopulationRange`, made with
@@ -2861,6 +2910,17 @@ to dial again is dropped without an error and counted in
 `dropped_outbound_backoff`; `TransportStats` has twelve counts more
 than WP23 left, for a status that names them. `session.established`,
 `session.closed` and `dial.failed` are logged at info.
+**A devnet on one host** (the review of WP24, F275): every node on the
+loopback address is the same source to every other. Together they have
+four handshakes under way at a node and sixteen connections at once and
+two more a second, which a network of more than a few nodes that start
+together exceeds, and a violation by one of them keeps all of them from
+opening a connection to that node for `violation_cooloff` (60 s; the
+node still dials them). The runtime of such a network raises
+`max_pending_per_source` and `accept_rate_per_source`; whether a source
+is left alone at all is put to the owner (F266). `stay_gap` (60 s) is
+new: a peer that is back within it is as old as it was where
+`eviction_min_age` is asked.
 
 **Note (from WP18)**: the runtime attaches two producers to the node it
 builds with `Node::from_parts`, as `tests/common/cip.rs` does

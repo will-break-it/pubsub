@@ -4040,3 +4040,251 @@ design documents differ, and what was built").
   the peer for the backoff
   (`a_linked_peer_is_taken_over_the_bound_and_never_told_busy`,
   `a_session_the_node_dialled_is_taken_over_the_bound`).
+
+## Addendum 40 — 2026-12-10 (the review of WP24: F261–F275)
+
+Numbered in the lane that built WP24, like addendum 39.
+
+The review of WP24 (`54ae122` to `db1e3c5`) made sixteen findings. Two
+say the same thing; counted once they are fifteen: one blocker, three
+major, eleven minor. Each was checked against the code, the design and
+the CIP. All fifteen are confirmed; none is rejected. Thirteen are
+resolved in the code, the tests or the record, one is recorded as a
+departure with its reason (F274), and one is put to the owner and not
+changed (F266). What changed is in `deviations.md`, W24-4, in ADR 0056,
+and in the commits `d3dc183` (F261), `e2a0121` (F262, F265), `128dbe6`
+(F263, F264, F267) and `6b33635` (F268 to F273).
+
+- **F261 (BLOCKER; two Hellos that only name an identity close the
+  handshake that identity has under way)** — DESIGN 13.2 step 3:
+  "fewer than two pending inbound handshakes already claim this
+  initiator identity (a third closes the oldest of them)". DESIGN 17:
+  "Unauthenticated input never affects another connection". The two
+  cannot both hold: a Hello is 129 public bytes that anyone can write
+  or replay, and `Pending::claim` counted every place that claimed the
+  identity, wherever it came from. A party with no key and no
+  registration that wrote two such Hellos from two addresses between a
+  peer's Hello and its Finish had the peer's connection closed, each
+  time, and the peer then counted a failure of the node and waited.
+  Checked: confirmed by a test written first, which failed on the code
+  as it was (`handshakes_evicted_inbound` 1, no session). The rule as
+  built was the design's, and the package's own test asserted the
+  eviction. **Resolution**: a design correction, recorded in ADR 0056
+  (item 13). A claim counts, and evicts, only among the handshakes of
+  the source it came from itself: a third from one source that claims
+  one identity takes the place of that source's oldest. A Hello from
+  elsewhere touches nothing
+  (`hellos_that_name_a_peer_from_elsewhere_do_not_close_its_handshake`,
+  `a_claim_from_another_source_evicts_nobody`; the property of the
+  table holds the bound for each source and identity). What bounds the
+  handshakes that claim one identity from many sources is the table
+  (64) and each source's own bounds, as for any other Hello.
+
+- **F262 (MAJOR; the protection of a young session can be renewed
+  without end)** — `make_room` took a session's age from the moment
+  that session was established. A peer with no link that opened its
+  session again every 4.9 s was never `eviction_min_age` old, never
+  gave way, and a newcomer was told `Close(Busy)`: DESIGN 17's "linked
+  and young sessions protected" turned into a way to squat. Checked:
+  confirmed by a test written first. The fix the review proposed (keep
+  the age across a replacement) is not enough: a peer that closes its
+  session and opens the next has no session to replace, and is young
+  again. That was checked by a second test, which failed too.
+  **Resolution**: the age is that of the peer's stay, not of a
+  session. A session that takes the place of another goes on with the
+  stay, and so does one that follows the end of the last within
+  `stay_gap` (a new limit, 60 s), also when the last was evicted. The
+  ends are remembered in a bounded map (`admission::Stays`, at most
+  `max_remembered`, forgotten after `stay_gap`)
+  (`a_session_opened_again_is_as_old_as_the_first`,
+  `a_peer_that_comes_back_within_a_minute_goes_on_with_its_stay`, two
+  tests of the map and a property of its bound).
+
+- **F263 (MAJOR; a name that was never looked up counted as a name
+  that did not resolve)** — a name waits for one of
+  `max_name_lookups` places. When the places were all held by lookups
+  that had not returned, the name's dial counted a failure of the name
+  and, with no other endpoint, of the peer: doubling waits up to a
+  minute in which everything for that peer is dropped. The places are
+  held by the names of other peers' registry entries, which whoever
+  wrote them can have never resolve. Checked: confirmed by a test
+  written first; the package's own test of the bound needed the peer's
+  wait let pass before the honest peer could be dialled. Also found in
+  the check: the one `dns_timeout` covered the wait for a place and
+  the lookup together, so a name that had its place late was given
+  what was left of the time. **Resolution**: a name that had no place
+  in `dns_timeout` is passed over and has not failed; the resolver was
+  not asked, the peer is not held to a wait for it, and the next dial
+  asks again. A name that has its place has `dns_timeout` whole for the
+  lookup from then (`the_name_lookups_in_flight_are_bounded`, which
+  sends to the honest peer four times with no wait between and finds
+  it dialled each time and nothing dropped for a wait;
+  `a_name_that_waited_for_a_place_has_the_time_of_a_lookup_from_then`).
+  One name can so take twice `dns_timeout` of a dial's time. What
+  F240 recorded stands: while every place is held, no other name is
+  looked up, and a dial with nothing but names ends without a session
+  and drops what waited for it.
+
+- **F264 (MAJOR; the rule of F259 does not hold when the peer failed
+  more often than its addresses, nor among the addresses of one
+  name)** — the addresses of a dial whose time ran out waited twice
+  their own wait, and the peer its own. (1) After a short session, or
+  a dialled session dropped for want of room, the peer has failed once
+  more than its addresses; twice the addresses' wait is then no longer
+  than the peer's, and every dial that follows tries the same silent
+  addresses. (2) Whether there was more to come to was kept for each
+  endpoint only, so a dial whose time ran out among the addresses of
+  one name never came to the later ones. Checked: confirmed by two
+  tests written first, each of which failed. **Resolution**: the
+  peer's wait is taken first, and what the dial tried waits twice as
+  long as the peer does now; and there is more to come to while an
+  endpoint or an address of a name is left
+  (`a_dial_whose_time_ran_out_comes_to_the_others_though_the_peer_failed_more_often`,
+  `a_dial_whose_time_ran_out_comes_to_the_other_addresses_of_a_name_next_time`).
+
+- **F265 (MINOR; ends the node decided itself, or that anybody on the
+  path can cause, counted as failures of the peer)** — every end of a
+  held session before `stable_after` was a failure of the peer for the
+  backoff: (a) also a frame whose tag did not verify, which DESIGN
+  13.3 and ADR 0056 hold against nobody; (b) also `Close(Unlinked)`,
+  which a session a second old could be told because the moment it was
+  first found without a link stayed with the peer's entry across a
+  replacement. Checked: confirmed by a test for each, written first.
+  App C 2.7.5 counts every session that "ends without replacement"
+  before `stable_after`, so (a) is the design at odds with itself
+  (App C 2.5: a tag failure "is not attributed to the peer").
+  **Resolution**: a session that did not last is a failure of the peer
+  when the peer ended it: its `Close`, or a connection that was lost
+  (ADR 0056, item 15).
+  An end for a bad tag, and every end the node decided (a violation, a
+  timeout, no link, no room, a duplicate, a shutdown), is none. A
+  session that lasted forgets the peer's failures whoever ended it.
+  For (b) the minute for a link is each session's own and begins at
+  the first look that finds that session without one. The review
+  proposed to judge it by the age kept with the peer; with the stay
+  of F262 that would close at once a session that follows a long
+  stay
+  (`a_session_that_ended_for_a_bad_tag_is_no_failure_of_the_peer`,
+  `a_session_the_node_closed_itself_is_no_failure_of_the_peer`,
+  `a_session_that_takes_the_place_of_another_has_a_minute_of_its_own_for_a_link`).
+  What follows from (b): a peer with no link that opens its session
+  again within the minute is not closed for want of a link. It could
+  do the same before by closing its session first; its stay is as old
+  as it is (F262), so it gives way when room is needed.
+
+- **F266 (MINOR; the cool-off of a source lets one registered identity
+  keep the others behind its address from opening a connection)** — a
+  violation of a session a peer opened leaves alone, for
+  `violation_cooloff`, the identity and the source the connection came
+  from (an IPv4 address, or an IPv6 /64). An admissible identity that
+  shares the address with honest peers (a carrier's translation, a
+  provider's shared /64) and writes one malformed frame a minute, or
+  two identities in turn, keeps every connection from there closed at
+  the accept. The node can still dial those peers. Checked: confirmed
+  by reading, and `a_peer_is_left_alone_for_a_minute_after_a_violation`
+  asserts that a cooled source is refused whoever it claims to be.
+  DESIGN 13.2 step 3 asks that "the identity and the remote address
+  are not in cool-off"; no document says when an address enters one,
+  and App C 2.4.3 and 2.5 have the identity only. **Not changed, and put to the
+  owner** (ADR 0056, "What is put to the owner"). The cool-off of the
+  source is what keeps a host with several identities from spending
+  one after the other; without it the violation is still bound to the
+  identity by the session's tag. Which of the two weighs more is a
+  decision about the design. The three ways the review names are
+  recorded there with what each costs.
+
+- **F267 (MINOR; a dial whose session found no room was not counted as
+  a dial that failed)** — the frames that waited were counted in
+  `dropped_outbound_dial_failed`; `dials_failed` did not move and
+  nothing was logged, while the two counts are documented with the
+  same condition. Checked: confirmed by reading and by the assertion
+  added to the test, which failed. **Resolution**: the session goes
+  through `dial_failed` with the cause `no_room` and the peer's wait,
+  which counts and logs it
+  (`a_session_the_node_dialled_is_taken_over_the_bound`).
+
+- **F268 (MINOR; three rules of the table of sessions no test held)**
+  — found twice for the first of them. A second session with a peer
+  already held is not one more at a full table; a node that shuts down
+  makes no room; an evicted peer's entry stays while a dial to it is
+  under way. Checked: confirmed, each change left every test passing.
+  **Resolution**: a test for each
+  (`a_second_session_with_a_peer_held_makes_nobody_else_give_way`,
+  `a_node_that_shuts_down_makes_no_room`,
+  `the_dial_to_a_peer_whose_session_gave_way_goes_on`), and each
+  change fails its test. One change still fails none: an entry that is
+  never removed at the eviction. It is removed a moment later when the
+  evicted session's task ends (`session_ended`), so no test can see
+  the difference once that task has run; the eviction test asserts
+  that nothing is kept for the peer that went, which fails only when
+  both removals are gone.
+
+- **F269 (MINOR; no test held that an identity's rate of sessions is
+  charged after the proof)** — charged before the Finish is verified,
+  a party that cannot prove an identity would use up what that
+  identity may open and keep the peer out. Checked: confirmed, the
+  change left every test passing. **Resolution**:
+  `a_claim_that_is_not_proven_uses_up_nothing_of_what_the_identity_may_open`,
+  which fails under the change.
+
+- **F270 (MINOR; two halves of the cool-off no test held)** — that a
+  violation the node's state reports leaves alone the source of the
+  session too, and that a session a peer opened whose handshake ends
+  while the peer is left alone is not taken. Checked: confirmed, both
+  changes left every test passing. **Resolution**:
+  `a_reported_peer_is_left_alone_and_a_bad_tag_is_held_against_nobody`
+  asserts that a connection from the source is closed, and
+  `a_handshake_of_a_peer_left_alone_meanwhile_gives_no_session` is
+  new; each change fails its test.
+
+- **F271 (MINOR; the bound on partings was tested for duplicates
+  only)** — `max_closing_sessions` also bounds the sessions told
+  `Close(Busy)`, which a party outside can bring about in number at a
+  full table. Checked: confirmed, the change left every test passing.
+  **Resolution**:
+  `so_many_sessions_take_the_time_to_hear_that_the_node_is_busy`,
+  which fails under the change.
+
+- **F272 (MINOR; the assertions that a node is never admissible to
+  itself could not fail)** — in both set-ups the node failed every
+  other row already. Checked: confirmed, the rule taken out left every
+  test passing. **Resolution**: the assertion is made where the row of
+  a prepared epoch would answer yes for the node itself
+  (`a_member_of_a_prepared_epoch_is_admissible_before_its_install`),
+  and fails with the rule taken out.
+
+- **F273 (MINOR; a property that restated what it tested)** — the
+  first assertion of `every_linked_peer_is_admissible` computed the
+  linked peers with the expression `linked_peers` uses. Checked:
+  confirmed. **Resolution**: the restating assertion is gone; the
+  property asks of every peer `linked_peers` gives that it is
+  admissible, and what `linked_peers` gives is held by
+  `the_linked_peers_are_those_of_every_link_in_either_direction_and_any_state`.
+
+- **F274 (MINOR; a test asserts on what the operating system drew)**
+  — `without_a_seed_two_books_differ` builds two books with no seed
+  and asserts that their twenty random parts differ. The
+  constitution's engineering standard has tests reproducible from a
+  recorded seed; this one has none to record. Checked: confirmed. The
+  chance that it fails with correct code is 501 to the power of −20.
+  **Kept, and recorded as a departure** (`deviations.md`, W24-4): it
+  is the one test that fails when a book with no seed is given a fixed
+  one, which is the fault the absence of a seed exists to exclude (the
+  nodes that lost one peer would all come back to it at one moment).
+  Every other test of the backoff gives a seed.
+
+- **F275 (MINOR; that every node on one address is one source was not
+  recorded)** — the places for handshakes, the rate of connections and
+  the cool-off are counted for a source. A network of several nodes on
+  one loopback address shares `max_pending_per_source` (4),
+  `accept_rate_per_source` (16 at once and 2 a second) and the
+  cool-off, so one node's violation keeps all of them from opening a
+  connection for a minute. This follows the design. Checked:
+  confirmed; no entry named it. **Resolution**: the notes for WP25 and
+  WP28 in `tasks.md`, W24-3 and the consequences of ADR 0056 say it,
+  and that such a set-up raises those limits in its settings.
+
+Gates after the changes: formatting clean; clippy clean with all
+targets and all features; 2,398 tests pass in the library (2,379
+before), 15 in `tests/tcp_transport.rs`, and the six of the pin with
+their recorded digests.

@@ -8144,7 +8144,11 @@ and what it decides, where it departs from the design's documents
 (twelve items, with F256 to F260 of `analysis.md`, addendum 39) and what
 it leaves to the owner are recorded there and not repeated here. This
 section has what a decision record does not: the files, the tests and
-how each was shown able to fail, and what later packages find.
+how each was shown able to fail, and what later packages find. The
+review of the package changed four of its rules and added four items
+to the ADR's list (W24-4; addendum 40, F261 to F275); W24-1 to W24-3
+are as the package left them, but for the lines marked as of the
+review.
 
 The TCP network now answers a registered peer only when a session with
 it has a use to the node, holds the handshakes under way in a table that
@@ -8341,6 +8345,8 @@ it dialled: `a_peer_with_no_endpoint_is_a_peer_that_does_not_answer`,
 `the_name_lookups_in_flight_are_bounded`. Each now lets the longest wait
 the peer can have pass before it sends again (`wait_out`); the first
 also asserts that a send before that is dropped and starts no dial.
+(Since the review the last of the five waits for nothing: a name that
+could not be asked for has not failed, W24-4.)
 What each of them tests is unchanged. On sockets
 `an_unregistered_initiator_is_refused` runs its dialler with no wait
 between dials (`backoff_base` of nothing).
@@ -8356,6 +8362,25 @@ between dials (`backoff_base` of nothing).
   chain with (ADR 0056, item 10), so that on a devnet that polls every
   200 ms a session is not held against eviction for five seconds, and
   on a chain polled more slowly it is held long enough.
+- **Several nodes on one address are one source** (of the review,
+  F275). The places for handshakes, the rate of connections and the
+  cool-off after a violation are counted for an IPv4 address or an IPv6
+  /64. A network of several nodes on one host, all on the loopback
+  address, has together four handshakes under way at a node
+  (`max_pending_per_source`) and sixteen connections at once and two
+  more a second (`accept_rate_per_source`), and a violation by one of
+  them keeps all of them from opening a connection to that node for
+  `violation_cooloff`. Such a set-up raises the two limits in its
+  settings; for the cool-off see F266 and the ADR's "What is put to the
+  owner".
+- **`stay_gap`** (of the review, F262) is a limit of its own, 60 s: a
+  peer that is back within it is as old as it was for
+  `eviction_min_age`. It need not follow the interval the chain is
+  polled with; it has to be longer than a peer takes to open its
+  session again.
+- **`dials_failed`** counts a session the node dialled and had no room
+  for (of the review, F267), and `dial.failed` gives `no_room` as its
+  cause.
 - **`TransportStats`** has twelve counts more: `pings_sent`,
   `pongs_sent`, `sessions_timed_out`, `frames_delayed_inbound`,
   `handshakes_evicted_inbound`, `sessions_refused_rate`,
@@ -8375,3 +8400,115 @@ between dials (`backoff_base` of nothing).
   the rule for `PeerDisconnected`, the loss in a simultaneous open and
   the scenario of `spec.md` it departs from, the node's own dial beside
   a session the peer opened, the Ping at a refusal, the oldest dropped.
+
+### W24-4 — the review of the package: what it found and what changed
+
+Sixteen findings from the reviewers, fifteen once the two that say the
+same thing are counted once: F261 to F275 in `analysis.md` (addendum
+40), one of them a blocker and three major. Each was checked against
+the code, the design and the CIP before anything was changed. All
+fifteen are confirmed and none is rejected. The code and the tests
+changed in four commits (`d3dc183`, `e2a0121`, `128dbe6`, `6b33635`);
+the records in the one after them.
+
+- **The blocker, and a correction of the design** (F261). DESIGN 13.2
+  step 3 counts the handshakes that claim one identity whatever their
+  source, and has a third close the oldest. Built so, two Hellos from
+  anywhere, which need no key, closed the handshake the named peer had
+  under way, every time it tried; DESIGN 17 has "Unauthenticated input
+  never affects another connection". The test of the plan's own line
+  asserted the eviction. Now a claim counts and evicts among the
+  handshakes of its own source only (`Pending::claim`). The plan's
+  line "a third pending hello for one claimed identity evicts the
+  oldest of the three" holds for three from one source, and
+  `a_third_hello_for_one_identity_evicts_the_oldest_of_the_three` and
+  `a_third_claim_of_one_identity_evicts_the_oldest_of_the_three` say
+  so; from elsewhere nobody is evicted
+  (`hellos_that_name_a_peer_from_elsewhere_do_not_close_its_handshake`,
+  `a_claim_from_another_source_evicts_nobody`). ADR 0056, item 13.
+- **The age of a session is that of its peer's stay** (F262). The
+  review's proposal, to keep the age across a replacement, does not
+  cover a peer that closes its session and opens the next, which
+  replaces nothing; a second test has that case. The age is kept with
+  the peer for `stay_gap` after its session ended
+  (`admission::Stays`, in the book, at most `max_remembered` entries,
+  pruned by `maintain`; when it is full the stay that ended first is
+  forgotten). `PeerEntry::since` is the stay's start in the
+  transport's milliseconds; `make_room` reads it. A new limit,
+  `stay_gap`, 60 s, with its line in the test of the defaults. ADR
+  0056, item 14.
+- **Which ends count for the backoff** (F265). `session_ended` is told
+  whether the peer ended the session (`End::Lost`,
+  `End::ClosedByPeer`); `session_lasted` counts a failure only then,
+  and forgets the peer's failures after a session that lasted in
+  either case. This departs from App C 2.7.5, which counts every end
+  without replacement. `PeerEntry::unlinked_since` is cleared at
+  every install: the minute for a link is the session's. ADR 0056,
+  item 15.
+- **A name that could not be asked for** (F263). `addresses_of` waits
+  for a place for `dns_timeout` and, with the place, gives the
+  resolver `dns_timeout` again. Without a place the name is passed
+  over (`Attempts::not_tried`), nothing is written into the book for
+  it, and `dial.name_not_asked` is logged at debug. ADR 0056, item 16.
+- **The rule for a dial whose time ran out** (F264). What the dial
+  tried is held until twice the peer's wait from now, and "more to
+  come to" is true while an endpoint or an address of a name is left.
+  `dial_is_over` also no longer holds the peer to a wait that is
+  already over.
+- **A dial that found no room** (F267) goes through `dial_failed`.
+- **Kept against the constitution's standard, with its reason**
+  (F274). `without_a_seed_two_books_differ` asserts on random parts
+  the operating system drew, and has no seed to record; "tests MUST be
+  reproducible from a recorded seed". It stays: no other test fails
+  when a book that was given no seed uses a fixed one, and that fault
+  would have every node that lost a peer come back to it at the same
+  moments. It fails with correct code with a chance of 501 to the
+  power of −20. Both of its assertions hold for any draw but that one.
+- **Put to the owner and not changed** (F266): the cool-off of a
+  source. ADR 0056, "What is put to the owner".
+- **The tests that were missing** (F268 to F273), each a single change
+  to the code that left every test passing:
+  `a_second_session_with_a_peer_held_makes_nobody_else_give_way`,
+  `the_dial_to_a_peer_whose_session_gave_way_goes_on`,
+  `a_node_that_shuts_down_makes_no_room`,
+  `so_many_sessions_take_the_time_to_hear_that_the_node_is_busy`
+  (`tests/room.rs`);
+  `a_claim_that_is_not_proven_uses_up_nothing_of_what_the_identity_may_open`,
+  `a_handshake_of_a_peer_left_alone_meanwhile_gives_no_session`, and
+  the source in
+  `a_reported_peer_is_left_alone_and_a_bad_tag_is_held_against_nobody`
+  (`tests/limits.rs`); the node itself in
+  `a_member_of_a_prepared_epoch_is_admissible_before_its_install`,
+  and `every_linked_peer_is_admissible` without the assertion that
+  restated the code (`cip_session_policy.rs`).
+- **Written first.** For F261 to F265 and F267 the tests of what a
+  node does were written and run before the code changed, and failed
+  on the code as it was: eleven tests, two of them tests of the
+  package that were changed (the bound on lookups, and the count
+  asserted for a dial with no room). The tests of the table and of the
+  new map on their own (`admission.rs`) were written with the change.
+- **Shown to fail.** For F268 to F273 the changes the review named
+  were made one at a time in the checkout and undone: a session
+  beside one held counted as one more; room made during a shutdown;
+  an evicted peer's entry removed with a dial under way; `Close(Busy)`
+  outside the bound on partings; the rate charged before the proof;
+  the report cooling no source; a cooling peer's own session taken;
+  the node admissible to itself. Each fails the test named above. Two
+  more of the fixes were checked the same way: an eviction that does
+  not remember the stay, and a minute for a link that is not begun
+  again at an install. One change fails no test: an evicted peer's
+  entry never removed at the eviction. The entry is removed when the
+  evicted session's task ends, a step of the scheduler later, so the
+  two cannot be told apart from outside; the assertion that nothing
+  is kept for the peer that went fails when neither removes it.
+- **Tests of the package that changed.** The two of the plan's line on
+  a third Hello (one source now);
+  `the_name_lookups_in_flight_are_bounded` (four sends with no wait
+  between, nothing held against the peer);
+  `a_session_the_node_dialled_is_taken_over_the_bound` (the count of
+  dials that failed); `the_table_stays_within_its_bounds` (the bound
+  for each source and identity).
+- **Counts.** 2,398 tests in the library where there were 2,379:
+  nineteen more, four of them in `admission.rs`, one in `tests.rs`,
+  and four, three and seven in `tests/backoff.rs`, `tests/limits.rs`
+  and `tests/room.rs`. 15 in `tests/tcp_transport.rs`, none changed.
