@@ -1216,8 +1216,9 @@ pub(super) enum Refused {
 ///    its answers about its peers, a session with it must have a use to
 ///    the node ([`SessionPolicy`](crate::network::SessionPolicy)). Then
 ///    the connection, which has the place `place` among the handshakes
-///    under way, claims the identity there: of the connections that claim
-///    one identity only so many are answered at once.
+///    under way, claims the identity there: of the connections of one
+///    source that claim one identity only so many are answered at once,
+///    and a connection from elsewhere is not touched by it.
 /// 4. One ephemeral key, one signature, and the Reply.
 /// 5. Exactly 64 bytes within the deadline of the handshake, counted from
 ///    `accepted`; the signature must verify under the identity claimed.

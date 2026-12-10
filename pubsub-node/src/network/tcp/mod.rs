@@ -603,8 +603,8 @@ impl Shared {
     }
 
     /// The connection at `place` claims `identity`, and the node means to
-    /// answer it: when as many others in their handshake claim the same
-    /// as may, the oldest of them loses its place.
+    /// answer it: when as many others from the same source claim the same
+    /// in their handshake as may, the oldest of them loses its place.
     fn claim(&self, place: u64, identity: &PeerId) {
         let per_identity = self.limits.max_pending_per_identity;
         let lost = self.book().pending.claim(place, identity, per_identity);

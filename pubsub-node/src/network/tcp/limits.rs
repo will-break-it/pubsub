@@ -188,9 +188,10 @@ pub struct TransportLimits {
     /// the first 64 bits of an IPv6 address. A connection beyond that is
     /// closed at once.
     pub max_pending_per_source: usize,
-    /// How many of those may claim one identity, of the connections the
-    /// node means to answer. One more takes the place of the oldest of
-    /// them. One at least.
+    /// How many of those from one source may claim one identity, of the
+    /// connections the node means to answer. One more takes the place of
+    /// the oldest of them, and never that of a connection from another
+    /// source. One at least.
     pub max_pending_per_identity: usize,
     /// How often one source may open a connection. A connection beyond
     /// that is closed at once.

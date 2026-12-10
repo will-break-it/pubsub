@@ -118,47 +118,98 @@ async fn a_full_table_of_handshakes_evicts_the_oldest_and_the_newest_proceeds() 
     assert_eq!(a.stats().handshakes_evicted_inbound, 2);
 }
 
-// Of the connections that claim one identity, two are answered at once.
-// The Hello of a third closes the oldest of the three, and the third is
-// answered and can complete its handshake. A connection that claims
-// another identity is left alone.
+/// Opens a connection to node 1 from `from`, writes the Hello of node `n`
+/// on it and reads the node's Reply: a handshake under way that claims
+/// the identity of node `n`, and has proven nothing.
+async fn claiming(world: &World, from: SocketAddr, n: u8) -> DuplexStream {
+    let mut stream = world.open_from(from, 1).await;
+    stream.write_all(&hello(n, 1).1).await.expect("written");
+    let mut reply = [0; REPLY_LEN];
+    within(stream.read_exact(&mut reply))
+        .await
+        .expect("answered");
+    stream
+}
+
+// Of the connections of one source that claim one identity, two are
+// answered at once. The Hello of a third closes the oldest of the three,
+// and the third is answered and can complete its handshake. A connection
+// that claims another identity is left alone.
 #[tokio::test(start_paused = true)]
 async fn a_third_hello_for_one_identity_evicts_the_oldest_of_the_three() {
     let world = World::new();
     let a = world.start(1);
     world.registry.set(2, Vec::new());
     world.registry.set(3, Vec::new());
-    let mut reply = [0; REPLY_LEN];
+    let source = world.stranger();
 
-    let mut other = world.open_to(1).await;
-    other.write_all(&hello(3, 1).1).await.expect("written");
-    within(other.read_exact(&mut reply))
-        .await
-        .expect("answered");
-    let mut claiming = Vec::new();
+    let mut other = claiming(&world, source, 3).await;
+    let mut claims = Vec::new();
     for _ in 0..2 {
-        let mut stream = world.open_to(1).await;
-        stream.write_all(&hello(2, 1).1).await.expect("written");
-        within(stream.read_exact(&mut reply))
-            .await
-            .expect("answered");
-        claiming.push(stream);
+        claims.push(claiming(&world, source, 2).await);
     }
-    for stream in &mut claiming {
+    for stream in &mut claims {
         assert!(!is_closed(stream).await, "two at once");
     }
     assert_eq!(a.stats().handshakes_evicted_inbound, 0);
 
-    let third = world.open_to(1).await;
+    let third = world.open_from(source, 1).await;
     let _session = world.handshake_over(third, 2, 1).await;
     until("the node holds the session", || {
         a.connected() == [identity(2)]
     })
     .await;
-    assert!(is_closed(&mut claiming[0]).await, "the oldest of the three");
-    assert!(!is_closed(&mut claiming[1]).await);
+    assert!(is_closed(&mut claims[0]).await, "the oldest of the three");
+    assert!(!is_closed(&mut claims[1]).await);
     assert!(!is_closed(&mut other).await, "it claims another identity");
     assert_eq!(a.stats().handshakes_evicted_inbound, 1);
+}
+
+// A Hello proves nothing, and anyone who saw one can send it again: the
+// Hellos that name a peer, from wherever else they come and however
+// many, do not close the handshake that peer has under way. Its Finish
+// arrives after them and gives the session.
+#[tokio::test(start_paused = true)]
+async fn hellos_that_name_a_peer_from_elsewhere_do_not_close_its_handshake() {
+    let world = World::new();
+    let a = world.start(1);
+    world.registry.set(2, Vec::new());
+
+    // The peer has written its Hello and read the Reply.
+    let (initiator, hello) = hello(2, 1);
+    let mut honest = world.open_to(1).await;
+    honest.write_all(&hello).await.expect("written");
+    let mut reply = [0; REPLY_LEN];
+    within(honest.read_exact(&mut reply))
+        .await
+        .expect("answered");
+
+    // The same 129 bytes again, from six other addresses.
+    let mut replayed = Vec::new();
+    for _ in 0..6 {
+        let mut stream = world.open_to(1).await;
+        stream.write_all(&hello).await.expect("written");
+        let mut answer = [0; REPLY_LEN];
+        within(stream.read_exact(&mut answer))
+            .await
+            .expect("answered");
+        replayed.push(stream);
+    }
+    assert!(!is_closed(&mut honest).await, "left alone");
+    assert_eq!(a.stats().handshakes_evicted_inbound, 0);
+
+    let (finish, _keys) = initiator
+        .on_reply(&reply, signer(2).as_ref(), &Ed25519Verifier)
+        .expect("the node's reply verifies");
+    honest.write_all(&finish).await.expect("written");
+    until("the node holds the session", || {
+        a.connected() == [identity(2)]
+    })
+    .await;
+    assert_eq!(a.stats().sessions_established, 1);
+    for stream in &mut replayed {
+        assert!(!is_closed(stream).await, "each waits out its own time");
+    }
 }
 
 // One source has four connections in their handshake at once. A fifth is

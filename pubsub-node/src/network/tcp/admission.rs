@@ -71,8 +71,15 @@ struct Place<T> {
 /// loses its place to the newest, so that connections which never
 /// complete a handshake cannot keep out those that would. A source has so
 /// many places and no more: a connection beyond that is refused, and
-/// evicts nobody. Of the connections that claim one identity so many are
-/// answered at once: one more takes the place of the oldest of them.
+/// evicts nobody. Of the connections of one source that claim one
+/// identity so many are answered at once: one more takes the place of the
+/// oldest of them.
+///
+/// A Hello names an identity and proves nothing, and whoever saw a Hello
+/// can send it again. So what a Hello displaces is a connection from
+/// where it came from itself, and never one from elsewhere: were the
+/// claims of one identity counted whatever their source, two Hellos that
+/// only name a peer would close the handshake that peer has under way.
 ///
 /// `T` is what the owner of a place is told with when it loses it.
 pub(super) struct Pending<T> {
@@ -134,18 +141,20 @@ impl<T> Pending<T> {
     }
 
     /// The connection at place `id` claims `identity`, and the node means
-    /// to answer it. When `per_identity` others already claim the same,
-    /// the oldest of them loses its place and is given back to be told.
+    /// to answer it. When `per_identity` others from the same source
+    /// already claim the same, the oldest of them loses its place and is
+    /// given back to be told. A connection from another source is left
+    /// alone, whatever it claims.
     ///
     /// A connection that lost its own place meanwhile claims nothing.
     pub(super) fn claim(&mut self, id: u64, identity: &PeerId, per_identity: usize) -> Option<T> {
-        if !self.places.contains_key(&id) {
-            return None;
-        }
+        let source = self.places.get(&id)?.source;
         let mut same = self
             .places
             .iter()
-            .filter(|(other, place)| **other != id && place.claims.as_ref() == Some(identity))
+            .filter(|(other, place)| {
+                **other != id && place.source == source && place.claims.as_ref() == Some(identity)
+            })
             .map(|(other, _)| *other);
         let oldest = same.next();
         // The oldest and as many as follow it, less one.
@@ -562,20 +571,21 @@ mod tests {
         assert_eq!(pending.len(), 0);
     }
 
-    // Two connections may claim one identity at once. A third takes the
-    // place of the oldest of the three, and a fourth that of the next.
-    // What claims another identity, or none yet, is left alone.
+    // Two connections of one source may claim one identity at once. A
+    // third takes the place of the oldest of the three, and a fourth
+    // that of the next. What claims another identity, or none yet, is
+    // left alone.
     #[test]
     fn a_third_claim_of_one_identity_evicts_the_oldest_of_the_three() {
         let mut pending = Pending::default();
-        let enter = |pending: &mut Pending<u32>, n: u8| {
-            let placed = pending.enter(source(n), u32::from(n), 64, 4);
+        let enter = |pending: &mut Pending<u32>, tag: u32| {
+            let placed = pending.enter(source(1), tag, 64, 8);
             let Entered::Placed { id, evicted: None } = placed else {
                 panic!("room for all")
             };
             id
         };
-        let ids: Vec<u64> = (0..6).map(|n| enter(&mut pending, n)).collect();
+        let ids: Vec<u64> = (0..6).map(|tag| enter(&mut pending, tag)).collect();
         let (peer, other) = (identity(7), identity(8));
         assert_eq!(pending.claim(ids[0], &other, 2), None);
         assert_eq!(pending.claim(ids[1], &peer, 2), None);
@@ -589,6 +599,35 @@ mod tests {
         // A claim made twice counts once.
         assert_eq!(pending.claim(ids[4], &peer, 2), None);
         assert_eq!(pending.len(), 4);
+    }
+
+    // A claim displaces nothing that came from elsewhere: however many
+    // connections from other sources claim an identity, the connection
+    // that claimed it first keeps its place. Each source is held to its
+    // own two.
+    #[test]
+    fn a_claim_from_another_source_evicts_nobody() {
+        let mut pending = Pending::default();
+        let enter = |pending: &mut Pending<u32>, from: u8, tag: u32| {
+            let placed = pending.enter(source(from), tag, 64, 8);
+            let Entered::Placed { id, evicted: None } = placed else {
+                panic!("room for all")
+            };
+            id
+        };
+        let peer = identity(7);
+        let first = enter(&mut pending, 1, 0);
+        assert_eq!(pending.claim(first, &peer, 2), None);
+        for from in 2..=9 {
+            let elsewhere = enter(&mut pending, from, u32::from(from));
+            assert_eq!(pending.claim(elsewhere, &peer, 2), None, "source {from}");
+        }
+        assert_eq!(pending.len(), 9, "the first among them");
+        // The source of the first is held to two of its own all the same.
+        let second = enter(&mut pending, 1, 10);
+        assert_eq!(pending.claim(second, &peer, 2), None);
+        let third = enter(&mut pending, 1, 11);
+        assert_eq!(pending.claim(third, &peer, 2), Some(0), "its own oldest");
     }
 
     fn one_a_second(burst: u64) -> Rate {
@@ -876,7 +915,7 @@ mod tests {
 
         // However connections come and go, the table holds no more than
         // it may, no source more than a source may, and no identity is
-        // claimed by more than two of the connections in it.
+        // claimed by more than two of the connections of one source.
         #[test]
         fn the_table_stays_within_its_bounds(
             steps in proptest::collection::vec((0..6u8, 0..4u8, any::<bool>()), 0..200),
@@ -900,10 +939,15 @@ mod tests {
                     let held = pending.places.values().filter(|p| p.source == source(n));
                     prop_assert!(held.count() <= 3);
                 }
-                for n in 0..4 {
-                    let peer = Some(identity(n));
-                    let claim = pending.places.values().filter(|p| p.claims == peer);
-                    prop_assert!(claim.count() <= 2);
+                for from in 0..6 {
+                    for n in 0..4 {
+                        let peer = Some(identity(n));
+                        let claim = pending
+                            .places
+                            .values()
+                            .filter(|p| p.source == source(from) && p.claims == peer);
+                        prop_assert!(claim.count() <= 2);
+                    }
                 }
             }
         }
