@@ -3250,6 +3250,17 @@ its allowance meanwhile.
       Three, for F301 and F304, were written before the code was
       changed and seen to fail against it; W34-20 has that, and the
       single change each of the twelve fails under.
+      After the review of that check (addendum 51, F305–F314): ten
+      tests are added, three through `apply` (one a property over
+      peers that hand a range over a message at a time) and seven
+      beside the requester, and three are changed: the property has an
+      honest peer that answers in parts, with its bound; the test
+      behind five silent peers holds that bound; and the count of
+      looks behind 65,536 streams is measured. Nine were written
+      before the code was changed, and five of them were seen to fail
+      against it; the tenth was written after, when a single change
+      was found to fail no test. W34-22 has that, and the single
+      change each fails under.
 - [x] T122 [US7] Implement. Scope: DESIGN 14.7; the scheduling, range-response
       and timeout algorithms of App D section 3. Files:
       `src/recovery/requester.rs`, `src/state/recovery.rs`,
@@ -3287,6 +3298,13 @@ its allowance meanwhile.
       the links of an epoch form (W34-5); a look comes to every stream
       that waits, and what its bound costs is stated with its numbers
       (W34-2). Fourteen things for the owner: W34-15.
+      After the review of that check (W34-21): a range keeps the peers
+      it was asked of, and its turns come to each peer that can be
+      asked before they come to any a second time, wherever the turns
+      of the topic are; and a row of parts is two parts longer after
+      each request in its stead that came back late (W34-4). The
+      fourteen things for the owner stand, two of them reworded (items
+      13 and 14).
 - [x] T123 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
@@ -3305,6 +3323,9 @@ its allowance meanwhile.
       pass at each of its commits; 2265 tests in the library (2253,
       with what was merged from the other lane since), and the six pin
       tests with their recorded digests.
+      After the review of that check (addendum 51): all three pass at
+      each of its commits; 2275 tests in the library (2265), and the
+      six pin tests with their recorded digests.
 
 ---
 

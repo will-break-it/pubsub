@@ -3874,3 +3874,184 @@ amended.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 2,265 tests pass in the library (2,253 before), and
 the six of the pin with their recorded digests.
+
+## Addendum 51 — 2026-12-10 (the review of the check of the WP34 fixes: F305–F314)
+
+Numbered in the lane that built WP33 and WP34, like addenda 33 and 50.
+
+The fixes of the check (`be1f065`, `b100553`, `15d4583`, `cf7745c`) were
+reviewed, and the review made ten findings: three major and seven
+minor. Each was checked against the code, DESIGN 14.7, the appendix's
+R10 and ADR 0059. All ten are confirmed and none is rejected. Two pairs
+are one defect seen twice: F308 and F313, and F307 and F314. Two
+change what a node does (F305; F308 with F313), three correct what the
+records said (F306; F307 with F314), and four are tests that were
+missing (F309 to F312). Nothing is deferred; what the fixes leave to
+the owner is in `deviations.md`, W34-15, items 13 and 14. Ten tests
+are added. Nine were written before the code was changed, and five of
+them were seen to fail against it; the tenth was written after, when
+a single change to the code was found to fail no test (W34-22). The
+commits are `e52083a`, `e090777` and `d450fa1`. ADR 0059 is amended.
+
+- **F305 (MAJOR; the bound of F300 costs an honest peer that answers
+  in parts a request's time for every two answers)** — after two parts
+  in a row the next request for a range went to another peer, and a
+  range has one request at a time. Beside peers that do not answer,
+  that request ran out each time. The review measured through `apply`,
+  six linked peers of which five are silent, default settings but for
+  the grace of a gap: 150 positions that come eight at a time filled
+  at slot 91 where the code before the bound filled them at the first
+  slot; thirty-two at a time, slot 21 against 1; and under the
+  settings of the package's property, sixty-five positions that come
+  one at a time at slot 65, where the property's bound is 18. The
+  property did not see it, since its honest peer never answered in
+  parts, and W34-4 and ADR 0059 gave "every third request goes to
+  another peer" as the price without what it costs. Checked: confirmed
+  in `Requester::whom` and `Hunt::take`; the test written for it read
+  slot 91 and nine requests that ran out against the code as the
+  review found it. **Resolution**: the first of the two the review
+  named, in another measure. A request after a row that ends later
+  than a tick after it was sent, without a message of the range, makes
+  the rows of the peer asked first two parts longer (`Hunt::row`): two,
+  four, six. Among the first `(n + 1) * (n + 2)` answers of a peer
+  that answers in parts, `n` requests at the most are lost so. A
+  request that comes back at once leaves the row as it was; one that
+  ends with its peer's session is not held to be late; one that brings
+  a message makes its peer the one asked first, with a row of two.
+  **Two more, and not twice as many**, which the review proposed: the
+  peer that hands a range over a message at a time has the longer rows
+  too, `m * (m + 1)` messages beside `m` peers that answer late before
+  the range was asked of them all, against `2^(m+1) - 2`; the honest
+  peer loses three requests in nineteen answers either way. **Only
+  after a late one**: lengthening after every request that brought
+  nothing would give the peer that hands a range over four slots for
+  the second of the other peers and six for the third. The second the
+  review named, giving the range back after a tick, was not taken: the
+  request is then pending beside the next for its range, or let go
+  without its peer being excluded, and under short times it is the
+  request's own time (ADR 0059, alternatives). Measured now: slot 31
+  after three requests that ran out, slot 11 after one, slot 15 after
+  seven. Tests:
+  `an_honest_peer_that_answers_in_parts_loses_few_requests_to_peers_that_do_not_answer`,
+  `a_row_is_two_parts_longer_after_a_request_in_its_stead_that_came_back_late`,
+  `every_late_end_without_a_message_lengthens_the_row`,
+  `a_late_request_by_the_turns_for_want_of_the_first_peer_leaves_its_row_as_it_was`
+  (only a request in the stead of the peer asked first lengthens its
+  row); the property
+  `with_one_honest_peer_the_range_is_filled_within_a_bounded_number_of_ticks`
+  has an honest peer that answers in parts in half of its cases, one
+  to eight messages for each answer, with the bound stated for it, and
+  `the_honest_peer_is_reached_behind_five_silent_ones` holds that
+  bound behind five silent peers. **Left, and for the owner** (W34-15,
+  item 13): the measure of the growth, and that an honest peer still
+  loses the time of a request to peers that do not answer.
+- **F306 (MINOR; the stated bound does not hold beside a peer at its
+  limit of requests)** — the module's documentation said that the
+  turns "pass over no peer", and W34-4 that the bound holds for a
+  range that is the only one asked for on its topic. A peer with
+  `max_inflight_per_peer` requests pending, of any topic and of the
+  rounds, is passed over when the turn comes, and a peer that holds
+  two other long ranges has a new request in the look in which its
+  answer comes, so it has no room whenever the dripped range is idle.
+  Checked: confirmed in `Requester::is_free` and `whom`. **Resolution**:
+  the second of the two the review named, the claim. The documentation,
+  W34-4, W34-15 (item 13) and ADR 0059 say that the bound holds for
+  the peers that can be asked when the turn of the range comes, and
+  that a peer kept at its limit at those moments is not reached. With
+  the record of F308 such a peer is not among the peers asked, so once
+  it has room the turns of the range come to it before they have come
+  to any other peer twice. Keeping the range waiting for it was not
+  taken: the range is then idle when that peer's answers come, and the
+  streams those answers belong to are before it in the line (ADR
+  0059, alternatives). Test:
+  `a_peer_without_room_is_passed_over_and_asked_once_it_has_room`.
+- **F307 and F314 (MINOR; what is said of a new link while the links
+  of an epoch form is wrong once three peers were asked)** — the
+  module's documentation, the documentation of
+  `catchup_fallback_ticks` and ADR 0059 said that a waiting range is
+  asked of a new peer by the first look that finds its link. With
+  `range_peers_per_pass` peers asked, that look ends the pass: the
+  application is told `NoPeerHadIt` at the tick the link arrives, on
+  the word of the three that linked first, and the new peer is asked
+  `retry_ticks` later. Only W34-5 said so, and
+  `three_linked_peers_all_asked_do_not_end_a_pass_while_the_links_form`
+  holds it. Checked: confirmed in `pursue`. **Resolution**: the three
+  texts state the exception. What a node does is not changed: a pass
+  of three is DESIGN 14.7's, and whether it should end by its count
+  while the links form is put to the owner (W34-15, item 14).
+- **F308 and F313 (MAJOR; F300 was not closed: the request after a row
+  went by the turns of the topic, which other requests move)** — the
+  request after two parts took its peer from the cursor of the topic,
+  and the range kept nothing of the peers its turns had come to: the
+  peers asked in a pass are cleared by every part. With a second range
+  of the topic handed over in step by the same peer, the request after
+  each row of the first range went to the same peer every time. The
+  review ran it through `apply`: three linked peers, sixty positions
+  of each of two streams, the peer first in turn holds the one; not
+  filled in sixty slots, fifty-nine answers of the one peer, no
+  request to the peer that holds the range. And when a request by the
+  turns is made for another range is for a peer that may publish on
+  the topic to arrange (a gap in a stream of its own, an answer of
+  nothing at a moment it chooses, the message it withheld), so the
+  bound did not hold against the peer it was built against. W34-4,
+  W34-15 (item 13), W34-17 and W34-19 called it an accident of other
+  requests, said that a peer which knows the order learns "nothing it
+  can use", and that F300 "is closed". Checked: confirmed in `whom`
+  and `pursue`; the test written for it was not filled in sixty slots
+  against the code as the review found it, and beside the requester
+  the three requests after the rows of a range went to one peer.
+  **Resolution**: a range keeps the peers it was asked of
+  (`Hunt::turned`). A request by the turns goes to the next peer after
+  the cursor of the topic that can be asked and is not among them;
+  when every peer that can be asked is among them, the record begins
+  anew with that request. An answer that brings a message does not
+  clear it; an epoch install does. The turns of a range so come to
+  each peer that can be asked before they come to any a second time,
+  wherever the cursor is. This holds for every request by the turns
+  and not only for the one after a row: the same cursor served a
+  range whose first peer has no room, which that peer can arrange
+  too. The cursor of the topic is kept for where a request by the
+  turns begins. A place among the peers kept by the range, the
+  smaller change the review named, passes over for good a peer that
+  has no room when the place comes to it, and was not taken. Tests:
+  `a_peer_that_drips_two_ranges_of_a_topic_out_keeps_neither_from_the_peer_that_holds_it`
+  (filled by the fifth slot, one request to the peer that holds it),
+  `the_request_after_a_row_comes_to_every_other_peer_whatever_moves_the_turns_of_the_topic`,
+  and the property of F311.
+- **F309 (MINOR; no test holds the bound on a look for streams that
+  leave the line)** — since F304 a stream whose ranges went to rest is
+  not counted in the row that ends a look; that it still counts among
+  the thirty-two turns in vain is what bounds the passes a look ends,
+  and a single change that drops it passed every test. Checked:
+  confirmed. **Resolution**:
+  `a_look_ends_the_passes_of_thirty_two_streams_and_the_next_look_the_rest`:
+  forty streams whose passes end at one tick, thirty-two ended by the
+  look of that tick and eight by the next.
+- **F310 (MINOR; no test holds what follows a request after a row
+  that ends without an answer of the range)** — the row begins anew
+  when that request is sent, so after `Busy`, an answer the allowance
+  did not cover, or a lost session the first peer is asked again.
+  Checked: confirmed; moving the reset to the answer passed every
+  test. **Resolution**:
+  `a_request_after_a_row_that_ends_without_an_answer_gives_the_range_back_to_the_first_peer`,
+  with each of the three.
+- **F311 (MINOR; the bound of F300 is a rule for all cases held by
+  one)** — one test fixed the peer that drips, the peer that holds
+  the range, four empty peers and one range, and no generated peer of
+  the property brought a part at once. Checked: confirmed.
+  **Resolution**: a second property,
+  `beside_peers_that_hand_a_range_over_a_message_at_a_time_its_holder_is_asked_within_a_bound`:
+  any subset of six peers, any of them the holder, the gap revealed by
+  any or by none, one range or two on the topic, and for each other
+  peer any pattern of five manners, two of which hand over one message
+  a slot later, the highest or the lowest. The peer that holds a range
+  of 150 positions is asked within `(m + 1) * (m + 2) + 4 * m + 10`
+  slots for `m` other peers, 72 for five.
+- **F312 (MINOR; the figure for 65,536 streams is arithmetic on two
+  constants)** — the last assertion of the test for F302 ran no code
+  of the requester. Checked: confirmed. **Resolution**: the test
+  counts the looks behind 65,536 streams, and reads 2,049.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 2,275 tests pass in the library (2,265 before), and
+the six of the pin with their recorded digests.
