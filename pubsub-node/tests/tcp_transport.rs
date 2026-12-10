@@ -630,3 +630,41 @@ async fn a_simultaneous_open_over_sockets_ends_with_one_session() {
         assert_eq!((stats.sessions_established, stats.sessions_closed), (2, 1));
     }
 }
+
+// A node that holds as many sessions as it may, none of which gives way,
+// does not take one more: the peer that came is told so and its session
+// is over, and the session that was there stays. Which session gives way
+// and which never does is tested inside the crate.
+#[tokio::test]
+async fn a_node_with_no_room_does_not_take_one_more_session() {
+    let a = Member::start_with(1, |settings| {
+        settings.limits.max_sessions = 1;
+        // However long this run takes, the first session is a young one.
+        settings.limits.eviction_min_age = Duration::from_secs(86_400);
+    })
+    .await;
+    let (b, c) = (Member::start(2).await, Member::start(3).await);
+    a.knows(2, &b);
+    a.knows(3, &c);
+    b.knows(1, &a);
+    c.knows(1, &a);
+
+    b.send(&a.id, link_message(2, 1)).await;
+    until("the first arrived", || a.network.stats().frames_in == 1).await;
+    c.send(&a.id, link_message(3, 1)).await;
+    until("the newcomer's session is over at both ends", || {
+        a.network.stats().sessions_closed == 1 && c.network.stats().sessions_closed == 1
+    })
+    .await;
+
+    let stats = a.network.stats();
+    assert_eq!(
+        (stats.sessions_refused_capacity, stats.sessions_evicted),
+        (1, 0)
+    );
+    assert_eq!(stats.frames_in, 1, "nothing of the newcomer was read");
+    assert_eq!(stats.disconnects_reported, 0);
+    assert_eq!(a.connected(), std::slice::from_ref(&b.id));
+    assert!(c.connected().is_empty());
+    assert_eq!(b.network.stats().sessions_closed, 0);
+}

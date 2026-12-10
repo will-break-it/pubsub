@@ -46,6 +46,32 @@
 //! the peer at that word and forms them again by the handshake; the other
 //! end of the session that ended is told the same of it.
 //!
+//! **So many sessions and no more** ([`Shared::install`]). The node holds
+//! `max_sessions` sessions, of which `max_inbound_sessions` may be ones a
+//! peer opened. A session that would be one more makes room for itself by
+//! evicting another, which is told `Close(Busy)`: one whose peer the node
+//! holds no link with, that is not younger than `eviction_min_age`, and
+//! of those the one on which no protocol message went either way for the
+//! longest. A session with a peer the node holds a link with is never
+//! evicted, and neither is a young one: it may be about to carry a link
+//! the node's state has not recorded yet.
+//!
+//! When no session can give way, a session the peer opened, of a peer the
+//! node holds no link with, is refused with `Close(Busy)`: the dialler
+//! can tell a full node from an unreachable one. A session of a peer the
+//! node holds a link with, and one the node itself dialled, is taken
+//! over the bound, up to `session_headroom` more; beyond that it is
+//! closed without a word. So a peer the node holds a link with is never
+//! told that the node is busy: between linked peers a refusal would be a
+//! statement the protocol does not make.
+//!
+//! Which peers the node holds a link with is the node's answer
+//! ([`SessionPolicy::linked`](crate::network::SessionPolicy)), read from
+//! its state under the state's lock, and asked for with the table free:
+//! only when a session wants room, and for the sessions that wait for a
+//! link ([`Shared::reap_unlinked`]). Before the node gave its answers it
+//! holds a link with nobody.
+//!
 //! **Shutting down** ([`Shared::begin_flush`]): from then on nothing is
 //! taken to send and no session the peer opens is taken; the sessions held
 //! write what waits and close; a dial under way may still complete, write
@@ -53,6 +79,7 @@
 //! send that asked for it, whether or not its task has run yet.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
 use std::sync::MutexGuard;
 
 use tokio::time::Instant;
@@ -83,6 +110,9 @@ struct Dialling {
 pub(super) struct PeerEntry {
     session: Option<SessionHandle>,
     dial: Option<Dialling>,
+    /// When the transport first found a session held with the peer and
+    /// no link of the node with it, if it has since found none.
+    unlinked_since: Option<Instant>,
 }
 
 /// The peers the node holds a session with or is dialling, and whether the
@@ -96,6 +126,16 @@ pub(super) struct Table {
 }
 
 impl Table {
+    /// How many sessions the node holds, and how many of them a peer
+    /// opened.
+    fn sessions(&self) -> (usize, usize) {
+        let held = self.peers.values().filter_map(|e| e.session.as_ref());
+        held.fold((0, 0), |(all, inbound), session| {
+            let opened_by_peer = usize::from(!session.dialled);
+            (all + 1, inbound + opened_by_peer)
+        })
+    }
+
     /// How many peers the node holds anything for.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
@@ -139,6 +179,17 @@ pub(crate) fn keeps_new(collision: Collision, held_dialled: bool, new_dialled: b
         Collision::KeepOutbound => new_dialled,
         Collision::KeepInbound => !new_dialled,
     }
+}
+
+/// What a session that wants room gets.
+enum Room {
+    /// The session held with this peer gave way.
+    Made,
+    /// None gave way, and the session is taken over the bound.
+    Over,
+    /// None gave way, and the session is not taken: this is what it is
+    /// told.
+    None(Installed),
 }
 
 /// What an install dropped, for the counts and the log.
@@ -216,6 +267,7 @@ impl Shared {
         }
         let entry = table.peers.entry(to.clone()).or_default();
         if let Some(session) = &entry.session {
+            session.activity.store(self.now_ms(), Ordering::Relaxed);
             let (dropped, offered) = self.queue(&session.outbound, lane, payload);
             if offered == Offered::NotReading {
                 session.close(CloseReason::Timeout);
@@ -300,14 +352,131 @@ impl Shared {
     /// While the node is shutting down a session the peer opened is not
     /// taken, and one the node dialled is taken to write what waited for
     /// it and close.
+    ///
+    /// A session that would be one more than the node may hold makes room
+    /// for itself or is not taken (the module's text says which). The
+    /// node's answer about its links is asked for with the table free,
+    /// and what it is used for is decided under the table's lock.
     pub(super) fn install(&self, peer: &PeerId, session: SessionHandle) -> Installed {
+        let mut linked = None;
+        loop {
+            let table = self.table();
+            if linked.is_none() && self.wants_room(&table, peer, session.dialled) {
+                drop(table);
+                let policy = self.policy();
+                linked = Some(policy.map(|policy| policy.linked()).unwrap_or_default());
+                continue;
+            }
+            let linked = linked.unwrap_or_default();
+            return self.install_in(table, peer, session, &linked);
+        }
+    }
+
+    /// Whether a new session with `peer` would be one more than the node
+    /// may hold. A session beside one already held with the same peer is
+    /// not one more: one of the two goes.
+    fn wants_room(&self, table: &Table, peer: &PeerId, dialled: bool) -> bool {
+        let held_with_peer = table.peers.get(peer).is_some_and(|e| e.session.is_some());
+        if table.closing.is_some() || held_with_peer {
+            return false;
+        }
+        let (held, inbound) = table.sessions();
+        held >= self.limits.max_sessions
+            || (!dialled && inbound >= self.limits.max_inbound_sessions)
+    }
+
+    /// Makes room for a new session with `peer`, in a table that holds as
+    /// many as it may: the session that gives way is closed with
+    /// `Close(Busy)`, and the node is told that it ended.
+    fn make_room(
+        &self,
+        table: &mut Table,
+        peer: &PeerId,
+        dialled: bool,
+        linked: &BTreeSet<PeerId>,
+        now: Instant,
+    ) -> Room {
+        let (held, inbound) = table.sessions();
+        // When the sessions that peers opened are as many as there may
+        // be, and this is one more of them, one of those has to go: then
+        // neither count is higher after the exchange than before it.
+        let of_a_peer = !dialled && inbound >= self.limits.max_inbound_sessions;
+        let min_age = self.limits.eviction_min_age;
+        let candidates = table.peers.iter().filter_map(|(other, entry)| {
+            let session = entry.session.as_ref()?;
+            let old_enough = now.saturating_duration_since(session.established) >= min_age;
+            let gives_way =
+                !linked.contains(other) && old_enough && !(of_a_peer && session.dialled);
+            gives_way.then(|| (session.activity.load(Ordering::Relaxed), other.clone()))
+        });
+        if let Some((_, victim)) = candidates.min() {
+            let mut unwritten = 0;
+            if let Some(entry) = table.peers.get_mut(&victim) {
+                if let Some(evicted) = entry.session.take() {
+                    unwritten = evicted.outbound.drain().len();
+                    // Its reason first, as for a session that is replaced.
+                    evicted.close(CloseReason::Busy);
+                    evicted.gate.close(|| self.say_disconnected(&victim));
+                }
+                if entry.dial.is_none() {
+                    table.peers.remove(&victim);
+                }
+            }
+            self.stats.sessions_evicted.add();
+            self.stats
+                .dropped_outbound_session_ended
+                .add_many(unwritten);
+            return Room::Made;
+        }
+        let most = self
+            .limits
+            .max_sessions
+            .saturating_add(self.limits.session_headroom);
+        let wanted = dialled || linked.contains(peer);
+        if wanted && held < most {
+            return Room::Over;
+        }
+        self.stats.sessions_refused_capacity.add();
+        if wanted {
+            // Never told that the node is busy.
+            Room::None(Installed::Dropped)
+        } else {
+            Room::None(Installed::Refused(CloseReason::Busy))
+        }
+    }
+
+    /// The install proper, under the table's lock.
+    fn install_in(
+        &self,
+        mut table: MutexGuard<'_, Table>,
+        peer: &PeerId,
+        session: SessionHandle,
+        linked: &BTreeSet<PeerId>,
+    ) -> Installed {
         let now = Instant::now();
-        let mut table = self.table();
         let closing = table.closing;
         if closing.is_some() && !session.dialled {
             drop(table);
             self.stats.sessions_refused.add();
             return Installed::Refused(CloseReason::Shutdown);
+        }
+        if self.wants_room(&table, peer, session.dialled) {
+            let room = self.make_room(&mut table, peer, session.dialled, linked, now);
+            if let Room::None(not_taken) = room {
+                // The dial this session came of is over, and what waited
+                // for it has no session to be written on.
+                let waited = match table.peers.get_mut(peer) {
+                    Some(entry) if session.dialled => entry.dial.take(),
+                    _ => None,
+                };
+                if table.peers.get(peer).is_some_and(|e| e.dial.is_none()) {
+                    table.peers.remove(peer);
+                }
+                drop(table);
+                let dropped = waited.map_or(0, |dial| dial.waiting.len());
+                self.stats.dropped_outbound_dial_failed.add_many(dropped);
+                return not_taken;
+            }
         }
         let collision = self.collision_with(peer);
         let entry = table.peers.entry(peer.clone()).or_default();
@@ -459,6 +628,36 @@ impl Shared {
         let session = entry.and_then(|entry| entry.session.as_ref())?;
         session.close(reason);
         session.source
+    }
+
+    /// Closes, with `Close(Unlinked)`, the sessions held with peers the
+    /// node has held no link with for
+    /// [`unlinked_grace`](super::TransportLimits::unlinked_grace), counted
+    /// from the first call that found none. Nothing before the node gave
+    /// its answers about its peers.
+    ///
+    /// A session is opened for a link, and the link handshake follows the
+    /// session's: a session that has had the time for it and carries no
+    /// link is one the node has no use for.
+    pub(super) fn reap_unlinked(&self) {
+        let Some(policy) = self.policy() else {
+            return;
+        };
+        let linked = policy.linked();
+        let now = Instant::now();
+        let grace = self.limits.unlinked_grace;
+        let mut table = self.table();
+        for (peer, entry) in &mut table.peers {
+            let Some(session) = entry.session.as_ref().filter(|_| !linked.contains(peer)) else {
+                entry.unlinked_since = None;
+                continue;
+            };
+            let since = *entry.unlinked_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= grace && session.close(CloseReason::Unlinked)
+            {
+                self.stats.sessions_unlinked.add();
+            }
+        }
     }
 
     /// The node is shutting down: nothing more is taken to send, every

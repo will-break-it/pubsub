@@ -181,6 +181,33 @@ pub struct TransportLimits {
     /// of its counts of them. What a count does when it is full is said
     /// where the count is.
     pub max_remembered: usize,
+    /// How many sessions the node holds at once. See
+    /// [`session_headroom`](Self::session_headroom) for the sessions it
+    /// takes beyond that.
+    pub max_sessions: usize,
+    /// How many of those may be sessions a peer opened.
+    pub max_inbound_sessions: usize,
+    /// How many sessions the node takes beyond
+    /// [`max_sessions`](Self::max_sessions) when none can give way: a
+    /// session the node dialled, and one of a peer the node holds a link
+    /// with. Such a peer is never told the node is busy; beyond the
+    /// headroom its session is closed without a word.
+    pub session_headroom: usize,
+    /// How young a session is that never gives way to a new one: it may
+    /// be about to carry a link the node's state has not recorded yet.
+    /// The interval at which the node reads the chain is the time to set.
+    pub eviction_min_age: Duration,
+    /// How long a session may be held with a peer the node holds no link
+    /// with before it is closed with `Close(Unlinked)`, counted from the
+    /// first look that found no link.
+    pub unlinked_grace: Duration,
+    /// How often the transport looks for such sessions and forgets what
+    /// it need not remember any more. A millisecond at least.
+    pub maintenance_interval: Duration,
+    /// How many sessions the node does not hold may take the time to say
+    /// why they close (`Close(Duplicate)`, `Close(Busy)`) and to see the
+    /// peer close in turn. One beyond that is closed without a word.
+    pub max_closing_sessions: usize,
     /// How long an accepted connection is given to deliver its Hello.
     pub hello_timeout: Duration,
     /// How long a handshake is given: on the accepting side from the
@@ -300,6 +327,13 @@ impl Default for TransportLimits {
             },
             violation_cooloff: Duration::from_secs(60),
             max_remembered: 4_096,
+            max_sessions: 512,
+            max_inbound_sessions: 384,
+            session_headroom: 64,
+            eviction_min_age: Duration::from_secs(5),
+            unlinked_grace: Duration::from_secs(60),
+            maintenance_interval: Duration::from_secs(5),
+            max_closing_sessions: 64,
             hello_timeout: Duration::from_secs(1),
             handshake_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(5),
@@ -356,7 +390,9 @@ impl TransportLimits {
     /// The limits the transport runs with for these.
     ///
     /// - The frame size is at least 1 and at most [`MAX_FRAME_PAYLOAD`].
-    /// - The name lookups in flight are at most what a semaphore counts.
+    /// - The name lookups in flight and the sessions that take the time to
+    ///   say why they close are at most what a semaphore counts.
+    /// - The transport looks after itself once in a millisecond at most.
     /// - One identity may be claimed by one connection in its handshake at
     ///   least.
     /// - Each of a session's three queues holds one frame at least.
@@ -372,6 +408,8 @@ impl TransportLimits {
     pub fn effective(mut self) -> Self {
         self.max_frame_payload = self.max_frame_payload.clamp(1, MAX_FRAME_PAYLOAD);
         self.max_pending_per_identity = self.max_pending_per_identity.max(1);
+        self.max_closing_sessions = self.max_closing_sessions.min(Semaphore::MAX_PERMITS);
+        self.maintenance_interval = self.maintenance_interval.max(Duration::from_millis(1));
         self.max_name_lookups = self.max_name_lookups.min(Semaphore::MAX_PERMITS);
         for queue in [
             &mut self.control_queue,
@@ -487,6 +525,15 @@ pub struct TransportStats {
     pub cooloffs_started: u64,
     /// Frames for a peer that is left alone, dropped.
     pub dropped_outbound_cooloff: u64,
+    /// Sessions not taken because the node held as many as it may and
+    /// none could give way: told `Close(Busy)`, or closed without a word
+    /// when the peer is one the node holds a link with or dialled.
+    pub sessions_refused_capacity: u64,
+    /// Sessions closed with `Close(Busy)` to make room for a new one.
+    pub sessions_evicted: u64,
+    /// Sessions closed with `Close(Unlinked)`: the node held no link with
+    /// the peer for longer than a session waits for one.
+    pub sessions_unlinked: u64,
 }
 
 /// The counts behind a [`TransportStats`], each one an atomic so that every
@@ -521,6 +568,9 @@ pub(crate) struct Counters {
     pub(crate) sessions_refused_rate: Count,
     pub(crate) cooloffs_started: Count,
     pub(crate) dropped_outbound_cooloff: Count,
+    pub(crate) sessions_refused_capacity: Count,
+    pub(crate) sessions_evicted: Count,
+    pub(crate) sessions_unlinked: Count,
 }
 
 impl Counters {
@@ -555,6 +605,9 @@ impl Counters {
             sessions_refused_rate: self.sessions_refused_rate.get(),
             cooloffs_started: self.cooloffs_started.get(),
             dropped_outbound_cooloff: self.dropped_outbound_cooloff.get(),
+            sessions_refused_capacity: self.sessions_refused_capacity.get(),
+            sessions_evicted: self.sessions_evicted.get(),
+            sessions_unlinked: self.sessions_unlinked.get(),
         }
     }
 }
@@ -602,6 +655,13 @@ mod tests {
         assert_eq!(limits.max_pending_per_identity, 2);
         assert_eq!(limits.violation_cooloff, Duration::from_secs(60));
         assert_eq!(limits.max_remembered, 4_096);
+        assert_eq!(limits.max_sessions, 512);
+        assert_eq!(limits.max_inbound_sessions, 384);
+        assert_eq!(limits.session_headroom, 64);
+        assert_eq!(limits.eviction_min_age, Duration::from_secs(5));
+        assert_eq!(limits.unlinked_grace, Duration::from_secs(60));
+        assert_eq!(limits.maintenance_interval, Duration::from_secs(5));
+        assert_eq!(limits.max_closing_sessions, 64);
         assert_eq!(limits.hello_timeout, Duration::from_secs(1));
         assert_eq!(limits.handshake_timeout, Duration::from_secs(5));
         assert_eq!(limits.connect_timeout, Duration::from_secs(5));
@@ -881,6 +941,8 @@ mod tests {
             max_pending_per_source: 0,
             max_pending_per_identity: 0,
             max_remembered: 0,
+            max_closing_sessions: 0,
+            maintenance_interval: Duration::ZERO,
             max_name_lookups: 0,
             control_queue: nothing,
             data_queue: nothing,
@@ -894,6 +956,8 @@ mod tests {
         assert_eq!(none.max_pending_per_source, 0, "and here");
         assert_eq!(none.max_remembered, 0, "and here");
         assert_eq!(none.max_pending_per_identity, 1);
+        assert_eq!(none.max_closing_sessions, 0, "none is a setting");
+        assert_eq!(none.maintenance_interval, Duration::from_millis(1));
         assert_eq!(none.max_name_lookups, 0, "and here");
         for queue in [none.control_queue, none.data_queue, none.recovery_queue] {
             assert_eq!(
@@ -919,6 +983,7 @@ mod tests {
         let all = TransportLimits {
             max_frame_payload: usize::MAX,
             max_pending_inbound: usize::MAX,
+            max_closing_sessions: usize::MAX,
             max_name_lookups: usize::MAX,
             control_queue: many,
             data_queue: many,
@@ -934,6 +999,7 @@ mod tests {
             "no semaphore counts it"
         );
         assert_eq!(all.max_name_lookups, Semaphore::MAX_PERMITS);
+        assert_eq!(all.max_closing_sessions, Semaphore::MAX_PERMITS);
         let widened = QueueBound {
             frames: usize::MAX,
             bytes: MAX_FRAME_PAYLOAD,
@@ -982,6 +1048,9 @@ mod tests {
         counters.sessions_refused_rate.add_many(27);
         counters.cooloffs_started.add_many(28);
         counters.dropped_outbound_cooloff.add_many(29);
+        counters.sessions_refused_capacity.add_many(30);
+        counters.sessions_evicted.add_many(31);
+        counters.sessions_unlinked.add_many(32);
         assert_eq!(
             counters.snapshot(),
             TransportStats {
@@ -1013,6 +1082,9 @@ mod tests {
                 sessions_refused_rate: 27,
                 cooloffs_started: 28,
                 dropped_outbound_cooloff: 29,
+                sessions_refused_capacity: 30,
+                sessions_evicted: 31,
+                sessions_unlinked: 32,
             }
         );
     }

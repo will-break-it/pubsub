@@ -61,9 +61,12 @@
 //!   peer stays in its place (`Close(Duplicate)`), the node's state
 //!   reported the peer (`Close(Violation)`), the peer let as many link
 //!   messages wait as their queue holds or sent no frame for as long as
-//!   a Ping has to be answered in (`Close(Timeout)`), or the node shuts
-//!   down (`Close(Shutdown)`, after the link messages and the
-//!   published messages that waited).
+//!   a Ping has to be answered in (`Close(Timeout)`), the node holds as
+//!   many sessions as it may and this one, of a peer it holds no link
+//!   with, is not taken or gives way to another (`Close(Busy)`), the
+//!   node has held no link with the peer for a while
+//!   (`Close(Unlinked)`), or the node shuts down (`Close(Shutdown)`,
+//!   after the link messages and the published messages that waited).
 //! - The peer says `Close`: the session ends.
 //!
 //! A session that this node closes with a reason finishes the frame it
@@ -73,6 +76,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -425,6 +429,11 @@ pub(super) struct SessionHandle {
     pub(super) dialled: bool,
     /// Where the connection came from, of a session the peer opened.
     pub(super) source: Option<Source>,
+    /// When its handshake completed.
+    pub(super) established: Instant,
+    /// When a protocol message was last delivered from it or offered to
+    /// it, as the transport's counts read the time.
+    pub(super) activity: Arc<AtomicU64>,
     /// The frames that wait to be written on it.
     pub(super) outbound: Arc<Outbound>,
     /// Whether it is the session the node holds with its peer.
@@ -436,14 +445,15 @@ pub(super) struct SessionHandle {
 impl SessionHandle {
     /// Has the session closed, with `reason` said to the peer. The first
     /// reason given stands; a session that was flushing is closed.
-    pub(super) fn close(&self, reason: CloseReason) {
+    /// `false` when the session was being closed already.
+    pub(super) fn close(&self, reason: CloseReason) -> bool {
         self.decision.send_if_modified(|decided| {
             if matches!(decided, Decision::Close(_)) {
                 return false;
             }
             *decided = Decision::Close(reason);
             true
-        });
+        })
     }
 
     /// Has the session write what waits, until `until` at the latest, and
@@ -753,6 +763,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
     peer: &PeerId,
     gate: &Gate,
     outbound: &Outbound,
+    activity: &AtomicU64,
 ) -> End {
     let mut allowance = Allowance::new(&shared.limits);
     loop {
@@ -813,6 +824,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
         let end = match gate.deliver(shared, frame) {
             Delivered::Yes => {
                 shared.stats.frames_in.add();
+                activity.store(shared.now_ms(), Ordering::Relaxed);
                 continue;
             }
             Delivered::NotHeld => End::NotHeld,
@@ -960,10 +972,17 @@ fn take_or_drop(shared: &Shared, peer: &PeerId, session: SessionHandle) -> Insta
 /// left alone after a violation is closed without a word. Otherwise the
 /// table of sessions decides whether the node holds it
 /// ([`Shared::install`](super::Shared)): beside a session it already holds
-/// with `peer`, one of the two goes. A session the node does not take is
-/// told so, `Close(Duplicate)`, and delivers nothing; one that it takes
-/// writes first the frames that waited for it, on the session it replaced
-/// or for a dial.
+/// with `peer`, one of the two goes, and a session that would be one
+/// more than the node may hold makes room for itself or is not taken. A
+/// session the node does not take is told why (`Close(Duplicate)`,
+/// `Close(Busy)`), or closed without a word, and delivers nothing; one
+/// that it takes writes first the frames that waited for it, on the
+/// session it replaced or for a dial.
+///
+/// A session the node does not hold, or holds no more, is in no count of
+/// sessions, so only so many of them at once take the time to say why
+/// they close ([`max_closing_sessions`](TransportLimits)); one beyond is
+/// closed without a word.
 ///
 /// When it ends, a session the node held stops being held, and the node is
 /// told that the session with `peer` ended, after every frame the session
@@ -992,20 +1011,22 @@ pub(super) async fn run_session<S>(
     let gate = Arc::new(Gate::default());
     let (decision, mut decision_made) = watch::channel(Decision::Open);
     let number = shared.next_session_number();
+    let activity = Arc::new(AtomicU64::new(shared.now_ms()));
     let handle = SessionHandle {
         number,
         dialled,
         source,
+        established: Instant::now(),
+        activity: Arc::clone(&activity),
         outbound: Arc::clone(&outbound),
         gate: Arc::clone(&gate),
         decision,
     };
     let installed = take_or_drop(&shared, &peer, handle);
     shared.stats.sessions_established.add();
-    // At debug, this and the session's end: nothing yet limits how often a
-    // registered peer opens a session, so at a level an operator reads by
-    // default one peer could fill the log. Both are counted.
-    tracing::debug!(
+    // At info, this and the session's end: an identity opens only so
+    // many sessions in a time, so one peer cannot fill the log with them.
+    tracing::info!(
         target: "pubsub_node::network::tcp",
         peer = %peer,
         session,
@@ -1031,7 +1052,7 @@ pub(super) async fn run_session<S>(
                     Some(Decision::Flush(_)) => End::Flushed,
                     Some(Decision::Open) | None => End::Lost,
                 },
-                end = read_frames(&mut reader, &shared, &peer, &gate, &outbound) => end,
+                end = read_frames(&mut reader, &shared, &peer, &gate, &outbound, &activity) => end,
                 _ = unconstrained(writing) => End::Lost,
             }
         }
@@ -1083,15 +1104,10 @@ pub(super) async fn run_session<S>(
         shared.cool_off(&peer, source);
     }
     if let Some(reason) = said {
-        let parting = async {
-            if writer.say_close(reason).await.is_ok() {
-                reader.discard_until_end().await;
-            }
-        };
-        let _ = timeout_at(say_by, parting).await;
+        part(&shared, &mut reader, &mut writer, reason, say_by).await;
     }
     shared.stats.sessions_closed.add();
-    tracing::debug!(
+    tracing::info!(
         target: "pubsub_node::network::tcp",
         peer = %peer,
         session,
@@ -1099,6 +1115,43 @@ pub(super) async fn run_session<S>(
         unwritten,
         "session.closed",
     );
+}
+
+/// Says `reason` on a session that is over for the node, and waits to see
+/// the peer close in turn, all of it by `by` at the latest.
+///
+/// A session that says it is a duplicate or that the node is busy is one
+/// the node does not hold, or holds no more: it is in no count of
+/// sessions, and a peer can cause as many as it completes handshakes. So
+/// only so many of them at once take that time
+/// ([`max_closing_sessions`](TransportLimits::max_closing_sessions)), and
+/// one beyond says nothing: its connection is closed where it is.
+async fn part<R, W>(
+    shared: &Shared,
+    reader: &mut FrameReader<R>,
+    writer: &mut FrameWriter<W>,
+    reason: CloseReason,
+    by: Instant,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let outside = matches!(reason, CloseReason::Duplicate | CloseReason::Busy);
+    let place = if outside {
+        let Ok(place) = shared.partings.try_acquire() else {
+            return;
+        };
+        Some(place)
+    } else {
+        None
+    };
+    let parting = async {
+        if writer.say_close(reason).await.is_ok() {
+            reader.discard_until_end().await;
+        }
+    };
+    let _ = timeout_at(by, parting).await;
+    drop(place);
 }
 
 /// As long as a deadline is when it was set too long for the clock to
@@ -1593,6 +1646,8 @@ mod tests {
         let (decision, decision_made) = watch::channel(Decision::Open);
         let handle = SessionHandle {
             source: None,
+            established: Instant::now(),
+            activity: Arc::new(AtomicU64::new(0)),
             number: 0,
             dialled: false,
             outbound: Outbound::new(),
@@ -1664,7 +1719,15 @@ mod tests {
         gate.open();
         {
             let outbound = Outbound::new();
-            let mut reading = pin!(read_frames(&mut reader, &shared, &peer, &gate, &outbound));
+            let activity = AtomicU64::new(0);
+            let mut reading = pin!(read_frames(
+                &mut reader,
+                &shared,
+                &peer,
+                &gate,
+                &outbound,
+                &activity
+            ));
             let waits = poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx))).await;
             assert_eq!(waits, Poll::Pending, "the one place is taken");
             assert_eq!(shared.window.outstanding(), 1);

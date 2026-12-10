@@ -1,8 +1,9 @@
-//! What bounds the sessions a node holds and what a peer may make it do:
-//! who is answered at all, how many handshakes and sessions there are and
-//! which give way when there are too many, what a peer may send in a given
-//! time, how a silent peer is noticed, and how long the node waits before
-//! it dials again a peer it did not reach.
+//! What bounds what a peer, or a stranger, may make a node do: who is
+//! answered at all, how many handshakes are under way and which gives
+//! way when there are too many, how often a source and an identity come,
+//! who is left alone after a violation, what a peer may send in a given
+//! time, how a silent peer is noticed, and the pace of the recovery
+//! exchange. How many sessions a node holds is in `room.rs`.
 //!
 //! Each bound is tried at its value and one past it. As everywhere in
 //! these tests the clock is the runtime's and stands still unless a test
@@ -57,7 +58,7 @@ async fn before_the_node_gives_its_answers_a_registered_peer_is_answered() {
 /// Whether the node closed its side of `stream` and wrote nothing more on
 /// it. Asked when the node has had its turn: a stream it left open has
 /// nothing to read and is not closed.
-async fn is_closed(stream: &mut DuplexStream) -> bool {
+pub(super) async fn is_closed(stream: &mut DuplexStream) -> bool {
     settle().await;
     let mut byte = [0; 1];
     matches!(
@@ -375,7 +376,7 @@ async fn arrivals(
     (at, a.stats())
 }
 
-fn ms(millis: u64) -> Duration {
+pub(super) fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
 

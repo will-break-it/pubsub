@@ -22,8 +22,9 @@
 //!   session with: the handshakes under way, how often a source and an
 //!   identity come, and who is left alone after a violation. No I/O.
 //! - [`manager`] — the table that says which session, if any, the node
-//!   holds with each peer: which of two sessions with one peer stays, and
-//!   the node being told when a session it held ended.
+//!   holds with each peer: which of two sessions with one peer stays, how
+//!   many sessions there are and which gives way to one more, and the
+//!   node being told when a session it held ended.
 //! - [`limits`] — every bound, and what is counted.
 //! - this file — the network a node registers on ([`TcpNetwork`]), its
 //!   sender and the listener's loop.
@@ -42,8 +43,10 @@
 //! shuts down has what waits written first. The handshakes under way
 //! are bounded, as is how often a source opens a connection and an
 //! identity a session, and a peer that wrote something malformed is left
-//! alone for a while. The limit on how many sessions there are, and the
-//! waiting between dials, are not built yet.
+//! alone for a while. The sessions a node holds are bounded in number:
+//! one more takes the place of the one longest idle, never that of a
+//! peer the node holds a link with, and a session that carries no link
+//! for a while is closed. The waiting between dials is not built yet.
 
 pub(crate) mod admission;
 pub(crate) mod dial;
@@ -272,6 +275,7 @@ impl<F: Fabric> Transport<F> {
             stats: Counters::default(),
             window: Arc::new(InboundWindow::new(limits.inbound_window)),
             book: Mutex::new(Book::default()),
+            partings: Semaphore::new(limits.max_closing_sessions),
             lookups: Arc::new(Semaphore::new(limits.max_name_lookups)),
             limits,
             mailbox: OnceLock::new(),
@@ -329,6 +333,7 @@ impl<F: Fabric> Transport<F> {
             Arc::clone(&self.fabric),
             dial_requests,
         ));
+        self.shared.spawn(maintain(Arc::clone(&self.shared)));
         let sender = TcpSender {
             shared: Arc::clone(&self.shared),
             _alive: Arc::clone(&self.alive),
@@ -462,6 +467,9 @@ pub(crate) struct Shared {
     /// for a look or a change and never across a wait; after the table of
     /// sessions when both are needed, never before it.
     book: Mutex<Book>,
+    /// One place for each session the node does not hold that takes the
+    /// time to say why it closes.
+    partings: Semaphore,
     /// One place for each name lookup in flight, held until the resolver
     /// is done with it.
     lookups: Arc<Semaphore>,
@@ -761,6 +769,26 @@ async fn accept_connections<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>) {
                 }
             }
         });
+    }
+}
+
+/// Looks after the transport, once in every
+/// [`maintenance_interval`](TransportLimits::maintenance_interval), until
+/// the node shuts down: the sessions held with peers the node has no
+/// link with are closed when they have waited long enough for one, and
+/// what need not be remembered any more is forgotten.
+async fn maintain(shared: Arc<Shared>) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(shared.limits.maintenance_interval) => {}
+            _ = shared.flush_begun() => return,
+        }
+        shared.reap_unlinked();
+        let now = shared.now_ms();
+        let mut book = shared.book();
+        book.accepts.prune(now);
+        book.sessions.prune(now);
+        book.cooling.prune(now);
     }
 }
 

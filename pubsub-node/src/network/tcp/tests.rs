@@ -7,6 +7,7 @@
 //! can therefore say what no node would.
 
 mod limits;
+mod room;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -302,6 +303,19 @@ impl Answers {
     fn admit(&self, n: u8) {
         let mut admissible = self.admissible.lock().expect("not poisoned");
         admissible.insert(identity(n));
+    }
+
+    /// From now on the node holds a link with node `n`.
+    fn link(&self, n: u8) {
+        self.admit(n);
+        let mut linked = self.linked.lock().expect("not poisoned");
+        linked.insert(identity(n));
+    }
+
+    /// From now on the node holds no link with node `n`.
+    fn unlink(&self, n: u8) {
+        let mut linked = self.linked.lock().expect("not poisoned");
+        linked.remove(&identity(n));
     }
 }
 
