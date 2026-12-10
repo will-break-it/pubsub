@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 
 use super::fabric::Fabric;
 use super::limits::QueueBound;
-use super::peer::run_session;
+use super::peer::{run_session, Lane, Running};
 use super::session::{Initiator, SessionKeys, EPHEMERAL_LEN, REPLY_LEN};
 use super::Shared;
 use crate::chain::{Endpoint, HostAddr};
@@ -188,18 +188,25 @@ pub(crate) fn system_resolver() -> Resolver {
 }
 
 /// The frames that wait for a dial to one peer, oldest first, each with
-/// the moment it was offered.
+/// the moment it was offered and the queue of the session it is for.
 #[derive(Default)]
 pub(crate) struct DialQueue {
-    frames: VecDeque<(Instant, Vec<u8>)>,
+    frames: VecDeque<(Instant, Lane, Vec<u8>)>,
     bytes: usize,
 }
 
 impl DialQueue {
-    /// Adds `payload`, offered at `now`, unless the queue would then hold
-    /// more than `bound` allows. `false` when it was not added: the queue
-    /// keeps what waited longer.
-    pub(crate) fn push(&mut self, now: Instant, payload: Vec<u8>, bound: QueueBound) -> bool {
+    /// Adds `payload`, offered at `now` for the queue `lane` of the
+    /// session to come, unless the queue would then hold more than `bound`
+    /// allows. `false` when it was not added: the queue keeps what waited
+    /// longer.
+    pub(crate) fn push(
+        &mut self,
+        now: Instant,
+        lane: Lane,
+        payload: Vec<u8>,
+        bound: QueueBound,
+    ) -> bool {
         let Some(bytes) = self.bytes.checked_add(payload.len()) else {
             return false;
         };
@@ -207,7 +214,7 @@ impl DialQueue {
             return false;
         }
         self.bytes = bytes;
-        self.frames.push_back((now, payload));
+        self.frames.push_back((now, lane, payload));
         true
     }
 
@@ -219,15 +226,15 @@ impl DialQueue {
     /// Takes every frame out, oldest first, in two parts: those that have
     /// waited no longer than `age` at `now`, in order, and how many had
     /// waited longer.
-    pub(crate) fn drain(&mut self, now: Instant, age: Duration) -> (Vec<Vec<u8>>, usize) {
+    pub(crate) fn drain(&mut self, now: Instant, age: Duration) -> (Vec<(Lane, Vec<u8>)>, usize) {
         self.bytes = 0;
         let mut expired = 0usize;
         let mut fresh = Vec::with_capacity(self.frames.len());
-        for (offered, payload) in self.frames.drain(..) {
+        for (offered, lane, payload) in self.frames.drain(..) {
             if now.saturating_duration_since(offered) > age {
                 expired = expired.saturating_add(1);
             } else {
-                fresh.push(payload);
+                fresh.push((lane, payload));
             }
         }
         (fresh, expired)
@@ -394,17 +401,29 @@ impl Drop for UnderWay {
 /// waited are written on it and the task goes on as that session. Without
 /// one they are dropped, and the next message the node sends the peer
 /// starts another dial.
+///
+/// A dial that is under way when the node shuts down has until the
+/// shutdown's deadline to give a session, and is given up then.
 pub(super) async fn dial<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>, peer: PeerId) {
+    // Counted before the table is told anything: a shutdown that waits for
+    // the sessions waits for this dial, whose frames may still be written.
+    let _running = Running::new(&shared);
     let mut under_way = UnderWay {
         shared: Arc::clone(&shared),
         peer: peer.clone(),
         without: Some("interrupted"),
     };
-    let reached = timeout(
+    let reaching = timeout(
         shared.limits.dial_budget,
         reach(&shared, fabric.as_ref(), &peer),
-    )
-    .await;
+    );
+    let reached = tokio::select! {
+        reached = reaching => reached,
+        () = shared.flush_is_over() => {
+            under_way.without = Some("shutting_down");
+            return;
+        }
+    };
     match reached {
         Ok(Some((stream, keys))) => {
             under_way.reached();
@@ -423,7 +442,7 @@ mod tests {
     use proptest::prelude::*;
     use tokio::time::Instant;
 
-    use super::{address_allowed, fresh_secret, target_of, DialQueue, Target};
+    use super::{address_allowed, fresh_secret, target_of, DialQueue, Lane, Target};
     use crate::chain::{Endpoint, HostAddr};
     use crate::network::tcp::limits::QueueBound;
 
@@ -573,6 +592,32 @@ mod tests {
         QueueBound { frames, bytes }
     }
 
+    /// `payloads` as a queue of data frames gives them back.
+    fn data(payloads: Vec<Vec<u8>>) -> Vec<(Lane, Vec<u8>)> {
+        let with_lane = payloads.into_iter().map(|payload| (Lane::Data, payload));
+        with_lane.collect()
+    }
+
+    // A frame that waits for a dial keeps the queue of the session it is
+    // for, and the frames come back in the order they were offered, not
+    // sorted by queue: the session's queues do that.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_waits_for_a_dial_keeps_its_queue() {
+        let now = Instant::now();
+        let mut queue = DialQueue::default();
+        let offered = [
+            (Lane::Data, vec![1]),
+            (Lane::Control, vec![2]),
+            (Lane::Recovery, vec![3]),
+            (Lane::Control, vec![4]),
+        ];
+        for (lane, payload) in offered.clone() {
+            assert!(queue.push(now, lane, payload, bound(10, 100)));
+        }
+        let (fresh, expired) = queue.drain(now, Duration::from_secs(1));
+        assert_eq!((fresh.as_slice(), expired), (offered.as_slice(), 0));
+    }
+
     // The queue of a dial takes frames up to its count and up to its
     // bytes; what is offered beyond either is refused and what waited
     // stays, in order.
@@ -582,25 +627,37 @@ mod tests {
         let hour = Duration::from_secs(3_600);
 
         let mut by_count = DialQueue::default();
-        assert!(by_count.push(now, vec![1], bound(2, 100)));
-        assert!(by_count.push(now, vec![2], bound(2, 100)));
-        assert!(!by_count.push(now, vec![3], bound(2, 100)), "a third frame");
+        assert!(by_count.push(now, Lane::Data, vec![1], bound(2, 100)));
+        assert!(by_count.push(now, Lane::Data, vec![2], bound(2, 100)));
+        assert!(
+            !by_count.push(now, Lane::Data, vec![3], bound(2, 100)),
+            "a third frame"
+        );
         assert_eq!(by_count.len(), 2);
-        assert_eq!(by_count.drain(now, hour), (vec![vec![1], vec![2]], 0));
+        assert_eq!(by_count.drain(now, hour), (data(vec![vec![1], vec![2]]), 0));
 
         let mut by_bytes = DialQueue::default();
-        assert!(by_bytes.push(now, vec![1; 6], bound(100, 10)));
-        assert!(!by_bytes.push(now, vec![2; 5], bound(100, 10)), "11 bytes");
-        assert!(by_bytes.push(now, vec![3; 4], bound(100, 10)), "10 bytes");
-        assert!(!by_bytes.push(now, vec![4; 1], bound(100, 10)));
-        assert_eq!(by_bytes.drain(now, hour), (vec![vec![1; 6], vec![3; 4]], 0));
+        assert!(by_bytes.push(now, Lane::Data, vec![1; 6], bound(100, 10)));
+        assert!(
+            !by_bytes.push(now, Lane::Data, vec![2; 5], bound(100, 10)),
+            "11 bytes"
+        );
+        assert!(
+            by_bytes.push(now, Lane::Data, vec![3; 4], bound(100, 10)),
+            "10 bytes"
+        );
+        assert!(!by_bytes.push(now, Lane::Data, vec![4; 1], bound(100, 10)));
+        assert_eq!(
+            by_bytes.drain(now, hour),
+            (data(vec![vec![1; 6], vec![3; 4]]), 0)
+        );
 
         // Emptied, the queue has its room again.
         assert_eq!(by_bytes.len(), 0);
-        assert!(by_bytes.push(now, vec![5; 10], bound(100, 10)));
+        assert!(by_bytes.push(now, Lane::Data, vec![5; 10], bound(100, 10)));
 
         // A queue of no frame takes none.
-        assert!(!DialQueue::default().push(now, vec![1], bound(0, 100)));
+        assert!(!DialQueue::default().push(now, Lane::Data, vec![1], bound(0, 100)));
     }
 
     // A frame that waited longer than a frame may is not written: it is
@@ -610,21 +667,24 @@ mod tests {
         let age = Duration::from_secs(30);
         let mut queue = DialQueue::default();
         let start = Instant::now();
-        assert!(queue.push(start, vec![1], bound(10, 100)));
+        assert!(queue.push(start, Lane::Data, vec![1], bound(10, 100)));
         tokio::time::advance(Duration::from_secs(10)).await;
-        assert!(queue.push(Instant::now(), vec![2], bound(10, 100)));
+        assert!(queue.push(Instant::now(), Lane::Data, vec![2], bound(10, 100)));
         tokio::time::advance(Duration::from_secs(20)).await;
-        assert!(queue.push(Instant::now(), vec![3], bound(10, 100)));
+        assert!(queue.push(Instant::now(), Lane::Data, vec![3], bound(10, 100)));
 
         // At exactly the age the first frame is still written.
         let mut at_the_age = DialQueue::default();
-        assert!(at_the_age.push(start, vec![1], bound(10, 100)));
-        assert_eq!(at_the_age.drain(Instant::now(), age), (vec![vec![1]], 0));
+        assert!(at_the_age.push(start, Lane::Data, vec![1], bound(10, 100)));
+        assert_eq!(
+            at_the_age.drain(Instant::now(), age),
+            (data(vec![vec![1]]), 0)
+        );
 
         tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(
             queue.drain(Instant::now(), age),
-            (vec![vec![2], vec![3]], 1)
+            (data(vec![vec![2], vec![3]]), 1)
         );
         assert_eq!(queue.len(), 0);
     }
@@ -720,13 +780,13 @@ mod tests {
                 let payload = vec![u8::try_from(n).expect("few"); len];
                 let held: usize = taken.iter().map(Vec::len).sum();
                 let room = taken.len() < frames && held + len <= bytes;
-                prop_assert_eq!(queue.push(now, payload.clone(), bound), room);
+                prop_assert_eq!(queue.push(now, Lane::Data, payload.clone(), bound), room);
                 if room {
                     taken.push(payload);
                 }
                 prop_assert_eq!(queue.len(), taken.len());
             }
-            prop_assert_eq!(queue.drain(now, Duration::ZERO), (taken, 0));
+            prop_assert_eq!(queue.drain(now, Duration::ZERO), (data(taken), 0));
         }
     }
 }

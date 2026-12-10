@@ -87,8 +87,12 @@
 //!   protocol messages of [`wire`] in frames that are authenticated one by
 //!   one. It is made with a [`TcpConfig`], whose [`TransportLimits`] bound
 //!   what a peer or a stranger can make it hold or wait for, and reports
-//!   what it has counted as [`TransportStats`]. This is the first part of
-//!   it: no node is run on it yet.
+//!   what it has counted as [`TransportStats`]. It keeps one session with
+//!   a peer, tells the node when a session it held ended, writes the link
+//!   messages ahead of everything else, and writes what waits before a
+//!   node that shuts down closes. The limits on how many sessions there
+//!   are and on what a session may send are not built yet, and no node is
+//!   run on it yet.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness

@@ -3,7 +3,8 @@
 //! The test delivers what a network would deliver, a frame as a reader
 //! would (waiting on the window when the network has one) or the word that
 //! a session ended, and reads back what the node asked of its network:
-//! what it sent, and which peers it reported.
+//! what it sent, which peers it reported, and when it had the network
+//! write what waited and close.
 
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +20,9 @@ use crate::peer::PeerId;
 struct Asked {
     sent: Vec<(PeerId, Message)>,
     reported: Vec<PeerId>,
+    /// How many messages had been sent each time the node had the network
+    /// write what waited and close.
+    flushed_after: Vec<usize>,
 }
 
 /// The sender of a [`ProbeNetwork`]: it keeps what it is asked.
@@ -36,6 +40,12 @@ impl ProbeSender {
     pub(super) fn reported(&self, peer: &PeerId) {
         let mut asked = self.asked.lock().expect("not poisoned");
         asked.reported.push(peer.clone());
+    }
+
+    pub(super) fn flushed(&self) {
+        let mut asked = self.asked.lock().expect("not poisoned");
+        let sent = asked.sent.len();
+        asked.flushed_after.push(sent);
     }
 }
 
@@ -138,6 +148,13 @@ impl Probe {
     /// What the node sent, in order.
     pub(crate) fn sent(&self) -> Vec<(PeerId, Message)> {
         self.sender.asked.lock().expect("not poisoned").sent.clone()
+    }
+
+    /// How many messages the node had sent each time it had the network
+    /// write what waited and close.
+    pub(crate) fn flushed_after(&self) -> Vec<usize> {
+        let asked = self.sender.asked.lock().expect("not poisoned");
+        asked.flushed_after.clone()
     }
 
     /// The peers the node reported, in order.

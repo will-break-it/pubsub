@@ -945,12 +945,15 @@ impl Node {
     /// release the node. Consuming `self` makes use-after-shutdown
     /// unrepresentable.
     ///
-    /// Resolves only after the notices have been handed to the network: it
-    /// pushes a `Shutdown` event and awaits the event loop's completion (the
-    /// loop breaks once that event's effects have executed). Plain
-    /// [`drop`](Drop) without calling this remains the abrupt, no-notice path —
-    /// counterparts keep stale entries, which admit nothing and are
-    /// re-confirmed idempotently if the node returns.
+    /// Resolves only after the notices have been handed to the network and
+    /// the network has had its time to write them: it pushes a `Shutdown`
+    /// event and awaits the event loop's completion (the loop breaks once
+    /// that event's effects have executed), then has the network write what
+    /// waits on its sessions and close them. A network of sessions gives
+    /// that a bounded time, and a peer that does not read is left when it
+    /// has passed. Plain [`drop`](Drop) without calling this remains the
+    /// abrupt, no-notice path — counterparts keep stale entries, which
+    /// admit nothing and are re-confirmed idempotently if the node returns.
     pub async fn shutdown(mut self) {
         self.events.push(Event::Shutdown);
         // `JoinHandle` is `Unpin`; await by reference (the node has a `Drop`
@@ -963,6 +966,9 @@ impl Node {
                 "event loop did not complete cleanly during shutdown",
             );
         }
+        // The loop has handed its last message to the network: what waits
+        // there is written, and each peer is told that the node closes.
+        self.handle.sender().flush_and_close().await;
         // `self` drops here: `Drop` aborts the producers (and the
         // already-finished loop, a no-op).
     }
@@ -1242,9 +1248,11 @@ impl NotificationSink for DiscardNotifications {
 /// A frame becomes [`Event::MessageReceived`] with the identity the
 /// network vouches for, marked on the queue as a delivered frame: the
 /// only events so marked, and the only ones the loop gives a place of the
-/// network's window back for. The end of a peer's session becomes
-/// [`Event::PeerDisconnected`]; it is the network's own word, and the
-/// peer it names is the one whose session the network held.
+/// network's window back for. The end of a session the network held
+/// with a peer becomes [`Event::PeerDisconnected`], in its place among
+/// the frames: behind every frame of that session and ahead of any frame
+/// of a session that follows. It is the network's own word, and the peer
+/// it names is the one whose session the network held.
 ///
 /// The node's first producer, registered through
 /// [`spawn_producer`](Node::spawn_producer) at construction; future
@@ -2798,6 +2806,25 @@ mod tests {
             settle().await;
             assert_eq!(link_sends(&probe, sent), [(identity(3), accepted(topic()))]);
             assert_eq!(linked(&node), BTreeSet::from([identity(2), identity(3)]));
+        }
+
+        // A node that shuts down hands its last messages to the network,
+        // the notices that its links are over, and then has the network
+        // write what waits and close: once, and after the last of them.
+        #[tokio::test(start_paused = true)]
+        async fn a_shutdown_has_the_network_write_what_waits_after_the_last_notice() {
+            let (node, probe) = linked_with_two().await;
+            let before = probe.sent().len();
+            assert!(probe.flushed_after().is_empty(), "not while it runs");
+
+            node.shutdown().await;
+            let notices = link_sends(&probe, before);
+            let told: BTreeSet<PeerId> = notices.iter().map(|(to, _)| to.clone()).collect();
+            assert_eq!(told, BTreeSet::from([identity(2), identity(3)]));
+            assert!(notices
+                .iter()
+                .all(|(_, action)| *action == ConnectionAction::Terminated { topic: topic() }));
+            assert_eq!(probe.flushed_after(), [probe.sent().len()]);
         }
 
         /// The identities of the numbered nodes, in the order given.

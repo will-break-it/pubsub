@@ -18,49 +18,55 @@
 //! - [`peer`] — the accepting side of the handshake, and the session that
 //!   follows a handshake of either side: a reader and a writer over the two
 //!   halves of a connection.
+//! - [`manager`] — the table that says which session, if any, the node
+//!   holds with each peer: which of two sessions with one peer stays, and
+//!   the node being told when a session it held ended.
 //! - [`limits`] — every bound, and what is counted.
 //! - this file — the network a node registers on ([`TcpNetwork`]), its
-//!   sender, the listener's loop, and the table that says which session,
-//!   if any, the node holds with each peer.
+//!   sender and the listener's loop.
 //!
 //! A node never opens a connection to a peer its state has not addressed:
 //! a dial starts when the node sends a peer a message and holds no session
 //! with it, and the message waits, within bounds, for the session. A send
 //! never waits on a socket.
 //!
-//! What is here is the first part of the transport. A session is opened,
-//! authenticated, carries protocol messages in both directions and is
-//! closed for a violation. Which of two sessions with one peer survives
-//! when both sides dialled at once, the node being told that a session
-//! ended, the queues by class, a graceful shutdown, and the limits on
-//! sessions and on what a session may send are not built yet.
+//! What is here: a session is opened, authenticated, carries protocol
+//! messages in both directions, the link handshake ahead of everything
+//! else, and is closed for a violation or because another session with
+//! the same peer stays; the node is told when a session it held ended;
+//! and a node that shuts down has what waits written first. The limits on
+//! how many sessions there are and on what a session may send, the
+//! keep-alive, and the waiting between dials are not built yet.
 
 pub(crate) mod dial;
 pub(crate) mod fabric;
 pub(crate) mod frame;
 pub(crate) mod limits;
+pub(crate) mod manager;
 pub(crate) mod peer;
 pub(crate) mod session;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::future::pending;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{watch, Semaphore};
-use tokio::time::Instant;
+use tokio::time::{sleep_until, timeout_at, Instant};
 
-use self::dial::{DialQueue, Resolver};
+use self::dial::Resolver;
 use self::fabric::{Fabric, TcpFabric};
 use self::frame::CloseReason;
 use self::limits::Counters;
 pub use self::limits::{QueueBound, TransportLimits, TransportStats};
-use self::peer::{accept_session, run_session, Offered, SessionHandle};
+use self::manager::Table;
+use self::peer::{accept_session, deadline, run_session, Lane};
 use super::{Inbound, InboundWindow, Network, NetworkHandle, NetworkSender, PeerDirectory};
 use crate::crypto::ed25519::PUBLIC_KEY_LEN;
 use crate::crypto::{Signer, Verifier};
@@ -255,9 +261,11 @@ impl<F: Fabric> Transport<F> {
             lookups: Arc::new(Semaphore::new(limits.max_name_lookups)),
             limits,
             mailbox: OnceLock::new(),
-            table: Mutex::new(BTreeMap::new()),
+            table: Mutex::new(Table::default()),
             dials,
             next_session: AtomicU64::new(0),
+            closing: watch::Sender::new(None),
+            running: watch::Sender::new(0),
             stop,
         };
         Ok(Self {
@@ -341,12 +349,18 @@ impl TcpSender {
     /// which is this network's own: there is nothing for a caller to
     /// state.
     ///
+    /// A message waits in the queue of its class: a link message is
+    /// written before any published message that waits, and a published
+    /// message before any message of the recovery exchange.
+    ///
     /// [`NetworkError::NotEncodable`] for a message with no wire encoding,
-    /// which is not sent. A message that finds its queue full, or whose
-    /// peer cannot be reached, is dropped without an error: to the node an
+    /// which is not sent, and [`NetworkError::Closed`] once the network is
+    /// shutting down. A message that finds its queue full, or whose peer
+    /// cannot be reached, is dropped without an error: to the node an
     /// unreachable peer is a silent one.
     pub(crate) fn send(&self, to: &PeerId, message: &Message) -> Result<(), NetworkError> {
         let wire = convert::to_wire(message).map_err(NetworkError::NotEncodable)?;
+        let lane = Lane::of(wire.class());
         let payload = frame::protocol_payload(&wire::encode(&wire));
         let limit = self.shared.limits.max_frame_payload;
         if payload.len() > limit {
@@ -356,7 +370,7 @@ impl TcpSender {
                 got: payload.len().saturating_sub(1),
             }));
         }
-        self.shared.offer(to, payload)
+        self.shared.offer(to, lane, payload)
     }
 
     /// The node's state reported `peer` for a link message it had no right
@@ -365,14 +379,32 @@ impl TcpSender {
     pub(crate) fn report_violation(&self, peer: &PeerId) {
         self.shared.close_session(peer, CloseReason::Violation);
     }
-}
 
-/// What the node holds for one peer: a session, a dial under way with the
-/// frames that wait for it, or both. A peer with neither has no entry.
-#[derive(Default)]
-struct PeerEntry {
-    session: Option<SessionHandle>,
-    dial: Option<DialQueue>,
+    /// Shuts the network down, giving what the node has handed it the time
+    /// the transport gives a shutdown
+    /// ([`shutdown_flush`](TransportLimits::shutdown_flush)) to be written.
+    ///
+    /// From the call on the network accepts no connection, takes no session
+    /// a peer opens and takes nothing to send. Every session writes the
+    /// link messages and the published messages that wait on it, says
+    /// `Close(Shutdown)` and ends; a dial that is under way may still give
+    /// a session, which writes the frames that waited for it and closes.
+    /// Returns when every session has ended or the time has passed,
+    /// whichever comes first: a peer that cannot be reached, or does not
+    /// read, within that time does not get what was meant for it, and is
+    /// left with a session that ended without a word.
+    ///
+    /// The network does not come back from it. A second call waits for the
+    /// first one's deadline.
+    pub(crate) async fn flush_and_close(&self) {
+        let until = deadline(Instant::now(), self.shared.limits.shutdown_flush);
+        self.shared.begin_flush(until);
+        // The deadline the first call set, were this not the first.
+        let until = self.shared.closing.borrow().unwrap_or(until);
+        let mut running = self.shared.running.subscribe();
+        let all_ended = running.wait_for(|running| *running == 0);
+        let _ = timeout_at(until, all_ended).await;
+    }
 }
 
 /// What every task of a transport shares.
@@ -399,10 +431,16 @@ pub(crate) struct Shared {
     /// The node's mailbox, from its registration on.
     mailbox: OnceLock<UnboundedSender<Inbound>>,
     /// The peers the node holds a session with or is dialling.
-    table: Mutex<BTreeMap<PeerId, PeerEntry>>,
+    table: Mutex<Table>,
     /// Where a dial is asked for. At most one is under way for a peer.
     dials: UnboundedSender<PeerId>,
     next_session: AtomicU64,
+    /// Until when the sessions may write what waits, once the node is
+    /// shutting down: what the listener and the dials watch. The table has
+    /// the same moment under its lock.
+    closing: watch::Sender<Option<Instant>>,
+    /// How many dials and sessions are running. A shutdown waits for none.
+    running: watch::Sender<usize>,
     /// Closes when the network and every sender of it are dropped.
     stop: watch::Receiver<()>,
 }
@@ -431,18 +469,6 @@ impl Shared {
         });
     }
 
-    fn table(&self) -> MutexGuard<'_, BTreeMap<PeerId, PeerEntry>> {
-        // Nothing panics while it holds the table; were it to, the table
-        // would still be what the last complete change left.
-        self.table.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn connected_peers(&self) -> BTreeSet<PeerId> {
-        let table = self.table();
-        let connected = table.iter().filter(|(_, entry)| entry.session.is_some());
-        connected.map(|(peer, _)| peer.clone()).collect()
-    }
-
     fn next_session_number(&self) -> u64 {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }
@@ -455,168 +481,27 @@ impl Shared {
             .is_some_and(|mailbox| mailbox.send(inbound).is_ok())
     }
 
-    /// The send path: `payload` goes to the session with `to`; with no
-    /// session it waits for the dial to `to`, which is started if none is
-    /// under way.
-    fn offer(&self, to: &PeerId, payload: Vec<u8>) -> Result<(), NetworkError> {
-        if *to == self.self_id {
-            self.stats.dropped_self.add();
-            return Ok(());
-        }
-        let mut table = self.table();
-        let entry = table.entry(to.clone()).or_default();
-        let offered = match &entry.session {
-            Some(session) => session.queue.offer(payload),
-            None => Offered::Closed(payload),
+    /// Waits until the node began to shut down, and returns the moment
+    /// its sessions have until. Never returns for a node that does not.
+    async fn flush_begun(&self) -> Instant {
+        let mut closing = self.closing.subscribe();
+        let until = match closing.wait_for(Option::is_some).await {
+            Ok(until) => *until,
+            Err(_) => None,
         };
-        let payload = match offered {
-            Offered::Queued => return Ok(()),
-            Offered::Full => {
-                drop(table);
-                self.dropped_for_want_of_room(to, "session");
-                return Ok(());
-            }
-            Offered::Closed(payload) => payload,
-        };
-        // No session, or one that is over and has not said so yet.
-        entry.session = None;
-        let bound = self.limits.dial_queue;
-        if let Some(waiting) = &mut entry.dial {
-            if !waiting.push(Instant::now(), payload, bound) {
-                drop(table);
-                self.dropped_for_want_of_room(to, "dial");
-            }
-            return Ok(());
-        }
-        let mut waiting = DialQueue::default();
-        let room = waiting.push(Instant::now(), payload, bound);
-        entry.dial = Some(waiting);
-        if self.dials.send(to.clone()).is_err() {
-            // The task that dials is gone, and the transport with it.
-            table.remove(to);
-            return Err(NetworkError::Closed);
-        }
-        drop(table);
-        if !room {
-            self.dropped_for_want_of_room(to, "dial");
-        }
-        Ok(())
-    }
-
-    /// A frame for `to` found the queue it was offered to full, and is
-    /// dropped: counted, and said at debug, since a peer that reads slowly
-    /// causes one of these for every frame the node sends it.
-    fn dropped_for_want_of_room(&self, to: &PeerId, queue: &'static str) {
-        self.stats.dropped_outbound_queue_full.add();
-        tracing::debug!(
-            target: "pubsub_node::network::tcp",
-            peer = %to,
-            queue,
-            "send.dropped",
-        );
-    }
-
-    /// A handshake with `peer` completed: `session` is the one the node
-    /// holds with it from now on.
-    ///
-    /// The frames that waited for a dial to `peer` are offered to it
-    /// first, in the order they were sent, under the table's lock: a frame
-    /// sent meanwhile comes after them. A session the node already held
-    /// with `peer` is closed as a duplicate.
-    ///
-    /// A session the peer opened takes the frames and leaves the node's
-    /// own dial, if one is under way, to run to its end.
-    fn install(&self, peer: &PeerId, dialled: bool, session: SessionHandle) {
-        let now = Instant::now();
-        let mut table = self.table();
-        let entry = table.entry(peer.clone()).or_default();
-        let waited = if dialled {
-            entry.dial.take()
-        } else {
-            entry.dial.as_mut().map(std::mem::take)
-        };
-        let (mut expired, mut refused) = (0usize, 0usize);
-        if let Some(mut waited) = waited {
-            let (fresh, old) = waited.drain(now, self.limits.dial_queue_age);
-            expired = old;
-            for payload in fresh {
-                if session.queue.offer(payload) != Offered::Queued {
-                    refused = refused.saturating_add(1);
-                }
-            }
-        }
-        if let Some(replaced) = entry.session.replace(session) {
-            replaced.close(CloseReason::Duplicate);
-        }
-        drop(table);
-        self.stats.dropped_outbound_expired.add_many(expired);
-        self.stats.dropped_outbound_queue_full.add_many(refused);
-        if expired > 0 || refused > 0 {
-            tracing::info!(
-                target: "pubsub_node::network::tcp",
-                peer = %peer,
-                expired,
-                refused,
-                "dial.frames_dropped",
-            );
+        match until {
+            Some(until) => until,
+            // The sender is this struct's own: not reached while a task
+            // holds it.
+            None => pending().await,
         }
     }
 
-    /// The dial to `peer` ended without a session, because of `why`: the
-    /// frames that waited for it are dropped.
-    fn dial_failed(&self, peer: &PeerId, why: &'static str) {
-        self.stats.dials_failed.add();
-        let mut table = self.table();
-        let mut dropped = 0usize;
-        if let Some(entry) = table.get_mut(peer) {
-            if let Some(waited) = entry.dial.take() {
-                dropped = waited.len();
-            }
-            if entry.session.is_none() {
-                table.remove(peer);
-            }
-        }
-        drop(table);
-        self.stats.dropped_outbound_dial_failed.add_many(dropped);
-        // At debug: a dial is started by a message of the node's own, and
-        // the node answers what a peer asks of it. A registered peer that
-        // cannot be dialled, and that closes its session before the
-        // answer, has this said once for each request it sends. Counted
-        // in `dials_failed` whatever the level.
-        tracing::debug!(
-            target: "pubsub_node::network::tcp",
-            peer = %peer,
-            why,
-            dropped,
-            "dial.failed",
-        );
-    }
-
-    /// The session numbered `number` with `peer` is over. If it is the one
-    /// the node holds with `peer`, the node holds none.
-    fn session_ended(&self, peer: &PeerId, number: u64) {
-        let mut table = self.table();
-        let Some(entry) = table.get_mut(peer) else {
-            return;
-        };
-        if entry
-            .session
-            .as_ref()
-            .is_some_and(|held| held.number == number)
-        {
-            entry.session = None;
-        }
-        if entry.session.is_none() && entry.dial.is_none() {
-            table.remove(peer);
-        }
-    }
-
-    /// Has the session with `peer`, if there is one, closed with `reason`.
-    fn close_session(&self, peer: &PeerId, reason: CloseReason) {
-        let table = self.table();
-        if let Some(session) = table.get(peer).and_then(|entry| entry.session.as_ref()) {
-            session.close(reason);
-        }
+    /// Waits until the node shut down and the time its sessions had for
+    /// what waited has passed. Never returns for a node that does not.
+    async fn flush_is_over(&self) {
+        let until = self.flush_begun().await;
+        sleep_until(until).await;
     }
 }
 
@@ -627,14 +512,19 @@ impl Shared {
 ///
 /// An accept that fails is counted. When the failure is the listener's
 /// own the loop pauses before it asks again; when it is one connection's,
-/// it asks again at once.
+/// it asks again at once. The loop ends when the node shuts down.
 ///
 /// A connection that has not completed its handshake holds one place, one
 /// task and one array of 129 bytes, for at most the time a handshake is
 /// given.
 async fn accept_connections<F: Fabric>(shared: Arc<Shared>, fabric: Arc<F>) {
     loop {
-        let (mut stream, from) = match fabric.accept().await {
+        let accepted = tokio::select! {
+            accepted = fabric.accept() => accepted,
+            // A node that is shutting down accepts nothing more.
+            _ = shared.flush_begun() => return,
+        };
+        let (mut stream, from) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 shared.stats.accepts_failed.add();
