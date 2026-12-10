@@ -1188,6 +1188,187 @@ fn a_peer_that_drips_a_range_out_has_it_for_two_slots_for_each_other_peer() {
     assert_eq!(filled, (Some(11), 10), "by the one peer that holds it");
 }
 
+/// What a scripted peer does with a request.
+enum Reply {
+    /// It answers at once.
+    AtOnce(RangeResponse),
+    /// It answers a slot later.
+    ASlotLater(RangeResponse),
+    /// It does not answer.
+    Never,
+}
+
+/// Run `state` from the first slot of its epoch among scripted peers,
+/// for `slots` slots at the most. Every range request it sends is handed
+/// to `script` with the number of the peer it goes to, and what that
+/// says is done. Returns the slot at the end of which `done` held, if
+/// one did, and every request the node sent, in the order it sent them.
+fn among_scripted(
+    state: &mut NodeState,
+    slots: u64,
+    script: &mut dyn FnMut(u16, &RangeRequest) -> Reply,
+    done: &dyn Fn(&NodeState) -> bool,
+) -> (Option<u64>, Vec<(u16, RangeRequest)>) {
+    let mut sent = Vec::new();
+    // The answers that are under way.
+    let mut held: Vec<(u16, RangeResponse)> = Vec::new();
+    for slot in 1..=slots {
+        let mut queue = range_asks(&at(state, slot));
+        for (peer, response) in std::mem::take(&mut held) {
+            queue.extend(range_asks(&respond(state, peer, response)));
+        }
+        while let Some((peer, request)) = queue.pop() {
+            let reply = script(peer, &request);
+            sent.push((peer, request));
+            match reply {
+                Reply::AtOnce(response) => {
+                    queue.extend(range_asks(&respond(state, peer, response)));
+                }
+                Reply::ASlotLater(response) => held.push((peer, response)),
+                Reply::Never => {}
+            }
+        }
+        if done(state) {
+            return (Some(slot), sent);
+        }
+    }
+    (None, sent)
+}
+
+/// What a peer that holds `chain` answers `request` with if it hands
+/// over one message for each request: the highest asked for, or the
+/// lowest.
+fn drop_of(request: &RangeRequest, chain: &[SignedMessage], highest: bool) -> RangeResponse {
+    let sequence = if highest { request.last } else { request.first };
+    let status = if request.first == request.last {
+        ResponseStatus::Complete
+    } else {
+        ResponseStatus::Partial
+    };
+    let at = usize::try_from(sequence).expect("a short chain");
+    run_of(request, status, &chain[at..=at])
+}
+
+/// What a peer that holds `chain` answers `request` with if `most`
+/// messages are all its response has room for: the highest asked for.
+fn share_of(request: &RangeRequest, chain: &[SignedMessage], most: u64) -> RangeResponse {
+    let first = request.first.max((request.last + 1).saturating_sub(most));
+    let status = if first == request.first {
+        ResponseStatus::Complete
+    } else {
+        ResponseStatus::Partial
+    };
+    let first = usize::try_from(first).expect("a short chain");
+    let last = usize::try_from(request.last).expect("a short chain");
+    run_of(request, status, &chain[first..=last])
+}
+
+/// Whether `request` asks about the stream of node `publisher`.
+fn is_about(request: &RangeRequest, publisher: u16) -> bool {
+    request.publisher == stream_of(publisher).publisher
+}
+
+// One peer hands two ranges of the topic over a message at a time, a
+// tick for each: sixty positions of the stream of node 4, which the
+// first peer in turn holds, and sixty of the stream of node 5, which
+// nobody else holds. The requests after the rows of the one range move
+// the turns of the topic, and those of the other range would follow
+// them to the same peer every time, the one that holds nothing. Each
+// range keeps its own record of the peers its turns came to, so the
+// range of node 4 comes to the peer that holds it at its second such
+// request at the latest: two slots for each of the two other peers, and
+// one.
+#[test]
+fn a_peer_that_drips_two_ranges_of_a_topic_out_keeps_neither_from_the_peer_that_holds_it() {
+    let linked = [1, 2, 3];
+    let order = ring(&linked);
+    let (holder, dripper) = (order[0], order[2]);
+    let (held, kept) = (chained(4, 61), chained(5, 61));
+    let mut state = seeker(prompt(), &linked);
+    bring(&mut state, dripper, &held[60]);
+    bring(&mut state, dripper, &kept[60]);
+
+    let mut script = |peer: u16, request: &RangeRequest| {
+        let chain = if is_about(request, 4) { &held } else { &kept };
+        if peer == dripper {
+            Reply::ASlotLater(drop_of(request, chain, true))
+        } else if peer == holder && is_about(request, 4) {
+            Reply::AtOnce(honest(request, &held))
+        } else {
+            Reply::AtOnce(empty(request))
+        }
+    };
+    let filled = |state: &NodeState| gaps(state, 4).is_empty();
+    let (slot, sent) = among_scripted(&mut state, 60, &mut script, &filled);
+
+    let slot = slot.expect("filled within sixty slots");
+    assert!(slot <= 5, "slot {slot}");
+    let of_the_holder = sent
+        .iter()
+        .filter(|(peer, request)| *peer == holder && is_about(request, 4))
+        .count();
+    assert_eq!(of_the_holder, 1, "what was left fits one request");
+    // The other range is the one peer's to hand over, and it does.
+    assert!(!gaps(&state, 5).is_empty());
+}
+
+// A range of `missing` positions among six peers under `settings`. One
+// of them reveals it, holds all of it, and answers each request at once
+// with the `most` highest messages asked for, which are all its
+// response has room for. The others do not answer. Returns the slot at
+// which the range was filled, within `slots`, and how many requests ran
+// out at the others until then.
+fn beside_silent_peers(
+    settings: RecoveryConfig,
+    missing: u64,
+    most: u64,
+    slots: u64,
+) -> (Option<u64>, usize) {
+    let linked = [1, 2, 3, 5, 6, 7];
+    let honest_peer = ring(&linked)[0];
+    let chain = chained(4, missing + 1);
+    let mut state = seeker(settings, &linked);
+    bring(&mut state, honest_peer, chain.last().expect("a chain"));
+    let mut script = |peer: u16, request: &RangeRequest| {
+        if peer == honest_peer {
+            Reply::AtOnce(share_of(request, &chain, most))
+        } else {
+            Reply::Never
+        }
+    };
+    let filled = |state: &NodeState| gaps(state, 4).is_empty();
+    let (slot, sent) = among_scripted(&mut state, slots, &mut script, &filled);
+    let ran_out = sent.iter().filter(|(peer, _)| *peer != honest_peer).count();
+    (slot, ran_out)
+}
+
+// An honest peer whose messages are large answers every request with a
+// part: as many messages as a response has room for. Beside peers that
+// do not answer, the request after each of its rows runs out, and the
+// range has lost the time of a request. Each row after such a request
+// is two parts longer, so a range pays that time once for two answers,
+// then for four, for six: for a range of 150 positions that come eight
+// at a time, three times in nineteen answers, and not nine times.
+#[test]
+fn an_honest_peer_that_answers_in_parts_loses_few_requests_to_peers_that_do_not_answer() {
+    assert_eq!(
+        beside_silent_peers(prompt(), 150, 8, 100),
+        (Some(31), 3),
+        "nineteen answers: three requests of ten ticks ran out between them"
+    );
+    assert_eq!(
+        beside_silent_peers(prompt(), 150, 32, 100),
+        (Some(11), 1),
+        "five answers: one request ran out"
+    );
+    // One position for each answer under short times: seven requests of
+    // two ticks ran out between sixty-five answers.
+    assert_eq!(
+        beside_silent_peers(paced(2, 3, 8), 65, 1, 100),
+        (Some(15), 7)
+    );
+}
+
 // A peer that answers as late with all that was asked for is asked for
 // what is left: it held one request whole, and is the likeliest to hold
 // the next. Three requests fill a range of 150 positions.
@@ -2399,16 +2580,44 @@ fn manner() -> impl Strategy<Value = Manner> {
     ]
 }
 
+/// What a peer does with a request beside a peer that holds the range:
+/// one of the three things above, or it hands over one message of those
+/// asked for, the highest or the lowest.
+#[derive(Clone, Copy, Debug)]
+enum Dripping {
+    Drop { highest: bool },
+    Other(Manner),
+}
+
+/// The streams of the nodes 4 and 5 from sequence number 0, 151
+/// messages each: the last of each reveals a range of 150 positions.
+/// Signed once for all the cases of a property.
+fn two_streams() -> &'static (Vec<SignedMessage>, Vec<SignedMessage>) {
+    static STREAMS: std::sync::OnceLock<(Vec<SignedMessage>, Vec<SignedMessage>)> =
+        std::sync::OnceLock::new();
+    STREAMS.get_or_init(|| (chained(4, 151), chained(5, 151)))
+}
+
+fn dripping() -> impl Strategy<Value = Dripping> {
+    prop_oneof![
+        2 => any::<bool>().prop_map(|highest| Dripping::Drop { highest }),
+        3 => manner().prop_map(Dripping::Other),
+    ]
+}
+
 /// The node asks for the positions below `missing` of the stream of node
-/// 4, which node `honest_peer` holds and answers for as a node does. The
-/// other peers answer as `manners` say, each its requests in turn, the
-/// pattern repeated. Returns the first slot of the epoch by which the
-/// range is filled, if it is within `slots`.
+/// 4, which node `honest_peer` holds. It answers for them as a node
+/// does; or, with `most`, at once with the highest of the messages asked
+/// for, as many as that, which are all a response of it has room for.
+/// The other peers answer as `manners` say, each its requests in turn,
+/// the pattern repeated. Returns the first slot of the epoch by which
+/// the range is filled, if it is within `slots`.
 fn filled_within(
     linked: &[u16],
     honest_peer: u16,
     revealed_by: Option<u16>,
     missing: u64,
+    most: Option<u64>,
     manners: &BTreeMap<u16, Vec<Manner>>,
     slots: u64,
 ) -> Option<u64> {
@@ -2426,7 +2635,9 @@ fn filled_within(
         apply(&mut serving, tick(START + slot));
         let mut queue = range_asks(&at(&mut state, slot));
         while let Some((peer, request)) = queue.pop() {
-            let response = if peer == honest_peer {
+            let response = if let (true, Some(most)) = (peer == honest_peer, most) {
+                Some(share_of(&request, &chain, most))
+            } else if peer == honest_peer {
                 let answers = apply(
                     &mut serving,
                     Event::MessageReceived {
@@ -2474,6 +2685,14 @@ proptest! {
     // nothing costs its rest. Whichever of the peers is the honest one,
     // and so wherever its turn comes in the order of the keys; whoever
     // revealed the gap; and whatever the length of the range.
+    //
+    // And whether the honest peer answers with all that is asked or
+    // with a part, the few messages a response of it has room for. Then
+    // the request after a row of its parts goes to another peer, and
+    // one that is silent costs the time of a request once more. The
+    // rows are two parts long, then four, then six, each two longer
+    // after a request that ran out: `n` such requests come before the
+    // answer numbered `(n + 1) * (n + 2)` and not before an earlier.
     #[test]
     fn with_one_honest_peer_the_range_is_filled_within_a_bounded_number_of_ticks(
         // Node 4 is the publisher and is not linked.
@@ -2483,6 +2702,8 @@ proptest! {
         // Short for the most part, and now and then longer than one
         // request may name.
         missing in prop_oneof![3 => 1_u64..12, 1 => 60_u64..70],
+        // All that is asked, or so many messages for each answer.
+        most in proptest::option::of(1_u64..=8),
         patterns in proptest::collection::vec(proptest::collection::vec(manner(), 1..4), 5),
     ) {
         let honest_peer = linked[honest_at % linked.len()];
@@ -2495,11 +2716,117 @@ proptest! {
             .collect();
         // Five other peers at two ticks each, two passes that rest three
         // ticks each, the tick of the first request and one to spare.
-        let bound = 5 * 2 + 2 * 3 + 2;
+        let reached = 5 * 2 + 2 * 3 + 2;
+        // The requests that run out between the answers of a peer that
+        // answers in parts, at two ticks each.
+        let answers = most.map_or(1, |most| missing.div_ceil(most));
+        let ran_out = (0..answers)
+            .find(|n| (n + 1) * (n + 2) >= answers)
+            .expect("fewer than there are answers");
+        let bound = reached + 2 * ran_out;
 
-        let filled = filled_within(&linked, honest_peer, revealed_by, missing, &manners, bound);
+        let filled = filled_within(
+            &linked,
+            honest_peer,
+            revealed_by,
+            missing,
+            most,
+            &manners,
+            bound,
+        );
 
         prop_assert!(filled.is_some(), "not filled within {bound} ticks");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    // One linked peer holds a range of 150 positions. Each of the others
+    // does one of five things with a request, in any pattern: it does
+    // not answer, holds nothing, is busy, or hands over one message a
+    // slot later, the highest asked for or the lowest. A peer that
+    // hands a range over so brings a message with every answer, and
+    // would have the range to itself for 150 slots. The peer that holds
+    // the range is asked for it within a number of slots that the count
+    // of the other peers bounds; that its answers fill the range in the
+    // slot they come in is held by the tests with one such peer.
+    // Whichever peer holds it; whoever revealed it; and whether or not
+    // a second range is missing on the topic, of the stream of node 5,
+    // which only those hold that hand it over, and whose requests move
+    // the turns of the topic.
+    //
+    // The bound, for `m` other peers. The range goes by the turns to
+    // each of them once at the most before it goes to the peer that
+    // holds it. Before each such request, and before the last, the
+    // peer asked first has a row of answers at a slot each: two, and
+    // two more for each request before it that came back late, so
+    // `(m + 1) * (m + 2)` in all at the most. A row can end with a
+    // request that runs out, and a request by the turns can run out:
+    // two slots each. Two passes of three rest three slots each, and
+    // the first slot and one to spare.
+    #[test]
+    fn beside_peers_that_hand_a_range_over_a_message_at_a_time_its_holder_is_asked_within_a_bound(
+        // Node 4 is the publisher and is not linked.
+        linked in proptest::sample::subsequence(vec![1_u16, 2, 3, 5, 6, 7], 1..=6),
+        holder_at in 0_usize..6,
+        revealed_at in proptest::option::of(0_usize..6),
+        // Whether a range of node 5's stream is missing too, and who
+        // revealed it.
+        second in proptest::option::of(proptest::option::of(0_usize..6)),
+        patterns in proptest::collection::vec(proptest::collection::vec(dripping(), 1..4), 5),
+    ) {
+        let (held, kept) = two_streams();
+        let missing = u64::try_from(held.len() - 1).expect("a short chain");
+        let pick = |at: usize| linked[at % linked.len()];
+        let holder = pick(holder_at);
+        let manners: BTreeMap<u16, Vec<Dripping>> = linked
+            .iter()
+            .copied()
+            .filter(|peer| *peer != holder)
+            .zip(patterns)
+            .collect();
+        let others = u64::try_from(manners.len()).expect("five at the most");
+        let bound = (others + 1) * (others + 2) + 2 * (others + 1) + 2 * others + 2 * 3 + 2;
+        prop_assert!(bound < missing);
+
+        let mut state = seeker(paced(2, 3, 8), &linked);
+        match revealed_at {
+            Some(at) => bring(&mut state, pick(at), &held[held.len() - 1]),
+            None => reveal(&mut state, &held[held.len() - 1]),
+        };
+        match second {
+            Some(Some(at)) => bring(&mut state, pick(at), &kept[kept.len() - 1]),
+            Some(None) => reveal(&mut state, &kept[kept.len() - 1]),
+            None => Vec::new(),
+        };
+        let mut turns: BTreeMap<u16, usize> = BTreeMap::new();
+        let reached = std::cell::Cell::new(false);
+        let mut script = |peer: u16, request: &RangeRequest| {
+            let chain = if is_about(request, 4) { held } else { kept };
+            if peer == holder && is_about(request, 4) {
+                reached.set(true);
+                return Reply::Never;
+            }
+            if peer == holder {
+                return Reply::AtOnce(empty(request));
+            }
+            let pattern = &manners[&peer];
+            let turn = turns.entry(peer).or_insert(0);
+            let manner = pattern[*turn % pattern.len()];
+            *turn += 1;
+            match manner {
+                Dripping::Drop { highest } => Reply::ASlotLater(drop_of(request, chain, highest)),
+                Dripping::Other(Manner::Silent) => Reply::Never,
+                Dripping::Other(Manner::Empty) => Reply::AtOnce(empty(request)),
+                Dripping::Other(Manner::Busy) => Reply::AtOnce(busy(request)),
+            }
+        };
+        let asked = |_: &NodeState| reached.get();
+
+        let (slot, _) = among_scripted(&mut state, bound, &mut script, &asked);
+
+        prop_assert!(slot.is_some(), "not asked within {bound} slots");
     }
 }
 
@@ -2522,7 +2849,18 @@ fn the_honest_peer_is_reached_behind_five_silent_ones() {
         .collect();
     // The fixture's honest peer is node 7 or another: the stream is node
     // 4's either way, and node 4 is not linked.
-    let filled =
-        filled_within(&all, honest_peer, None, 100, &manners, 18).expect("filled within the bound");
+    let filled = filled_within(&all, honest_peer, None, 100, None, &manners, 18)
+        .expect("filled within the bound");
     assert!(filled > 10, "five requests ran out first: slot {filled}");
+
+    // And with an honest peer that answers with one message at a time:
+    // sixty-five answers, between which seven requests may run out at
+    // two ticks each.
+    let bound = 18 + 2 * 7;
+    let filled = filled_within(&all, honest_peer, None, 65, Some(1), &manners, bound)
+        .expect("filled within the bound");
+    assert!(
+        filled > 18,
+        "requests ran out between its answers: slot {filled}"
+    );
 }
