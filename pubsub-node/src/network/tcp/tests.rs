@@ -1669,9 +1669,12 @@ async fn names_and_endpoints_are_looked_at_in_order_and_up_to_their_limits() {
 // The name lookups in flight are bounded, and a lookup is in flight until
 // the resolver is done with it, not until the dial stopped waiting. With
 // the one place held by a lookup that does not return, the next name is
-// given the time a lookup may take to get a place, gets none, and is an
-// endpoint that did not resolve: the resolver is not asked. When the
-// lookup that was stuck returns, names resolve again.
+// given the time a lookup may take to get a place and gets none: the
+// resolver is not asked, and the dial ends without a session. That is
+// held against neither the name nor its peer, however often it happens:
+// the next message dials again at once. When the lookup that was stuck
+// returns, the dial that waits for its place has it, and the name
+// resolves.
 #[tokio::test(start_paused = true)]
 async fn the_name_lookups_in_flight_are_bounded() {
     let world = World::new();
@@ -1689,20 +1692,56 @@ async fn the_name_lookups_in_flight_are_bounded() {
     assert!(about(started.elapsed(), five_seconds));
 
     // The dial gave up; the lookup has not returned.
-    let started = Instant::now();
-    a.send(&b.id, &link_message(1, 2)).await;
-    until_time("the dial has failed", || a.stats().dials_failed == 2).await;
-    assert!(about(started.elapsed(), five_seconds));
-    assert_eq!(world.names.asked_for(), ["stuck.example"]);
-    assert!(world.net.connects().is_empty());
-    assert!(b.nothing_delivered());
+    for round in 2..=4 {
+        let started = Instant::now();
+        a.send(&b.id, &link_message(1, 2)).await;
+        until_time("the dial has failed", || a.stats().dials_failed == round).await;
+        assert!(about(started.elapsed(), five_seconds), "round {round}");
+        assert_eq!(world.names.asked_for(), ["stuck.example"]);
+        assert!(world.net.connects().is_empty());
+        assert!(b.nothing_delivered());
+    }
+    assert_eq!(a.stats().dropped_outbound_backoff, 0, "held against nobody");
+    let waits = a.transport.shared.book().backoff.len();
+    assert_eq!(waits, 2, "the name that was asked for, and its peer");
 
-    world.names.unstick();
-    wait_out(1).await;
     let request = link_message(1, 2);
     a.send(&b.id, &request).await;
+    settle().await;
+    world.names.unstick();
     assert_eq!(b.next().await, (a.id.clone(), request));
     assert_eq!(world.names.asked_for(), ["stuck.example", "b.example"]);
+    assert_eq!(a.stats().dropped_outbound_backoff, 0);
+}
+
+// The time a lookup is given is the resolver's own. A name that waited
+// for a place has the whole of it from the moment it has the place: one
+// that waited four seconds and is then not answered is given up five
+// seconds after that, and not one second after. It was asked for and did
+// not resolve, which is a failure of the name.
+#[tokio::test(start_paused = true)]
+async fn a_name_that_waited_for_a_place_has_the_time_of_a_lookup_from_then() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.max_name_lookups = 1);
+    world.registry.set(2, vec![named("slow.example", 4000)]);
+    world.names.silence("slow.example");
+    world.registry.set(3, vec![named("stuck.example", 4000)]);
+    world.names.stick("stuck.example");
+    a.send(&identity(3), &link_message(1, 3)).await;
+    until_time("the dial has failed", || a.stats().dials_failed == 1).await;
+
+    let started = Instant::now();
+    a.send(&identity(2), &link_message(1, 2)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(world.names.asked_for(), ["stuck.example"]);
+    world.names.unstick();
+    until_time("the dial has failed", || a.stats().dials_failed == 2).await;
+    assert!(about(started.elapsed(), Duration::from_secs(9)));
+    assert_eq!(world.names.asked_for(), ["stuck.example", "slow.example"]);
+    // It waits now, and so does its peer.
+    a.send(&identity(2), &link_message(1, 2)).await;
+    settle().await;
+    assert_eq!(a.stats().dropped_outbound_backoff, 1);
 }
 
 // A lookup that was only slow gives its place back when the dial stops

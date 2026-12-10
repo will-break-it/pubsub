@@ -304,10 +304,13 @@ pub(super) struct Attempts {
     reached: Vec<Unreached>,
     /// What the dial is trying now.
     at: Option<Unreached>,
-    /// When the first of what the dial passed over, because it waits, may
-    /// be tried again: a count of milliseconds, as the transport counts.
+    /// When the first of what the dial passed over may be tried again: a
+    /// count of milliseconds, as the transport counts. Passed over is
+    /// what waits after a failure, and a name the dial could not ask for.
     passed_over: Option<u64>,
-    /// Whether the peer has endpoints the dial has not come to yet.
+    /// Whether the dial has not come to everything yet that it knows the
+    /// peer to have: an endpoint after the one it is at, or an address
+    /// after the one it is at among those a name gave.
     more_to_look_at: bool,
 }
 
@@ -320,6 +323,17 @@ impl Attempts {
         };
         self.passed_over = Some(self.passed_over.map_or(until, |soonest| soonest.min(until)));
         true
+    }
+
+    /// What the dial is at could not be tried, for no fault of its own,
+    /// and may be tried again from `now_ms` on: it is passed over, and
+    /// has not failed.
+    fn not_tried(&mut self, now_ms: u64) {
+        self.at = None;
+        let soonest = self
+            .passed_over
+            .map_or(now_ms, |soonest| soonest.min(now_ms));
+        self.passed_over = Some(soonest);
     }
 
     /// What the dial is at was not reached.
@@ -394,14 +408,15 @@ impl Shared {
     ///
     /// Without a session the peer waits too, and that is a failure of
     /// the peer, except when the dial tried nothing because everything
-    /// it could try waits: then the peer is left alone until the first
-    /// of that may be tried again, and has not failed.
+    /// it could try was passed over: then the peer is left alone until
+    /// the first of that may be tried again, and has not failed.
     ///
     /// The failures of one dial share one random part, so that a peer
     /// with one address may be dialled again at the moment the address
-    /// may. When the dial's time ran out with endpoints it had not come
-    /// to, the addresses it did try wait twice as long as the peer: the
-    /// next dial passes them over, and comes to the others.
+    /// may. When the dial's time ran out with endpoints or addresses it
+    /// had not come to, what it did try waits twice as long as the peer
+    /// does now, however often either failed before: the dial that
+    /// follows the peer's wait passes it over, and comes to the others.
     ///
     /// Returns how long the peer waits, if it does. A node that is
     /// shutting down dials nobody again, and remembers nothing.
@@ -429,37 +444,45 @@ impl Shared {
                 return None;
             }
             if let Some(until) = attempts.passed_over {
-                book.backoff.hold(whom, until, at_most);
+                if until > now {
+                    book.backoff.hold(whom, until, at_most);
+                }
                 return Some(Duration::from_millis(until.saturating_sub(now)));
             }
         }
         let jitter = book.backoff.jitter();
+        // The peer first: what the dial tried may have to wait by it.
+        let peer_waits = (!gave_a_session).then(|| {
+            let until = book.backoff.failed(whom, jitter, now, span, at_most);
+            until.saturating_sub(now)
+        });
         for what in attempts.failed.drain(..) {
-            let until = book
-                .backoff
+            book.backoff
                 .failed(what.clone(), jitter, now, span, at_most);
-            if twice {
-                let wait = until.saturating_sub(now);
-                let until = until.saturating_add(wait);
+            if let (true, Some(wait)) = (twice, peer_waits) {
+                // Twice the peer's wait, and not twice its own: the
+                // peer may have failed more often than it has.
+                let until = now.saturating_add(wait.saturating_mul(2));
                 book.backoff.hold(what, until, at_most);
             }
         }
-        if gave_a_session {
-            return None;
-        }
-        let until = book.backoff.failed(whom, jitter, now, span, at_most);
-        Some(Duration::from_millis(until.saturating_sub(now)))
+        peer_waits.map(Duration::from_millis)
     }
 }
 
 /// The socket addresses of `target`, at most as many as a name may give.
 /// None for a name that does not resolve in time, or gives no address,
-/// and none for a name that waits after it did not resolve.
+/// none for a name that waits after it did not resolve, and none for a
+/// name that could not be asked for.
 ///
-/// A name is looked up in one of the places for lookups in flight, and
-/// the time a lookup is given covers the wait for a place: with every
-/// place held by a lookup that has not returned, the name is one that did
-/// not resolve, and the resolver is not asked.
+/// A name is looked up in one of the places for lookups in flight. It
+/// waits for a place for as long as a lookup is given, and has that time
+/// again, whole, for the lookup once it has the place. With every place
+/// held by a lookup that has not returned, the resolver is not asked, and
+/// the name has not failed: whether it resolves is not known, and the
+/// places are held by the names of other peers, which whoever wrote those
+/// registry entries can have never resolve. The name is passed over, and
+/// the peer is not held to a wait for it.
 async fn addresses_of(
     shared: &Shared,
     peer: &PeerId,
@@ -475,21 +498,28 @@ async fn addresses_of(
             }
             attempts.at = Some(asked_for);
             let at_most = shared.limits.max_addrs_per_name;
-            let lookup = async {
-                let place = Arc::clone(&shared.lookups).acquire_owned().await.ok()?;
-                let asked = (shared.resolver)(name, port, at_most, LookupPlace(place));
-                asked.await.ok()
+            let given = shared.limits.dns_timeout;
+            let waiting = Arc::clone(&shared.lookups).acquire_owned();
+            let Ok(Ok(place)) = timeout(given, waiting).await else {
+                attempts.not_tried(shared.now_ms());
+                tracing::debug!(
+                    target: "pubsub_node::network::tcp",
+                    peer = %peer,
+                    "dial.name_not_asked",
+                );
+                return Vec::new();
             };
-            let why = match timeout(shared.limits.dns_timeout, lookup).await {
-                Ok(Some(mut found)) if !found.is_empty() => {
+            let asked = (shared.resolver)(name, port, at_most, LookupPlace(place));
+            let why = match timeout(given, asked).await {
+                Ok(Ok(mut found)) if !found.is_empty() => {
                     // Whatever the resolver was asked for, no more than
                     // this is looked at.
                     found.truncate(at_most);
                     attempts.reached();
                     return found;
                 }
-                Ok(Some(_)) => "no_address",
-                Ok(None) => "no_answer",
+                Ok(Ok(_)) => "no_address",
+                Ok(Err(_)) => "no_answer",
                 Err(_) => "not_in_time",
             };
             attempts.failed();
@@ -521,8 +551,12 @@ async fn reach<F: Fabric>(
     let endpoints = shared.directory.endpoints(peer);
     let looked_at = shared.limits.max_endpoints_per_peer.min(endpoints.len());
     for (nth, endpoint) in endpoints.iter().take(looked_at).enumerate() {
-        attempts.more_to_look_at = nth.saturating_add(1) < looked_at;
-        for addr in addresses_of(shared, peer, target_of(endpoint), attempts).await {
+        let endpoints_follow = nth.saturating_add(1) < looked_at;
+        attempts.more_to_look_at = endpoints_follow;
+        let addresses = addresses_of(shared, peer, target_of(endpoint), attempts).await;
+        let last = addresses.len().saturating_sub(1);
+        for (mth, addr) in addresses.into_iter().enumerate() {
+            attempts.more_to_look_at = endpoints_follow || mth < last;
             if !address_allowed(&addr, shared.allow_private) {
                 tracing::debug!(
                     target: "pubsub_node::network::tcp",

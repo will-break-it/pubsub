@@ -502,6 +502,97 @@ async fn a_dial_whose_time_ran_out_comes_to_the_other_endpoints_next_time() {
     assert_eq!(tried(), [2, 1, 1], "tried again");
 }
 
+// The addresses wait twice as long as the peer waits now, however often
+// each of them failed before. A peer whose session did not last has
+// failed once more than its addresses: when the dial after that runs out
+// of time among the same three, the one that follows the peer's wait
+// still passes them over and comes to the fourth.
+#[tokio::test(start_paused = true)]
+async fn a_dial_whose_time_ran_out_comes_to_the_others_though_the_peer_failed_more_often() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        seeded(settings);
+        settings.limits.dial_budget = Duration::from_secs(12);
+    });
+    let silent = [addr(20), addr(21), addr(22)];
+    let mut endpoints: Vec<_> = silent.iter().copied().map(endpoint).collect();
+    endpoints.push(endpoint(addr(2)));
+    world.registry.set(2, endpoints);
+    for address in silent {
+        world.net.make_silent(address);
+    }
+    let two = world.net.listen(addr(2));
+    let mut wait_after = waits_under(SEED);
+    let tried = || silent.map(|address| connects_to(&world, address));
+
+    // Out of time among the three; then to the fourth, and the session
+    // is ended at once: the second failure of the peer in a row.
+    a.send(&identity(2), &link_message(1, 2)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    settle().await;
+    let failed = Instant::now();
+    tokio::time::sleep_until(failed + wait_after(0)).await;
+    a.send(&identity(2), &link_message(1, 2)).await;
+    let raw = accept_as(&two, 2).await;
+    end(&a, raw, 2).await;
+    let ended = Instant::now();
+    assert_eq!(tried(), [1, 1, 1]);
+
+    // The three wait no more by now, and use up the next dial's time:
+    // their second failure, and the third of the peer.
+    tokio::time::sleep_until(ended + wait_after(1)).await;
+    a.send(&identity(2), &link_message(1, 2)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    settle().await;
+    let failed = Instant::now();
+    let wait = wait_after(2);
+    assert_eq!(tried(), [2, 2, 2]);
+    assert_eq!(a.stats().dials_failed, 2);
+
+    tokio::time::sleep_until(failed + wait).await;
+    a.send(&identity(2), &link_message(1, 2)).await;
+    let _raw = accept_as(&two, 2).await;
+    assert_eq!(tried(), [2, 2, 2], "passed over");
+    assert_eq!(connects_to(&world, addr(2)), 2);
+}
+
+// The rule holds among the addresses of one name as among endpoints: a
+// dial whose time ran out before it had come to every address a name
+// gave comes to the others the next time.
+#[tokio::test(start_paused = true)]
+async fn a_dial_whose_time_ran_out_comes_to_the_other_addresses_of_a_name_next_time() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        no_session_is_too_short(settings);
+        settings.limits.dial_budget = Duration::from_secs(12);
+    });
+    let silent = [addr(20), addr(21), addr(22)];
+    world.registry.set(2, vec![named("two.example", 4000)]);
+    world
+        .names
+        .know("two.example", &[silent[0], silent[1], silent[2], addr(2)]);
+    for address in silent {
+        world.net.make_silent(address);
+    }
+    let two = world.net.listen(addr(2));
+    let mut wait_after = waits_under(SEED);
+    let tried = || silent.map(|address| connects_to(&world, address));
+
+    a.send(&identity(2), &link_message(1, 2)).await;
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    settle().await;
+    let failed = Instant::now();
+    let wait = wait_after(0);
+    assert_eq!(a.stats().dials_failed, 1);
+    assert_eq!(tried(), [1, 1, 1]);
+    assert_eq!(connects_to(&world, addr(2)), 0, "not come to");
+
+    tokio::time::sleep_until(failed + wait).await;
+    a.send(&identity(2), &link_message(1, 2)).await;
+    let _raw = accept_as(&two, 2).await;
+    assert_eq!(tried(), [1, 1, 1], "passed over");
+}
+
 // A dial that came to every endpoint of the peer and reached it at none
 // has them wait as long as the peer and no longer: when the peer may be
 // dialled again, so may each of them, in the registry's order.

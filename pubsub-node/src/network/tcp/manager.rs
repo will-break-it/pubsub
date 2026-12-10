@@ -488,22 +488,14 @@ impl Shared {
         if self.wants_room(&table, peer, session.dialled) {
             let room = self.make_room(&mut table, peer, session.dialled, linked, now_ms);
             if let Room::None(not_taken) = room {
-                // The dial this session came of is over, and what waited
-                // for it has no session to be written on.
-                let waited = match table.peers.get_mut(peer) {
-                    Some(entry) if session.dialled => entry.dial.take(),
-                    _ => None,
-                };
-                if table.peers.get(peer).is_some_and(|e| e.dial.is_none()) {
-                    table.peers.remove(peer);
-                }
                 drop(table);
-                let dropped = waited.map_or(0, |dial| dial.waiting.len());
-                self.stats.dropped_outbound_dial_failed.add_many(dropped);
                 if session.dialled {
-                    // The peer was reached and the node has no room for
-                    // it: it does not dial it again at once.
-                    self.peer_failed(peer);
+                    // The dial this session came of ended without a
+                    // session: what waited for it has none to be written
+                    // on. The peer was reached and the node has no room
+                    // for it, so it does not dial it again at once.
+                    let wait = self.peer_failed(peer);
+                    self.dial_failed(peer, "no_room", Some(wait));
                 }
                 return not_taken;
             }

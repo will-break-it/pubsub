@@ -252,13 +252,14 @@ pub struct TransportLimits {
     pub handshake_timeout: Duration,
     /// How long opening a connection to one address is given.
     pub connect_timeout: Duration,
-    /// How long resolving one host name is given, the wait for a place
-    /// among the lookups in flight included.
+    /// How long resolving one host name is given, and how long a name
+    /// waits before that for a place among the lookups in flight.
     pub dns_timeout: Duration,
     /// How many name lookups may be in flight at once. A lookup the dial
     /// stopped waiting for is in flight until the system's resolver
     /// returns, and holds its place until then. A name that gets no place
-    /// in the time a lookup is given is one that did not resolve.
+    /// in the time a lookup is given is not asked for by that dial, and
+    /// that is held against neither the name nor its peer.
     pub max_name_lookups: usize,
     /// How long one dial is given over all the endpoints of a peer.
     pub dial_budget: Duration,
@@ -529,7 +530,9 @@ pub struct TransportStats {
     /// Connections this node opened whose handshake did not complete.
     pub handshakes_failed_outbound: u64,
     /// Dials that ended without a session: no endpoint, no address that
-    /// may be dialled, no connection, no handshake, or no time left.
+    /// may be dialled, no connection, no handshake, no time left, or a
+    /// session the node did not take, for want of room or because the
+    /// peer is left alone.
     pub dials_failed: u64,
     /// Protocol messages delivered to the node.
     pub frames_in: u64,
