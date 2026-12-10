@@ -91,6 +91,12 @@ fn remembering_verifier() -> Arc<RememberingVerifier> {
     }))
 }
 
+/// The remembering verifier, for the states another file builds for its
+/// own properties.
+pub(super) fn shared_verifier() -> Arc<dyn Verifier> {
+    remembering_verifier()
+}
+
 /// One numbered node: its signer and its identity.
 pub(super) struct Member {
     pub(super) signer: Arc<RememberingSigner>,
