@@ -2906,6 +2906,18 @@ is `unknown_command` whatever else the request holds (F341); the hub's
 has 2,514 tests where it had 2,494, and `tests/control_interface.rs` 30
 where it had 23.
 
+**Note (the check of the fixes of the WP27 review)**: the check found
+the fix of F351 open in one way and three things in the records, and
+each was confirmed and dealt with (`analysis.md`, addendum 57, F355 to
+F358; `deviations.md`, W27-19). What changed for whoever uses the
+interface: the proof a TCP connection answers the challenge with is of
+the challenge and of the connection's two ends, the address and port of
+each side as its own socket has them, so a proof lets nobody in on
+another connection (F355); a connection that is forwarded to the node's
+port is therefore refused, and the page says to forward the Unix
+socket. Like the challenge itself this departs from DESIGN 15.4 and is
+the owner's to confirm.
+
 ---
 
 ## WP28 — Runtime assembly and `run`

@@ -9705,11 +9705,12 @@ in hexadecimal.
   of a TCP connection, `{"challenge":"<64 hexadecimal digits>"}`, 32
   bytes of the system's random source drawn for that connection. The
   client answers `{"proof":"<64 hexadecimal digits>"}`: HMAC-SHA-256
-  with the token's characters as the key and the challenge's 64 digits,
-  as text, as the message. HMAC is written out over `sha2` in
+  with the token's characters as the key and, as the message, the
+  challenge's 64 digits, a space, the client's end, a space and the
+  node's end, all as text. HMAC is written out over `sha2` in
   `src/control/token.rs` (RFC 2104), held by three test cases of RFC
   4231; no dependency was added. This departs from the design's line, and
-  `analysis.md` has why (F339): the design's line hands the token to
+  `analysis.md` has why (F351): the design's line hands the token to
   whoever listens on the port, and on the loopback interface any user
   of the machine can listen on it while the node is not running. The
   package first built the design's line; the review found it (W27-18,
@@ -9717,6 +9718,31 @@ in hexadecimal.
   names, would replace a file the operator may have written and would
   put the token into every client's file again at each start; it is the
   owner's to choose it instead.
+- The proof is of one connection (`Ends`). An end is the address and
+  port of one side as text, `127.0.0.1:50000` or `[::1]:50000`, an
+  address of version 4 always in that form. Each side reads the two
+  ends from its own socket, and the node does not ask for them: the
+  client's are its local and its peer address, the node's its peer and
+  its local address. The first form of the challenge had the proof of
+  the challenge alone, and the check of the review's fixes found what
+  that left (W27-19; `analysis.md`, F355): a listener that had taken
+  the node's port could keep a client's connection, let the node
+  start, and be let in by handing the node's challenge to the client
+  and the client's proof to the node. The client's proof now names the
+  client's connection, and the node expects that of the connection it
+  accepted, which is the listener's own from another port. A system
+  has no two TCP connections at once with the same two ends, so the
+  listener has no way to the node from the client's port while the
+  client is there. A connection that is forwarded to the node, by an
+  SSH tunnel or a proxy, is refused for the same reason, and the page
+  says to forward the Unix socket. A TCP connection whose ends the
+  system does not tell is closed unasked.
+- What the proof does not do: it does not show the client that what
+  answers is the node. A process on the node's port can answer as it
+  likes and is handed what the client sends; it cannot pass it on to
+  the node. `node_id` in `hello` tells nothing here, being the node's
+  public key. A proof in the other direction would be a further line
+  of the protocol and is not built.
 - A connection that does not prove the token is written one line,
   `{"ok":false,"code":"unauthorized",…}`, and closed. The code is new.
   The line is the same for no answer, a wrong proof, a line that is no
@@ -9865,8 +9891,11 @@ end of a settling time shows the status as it then is, seen before or
 not. A change that arrives at that very moment is shown with it and
 does not wait; one that the task meets when a tick or a watcher wakes
 it still starts a settling time, as above. No change waits longer than
-25 ms to be shown, and a status that changes without end is shown every
-25 ms.
+25 ms to be shown. A status that changes without end is shown 25 ms
+after each first change not yet shown, so the time from one status to
+the next is 25 ms and the time until the next change: every 30 ms with a
+change every 10 ms. This entry said "every 25 ms" until the check of the
+review's fixes (W27-19; `analysis.md`, F358).
 
 ### W27-12 — `shutdown` tells the runtime and stops nothing
 
@@ -9941,7 +9970,8 @@ another node's socket that took the path is left.
 streams; `ClientError { Io, Refused, Protocol(String) }`.
 
 **Built**: `connect(addr, token_file)`, which answers the challenge of a
-TCP address itself and never writes the token (`ClientError::NoChallenge`
+TCP address itself, with the two ends of its own connection, and never
+writes the token (`ClientError::NoChallenge`
 if what listens there asks for anything else); `equivocation`,
 `messages`, `request` (any request, for `ctl`) and `over` (any stream,
 for tests) beside the design's methods;
@@ -10201,3 +10231,66 @@ changes, and each made at least one test fail:
 
 The files proptest wrote for the failing properties were removed after
 the runs, and none is in the tree.
+
+### W27-19 — the check of the review's fixes, and what was changed for it
+
+The check read the commits `f789eca..a29bfee` and found the fix of the
+token (W27-18, 13) open in one way, with three things in the records.
+`analysis.md`, addendum 57, has them as F355 to F358 with how each was
+checked. All four hold.
+
+1. **A listener that kept a client's connection was let in** (F355,
+   major). The proof was of the challenge alone, so whoever stood
+   between a waiting client and the node could hand the one's
+   challenge and the other's proof across. The proof is now of the
+   challenge and of the connection's two ends (W27-7). `Token::proof`
+   and `TokenCheck::accepts` take the `Ends`; `Ends` is new;
+   `Shared::admit_unproven` takes the ends of the connection it takes
+   in. This is a second change to what crosses a connection that
+   DESIGN 15.4 does not have, and is the owner's to confirm with the
+   first.
+2. **The records of the token said more than was built** (F356). The
+   page, F351 and W27-7 state what the proof protects against and what
+   it does not; the advice to check `node_id` is gone.
+3. **W27-7 named F339 for the token's finding** (F357). It names F351.
+4. **"Shown every 25 milliseconds"** (F358). The page, W27-11, F339 and
+   the comment at `pump_status` say what is built: 25 ms after the
+   first change not yet shown.
+
+**What is left as it is, with the reason.** The client has no deadline
+of its own for the challenge: with the proof bound to the connection
+the wait gives a listener nothing, and it is the caller's to bound, as
+before. No new token at every start (W27-7). DESIGN 15.4 and appendix
+E 2.6 are not edited; they are the owner's.
+
+**Tests, and their order.** The test of the relay,
+`a_listener_that_passes_the_challenge_on_to_a_waiting_client_is_not_let_in`
+in `tests/control_interface.rs`, was written first and failed at
+`30ddcd9`: the listener's `hello` was answered. It binds a port, takes
+the client's connection, gives the port up, starts the node there and
+hands challenge and proof across; it also asks the system for a second
+connection from the client's port and is refused. Written with the
+change: three tests of the token (the proof's two test values, computed
+apart from the code; an end's one form; the proof of a connection that
+differs in anything of either end), four more first lines that are
+refused in the server's table (the proof of the node's challenge on
+other ends), and, over the loopback interface, a proof written by hand
+with the ends the other way round or one port changed. Each was then
+held against a single change to the code, in a copy outside the
+checkout: eight changes, and each made at least one test fail.
+
+- The proof of the challenge alone, as it was: the relay is let in,
+  and six tests fail.
+- The client's port left out of the proof: the relay is let in.
+- The node's end left out, or written in the client's place.
+- The node's side, or the client's, reading its two ends the other way
+  round: no client is let in, and only the tests over the loopback
+  interface see it.
+- The node's end written first; an address of version 4 left in the
+  form a socket of version 6 shows it in: the tests of the token only.
+
+**Counts.** 2,516 tests in the library where 2,514 were, 32 in
+`tests/control_interface.rs` where 30 were; the six of the pin pass
+with their recorded digests, and `Cargo.lock` is as it was. The three
+tests over the loopback interface that this entry adds or changes were
+run 40 times over without a failure.

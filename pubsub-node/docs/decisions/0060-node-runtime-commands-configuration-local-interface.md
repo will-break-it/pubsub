@@ -541,9 +541,15 @@ server, and `ctl` is the client.
 - A TCP connection first proves that it knows the token, within five
   seconds, and is otherwise told `unauthorized` and closed. The token is
   never written on a connection: the node writes a challenge it draws
-  for the connection, and the client answers with HMAC-SHA-256 of the
-  challenge under the token. So whoever listens on the node's port in
-  the node's place is told nothing that lets it in. The node creates
+  for the connection, and the client answers with HMAC-SHA-256, under
+  the token, of the challenge and of the connection's two ends, the
+  address and port of each side. So whoever listens on the node's port
+  in the node's place is not told the token, and the proof a client
+  gives it is of the client's connection and lets it in on no other,
+  also if it hands the node's own challenge to the client. A
+  connection that is forwarded to the node is refused for the same
+  reason. Nothing shows the client that what answers is the node. The
+  node creates
   the token file with mode 0600, refuses one that is open to group or
   other or that holds a secret key, and never logs or prints the token.
 - A TCP connection has one of the 64 places only once it has proven the
@@ -561,7 +567,7 @@ server, and `ctl` is the client.
 ### Where the design documents differ, and what was built
 
 The differences are recorded in `specs/018-cip-reference-node/deviations.md`,
-W27-1 to W27-18, each with its reason. In short: a handle on the node,
+W27-1 to W27-19, each with its reason. In short: a handle on the node,
 because `Node::shutdown` consumes it (W27-2); the three queries answered
 in full where the plan left them for WP36 (W27-3); a bound in bytes on a
 page of `messages` and on the hub's ring (W27-4, W27-5); `id` and
@@ -578,9 +584,13 @@ written first, except for the fixtures and two tests; what stands in for
 the order, and the single changes each test was shown to fail for, are
 in W27-16. The review of the package found sixteen things, four of them
 major; what each was and what was changed for it is in W27-18 and in
-`analysis.md`, addendum 56 (F339 to F354). The challenge in place of the
-token's line is the one change that departs from DESIGN 15.4 in what
-crosses a connection, and is put to the owner there (F351).
+`analysis.md`, addendum 56 (F339 to F354). The check of those fixes
+found the proof of the challenge alone open to a listener that hands
+challenge and proof across, and three things in the records; the proof
+is of the connection's two ends as well since then (W27-19; addendum
+57, F355 to F358). The challenge in place of the token's line, with the
+ends in its proof, is the one change that departs from DESIGN 15.4 in
+what crosses a connection, and is put to the owner there (F351, F355).
 
 ## Consequences
 
