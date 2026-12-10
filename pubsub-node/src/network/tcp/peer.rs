@@ -18,6 +18,21 @@
 //! before the messages of the recovery exchange. It seals each frame when
 //! it writes it, and gives a frame a bounded time to be written.
 //!
+//! What a peer may send in a given time is bounded for each class of
+//! frame, on each session, by a count that fills again as time passes
+//! ([`TokenBucket`]). A frame beyond it is not dropped: the reader holds
+//! it, and reads nothing more, until the count allows it, so the peer's
+//! sends back up behind it in the peer's own queues. A Ping and a Pong
+//! count as link messages do. Two counts hold nothing back: a Ping
+//! beyond what is answered is read and not answered, and a message of a
+//! kind this code does not know, which is skipped, is a violation beyond
+//! its count.
+//!
+//! A session that has written nothing for a time writes a Ping, and a
+//! Ping is answered with a Pong. So a peer that is there is heard from,
+//! and a session that waits longer than `dead_after` for a frame of its
+//! peer is closed with `Close(Timeout)`.
+//!
 //! Neither loop waits for the other. The runtime stops a task that has
 //! done so many operations without a wait, and a reader whose peer sends
 //! without pause is stopped that way every time it runs; were the writer
@@ -45,8 +60,9 @@
 //! - The node closes the session itself: another session with the same
 //!   peer stays in its place (`Close(Duplicate)`), the node's state
 //!   reported the peer (`Close(Violation)`), the peer let as many link
-//!   messages wait as their queue holds (`Close(Timeout)`), or the node
-//!   shuts down (`Close(Shutdown)`, after the link messages and the
+//!   messages wait as their queue holds or sent no frame for as long as
+//!   a Ping has to be answered in (`Close(Timeout)`), or the node shuts
+//!   down (`Close(Shutdown)`, after the link messages and the
 //!   published messages that waited).
 //! - The peer says `Close`: the session ends.
 //!
@@ -63,13 +79,14 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::{watch, Notify};
 use tokio::task::unconstrained;
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use super::dial::fresh_secret;
 use super::frame::{
-    close_payload, parse_payload, CloseReason, FrameError, FramePayload, Opener, Sealer, LEN_LEN,
+    close_payload, parse_payload, ping_payload, pong_payload, CloseReason, FrameError,
+    FramePayload, Opener, Sealer, LEN_LEN,
 };
-use super::limits::QueueBound;
+use super::limits::{QueueBound, TokenBucket, TransportLimits};
 use super::manager::Installed;
 use super::session::{Hello, Responder, SessionKeys, FINISH_LEN, HELLO_LEN};
 use super::Shared;
@@ -437,13 +454,14 @@ enum End {
 /// What an opened frame asks of the session.
 #[derive(Debug, PartialEq, Eq)]
 enum Read {
-    /// A protocol message for the node.
-    Deliver(Message),
+    /// A protocol message for the node, of this class.
+    Deliver(FrameClass, Message),
     /// A protocol message of a kind this code does not know: skipped.
     UnknownKind,
-    /// A frame that asks for nothing: a Ping or a Pong. Keep-alive is not
-    /// built yet; either is read and dropped.
-    Nothing,
+    /// A Ping, to answer with a Pong that repeats this nonce.
+    Ping(u64),
+    /// A Pong. It asks for nothing: that it arrived is all it says.
+    Pong,
     /// The peer closes the session.
     Close,
     /// The frame is malformed. The peer wrote it: its tag verified.
@@ -458,15 +476,19 @@ enum Read {
 fn interpret(payload: &[u8]) -> Read {
     match parse_payload(payload) {
         Err(_) => Read::Violation,
-        Ok(FramePayload::Ping(_) | FramePayload::Pong(_)) => Read::Nothing,
+        Ok(FramePayload::Ping(nonce)) => Read::Ping(nonce),
+        Ok(FramePayload::Pong(_)) => Read::Pong,
         Ok(FramePayload::Close(_)) => Read::Close,
         Ok(FramePayload::Protocol(bytes)) => match wire::decode(bytes) {
             Err(_) => Read::Violation,
             Ok(Decoded::UnknownKind(_)) => Read::UnknownKind,
-            Ok(Decoded::Message(message)) => match convert::from_wire(message) {
-                Ok(message) => Read::Deliver(message),
-                Err(_) => Read::Violation,
-            },
+            Ok(Decoded::Message(message)) => {
+                let class = message.class();
+                match convert::from_wire(message) {
+                    Ok(message) => Read::Deliver(class, message),
+                    Err(_) => Read::Violation,
+                }
+            }
         },
     }
 }
@@ -595,8 +617,94 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     }
 }
 
+/// What the peer of one session may send in a given time, by class.
+struct Allowance {
+    /// The moment the counts take their time from.
+    since: Instant,
+    control: TokenBucket,
+    data_frames: TokenBucket,
+    data_bytes: TokenBucket,
+    requests: TokenBucket,
+    responses: TokenBucket,
+    response_bytes: TokenBucket,
+    pings: TokenBucket,
+    unknown_kinds: TokenBucket,
+}
+
+impl Allowance {
+    /// Everything a session may be sent at once, from now.
+    fn new(limits: &TransportLimits) -> Self {
+        let full = |rate| TokenBucket::new(rate, 0);
+        Self {
+            since: Instant::now(),
+            control: full(limits.control_in),
+            data_frames: full(limits.data_in_frames),
+            data_bytes: full(limits.data_in_bytes),
+            requests: full(limits.recovery_request_in),
+            responses: full(limits.recovery_response_in_frames),
+            response_bytes: full(limits.recovery_response_in_bytes),
+            pings: full(limits.ping_in),
+            unknown_kinds: full(limits.unknown_kind_in),
+        }
+    }
+
+    /// The time, as the counts read it.
+    fn now(&self) -> u64 {
+        u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Takes `n` of `bucket` when it has as many, and waits until then.
+    /// `true` when it waited.
+    async fn wait_for(since: Instant, bucket: &mut TokenBucket, n: u64) -> bool {
+        let mut waited = false;
+        loop {
+            let now = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let Err(wait) = bucket.take(n, now) else {
+                return waited;
+            };
+            waited = true;
+            // A refusal names a wait of a millisecond at least; were it
+            // ever none, this loop would still let the clock move.
+            sleep(Duration::from_millis(wait.max(1))).await;
+        }
+    }
+
+    /// Returns when the peer may have sent a message of `class` and of
+    /// `len` bytes: at once if it may, and if not when enough time has
+    /// passed. `true` when it waited.
+    async fn admit(&mut self, class: FrameClass, len: u64) -> bool {
+        let since = self.since;
+        match class {
+            FrameClass::Control => Self::wait_for(since, &mut self.control, 1).await,
+            FrameClass::Data => {
+                let frames = Self::wait_for(since, &mut self.data_frames, 1).await;
+                let bytes = Self::wait_for(since, &mut self.data_bytes, len).await;
+                frames || bytes
+            }
+            FrameClass::RecoveryRequest => Self::wait_for(since, &mut self.requests, 1).await,
+            FrameClass::RecoveryResponse => {
+                let frames = Self::wait_for(since, &mut self.responses, 1).await;
+                let bytes = Self::wait_for(since, &mut self.response_bytes, len).await;
+                frames || bytes
+            }
+        }
+    }
+}
+
 /// The reader's loop: frames off the connection, and the protocol messages
 /// among them to the node, under the identity the session authenticated.
+///
+/// A frame of the peer has to come within `dead_after` of the one before
+/// it, the whole of it: if none does the session is closed with
+/// `Close(Timeout)`. The time counts only while the reader waits for the
+/// peer.
+///
+/// Each message is counted against what the peer may send of its class
+/// ([`Allowance`]), and one beyond that waits here until it may pass; the
+/// reader reads nothing meanwhile. A Ping and a Pong count as link
+/// messages do. A Ping is answered with a Pong on `outbound`, ahead of
+/// the published messages, unless the peer sent more Pings than are
+/// answered or as many link messages wait as their queue holds.
 ///
 /// Before it delivers a message the reader takes a place in the node's
 /// window, and while it waits for one it reads nothing: the peer's sends
@@ -611,19 +719,59 @@ async fn read_frames<R: AsyncRead + Unpin>(
     shared: &Shared,
     peer: &PeerId,
     gate: &Gate,
+    outbound: &Outbound,
 ) -> End {
+    let mut allowance = Allowance::new(&shared.limits);
     loop {
-        let message = match reader.next().await.map(interpret) {
+        let Ok(frame) = timeout(shared.limits.dead_after, reader.next()).await else {
+            shared.stats.sessions_timed_out.add();
+            return End::Closing(CloseReason::Timeout);
+        };
+        let (len, read) = match frame {
             Err(end) => return end,
-            Ok(Read::Violation) => return End::Violation,
-            Ok(Read::Close) => return End::ClosedByPeer,
-            Ok(Read::Nothing) => continue,
-            Ok(Read::UnknownKind) => {
-                shared.stats.unknown_kind_frames.add();
+            Ok(payload) => (payload.len(), interpret(payload)),
+        };
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        let (class, message) = match read {
+            Read::Violation => return End::Violation,
+            Read::Close => return End::ClosedByPeer,
+            Read::Pong => {
+                if allowance.admit(FrameClass::Control, len).await {
+                    shared.stats.frames_delayed_inbound.add();
+                }
                 continue;
             }
-            Ok(Read::Deliver(message)) => message,
+            Read::Ping(nonce) => {
+                if allowance.admit(FrameClass::Control, len).await {
+                    shared.stats.frames_delayed_inbound.add();
+                }
+                if allowance.pings.take(1, allowance.now()).is_ok() {
+                    let pong = pong_payload(nonce).to_vec();
+                    let bound = shared.limits.control_queue;
+                    if let Offered::Queued { .. } = outbound.offer(Lane::Control, pong, bound) {
+                        shared.stats.pongs_sent.add();
+                    }
+                }
+                continue;
+            }
+            Read::UnknownKind => {
+                shared.stats.unknown_kind_frames.add();
+                // Its bytes count as those of a published message, and it
+                // waits as one would.
+                let since = allowance.since;
+                if Allowance::wait_for(since, &mut allowance.data_bytes, len).await {
+                    shared.stats.frames_delayed_inbound.add();
+                }
+                if allowance.unknown_kinds.take(1, allowance.now()).is_err() {
+                    return End::Violation;
+                }
+                continue;
+            }
+            Read::Deliver(class, message) => (class, message),
         };
+        if allowance.admit(class, len).await {
+            shared.stats.frames_delayed_inbound.add();
+        }
         shared.window.admit().await;
         let frame = RoutingFrame {
             from: peer.clone(),
@@ -667,7 +815,8 @@ enum Writing {
 
 /// The writer's loop: payloads off the session's queues, the control
 /// frames first, each sealed when its turn comes and written within the
-/// time a frame is given.
+/// time a frame is given. When it has waited `ping_after` for a payload
+/// it writes a Ping.
 ///
 /// Meant to run outside the runtime's count of operations (the module's
 /// text says why): after [`FRAMES_PER_TURN`] frames it gives the turn
@@ -679,6 +828,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     writing: Writing,
 ) -> Stopped {
     let mut this_turn = 0u32;
+    let mut pings = 0u64;
     loop {
         if writer.in_a_frame() {
             let in_time = timeout(shared.limits.write_timeout, writer.finish_frame());
@@ -693,7 +843,16 @@ async fn write_frames<W: AsyncWrite + Unpin>(
             }
         }
         let payload = match writing {
-            Writing::On => outbound.next().await,
+            Writing::On => {
+                let waited = timeout(shared.limits.ping_after, outbound.next()).await;
+                waited.unwrap_or_else(|_| {
+                    // Nothing to write for that long: the peer is told
+                    // that this node is there, and asked to say as much.
+                    shared.stats.pings_sent.add();
+                    pings = pings.wrapping_add(1);
+                    ping_payload(pings).to_vec()
+                })
+            }
             Writing::Out => match outbound.take(false) {
                 Some(payload) => payload,
                 None => return Stopped::Flushed,
@@ -820,7 +979,7 @@ pub(super) async fn run_session<S>(
                     Some(Decision::Flush(_)) => End::Flushed,
                     Some(Decision::Open) | None => End::Lost,
                 },
-                end = read_frames(&mut reader, &shared, &peer, &gate) => end,
+                end = read_frames(&mut reader, &shared, &peer, &gate, &outbound) => end,
                 _ = unconstrained(writing) => End::Lost,
             }
         }
@@ -1011,7 +1170,8 @@ mod tests {
 
     use super::super::frame::{ping_payload, pong_payload, protocol_payload, TAG_LEN};
     use super::super::tests::{
-        identity, link_message, payload_of, published, shared_of_a_node, shared_of_no_transport,
+        catch_up, caught_up, identity, link_message, payload_of, published, shared_of_a_node,
+        shared_of_no_transport,
     };
     use super::*;
 
@@ -1359,7 +1519,8 @@ mod tests {
         let gate = Gate::default();
         gate.open();
         {
-            let mut reading = pin!(read_frames(&mut reader, &shared, &peer, &gate));
+            let outbound = Outbound::new();
+            let mut reading = pin!(read_frames(&mut reader, &shared, &peer, &gate, &outbound));
             let waits = poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx))).await;
             assert_eq!(waits, Poll::Pending, "the one place is taken");
             assert_eq!(shared.window.outstanding(), 1);
@@ -1508,10 +1669,25 @@ mod tests {
     fn what_a_payload_asks() {
         let link = link_message(1, 2);
         let message = published(1, 4, b"a payload");
-        assert_eq!(interpret(&payload_of(&link)), Read::Deliver(link));
-        assert_eq!(interpret(&payload_of(&message)), Read::Deliver(message));
-        assert_eq!(interpret(&ping_payload(7)), Read::Nothing);
-        assert_eq!(interpret(&pong_payload(7)), Read::Nothing);
+        assert_eq!(
+            interpret(&payload_of(&link)),
+            Read::Deliver(FrameClass::Control, link)
+        );
+        assert_eq!(
+            interpret(&payload_of(&message)),
+            Read::Deliver(FrameClass::Data, message)
+        );
+        let (request, response) = (catch_up(3), caught_up(3));
+        assert_eq!(
+            interpret(&payload_of(&request)),
+            Read::Deliver(FrameClass::RecoveryRequest, request)
+        );
+        assert_eq!(
+            interpret(&payload_of(&response)),
+            Read::Deliver(FrameClass::RecoveryResponse, response)
+        );
+        assert_eq!(interpret(&ping_payload(7)), Read::Ping(7));
+        assert_eq!(interpret(&pong_payload(7)), Read::Pong);
         for reason in [CloseReason::Shutdown, CloseReason::Violation] {
             assert_eq!(interpret(&close_payload(reason)), Read::Close);
         }
@@ -1804,7 +1980,7 @@ mod tests {
         fn any_payload_is_read_without_a_panic(
             payload in proptest::collection::vec(any::<u8>(), 0..512),
         ) {
-            if let Read::Deliver(message) = interpret(&payload) {
+            if let Read::Deliver(_, message) = interpret(&payload) {
                 prop_assert_eq!(payload_of(&message), payload);
             }
         }
@@ -1822,7 +1998,7 @@ mod tests {
                 *byte = to;
             }
             payload.truncate(cut.index(payload.len() + 1));
-            if let Read::Deliver(message) = interpret(&payload) {
+            if let Read::Deliver(_, message) = interpret(&payload) {
                 prop_assert_eq!(payload_of(&message), payload);
             }
         }

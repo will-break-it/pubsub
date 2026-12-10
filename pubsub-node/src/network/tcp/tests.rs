@@ -31,7 +31,7 @@ use super::frame::{
 };
 use super::session::{Hello, Initiator, Responder, SessionKeys, FINISH_LEN, HELLO_LEN, REPLY_LEN};
 use super::{
-    Shared, TcpConfig, TcpNetwork, Transport, TransportError, TransportLimits, TransportStats,
+    Rate, Shared, TcpConfig, TcpNetwork, Transport, TransportError, TransportLimits, TransportStats,
 };
 use crate::chain::{Endpoint, HostAddr};
 use crate::cip::link::Action;
@@ -48,7 +48,7 @@ use crate::network::{
 };
 use crate::peer::PeerId;
 use crate::profile::{CipProfile, DeploymentId, Profile};
-use crate::recovery::{CatchUpRequest, RecoveryMessage};
+use crate::recovery::{CatchUpRequest, CatchUpResponse, RecoveryMessage, ResponseStatus};
 use crate::topic::TopicId;
 use crate::wire::{self, convert, Decoded, LinkControl, WireMessage, MAX_FRAME_PAYLOAD};
 
@@ -118,12 +118,23 @@ fn terminated(from: u8, to: u8) -> Message {
 }
 
 /// A request of the recovery exchange, as a node sends one.
-fn catch_up(request_id: u64) -> Message {
+pub(super) fn catch_up(request_id: u64) -> Message {
     Message::Recovery(RecoveryMessage::CatchUpRequest(CatchUpRequest {
         request_id,
         epoch: EpochIndex::new(3),
         topic: topic(),
         after: None,
+    }))
+}
+
+/// An answer of the recovery exchange, as a node that holds nothing of
+/// what was asked for sends one.
+pub(super) fn caught_up(request_id: u64) -> Message {
+    Message::Recovery(RecoveryMessage::CatchUpResponse(CatchUpResponse {
+        request_id,
+        status: ResponseStatus::Empty,
+        heads: Vec::new(),
+        next: None,
     }))
 }
 
@@ -627,6 +638,22 @@ fn secret(n: u8) -> Zeroizing<[u8; 32]> {
     Zeroizing::new([n.wrapping_add(100); 32])
 }
 
+/// A rate that holds nothing back.
+fn no_limit() -> Rate {
+    Rate {
+        burst: u64::MAX,
+        refill: u64::MAX,
+        per: Duration::from_millis(1),
+    }
+}
+
+/// For a node whose peer floods it with messages of a kind nobody defined
+/// ([`Raw::flood`]): the two counts that would end the flood, lifted.
+fn floodable(settings: &mut Settings) {
+    settings.limits.unknown_kind_in = no_limit();
+    settings.limits.data_in_bytes = no_limit();
+}
+
 /// One end of a session, driven by the test.
 struct Raw {
     stream: DuplexStream,
@@ -690,8 +717,8 @@ impl Raw {
 
     /// Has this end write frames the node reads and skips, one after the
     /// other, for as long as the node takes them and the test runs: the
-    /// node's reader of this session always has something to read. What
-    /// is given back is the half the node writes to, which nothing reads
+    /// node's reader of this session always has something to read. The
+    /// node has to be one that lets it ([`floodable`]). What is given back is the half the node writes to, which nothing reads
     /// unless the test does.
     fn flood(self) -> Listening {
         let (read, mut write) = tokio::io::split(self.stream);
@@ -1990,8 +2017,8 @@ async fn a_malformed_protocol_body_closes_with_close_violation() {
 }
 
 // A protocol message of a kind this code does not know is skipped: it is
-// no violation, and the frame after it is delivered. So are a Ping and a
-// Pong, which nothing answers yet.
+// no violation, and the frame after it is delivered. So it is after a
+// Ping and a Pong; the Ping is answered, and nothing else is written.
 #[tokio::test(start_paused = true)]
 async fn an_unknown_kind_a_ping_and_a_pong_are_read_and_the_session_goes_on() {
     let world = World::new();
@@ -2012,11 +2039,13 @@ async fn an_unknown_kind_a_ping_and_a_pong_are_read_and_the_session_goes_on() {
     assert_eq!((stats.unknown_kind_frames, stats.frames_in), (1, 1));
     assert_eq!((stats.violations, stats.sessions_closed), (0, 0));
     assert_eq!(a.connected(), [identity(2)]);
-    // Nothing was written back: no Pong, no Close.
+    // The Pong for the Ping was written back, and nothing else: no Close.
+    assert_eq!(raw.next().await, Some(pong_payload(7).to_vec()));
     settle().await;
     let mut byte = [0; 1];
-    let answered = timeout(Duration::from_secs(60), raw.stream.read(&mut byte)).await;
-    assert!(answered.is_err(), "nothing in a minute");
+    let more = timeout(Duration::from_secs(1), raw.stream.read(&mut byte)).await;
+    assert!(more.is_err(), "nothing more");
+    assert_eq!((a.stats().pongs_sent, a.stats().frames_out), (1, 1));
 }
 
 // The peer's Close ends the session: the node holds none with it, writes
@@ -2250,7 +2279,7 @@ async fn a_peer_that_reads_nothing_loses_its_session_at_the_write_deadline() {
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_floods_is_still_written_to() {
     let world = World::new();
-    let a = world.start(1);
+    let a = world.start_with(1, floodable);
     world.registry.set(2, Vec::new());
     let mut listening = world.session_as(2, 1).await.flood();
     until("the flood is being read", || {
@@ -2273,7 +2302,10 @@ async fn a_peer_that_floods_is_still_written_to() {
 async fn a_peer_that_floods_and_reads_nothing_loses_its_session_at_the_write_deadline() {
     let deadline = Duration::from_secs(2);
     let world = World::new();
-    let a = world.start_with(1, |settings| settings.limits.write_timeout = deadline);
+    let a = world.start_with(1, |settings| {
+        settings.limits.write_timeout = deadline;
+        floodable(settings);
+    });
     world.registry.set(2, Vec::new());
     let raw = world.session_as(2, 1).await;
 

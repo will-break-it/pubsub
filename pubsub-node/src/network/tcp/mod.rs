@@ -34,9 +34,11 @@
 //! messages in both directions, the link handshake ahead of everything
 //! else, and is closed for a violation or because another session with
 //! the same peer stays; the node is told when a session it held ended;
-//! and a node that shuts down has what waits written first. The limits on
-//! how many sessions there are and on what a session may send, the
-//! keep-alive, and the waiting between dials are not built yet.
+//! what a peer may send in a given time is bounded, class by class; a
+//! peer of which nothing is heard loses its session; and a node that
+//! shuts down has what waits written first. The limits on how many
+//! sessions and handshakes there are, and the waiting between dials, are
+//! not built yet.
 
 pub(crate) mod dial;
 pub(crate) mod fabric;
@@ -64,7 +66,7 @@ use self::dial::Resolver;
 use self::fabric::{Fabric, TcpFabric};
 use self::frame::CloseReason;
 use self::limits::Counters;
-pub use self::limits::{QueueBound, TransportLimits, TransportStats};
+pub use self::limits::{QueueBound, Rate, TransportLimits, TransportStats};
 use self::manager::Table;
 use self::peer::{accept_session, deadline, run_session, Lane};
 use super::{

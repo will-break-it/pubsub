@@ -35,7 +35,9 @@ pub(crate) mod tcp;
 
 pub use directory::{PeerDirectory, SessionPolicy};
 pub use in_memory::InMemoryNetwork;
-pub use tcp::{QueueBound, TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats};
+pub use tcp::{
+    QueueBound, Rate, TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats,
+};
 
 /// Network-layer routing wrapper: carries a [`Message`] from a sender's
 /// [`PeerId`] to a receiver's mailbox.

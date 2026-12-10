@@ -8,16 +8,17 @@
 //! has counted since it was made: the surface a test or an operator reads
 //! in place of the log.
 //!
-//! The limits here are those of the code that exists. The limits on what a
-//! session may send in a given time, on how many sessions there are, the
-//! pace of the recovery exchange and the keep-alive come with the code
-//! that applies them.
+//! A limit on what may happen in a given time is a [`Rate`], applied by a
+//! [`TokenBucket`]: so much at once, and so much more as time passes. A
+//! bucket does no I/O and reads no clock; whoever asks it says what time
+//! it is.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
+use crate::recovery::MAX_RESPONSE_BYTES;
 use crate::wire::MAX_FRAME_PAYLOAD;
 
 /// The bound of a queue of frames: it holds no more frames than `frames`
@@ -28,6 +29,112 @@ pub struct QueueBound {
     pub frames: usize,
     /// The most bytes, over the payloads of the frames.
     pub bytes: usize,
+}
+
+/// How much of something may happen in a given time: `burst` at once, and
+/// `refill` more in every `per`, accrued evenly, up to `burst` again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rate {
+    /// How much may happen at once, after a time of none.
+    pub burst: u64,
+    /// How much more may happen in every `per`.
+    pub refill: u64,
+    /// The time `refill` is counted over.
+    pub per: Duration,
+}
+
+impl Rate {
+    /// `burst` at once and `refill` more every second.
+    #[must_use]
+    pub const fn per_second(burst: u64, refill: u64) -> Self {
+        Self {
+            burst,
+            refill,
+            per: Duration::from_secs(1),
+        }
+    }
+
+    /// The rate the transport runs with for this one: a burst of one at
+    /// least, a refill of one at least, over a millisecond at least. A
+    /// rate of nothing would stop for ever whatever it bounds.
+    const fn effective(self) -> Self {
+        Self {
+            burst: if self.burst == 0 { 1 } else { self.burst },
+            refill: if self.refill == 0 { 1 } else { self.refill },
+            per: if self.per.as_millis() == 0 {
+                Duration::from_millis(1)
+            } else {
+                self.per
+            },
+        }
+    }
+}
+
+/// What applies a [`Rate`]: a count of tokens that is full at first, is
+/// taken from, and fills again as time passes.
+///
+/// Time is a count of milliseconds the caller gives, from whatever moment
+/// it likes; a count that goes back is read as no time having passed. The
+/// arithmetic is in 128 bits and saturates: no rate and no time makes it
+/// overflow or panic.
+#[derive(Clone, Debug)]
+pub(crate) struct TokenBucket {
+    /// What one token is worth in the unit the bucket counts in: the
+    /// milliseconds of the rate's `per`, so that a millisecond is worth
+    /// `refill` units and nothing is lost to rounding.
+    token: u128,
+    /// The units of a full bucket.
+    capacity: u128,
+    /// The units a millisecond brings.
+    refill: u128,
+    /// The units there are.
+    credit: u128,
+    /// When the units were last counted.
+    last_ms: u64,
+}
+
+impl TokenBucket {
+    /// A full bucket of `rate` at `now_ms`.
+    pub(crate) fn new(rate: Rate, now_ms: u64) -> Self {
+        let token = rate.per.as_millis().max(1);
+        let capacity = u128::from(rate.burst).saturating_mul(token);
+        Self {
+            token,
+            capacity,
+            refill: u128::from(rate.refill),
+            credit: capacity,
+            last_ms: now_ms,
+        }
+    }
+
+    /// Counts in what the time since the last count brought.
+    fn refilled(&mut self, now_ms: u64) {
+        let elapsed = u128::from(now_ms.saturating_sub(self.last_ms));
+        let gained = elapsed.saturating_mul(self.refill);
+        self.credit = self.credit.saturating_add(gained).min(self.capacity);
+        self.last_ms = self.last_ms.max(now_ms);
+    }
+
+    /// Takes `n` tokens if there are as many; if not, takes none and says
+    /// in how many milliseconds there will be, were nothing taken
+    /// meanwhile: asked again then, it gives them, and asked a
+    /// millisecond sooner it does not.
+    ///
+    /// More than the bucket holds is asked as all it holds: a frame larger
+    /// than a burst passes when the bucket is full, and empties it.
+    pub(crate) fn take(&mut self, n: u64, now_ms: u64) -> Result<(), u64> {
+        self.refilled(now_ms);
+        let need = u128::from(n).saturating_mul(self.token).min(self.capacity);
+        if self.credit >= need {
+            self.credit = self.credit.saturating_sub(need);
+            return Ok(());
+        }
+        let short = need.saturating_sub(self.credit);
+        if self.refill == 0 {
+            return Err(u64::MAX);
+        }
+        Err(u64::try_from(short.div_ceil(self.refill)).unwrap_or(u64::MAX))
+    }
 }
 
 /// The bounds of the transport.
@@ -72,6 +179,40 @@ pub struct TransportLimits {
     /// bound on a peer that has gone silent: a connection takes a small
     /// frame into its buffer at once, whoever is at the other end.
     pub write_timeout: Duration,
+    /// How long a session may have written nothing before it writes a
+    /// Ping. A peer that is there answers each with a Pong, and both are
+    /// frames the other side hears.
+    pub ping_after: Duration,
+    /// How long a session may wait for a frame of its peer, of whatever
+    /// kind, before it is closed with `Close(Timeout)`: the time a Ping
+    /// has to be answered in. Counted while the session waits for the
+    /// peer, not while it holds a frame back for the node or for a limit.
+    pub dead_after: Duration,
+    /// The link messages a peer may send on one session.
+    pub control_in: Rate,
+    /// The published messages a peer may send on one session.
+    pub data_in_frames: Rate,
+    /// The bytes of the published messages a peer may send on one
+    /// session. A message of a kind this code does not know is counted
+    /// here too.
+    pub data_in_bytes: Rate,
+    /// The requests of the recovery exchange a peer may send on one
+    /// session: two at once, as a requester has two outstanding with one
+    /// peer at most.
+    pub recovery_request_in: Rate,
+    /// The answers of the recovery exchange a peer may send on one
+    /// session: two at once, as the node has two requests outstanding
+    /// with one peer at most.
+    pub recovery_response_in_frames: Rate,
+    /// The bytes of those answers: at once, what two of the largest take.
+    pub recovery_response_in_bytes: Rate,
+    /// The Pings of a peer that are answered. One beyond is read and not
+    /// answered.
+    pub ping_in: Rate,
+    /// The messages of a kind this code does not know that a peer may
+    /// send on one session. Each is skipped; one beyond this is a
+    /// violation, and closes the session as one.
+    pub unknown_kind_in: Rate,
     /// How long a session that this node closes is given to write what it
     /// was writing and its Close, and to see the peer close in turn.
     pub close_drain: Duration,
@@ -102,6 +243,13 @@ pub struct TransportLimits {
     pub dial_queue_age: Duration,
 }
 
+/// A mebibyte, as a count of bytes or of tokens.
+const MIB: u64 = 1_048_576;
+
+/// What the largest answer of the recovery exchange takes in a frame: the
+/// messages it embeds and what surrounds them.
+const LARGEST_RESPONSE: u64 = MAX_RESPONSE_BYTES as u64 + 1_024;
+
 impl Default for TransportLimits {
     fn default() -> Self {
         Self {
@@ -116,6 +264,24 @@ impl Default for TransportLimits {
             max_endpoints_per_peer: 4,
             max_addrs_per_name: 4,
             write_timeout: Duration::from_secs(30),
+            ping_after: Duration::from_secs(20),
+            dead_after: Duration::from_secs(60),
+            control_in: Rate::per_second(256, 32),
+            data_in_frames: Rate::per_second(2_048, 256),
+            data_in_bytes: Rate::per_second(8 * MIB, MIB),
+            recovery_request_in: Rate::per_second(2, 4),
+            recovery_response_in_frames: Rate::per_second(2, 16),
+            recovery_response_in_bytes: Rate::per_second(2 * LARGEST_RESPONSE, 4 * MIB),
+            ping_in: Rate {
+                burst: 4,
+                refill: 1,
+                per: Duration::from_secs(5),
+            },
+            unknown_kind_in: Rate {
+                burst: 1_024,
+                refill: 1_024,
+                per: Duration::from_secs(60),
+            },
             close_drain: Duration::from_secs(2),
             inbound_window: 1_024,
             control_queue: QueueBound {
@@ -148,6 +314,8 @@ impl TransportLimits {
     ///   are at most what a semaphore counts.
     /// - Each of a session's three queues holds one frame at least.
     /// - Each queue has room, in bytes, for one frame of the largest size.
+    /// - Each rate has a burst of one at least and brings one at least,
+    ///   over a millisecond at least.
     ///
     /// Every other value is taken as it is. A deadline of no time refuses
     /// what it bounds, and one too long for the clock to count to
@@ -167,6 +335,18 @@ impl TransportLimits {
             queue.bytes = queue.bytes.max(self.max_frame_payload);
         }
         self.dial_queue.bytes = self.dial_queue.bytes.max(self.max_frame_payload);
+        for rate in [
+            &mut self.control_in,
+            &mut self.data_in_frames,
+            &mut self.data_in_bytes,
+            &mut self.recovery_request_in,
+            &mut self.recovery_response_in_frames,
+            &mut self.recovery_response_in_bytes,
+            &mut self.ping_in,
+            &mut self.unknown_kind_in,
+        ] {
+            *rate = rate.effective();
+        }
         self
     }
 }
@@ -234,6 +414,17 @@ pub struct TransportStats {
     pub dropped_outbound_session_ended: u64,
     /// Frames the node addressed to itself, dropped.
     pub dropped_self: u64,
+    /// Pings written, each after a time in which the session wrote
+    /// nothing.
+    pub pings_sent: u64,
+    /// Pongs queued in answer to a peer's Ping.
+    pub pongs_sent: u64,
+    /// Sessions closed with `Close(Timeout)` because no frame of the peer
+    /// came for as long as a Ping has to be answered in.
+    pub sessions_timed_out: u64,
+    /// Frames a session held back, reading nothing meanwhile, because its
+    /// peer had sent more of their class than it may in the time.
+    pub frames_delayed_inbound: u64,
 }
 
 /// The counts behind a [`TransportStats`], each one an atomic so that every
@@ -260,6 +451,10 @@ pub(crate) struct Counters {
     pub(crate) dropped_outbound_expired: Count,
     pub(crate) dropped_outbound_session_ended: Count,
     pub(crate) dropped_self: Count,
+    pub(crate) pings_sent: Count,
+    pub(crate) pongs_sent: Count,
+    pub(crate) sessions_timed_out: Count,
+    pub(crate) frames_delayed_inbound: Count,
 }
 
 impl Counters {
@@ -286,6 +481,10 @@ impl Counters {
             dropped_outbound_expired: self.dropped_outbound_expired.get(),
             dropped_outbound_session_ended: self.dropped_outbound_session_ended.get(),
             dropped_self: self.dropped_self.get(),
+            pings_sent: self.pings_sent.get(),
+            pongs_sent: self.pongs_sent.get(),
+            sessions_timed_out: self.sessions_timed_out.get(),
+            frames_delayed_inbound: self.frames_delayed_inbound.get(),
         }
     }
 }
@@ -316,9 +515,10 @@ impl Count {
 mod tests {
     use std::time::Duration;
 
+    use proptest::prelude::*;
     use tokio::sync::Semaphore;
 
-    use super::{Counters, QueueBound, TransportLimits, TransportStats};
+    use super::{Counters, QueueBound, Rate, TokenBucket, TransportLimits, TransportStats};
     use crate::wire::MAX_FRAME_PAYLOAD;
 
     // The defaults are the values the reference implementation runs with,
@@ -369,7 +569,214 @@ mod tests {
             }
         );
         assert_eq!(limits.dial_queue_age, Duration::from_secs(30));
+        assert_eq!(limits.ping_after, Duration::from_secs(20));
+        assert_eq!(limits.dead_after, Duration::from_secs(60));
+        let second = Duration::from_secs(1);
+        let rate = |burst, refill, per| Rate { burst, refill, per };
+        assert_eq!(limits.control_in, rate(256, 32, second));
+        assert_eq!(limits.data_in_frames, rate(2_048, 256, second));
+        assert_eq!(limits.data_in_bytes, rate(8_388_608, 1_048_576, second));
+        assert_eq!(limits.recovery_request_in, rate(2, 4, second));
+        assert_eq!(limits.recovery_response_in_frames, rate(2, 16, second));
+        assert_eq!(
+            limits.recovery_response_in_bytes,
+            rate(2 * (262_144 + 1_024), 4_194_304, second)
+        );
+        assert_eq!(limits.ping_in, rate(4, 1, 5 * second));
+        assert_eq!(limits.unknown_kind_in, rate(1_024, 1_024, 60 * second));
         assert_eq!(limits.clone().effective(), limits);
+    }
+
+    // A rate of nothing would hold what it bounds for ever, and one over
+    // no time has no meaning: each is read as the least there is.
+    #[test]
+    fn a_rate_of_nothing_is_read_as_the_least_there_is() {
+        let nothing = Rate {
+            burst: 0,
+            refill: 0,
+            per: Duration::ZERO,
+        };
+        let least = Rate {
+            burst: 1,
+            refill: 1,
+            per: Duration::from_millis(1),
+        };
+        let none = TransportLimits {
+            control_in: nothing,
+            data_in_frames: nothing,
+            data_in_bytes: nothing,
+            recovery_request_in: nothing,
+            recovery_response_in_frames: nothing,
+            recovery_response_in_bytes: nothing,
+            ping_in: nothing,
+            unknown_kind_in: nothing,
+            ..TransportLimits::default()
+        }
+        .effective();
+        for rate in [
+            none.control_in,
+            none.data_in_frames,
+            none.data_in_bytes,
+            none.recovery_request_in,
+            none.recovery_response_in_frames,
+            none.recovery_response_in_bytes,
+            none.ping_in,
+            none.unknown_kind_in,
+        ] {
+            assert_eq!(rate, least);
+        }
+        // A part of a millisecond is read as one.
+        let brief = Rate {
+            burst: 7,
+            refill: 3,
+            per: Duration::from_micros(999),
+        };
+        assert_eq!(
+            brief.effective(),
+            Rate {
+                per: Duration::from_millis(1),
+                ..brief
+            }
+        );
+        assert_eq!(Rate::per_second(7, 3).effective(), Rate::per_second(7, 3));
+    }
+
+    // A bucket is full at first, gives what it has, refuses what it has
+    // not and says how long that takes, and fills no further than its
+    // burst.
+    #[test]
+    fn a_bucket_gives_its_burst_and_then_what_the_time_brings() {
+        // Three at once, and two more in every second.
+        let mut bucket = TokenBucket::new(Rate::per_second(3, 2), 1_000);
+        assert_eq!(bucket.take(3, 1_000), Ok(()));
+        assert_eq!(bucket.take(1, 1_000), Err(500));
+        assert_eq!(bucket.take(1, 1_499), Err(1));
+        assert_eq!(bucket.take(1, 1_500), Ok(()));
+        assert_eq!(bucket.take(2, 1_500), Err(1_000));
+        // Nothing was taken by the refusals.
+        assert_eq!(bucket.take(2, 2_500), Ok(()));
+        // An hour brings no more than the burst.
+        assert_eq!(bucket.take(3, 3_602_500), Ok(()));
+        assert_eq!(bucket.take(1, 3_602_500), Err(500));
+        // Taking nothing is always possible.
+        assert_eq!(bucket.take(0, 3_602_500), Ok(()));
+    }
+
+    // More than the bucket holds is asked as all it holds: it is given
+    // when the bucket is full, and empties it.
+    #[test]
+    fn more_than_the_burst_is_given_when_the_bucket_is_full() {
+        let mut bucket = TokenBucket::new(Rate::per_second(4, 1), 0);
+        assert_eq!(bucket.take(1_000, 0), Ok(()));
+        assert_eq!(bucket.take(1, 0), Err(1_000));
+        assert_eq!(bucket.take(1_000, 1_000), Err(3_000));
+        assert_eq!(bucket.take(u64::MAX, 4_000), Ok(()));
+    }
+
+    // A clock that goes back brings nothing, and takes nothing away.
+    #[test]
+    fn time_that_goes_back_brings_nothing() {
+        let mut bucket = TokenBucket::new(Rate::per_second(1, 1), 5_000);
+        assert_eq!(bucket.take(1, 5_000), Ok(()));
+        assert_eq!(bucket.take(1, 0), Err(1_000));
+        assert_eq!(bucket.take(1, 5_999), Err(1));
+        assert_eq!(bucket.take(1, 6_000), Ok(()));
+    }
+
+    // The largest numbers there are make nothing overflow.
+    #[test]
+    fn no_rate_and_no_time_overflows() {
+        let most = Rate {
+            burst: u64::MAX,
+            refill: u64::MAX,
+            per: Duration::MAX,
+        };
+        let mut bucket = TokenBucket::new(most, 0);
+        assert_eq!(bucket.take(u64::MAX, u64::MAX), Ok(()));
+        assert!(bucket.take(u64::MAX, u64::MAX).is_err());
+        let mut slow = TokenBucket::new(
+            Rate {
+                burst: u64::MAX,
+                refill: 1,
+                per: Duration::MAX,
+            },
+            0,
+        );
+        assert_eq!(slow.take(u64::MAX, 0), Ok(()));
+        assert_eq!(slow.take(u64::MAX, u64::MAX), Err(u64::MAX));
+        // A rate that was not made effective brings nothing, and says so.
+        let mut never = TokenBucket::new(
+            Rate {
+                burst: 1,
+                refill: 0,
+                per: Duration::ZERO,
+            },
+            0,
+        );
+        assert_eq!(never.take(1, 0), Ok(()));
+        assert_eq!(never.take(1, u64::MAX), Err(u64::MAX));
+    }
+
+    /// A rate small enough for a test to reach its bounds.
+    fn a_rate() -> impl Strategy<Value = Rate> {
+        (1..500u64, 1..500u64, 1..5_000u64).prop_map(|(burst, refill, per)| Rate {
+            burst,
+            refill,
+            per: Duration::from_millis(per),
+        })
+    }
+
+    proptest! {
+        // Whatever is asked of a bucket and whenever, it never gives more
+        // than its burst and what the time since it was made brought.
+        #[test]
+        fn a_bucket_never_gives_more_than_its_burst_and_what_the_time_brought(
+            rate in a_rate(),
+            asks in proptest::collection::vec((0..3_000u64, 0..800u64), 0..200),
+        ) {
+            let per = u128::from(u64::try_from(rate.per.as_millis()).expect("small"));
+            let mut bucket = TokenBucket::new(rate, 0);
+            let (mut now, mut given) = (0u64, 0u128);
+            for (later, n) in asks {
+                now += later;
+                if bucket.take(n, now).is_ok() {
+                    given += u128::from(n.min(rate.burst));
+                }
+                let brought = u128::from(rate.refill) * u128::from(now);
+                prop_assert!(given * per <= u128::from(rate.burst) * per + brought);
+            }
+        }
+
+        // What a bucket refuses it gives after exactly the wait it named,
+        // and not a millisecond sooner; a refusal takes nothing.
+        #[test]
+        fn a_refusal_names_exactly_the_wait(
+            rate in a_rate(),
+            taken in 0..500u64,
+            n in 1..600u64,
+            at in 0..10_000u64,
+        ) {
+            let mut bucket = TokenBucket::new(rate, 0);
+            let _ = bucket.take(taken, at);
+            if let Err(wait) = bucket.take(n, at) {
+                prop_assert!(wait > 0);
+                let mut sooner = bucket.clone();
+                prop_assert!(sooner.take(n, at + wait - 1).is_err());
+                prop_assert_eq!(bucket.take(n, at + wait), Ok(()));
+            }
+        }
+
+        // A bucket left alone for long enough is full again, and gives
+        // its burst.
+        #[test]
+        fn a_bucket_left_alone_fills_again(rate in a_rate(), taken in 0..500u64) {
+            let mut bucket = TokenBucket::new(rate, 0);
+            let _ = bucket.take(taken, 0);
+            // The burst at one token a period, at the slowest.
+            let full_by = rate.burst * u64::try_from(rate.per.as_millis()).expect("small");
+            prop_assert_eq!(bucket.take(rate.burst, full_by), Ok(()));
+            prop_assert!(bucket.take(1, full_by).is_err());
+        }
     }
 
     // A frame size of zero would refuse every frame and one above the
@@ -472,6 +879,10 @@ mod tests {
         counters.sessions_replaced.add_many(19);
         counters.sessions_refused.add_many(20);
         counters.disconnects_reported.add_many(21);
+        counters.pings_sent.add_many(22);
+        counters.pongs_sent.add_many(23);
+        counters.sessions_timed_out.add_many(24);
+        counters.frames_delayed_inbound.add_many(25);
         assert_eq!(
             counters.snapshot(),
             TransportStats {
@@ -495,6 +906,10 @@ mod tests {
                 dropped_outbound_expired: 14,
                 dropped_outbound_session_ended: 15,
                 dropped_self: 17,
+                pings_sent: 22,
+                pongs_sent: 23,
+                sessions_timed_out: 24,
+                frames_delayed_inbound: 25,
             }
         );
     }

@@ -90,9 +90,10 @@
 //!   what it has counted as [`TransportStats`]. It keeps one session with
 //!   a peer, tells the node when a session it held ended, writes the link
 //!   messages ahead of everything else, and writes what waits before a
-//!   node that shuts down closes. The limits on how many sessions there
-//!   are and on what a session may send are not built yet, and no node is
-//!   run on it yet.
+//!   node that shuts down closes. What a peer may send in a given time
+//!   is bounded, and a peer of which nothing is heard loses its session.
+//!   The limits on how many sessions there are are not built yet, and no
+//!   node is run on it yet.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness
@@ -177,8 +178,8 @@ pub use message::{
     PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,
 };
 pub use network::{
-    InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, SessionPolicy, TcpConfig,
-    TcpNetwork, TransportError, TransportLimits, TransportStats,
+    InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, Rate, SessionPolicy,
+    TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats,
 };
 pub use node::{Node, NodeParts};
 pub use peer::{PeerId, PeerIdError};
