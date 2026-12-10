@@ -5,9 +5,12 @@ use crate::peer::PeerId;
 use crate::profile::ProfileError;
 use crate::wire::WireError;
 
-/// Failure modes returned by the TOML file loaders of the in-memory
-/// registries ([`InMemorySubscriptionRegistry::from_file`](crate::InMemorySubscriptionRegistry::from_file),
-/// [`InMemoryTopicRegistry::from_file`](crate::InMemoryTopicRegistry::from_file)).
+/// Failure modes returned by the readers of TOML files: the loaders of the
+/// in-memory registries
+/// ([`InMemorySubscriptionRegistry::from_file`](crate::InMemorySubscriptionRegistry::from_file),
+/// [`InMemoryTopicRegistry::from_file`](crate::InMemoryTopicRegistry::from_file))
+/// and the reader of a node's configuration file
+/// ([`config::load`](crate::config::load)).
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The configuration file could not be read from disk.
@@ -49,6 +52,51 @@ pub enum ConfigError {
     /// hex decoding to public-key bytes.
     #[error("invalid publisher key in topic-registry file: {0}")]
     InvalidPublisherKey(String),
+
+    /// A setting of a node's configuration file has a value it does not
+    /// take. `key` is the setting as the file writes it, table first.
+    #[error("{key}: {reason}")]
+    Invalid {
+        /// The setting.
+        key: &'static str,
+        /// What the setting takes.
+        reason: String,
+    },
+
+    /// A setting that the chain source of a node's configuration file
+    /// needs is not stated.
+    #[error("{key} is required when chain.source = \"{source_kind}\"")]
+    MissingFor {
+        /// The setting.
+        key: &'static str,
+        /// The chain source, as the file names it.
+        source_kind: &'static str,
+    },
+
+    /// A setting is stated that the chain source of a node's configuration
+    /// file does not take.
+    #[error("{key} is not allowed when chain.source = \"{source_kind}\"")]
+    NotAllowedFor {
+        /// The setting.
+        key: &'static str,
+        /// The chain source, as the file names it.
+        source_kind: &'static str,
+    },
+
+    /// A node's configuration file names the indexer, and this build
+    /// cannot read one.
+    #[error("this build has no indexer support; rebuild with the `indexer` feature to use chain.source = \"koios\"")]
+    IndexerNotBuilt,
+
+    /// A node's configuration file is longer than a configuration file
+    /// may be. It was not parsed.
+    #[error("config file {path:?} is longer than {limit} bytes")]
+    FileTooLarge {
+        /// The file.
+        path: PathBuf,
+        /// The most bytes a configuration file may have.
+        limit: usize,
+    },
 }
 
 /// Failure modes returned by [`Network`](crate::Network) implementations.

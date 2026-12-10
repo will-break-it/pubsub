@@ -1,0 +1,803 @@
+//! From the text of a file to a [`NodeConfig`]: every value in its range,
+//! every relation between two settings held, every path resolved.
+//!
+//! A refusal names the key as the file writes it (`profile.pick_count`)
+//! and says what the key takes. The first setting found wrong, in the
+//! order of the tables below, is the one reported.
+
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::raw::{
+    RawAdversaries, RawChain, RawClock, RawConfig, RawControl, RawDegraded, RawDeployment,
+    RawEpoch, RawFormat, RawLevel, RawLimits, RawLog, RawNode, RawPair, RawPersistence, RawProfile,
+    RawPublisher, RawRecovery, RawSource, RawTransport,
+};
+use super::{
+    AdversaryIdentities, Build, ChainSection, ControlAddr, ControlSection, DeploymentSection,
+    DevnetClockKind, LogFormat, LogSection, NodeConfig, NodeSection, PendingTransportLimits,
+    ProfileSection, Rate, Ratio, TransportSection, MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES,
+    MAX_PUBLISHERS, MAX_SETTING_MS, MAX_WORKER_THREADS, MIN_CARDANO_CONFIRMATION_DEPTH,
+    NOTIFICATION_BUFFER_RANGE,
+};
+use crate::chain::Hash28;
+use crate::epoch::DegradedPolicy;
+use crate::error::ConfigError;
+use crate::network::{QueueBound, TransportLimits};
+use crate::recovery::{DeliveryRecord, PersistenceMode, RecoveryConfig};
+use crate::state::{EpochConfig, PopulationRange};
+use crate::wire::MAX_FRAME_PAYLOAD;
+
+/// How long a devnet's reader waits between two readings, unless the file
+/// says.
+const DEVNET_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How long an indexer's reader waits between two readings, unless the
+/// file says.
+const KOIOS_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How many notifications the local interface keeps, unless the file says.
+const DEFAULT_NOTIFICATION_BUFFER: usize = 4_096;
+
+/// The most handshakes or sessions a file may allow at once.
+const MAX_SESSION_COUNT: usize = 65_536;
+
+/// The most name lookups a file may allow in flight.
+const MAX_NAME_LOOKUPS: usize = 1_024;
+
+/// The most endpoints of a peer, or addresses of a name, a file may have a
+/// dial look at.
+const MAX_DIAL_TARGETS: usize = 64;
+
+/// The most frames a file may let wait in one queue or window.
+const MAX_QUEUE_FRAMES: usize = 1_048_576;
+
+/// The most bytes a file may let wait in one queue: one gibibyte.
+const MAX_QUEUE_BYTES: usize = 1_073_741_824;
+
+/// The greatest burst and the greatest pace of a rate.
+const MAX_RATE: u64 = 1 << 40;
+
+/// The longest name of an environment variable a file may state.
+const MAX_ENV_NAME_LEN: usize = 128;
+
+/// The longest asset name of a token, in bytes.
+const MAX_ASSET_NAME_LEN: usize = 32;
+
+/// Parses `text` and checks it. `base` resolves relative paths, `origin`
+/// is the file an error names, and `build` says what this build can do.
+pub(super) fn parse_at(
+    text: &str,
+    base: &Path,
+    origin: &Path,
+    build: Build,
+) -> Result<NodeConfig, ConfigError> {
+    if text.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::FileTooLarge {
+            path: origin.to_path_buf(),
+            limit: MAX_CONFIG_BYTES,
+        });
+    }
+    let raw: RawConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
+        path: origin.to_path_buf(),
+        source,
+    })?;
+    validate(raw, base, build)
+}
+
+fn validate(raw: RawConfig, base: &Path, build: Build) -> Result<NodeConfig, ConfigError> {
+    let node = node_section(&raw.node, base)?;
+    let chain = chain_section(raw.chain, base, build)?;
+    let deployment = deployment_section(raw.deployment, &chain)?;
+    let epoch = epoch_config(&raw.epoch)?;
+    let transport = transport_section(&raw.transport)?;
+    let profile = profile_section(&raw.profile, &chain)?;
+    let control = control_section(raw.control, base, &node.data_dir)?;
+    let publishers = publisher_files(raw.publisher, base)?;
+    let recovery = recovery_config(&raw.recovery)?;
+    let log = log_section(&raw.log);
+    Ok(NodeConfig {
+        node,
+        deployment,
+        chain,
+        epoch,
+        transport,
+        profile,
+        control,
+        publishers,
+        recovery,
+        log,
+    })
+}
+
+// ---------------------------------------------------------------------
+// What every table uses.
+
+fn invalid(key: &'static str, reason: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid {
+        key,
+        reason: reason.into(),
+    }
+}
+
+/// `value`, if it is between `min` and `max`, both included.
+fn within(key: &'static str, value: u64, min: u64, max: u64) -> Result<u64, ConfigError> {
+    if (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(invalid(key, format!("must be between {min} and {max}")))
+    }
+}
+
+/// A count between `min` and `max`, both included.
+fn count(key: &'static str, value: u64, min: usize, max: usize) -> Result<usize, ConfigError> {
+    usize::try_from(value)
+        .ok()
+        .filter(|value| (min..=max).contains(value))
+        .ok_or_else(|| invalid(key, format!("must be between {min} and {max}")))
+}
+
+/// A time stated in milliseconds: one at the least, a day at the most.
+fn millis(key: &'static str, value: u64) -> Result<Duration, ConfigError> {
+    within(key, value, 1, MAX_SETTING_MS).map(Duration::from_millis)
+}
+
+/// A path of the file, resolved against `base` if it is relative.
+fn path(key: &'static str, text: &str, base: &Path) -> Result<PathBuf, ConfigError> {
+    if text.is_empty() {
+        return Err(invalid(key, "the path is empty"));
+    }
+    if text.contains('\0') {
+        return Err(invalid(key, "the path holds a NUL character"));
+    }
+    Ok(base.join(text))
+}
+
+fn missing(key: &'static str, source_kind: &'static str) -> ConfigError {
+    ConfigError::MissingFor { key, source_kind }
+}
+
+/// Refuses a key that the chain source of the file does not take.
+fn forbid(key: &'static str, stated: bool, source_kind: &'static str) -> Result<(), ConfigError> {
+    if stated {
+        Err(ConfigError::NotAllowedFor { key, source_kind })
+    } else {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------
+// [node]
+
+fn node_section(raw: &RawNode, base: &Path) -> Result<NodeSection, ConfigError> {
+    let key_file = path("node.key_file", &raw.key_file, base)?;
+    let data_dir = path("node.data_dir", &raw.data_dir, base)?;
+    let worker_threads = raw
+        .worker_threads
+        .map(|threads| count("node.worker_threads", threads, 1, MAX_WORKER_THREADS))
+        .transpose()?
+        .and_then(NonZeroUsize::new);
+    Ok(NodeSection {
+        key_file,
+        data_dir,
+        worker_threads,
+    })
+}
+
+// ---------------------------------------------------------------------
+// [chain]
+
+fn chain_section(raw: RawChain, base: &Path, build: Build) -> Result<ChainSection, ConfigError> {
+    let poll_interval = raw
+        .poll_interval_ms
+        .map(|interval| millis("chain.poll_interval_ms", interval))
+        .transpose()?;
+    match raw.source {
+        RawSource::Devnet => {
+            let source = "devnet";
+            forbid("chain.indexer_url", raw.indexer_url.is_some(), source)?;
+            forbid(
+                "chain.indexer_url_secondary",
+                raw.indexer_url_secondary.is_some(),
+                source,
+            )?;
+            forbid(
+                "chain.indexer_token_env",
+                raw.indexer_token_env.is_some(),
+                source,
+            )?;
+            let dir = raw
+                .devnet_dir
+                .ok_or_else(|| missing("chain.devnet_dir", source))?;
+            Ok(ChainSection::Devnet {
+                dir: path("chain.devnet_dir", &dir, base)?,
+                clock: match raw.devnet_clock {
+                    None | Some(RawClock::System) => DevnetClockKind::System,
+                    Some(RawClock::ChainLog) => DevnetClockKind::ChainLog,
+                },
+                poll_interval: poll_interval.unwrap_or(DEVNET_POLL_INTERVAL),
+            })
+        }
+        RawSource::Koios => {
+            let source = "koios";
+            // Before anything the indexer's keys say: a build that cannot
+            // read an indexer has no use for them.
+            if !(build.indexer && cfg!(feature = "indexer")) {
+                return Err(ConfigError::IndexerNotBuilt);
+            }
+            forbid("chain.devnet_dir", raw.devnet_dir.is_some(), source)?;
+            forbid("chain.devnet_clock", raw.devnet_clock.is_some(), source)?;
+            let url = raw
+                .indexer_url
+                .ok_or_else(|| missing("chain.indexer_url", source))?;
+            let url = indexer_address("chain.indexer_url", &url)?;
+            let secondary_url = raw
+                .indexer_url_secondary
+                .map(|address| indexer_address("chain.indexer_url_secondary", &address))
+                .transpose()?;
+            if secondary_url.as_ref() == Some(&url) {
+                return Err(invalid(
+                    "chain.indexer_url_secondary",
+                    "is the address of chain.indexer_url: a second indexer is asked so that the first is checked, and must be another",
+                ));
+            }
+            if let Some(name) = &raw.indexer_token_env {
+                check_env_name("chain.indexer_token_env", name)?;
+            }
+            Ok(ChainSection::Koios {
+                url,
+                secondary_url,
+                token_env: raw.indexer_token_env,
+                poll_interval: poll_interval.unwrap_or(KOIOS_POLL_INTERVAL),
+            })
+        }
+    }
+}
+
+/// The indexer's address as the reader takes it, held to the reader's own
+/// policy: `https://`, or `http://` to a loopback address written out.
+#[cfg(feature = "indexer")]
+fn indexer_address(key: &'static str, address: &str) -> Result<String, ConfigError> {
+    crate::chain::koios::check_base_url(address).map_err(|error| invalid(key, error.to_string()))
+}
+
+/// No address is one this build can read from.
+#[cfg(not(feature = "indexer"))]
+fn indexer_address(_key: &'static str, _address: &str) -> Result<String, ConfigError> {
+    Err(ConfigError::IndexerNotBuilt)
+}
+
+/// A name an environment variable can have: letters, digits and
+/// underscores, not beginning with a digit.
+fn check_env_name(key: &'static str, name: &str) -> Result<(), ConfigError> {
+    let begins = name
+        .bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_');
+    let plain = name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if begins && plain && name.len() <= MAX_ENV_NAME_LEN {
+        Ok(())
+    } else {
+        Err(invalid(
+            key,
+            format!(
+                "must be the name of an environment variable (letters, digits and underscores, not beginning with a digit, at most {MAX_ENV_NAME_LEN} characters); the token itself is never written in this file"
+            ),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------
+// [deployment]
+
+fn deployment_section(
+    raw: RawDeployment,
+    chain: &ChainSection,
+) -> Result<DeploymentSection, ConfigError> {
+    let parameter_script_hash = hash28(
+        "deployment.parameter_script_hash",
+        &raw.parameter_script_hash,
+    )?;
+    let parameter_token = raw
+        .parameter_token
+        .map(|token| parameter_token("deployment.parameter_token", &token))
+        .transpose()?;
+    let source = chain.source_name();
+    if chain.is_cardano_network() {
+        if raw.network_magic.is_none() {
+            return Err(missing("deployment.network_magic", source));
+        }
+        if parameter_token.is_none() {
+            return Err(missing("deployment.parameter_token", source));
+        }
+    } else {
+        forbid(
+            "deployment.network_magic",
+            raw.network_magic.is_some(),
+            source,
+        )?;
+    }
+    Ok(DeploymentSection {
+        parameter_script_hash,
+        parameter_token,
+        network_magic: raw.network_magic,
+    })
+}
+
+/// A hash of 28 bytes, written as 56 hexadecimal digits.
+fn hash28(key: &'static str, text: &str) -> Result<Hash28, ConfigError> {
+    let mut hash = [0_u8; 28];
+    // Text of another length than a hash's is refused before a digit of it
+    // is decoded.
+    hex::decode_to_slice(text, &mut hash)
+        .map(|()| hash)
+        .map_err(|_| invalid(key, "must be 56 hexadecimal digits (28 bytes)"))
+}
+
+/// `<policy>.<asset name>`, both in hexadecimal digits: a policy of 28
+/// bytes and a name of 32 bytes at most.
+fn parameter_token(key: &'static str, text: &str) -> Result<(Hash28, Vec<u8>), ConfigError> {
+    let refusal = || {
+        invalid(
+            key,
+            "must be a minting policy of 56 hexadecimal digits, a dot, and an asset name of at most 64 hexadecimal digits",
+        )
+    };
+    let (policy, name) = text.split_once('.').ok_or_else(refusal)?;
+    let policy = hash28(key, policy).map_err(|_| refusal())?;
+    if name.len() > MAX_ASSET_NAME_LEN.saturating_mul(2) {
+        return Err(refusal());
+    }
+    let name = hex::decode(name).map_err(|_| refusal())?;
+    Ok((policy, name))
+}
+
+// ---------------------------------------------------------------------
+// [epoch]
+
+fn epoch_config(raw: &RawEpoch) -> Result<EpochConfig, ConfigError> {
+    let mut epoch = EpochConfig::default();
+    if let Some(policy) = raw.degraded_policy {
+        epoch.degraded_policy = match policy {
+            RawDegraded::Hold => DegradedPolicy::Hold,
+            RawDegraded::Stop => DegradedPolicy::Stop,
+        };
+    }
+    if let Some(slots) = raw.redial_interval_slots {
+        if slots == 0 {
+            return Err(invalid("epoch.redial_interval_slots", "must be at least 1"));
+        }
+        epoch.redial_interval_slots = slots;
+    }
+    if let Some(epochs) = raw.max_hold_epochs {
+        epoch.max_hold_epochs = epochs;
+    }
+    Ok(epoch)
+}
+
+// ---------------------------------------------------------------------
+// [transport]
+
+fn transport_section(raw: &RawTransport) -> Result<TransportSection, ConfigError> {
+    let listen: SocketAddr = raw.listen.parse().map_err(|_| {
+        invalid(
+            "transport.listen",
+            "must be an IP address and a port, such as 127.0.0.1:4100 or [::1]:4100",
+        )
+    })?;
+    let (limits, pending) = transport_limits(&raw.limits)?;
+    Ok(TransportSection {
+        listen,
+        allow_private_addresses: raw.allow_private_addresses,
+        jitter_seed: raw.jitter_seed,
+        limits,
+        pending,
+    })
+}
+
+/// The key of a limit as the file writes it.
+macro_rules! limit_key {
+    ($key:ident) => {
+        concat!("transport.limits.", stringify!($key))
+    };
+}
+
+/// The limits the transport has a field for, and those it has none for
+/// yet.
+#[allow(clippy::too_many_lines)] // One statement for each key of the table.
+fn transport_limits(
+    raw: &RawLimits,
+) -> Result<(TransportLimits, PendingTransportLimits), ConfigError> {
+    let mut limits = TransportLimits::default();
+
+    /// Sets a field the transport has from a count of the file.
+    macro_rules! counted {
+        ($key:ident, $max:expr) => {
+            if let Some(value) = raw.$key {
+                limits.$key = count(limit_key!($key), value, 1, $max)?;
+            }
+        };
+    }
+    /// Sets a field the transport has from a time of the file.
+    macro_rules! timed {
+        ($key:ident, $field:ident) => {
+            if let Some(value) = raw.$key {
+                limits.$field = millis(limit_key!($key), value)?;
+            }
+        };
+    }
+
+    counted!(max_frame_payload, MAX_FRAME_PAYLOAD);
+    counted!(max_pending_inbound, MAX_SESSION_COUNT);
+    timed!(hello_timeout_ms, hello_timeout);
+    timed!(handshake_timeout_ms, handshake_timeout);
+    timed!(connect_timeout_ms, connect_timeout);
+    timed!(dns_timeout_ms, dns_timeout);
+    counted!(max_name_lookups, MAX_NAME_LOOKUPS);
+    timed!(dial_budget_ms, dial_budget);
+    counted!(max_endpoints_per_peer, MAX_DIAL_TARGETS);
+    counted!(max_addrs_per_name, MAX_DIAL_TARGETS);
+    timed!(write_timeout_ms, write_timeout);
+    timed!(close_drain_ms, close_drain);
+    counted!(inbound_window, MAX_QUEUE_FRAMES);
+    timed!(shutdown_flush_ms, shutdown_flush);
+    timed!(dial_queue_age_ms, dial_queue_age);
+
+    // After the frame size, which each queue has to have room for.
+    let frame = limits.max_frame_payload;
+    /// Sets a queue the transport has from a pair of the file.
+    macro_rules! queued {
+        ($key:ident) => {
+            if let Some(pair) = raw.$key {
+                limits.$key = queue(limit_key!($key), pair, frame)?;
+            }
+        };
+    }
+    queued!(control_queue);
+    queued!(data_queue);
+    queued!(recovery_queue);
+    queued!(dial_queue);
+
+    /// A count the transport has no field for yet.
+    macro_rules! pending_count {
+        ($key:ident, $max:expr) => {
+            raw.$key
+                .map(|value| count(limit_key!($key), value, 1, $max))
+                .transpose()?
+        };
+    }
+    /// A time the transport has no field for yet.
+    macro_rules! pending_time {
+        ($key:ident) => {
+            raw.$key
+                .map(|value| millis(limit_key!($key), value))
+                .transpose()?
+        };
+    }
+    /// A rate the transport has no field for yet.
+    macro_rules! pending_rate {
+        ($key:ident) => {
+            raw.$key
+                .map(|pair| rate(limit_key!($key), pair))
+                .transpose()?
+        };
+    }
+
+    let pending = PendingTransportLimits {
+        max_sessions: pending_count!(max_sessions, MAX_SESSION_COUNT),
+        max_inbound_sessions: pending_count!(max_inbound_sessions, MAX_SESSION_COUNT),
+        max_pending_per_source: pending_count!(max_pending_per_source, MAX_SESSION_COUNT),
+        accept_rate_per_source: pending_rate!(accept_rate_per_source),
+        ping_after: pending_time!(ping_after_ms),
+        dead_after: pending_time!(dead_after_ms),
+        unlinked_grace: pending_time!(unlinked_grace_ms),
+        maintenance_interval: pending_time!(maintenance_interval_ms),
+        stable_after: pending_time!(stable_after_ms),
+        violation_cooloff: pending_time!(violation_cooloff_ms),
+        command_queue: pending_count!(command_queue, MAX_QUEUE_FRAMES),
+        control_in: pending_rate!(control_in),
+        data_in_frames: pending_rate!(data_in_frames),
+        data_in_bytes: pending_rate!(data_in_bytes),
+        recovery_request_in: pending_rate!(recovery_request_in),
+        recovery_response_in_frames: pending_rate!(recovery_response_in_frames),
+        recovery_response_in_bytes: pending_rate!(recovery_response_in_bytes),
+        recovery_out_rate: pending_rate!(recovery_out_rate),
+    };
+
+    if let (Some(all), Some(inbound)) = (pending.max_sessions, pending.max_inbound_sessions) {
+        if inbound > all {
+            return Err(invalid(
+                limit_key!(max_inbound_sessions),
+                "must not be above transport.limits.max_sessions",
+            ));
+        }
+    }
+    if let (Some(ping), Some(dead)) = (pending.ping_after, pending.dead_after) {
+        if dead <= ping {
+            return Err(invalid(
+                limit_key!(dead_after_ms),
+                "must be above transport.limits.ping_after_ms: a session is pinged before it is given up",
+            ));
+        }
+    }
+    Ok((limits, pending))
+}
+
+/// The bound of a queue: one frame at least, and room in bytes for one
+/// frame of the largest size, `frame`.
+fn queue(key: &'static str, pair: RawPair, frame: usize) -> Result<QueueBound, ConfigError> {
+    let refusal = || {
+        invalid(
+            key,
+            format!(
+                "must be [frames, bytes] with 1 to {MAX_QUEUE_FRAMES} frames and {frame} to {MAX_QUEUE_BYTES} bytes: a queue has room for one frame of the largest size"
+            ),
+        )
+    };
+    let frames = count(key, pair.0, 1, MAX_QUEUE_FRAMES).map_err(|_| refusal())?;
+    let bytes = count(key, pair.1, frame, MAX_QUEUE_BYTES).map_err(|_| refusal())?;
+    Ok(QueueBound { frames, bytes })
+}
+
+/// A rate: what may be used at once and what comes back in a second, each
+/// one at the least.
+fn rate(key: &'static str, pair: RawPair) -> Result<Rate, ConfigError> {
+    let refusal = |_| {
+        invalid(
+            key,
+            format!("must be [burst, per second], each between 1 and {MAX_RATE}"),
+        )
+    };
+    Ok(Rate {
+        burst: within(key, pair.0, 1, MAX_RATE).map_err(refusal)?,
+        per_second: within(key, pair.1, 1, MAX_RATE).map_err(refusal)?,
+    })
+}
+
+// ---------------------------------------------------------------------
+// [profile]
+
+fn profile_section(raw: &RawProfile, chain: &ChainSection) -> Result<ProfileSection, ConfigError> {
+    let pick_count = usize::try_from(raw.pick_count)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| invalid("profile.pick_count", "must be at least 1"))?;
+    let admission_budget = usize::try_from(raw.admission_budget)
+        .map_err(|_| invalid("profile.admission_budget", "is too large"))?;
+
+    let adversarial_fraction = ratio("profile.adversarial_fraction", &raw.adversarial_fraction)?;
+    if adversarial_fraction.is_one() {
+        return Err(invalid("profile.adversarial_fraction", "must be below 1"));
+    }
+    let failure_target = ratio("profile.failure_target", &raw.failure_target)?;
+    if failure_target.is_zero() {
+        return Err(invalid("profile.failure_target", "must be above 0"));
+    }
+    let honest_downtime = ratio("profile.honest_downtime", &raw.honest_downtime)?;
+    if honest_downtime.is_one() {
+        return Err(invalid("profile.honest_downtime", "must be below 1"));
+    }
+
+    if chain.is_cardano_network() && raw.confirmation_depth < MIN_CARDANO_CONFIRMATION_DEPTH {
+        return Err(invalid(
+            "profile.confirmation_depth",
+            format!(
+                "must be at least {MIN_CARDANO_CONFIRMATION_DEPTH} blocks on a Cardano network, whose chain can replace its last blocks"
+            ),
+        ));
+    }
+    let population =
+        PopulationRange::new(raw.population_min, raw.population_max).ok_or_else(|| {
+            invalid(
+                "profile.population_min",
+                "must not be above profile.population_max",
+            )
+        })?;
+    let beacon_bias_bits = u16::try_from(raw.beacon_bias_bits)
+        .ok()
+        .filter(|bits| *bits <= MAX_BEACON_BIAS_BITS)
+        .ok_or_else(|| {
+            invalid(
+                "profile.beacon_bias_bits",
+                format!("must be at most {MAX_BEACON_BIAS_BITS}, the length of the epoch randomness in bits"),
+            )
+        })?;
+
+    Ok(ProfileSection {
+        pick_count,
+        admission_budget,
+        adversarial_fraction,
+        failure_target,
+        honest_downtime,
+        adversary_identities: match raw.adversary_identities {
+            RawAdversaries::All => AdversaryIdentities::All,
+            RawAdversaries::Count(count) => AdversaryIdentities::Count(count),
+        },
+        confirmation_depth: raw.confirmation_depth,
+        population,
+        beacon_bias_bits,
+    })
+}
+
+fn ratio(key: &'static str, text: &str) -> Result<Ratio, ConfigError> {
+    text.parse::<Ratio>()
+        .map_err(|error| invalid(key, error.to_string()))
+}
+
+// ---------------------------------------------------------------------
+// [control]
+
+fn control_section(
+    raw: RawControl,
+    base: &Path,
+    data_dir: &Path,
+) -> Result<ControlSection, ConfigError> {
+    let listen = match &raw.listen {
+        None => ControlAddr::Unix(data_dir.join("control.sock")),
+        Some(text) => match text.parse::<ControlAddr>() {
+            Ok(ControlAddr::Unix(_)) => {
+                let socket = text.strip_prefix("unix:").unwrap_or_default();
+                ControlAddr::Unix(path("control.listen", socket, base)?)
+            }
+            Ok(address @ ControlAddr::Tcp(_)) => address,
+            Err(error) => return Err(invalid("control.listen", error.to_string())),
+        },
+    };
+    let token_file = match (&listen, raw.token_file) {
+        (ControlAddr::Tcp(_), None) => {
+            return Err(invalid(
+                "control.token_file",
+                "is required when control.listen is a tcp: address: a connection has to present the token of that file",
+            ));
+        }
+        (ControlAddr::Unix(_), Some(_)) => {
+            return Err(invalid(
+                "control.token_file",
+                "is only for a tcp: address; a Unix socket is protected by the mode of its file, so remove the key",
+            ));
+        }
+        (ControlAddr::Tcp(_), Some(file)) => Some(path("control.token_file", &file, base)?),
+        (ControlAddr::Unix(_), None) => None,
+    };
+    let notification_buffer =
+        raw.notification_buffer
+            .map_or(Ok(DEFAULT_NOTIFICATION_BUFFER), |buffer| {
+                count(
+                    "control.notification_buffer",
+                    buffer,
+                    *NOTIFICATION_BUFFER_RANGE.start(),
+                    *NOTIFICATION_BUFFER_RANGE.end(),
+                )
+            })?;
+    Ok(ControlSection {
+        listen,
+        token_file,
+        notification_buffer,
+    })
+}
+
+// ---------------------------------------------------------------------
+// [[publisher]]
+
+fn publisher_files(raw: Vec<RawPublisher>, base: &Path) -> Result<Vec<PathBuf>, ConfigError> {
+    if raw.len() > MAX_PUBLISHERS {
+        return Err(invalid(
+            "publisher",
+            format!("at most {MAX_PUBLISHERS} publisher keys can be stated"),
+        ));
+    }
+    let mut files: Vec<PathBuf> = Vec::with_capacity(raw.len());
+    for publisher in raw {
+        let file = path("publisher.key_file", &publisher.key_file, base)?;
+        if files.contains(&file) {
+            return Err(invalid(
+                "publisher.key_file",
+                format!("{} is stated twice", file.display()),
+            ));
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+// ---------------------------------------------------------------------
+// [recovery]
+
+/// The key of a recovery setting as the file writes it.
+macro_rules! recovery_key {
+    ($key:ident) => {
+        concat!("recovery.", stringify!($key))
+    };
+}
+
+fn recovery_config(raw: &RawRecovery) -> Result<RecoveryConfig, ConfigError> {
+    let mut recovery = RecoveryConfig {
+        // Nothing bounds the list of received deliveries, so no node that
+        // is configured by a file keeps one.
+        delivery_record: DeliveryRecord::NotificationsOnly,
+        ..RecoveryConfig::default()
+    };
+
+    /// Sets a setting that holds any number of the file.
+    macro_rules! plain {
+        ($($key:ident),+ $(,)?) => {
+            $( if let Some(value) = raw.$key { recovery.$key = value; } )+
+        };
+    }
+    /// Sets a setting of a narrower type than the file's numbers.
+    macro_rules! narrow {
+        ($($key:ident: $type:ty),+ $(,)?) => {
+            $( if let Some(value) = raw.$key {
+                recovery.$key = <$type>::try_from(value).map_err(|_| {
+                    invalid(recovery_key!($key), format!("must be at most {}", <$type>::MAX))
+                })?;
+            } )+
+        };
+    }
+
+    plain!(
+        gap_grace_ticks,
+        request_timeout_ticks,
+        retry_ticks,
+        reask_ticks,
+        catchup_fallback_ticks,
+        catchup_refresh_ticks,
+        backfill_window,
+        gap_horizon_extra_epochs,
+        default_retention_epochs,
+        max_retention_epochs,
+        store_max_bytes,
+        stream_max_bytes,
+        serve_peer_capacity_bytes,
+        serve_peer_refill_bytes,
+        serve_global_capacity_bytes,
+        serve_global_refill_bytes,
+        snapshot_interval_ticks,
+        fresh_start,
+    );
+    narrow!(
+        range_peers_per_pass: u8,
+        catchup_peers: u8,
+        catchup_peers_max: u8,
+        catchup_max_pages: u16,
+        max_inflight_total: u8,
+        max_inflight_per_peer: u8,
+        max_gaps_per_stream: usize,
+        max_streams_per_topic: usize,
+    );
+    if let Some(persistence) = raw.persistence {
+        recovery.persistence = match persistence {
+            RawPersistence::Off => PersistenceMode::Off,
+            RawPersistence::TrackerOnly => PersistenceMode::TrackerOnly,
+            RawPersistence::TrackerAndBodies => PersistenceMode::TrackerAndBodies,
+        };
+    }
+
+    recovery
+        .validate()
+        .map_err(|error| invalid("recovery", error.to_string()))?;
+    Ok(recovery)
+}
+
+// ---------------------------------------------------------------------
+// [log]
+
+fn log_section(raw: &RawLog) -> LogSection {
+    LogSection {
+        level: match raw.level {
+            Some(RawLevel::Trace) => tracing::Level::TRACE,
+            Some(RawLevel::Debug) => tracing::Level::DEBUG,
+            None | Some(RawLevel::Info) => tracing::Level::INFO,
+            Some(RawLevel::Warn) => tracing::Level::WARN,
+            Some(RawLevel::Error) => tracing::Level::ERROR,
+        },
+        format: match raw.format {
+            None | Some(RawFormat::Text) => LogFormat::Text,
+            Some(RawFormat::Json) => LogFormat::Json,
+        },
+    }
+}
