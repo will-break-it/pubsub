@@ -65,7 +65,7 @@ use tokio::time::{sleep_until, timeout_at, Instant};
 use self::dial::Resolver;
 use self::fabric::{Fabric, TcpFabric};
 use self::frame::CloseReason;
-use self::limits::Counters;
+use self::limits::{Counters, TokenBucket};
 pub use self::limits::{QueueBound, Rate, TransportLimits, TransportStats};
 use self::manager::Table;
 use self::peer::{accept_session, deadline, run_session, Lane};
@@ -260,6 +260,8 @@ impl<F: Fabric> Transport<F> {
             resolver,
             allow_private: config.allow_private_addresses,
             policy: Mutex::new(None),
+            started: Instant::now(),
+            recovery_pace: Mutex::new(TokenBucket::new(limits.recovery_out_rate, 0)),
             stats: Counters::default(),
             window: Arc::new(InboundWindow::new(limits.inbound_window)),
             pending: Arc::new(Semaphore::new(limits.max_pending_inbound)),
@@ -437,6 +439,12 @@ pub(crate) struct Shared {
     /// The node's answers about its peers, from the moment the node gave
     /// them. Until then a registered peer is taken as it is.
     policy: Mutex<Option<Arc<dyn SessionPolicy>>>,
+    /// When the transport was made: the moment its counts take their
+    /// time from.
+    started: Instant,
+    /// What the node may write of the recovery exchange, on all its
+    /// sessions together.
+    recovery_pace: Mutex<TokenBucket>,
     limits: TransportLimits,
     stats: Counters,
     /// The bound on the frames delivered to the node and not yet applied.
@@ -495,6 +503,21 @@ impl Shared {
     fn policy(&self) -> Option<Arc<dyn SessionPolicy>> {
         let attached = self.policy.lock();
         attached.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The time, as the transport's counts read it: the milliseconds
+    /// since the transport was made.
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether the node may write a frame of the recovery exchange of
+    /// `len` bytes now; if so it is counted, and if not, in how many
+    /// milliseconds it may.
+    fn pace_recovery(&self, len: usize) -> Result<(), u64> {
+        let pace = self.recovery_pace.lock();
+        let mut pace = pace.unwrap_or_else(PoisonError::into_inner);
+        pace.take(u64::try_from(len).unwrap_or(u64::MAX), self.now_ms())
     }
 
     fn next_session_number(&self) -> u64 {

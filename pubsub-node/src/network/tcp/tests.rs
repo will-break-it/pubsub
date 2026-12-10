@@ -199,6 +199,14 @@ pub(super) fn shared_of_no_transport() -> Arc<Shared> {
     Arc::clone(&transport.shared)
 }
 
+/// The same, of a transport that may write `pace` of the recovery
+/// exchange.
+pub(super) fn shared_of_a_paced_node(pace: Rate) -> Arc<Shared> {
+    let world = World::new();
+    let transport = world.transport(1, |settings| settings.limits.recovery_out_rate = pace);
+    Arc::clone(&transport.shared)
+}
+
 /// What the tasks of the transport of a node share, and the node's
 /// mailbox: for a test of one piece of a session that delivers. The node
 /// has a window of `window` frames.

@@ -526,3 +526,68 @@ async fn two_nodes_with_nothing_to_say_keep_their_session() {
     assert_eq!(a.next().await, (identity(2), back));
     assert_eq!(a.stats().sessions_established, 1);
 }
+
+// --- The pace of the recovery exchange ---------------------------------
+
+// What the node writes of the recovery exchange is paced for the node as
+// a whole: with room for two answers at once and one more a second, two
+// of three answers for one peer are written at once and the third and
+// the answer for another peer a second apart, whichever of the two
+// sessions comes first. No other frame waits for that: a published
+// message on the other session and a link message on the same one are
+// written at once.
+#[tokio::test(start_paused = true)]
+async fn recovery_frames_are_paced_for_the_whole_node_and_delay_no_other_frame() {
+    let len = u64::try_from(payload_of(&caught_up(1)).len()).expect("small");
+    let world = World::new();
+    let a = world.start_with(1, |settings| {
+        settings.limits.recovery_out_rate = Rate::per_second(2 * len, len);
+    });
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    let mut two = world.session_as(2, 1).await;
+    let mut three = world.session_as(3, 1).await;
+    let started = Instant::now();
+    for request_id in 1..=3 {
+        a.send(&identity(2), &caught_up(request_id)).await;
+    }
+    a.send(&identity(3), &caught_up(4)).await;
+    assert_eq!(two.next_message().await, caught_up(1));
+    assert_eq!(two.next_message().await, caught_up(2));
+
+    let published = published(1, 0, b"not held up");
+    a.send(&identity(3), &published).await;
+    assert_eq!(three.next_message().await, published);
+    let link = link_message(1, 2);
+    a.send(&identity(2), &link).await;
+    assert_eq!(two.next_message().await, link);
+    assert_eq!(started.elapsed(), ms(0), "nothing waited so far");
+
+    let (third, fourth) = tokio::join!(
+        async { (two.next_message().await, started.elapsed()) },
+        async { (three.next_message().await, started.elapsed()) },
+    );
+    assert_eq!((third.0, fourth.0), (caught_up(3), caught_up(4)));
+    let mut at = [third.1, fourth.1];
+    at.sort();
+    assert_eq!(at, [ms(1_000), ms(2_000)]);
+    assert_eq!(a.stats().dropped_outbound_queue_full, 0);
+}
+
+// With the pace the transport has by default, the answers a node writes
+// in one burst pass at once: eight mebibytes of them.
+#[tokio::test(start_paused = true)]
+async fn by_default_a_burst_of_answers_is_not_held() {
+    let world = World::new();
+    let a = world.start(1);
+    world.registry.set(2, Vec::new());
+    let mut raw = world.session_as(2, 1).await;
+    let started = Instant::now();
+    for request_id in 0..32 {
+        a.send(&identity(2), &caught_up(request_id)).await;
+    }
+    for request_id in 0..32 {
+        assert_eq!(raw.next_message().await, caught_up(request_id));
+    }
+    assert_eq!(started.elapsed(), ms(0));
+}

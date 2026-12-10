@@ -213,6 +213,11 @@ pub struct TransportLimits {
     /// send on one session. Each is skipped; one beyond this is a
     /// violation, and closes the session as one.
     pub unknown_kind_in: Rate,
+    /// The bytes of the recovery exchange the node writes, on all its
+    /// sessions together. A frame beyond it waits in its queue; the link
+    /// messages and the published messages of the same session, and of
+    /// every other, are written meanwhile.
+    pub recovery_out_rate: Rate,
     /// How long a session that this node closes is given to write what it
     /// was writing and its Close, and to see the peer close in turn.
     pub close_drain: Duration,
@@ -282,6 +287,7 @@ impl Default for TransportLimits {
                 refill: 1_024,
                 per: Duration::from_secs(60),
             },
+            recovery_out_rate: Rate::per_second(8 * MIB, 4 * MIB),
             close_drain: Duration::from_secs(2),
             inbound_window: 1_024,
             control_queue: QueueBound {
@@ -344,6 +350,7 @@ impl TransportLimits {
             &mut self.recovery_response_in_bytes,
             &mut self.ping_in,
             &mut self.unknown_kind_in,
+            &mut self.recovery_out_rate,
         ] {
             *rate = rate.effective();
         }
@@ -584,6 +591,7 @@ mod tests {
         );
         assert_eq!(limits.ping_in, rate(4, 1, 5 * second));
         assert_eq!(limits.unknown_kind_in, rate(1_024, 1_024, 60 * second));
+        assert_eq!(limits.recovery_out_rate, rate(8_388_608, 4_194_304, second));
         assert_eq!(limits.clone().effective(), limits);
     }
 
@@ -610,6 +618,7 @@ mod tests {
             recovery_response_in_bytes: nothing,
             ping_in: nothing,
             unknown_kind_in: nothing,
+            recovery_out_rate: nothing,
             ..TransportLimits::default()
         }
         .effective();
@@ -622,6 +631,7 @@ mod tests {
             none.recovery_response_in_bytes,
             none.ping_in,
             none.unknown_kind_in,
+            none.recovery_out_rate,
         ] {
             assert_eq!(rate, least);
         }

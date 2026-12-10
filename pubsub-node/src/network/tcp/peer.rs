@@ -258,31 +258,49 @@ impl Outbound {
 
     /// The next payload to write, if one waits: a control frame before a
     /// data frame, a data frame before one of the recovery exchange.
-    /// `recovery` says whether that last queue is looked at.
-    fn take(&self, recovery: bool) -> Option<Vec<u8>> {
+    ///
+    /// That last queue is looked at when `paced_by` is given, and a frame
+    /// is taken from it only if the node may write so many bytes of the
+    /// recovery exchange now ([`Shared::pace_recovery`]): the pace is the
+    /// node's, over all its sessions.
+    fn take(&self, paced_by: Option<&Shared>) -> Next {
         let mut lanes = self.lanes();
         if let Some(payload) = lanes.control.pop() {
-            return Some(payload);
+            return Next::Payload(payload);
         }
         if let Some(payload) = lanes.data.pop() {
-            return Some(payload);
+            return Next::Payload(payload);
         }
-        if recovery {
-            return lanes.recovery.pop();
+        let Some(shared) = paced_by else {
+            return Next::Nothing;
+        };
+        let Some(len) = lanes.recovery.frames.front().map(Vec::len) else {
+            return Next::Nothing;
+        };
+        match shared.pace_recovery(len) {
+            Ok(()) => lanes.recovery.pop().map_or(Next::Nothing, Next::Payload),
+            Err(wait) => Next::Paced(wait),
         }
-        None
     }
 
     /// The next payload to write, when there is one. A caller that stops
     /// waiting has taken nothing.
-    async fn next(&self) -> Vec<u8> {
+    ///
+    /// A frame of the recovery exchange that has to wait for the node's
+    /// pace holds nothing else up: a link message or a published message
+    /// queued meanwhile is taken at once.
+    async fn next(&self, shared: &Shared) -> Vec<u8> {
         loop {
-            if let Some(payload) = self.take(true) {
-                return payload;
+            match self.take(Some(shared)) {
+                Next::Payload(payload) => return payload,
+                // A payload queued between the look and this wait left
+                // its permit: the wait returns at once.
+                Next::Nothing => self.queued.notified().await,
+                Next::Paced(wait) => {
+                    let pace = Duration::from_millis(wait.max(1));
+                    let _ = timeout(pace, self.queued.notified()).await;
+                }
             }
-            // A payload queued between the look and this wait left its
-            // permit: the wait returns at once.
-            self.queued.notified().await;
         }
     }
 
@@ -307,6 +325,18 @@ impl Outbound {
         let queue = lanes.of(lane);
         (queue.frames.len(), queue.bytes)
     }
+}
+
+/// What a session's writer finds in its queues.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// A payload to write.
+    Payload(Vec<u8>),
+    /// Nothing waits.
+    Nothing,
+    /// Only frames of the recovery exchange wait, and the node may write
+    /// the first of them in so many milliseconds.
+    Paced(u64),
 }
 
 /// What this node has decided about a session it runs.
@@ -844,7 +874,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
         }
         let payload = match writing {
             Writing::On => {
-                let waited = timeout(shared.limits.ping_after, outbound.next()).await;
+                let waited = timeout(shared.limits.ping_after, outbound.next(shared)).await;
                 waited.unwrap_or_else(|_| {
                     // Nothing to write for that long: the peer is told
                     // that this node is there, and asked to say as much.
@@ -853,9 +883,9 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                     ping_payload(pings).to_vec()
                 })
             }
-            Writing::Out => match outbound.take(false) {
-                Some(payload) => payload,
-                None => return Stopped::Flushed,
+            Writing::Out => match outbound.take(None) {
+                Next::Payload(payload) => payload,
+                Next::Nothing | Next::Paced(_) => return Stopped::Flushed,
             },
         };
         if writer.stage(&payload).is_err() {
@@ -1169,9 +1199,10 @@ mod tests {
     use tokio::io::{duplex, AsyncWriteExt};
 
     use super::super::frame::{ping_payload, pong_payload, protocol_payload, TAG_LEN};
+    use super::super::limits::Rate;
     use super::super::tests::{
         catch_up, caught_up, identity, link_message, payload_of, published, shared_of_a_node,
-        shared_of_no_transport,
+        shared_of_a_paced_node, shared_of_no_transport,
     };
     use super::*;
 
@@ -1220,7 +1251,19 @@ mod tests {
     /// The payloads of `outbound`, in the order its writer would take
     /// them.
     fn taken(outbound: &Outbound) -> Vec<Vec<u8>> {
-        std::iter::from_fn(|| outbound.take(true)).collect()
+        let shared = shared_of_no_transport();
+        std::iter::from_fn(|| take(outbound, Some(&shared))).collect()
+    }
+
+    /// The payload the writer would take from `outbound` now, if there is
+    /// one: the writer of a session, which looks at the recovery queue
+    /// with the pace of the node `paced_by`, or one that is flushing.
+    fn take(outbound: &Outbound, paced_by: Option<&Shared>) -> Option<Vec<u8>> {
+        match outbound.take(paced_by) {
+            Next::Payload(payload) => Some(payload),
+            Next::Nothing => None,
+            Next::Paced(wait) => panic!("held by the pace for {wait} ms"),
+        }
     }
 
     // Each queue holds no more frames than its bound, and each answers a
@@ -1279,7 +1322,9 @@ mod tests {
             assert_eq!(outbound.offer(lane, Vec::new(), ten), QUEUED);
             assert_eq!(outbound.waiting(lane), (3, 10), "{lane:?}");
         }
-        assert_eq!(outbound.take(true).map(|taken| taken.len()), Some(6));
+        let shared = shared_of_no_transport();
+        let first = take(&outbound, Some(&shared));
+        assert_eq!(first.map(|taken| taken.len()), Some(6));
         assert_eq!(outbound.waiting(Lane::Control), (2, 4));
         assert_eq!(outbound.offer(Lane::Control, vec![0; 6], ten), QUEUED);
 
@@ -1367,15 +1412,17 @@ mod tests {
         ] {
             assert_eq!(outbound.offer(lane, payload.to_vec(), wide), QUEUED);
         }
-        assert_eq!(outbound.take(true), Some(b"c1".to_vec()));
-        assert_eq!(outbound.take(true), Some(b"d1".to_vec()));
+        let shared = shared_of_no_transport();
+        let paced = Some(&*shared);
+        assert_eq!(take(&outbound, paced), Some(b"c1".to_vec()));
+        assert_eq!(take(&outbound, paced), Some(b"d1".to_vec()));
         assert_eq!(outbound.offer(Lane::Control, b"c2".to_vec(), wide), QUEUED);
-        assert_eq!(outbound.take(true), Some(b"c2".to_vec()));
-        assert_eq!(outbound.take(false), Some(b"d2".to_vec()));
-        assert_eq!(outbound.take(false), None, "recovery is left");
-        assert_eq!(outbound.take(true), Some(b"r1".to_vec()));
-        assert_eq!(outbound.take(true), Some(b"r2".to_vec()));
-        assert_eq!(outbound.take(true), None);
+        assert_eq!(take(&outbound, paced), Some(b"c2".to_vec()));
+        assert_eq!(take(&outbound, None), Some(b"d2".to_vec()));
+        assert_eq!(take(&outbound, None), None, "recovery is left");
+        assert_eq!(take(&outbound, paced), Some(b"r1".to_vec()));
+        assert_eq!(take(&outbound, paced), Some(b"r2".to_vec()));
+        assert_eq!(take(&outbound, paced), None);
     }
 
     // Draining takes everything, in the order it would have been written
@@ -1409,6 +1456,53 @@ mod tests {
         assert_eq!(outbound.offer(Lane::Data, vec![1], bound(1, 1)), QUEUED);
     }
 
+    // A frame of the recovery exchange is taken only when the node may
+    // write so many bytes of it, and is left where it is when not: the
+    // queue says how long that is, and a link message or a published
+    // message offered meanwhile is taken at once. A writer that is
+    // flushing does not ask.
+    #[tokio::test(start_paused = true)]
+    async fn a_recovery_frame_waits_for_the_nodes_pace_and_holds_nothing_up() {
+        let wide = bound(100, 1_000);
+        let world_of_one = shared_of_a_paced_node(Rate::per_second(10, 5));
+        let shared = &*world_of_one;
+        let (here, there) = (Outbound::new(), Outbound::new());
+        for outbound in [&here, &there] {
+            assert_eq!(outbound.offer(Lane::Recovery, vec![7; 6], wide), QUEUED);
+            assert_eq!(outbound.offer(Lane::Recovery, vec![8; 4], wide), QUEUED);
+        }
+        // Ten bytes at once, for the node: six and four of one session.
+        assert_eq!(here.take(Some(shared)), Next::Payload(vec![7; 6]));
+        assert_eq!(here.take(Some(shared)), Next::Payload(vec![8; 4]));
+        assert_eq!(here.take(Some(shared)), Next::Nothing);
+        // The other session's wait for the same pace: six bytes at five a
+        // second.
+        assert_eq!(there.take(Some(shared)), Next::Paced(1_200));
+        assert_eq!(there.waiting(Lane::Recovery), (2, 10), "left where it is");
+        assert_eq!(there.offer(Lane::Data, vec![1], wide), QUEUED);
+        assert_eq!(there.offer(Lane::Control, vec![2], wide), QUEUED);
+        assert_eq!(there.take(Some(shared)), Next::Payload(vec![2]));
+        assert_eq!(there.take(Some(shared)), Next::Payload(vec![1]));
+        assert_eq!(there.take(Some(shared)), Next::Paced(1_200));
+        assert_eq!(there.take(None), Next::Nothing, "a flush does not ask");
+
+        // A writer that waits is given the frame when the pace allows it,
+        // and a frame queued meanwhile at once.
+        let started = Instant::now();
+        assert_eq!(there.next(shared).await, vec![7; 6]);
+        assert_eq!(started.elapsed(), Duration::from_millis(1_200));
+        {
+            let mut waiting = pin!(there.next(shared));
+            let first = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+            assert_eq!(first, Poll::Pending, "four more bytes are not there");
+            assert_eq!(there.offer(Lane::Data, vec![3], wide), QUEUED);
+            assert_eq!(waiting.await, vec![3]);
+        }
+        assert_eq!(started.elapsed(), Duration::from_millis(1_200));
+        assert_eq!(there.next(shared).await, vec![8; 4]);
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+    }
+
     // A writer that waits for a frame is woken by one, also by one that
     // was queued before it began to wait; and a writer that stops waiting
     // has taken nothing.
@@ -1416,23 +1510,24 @@ mod tests {
     async fn a_waiting_writer_is_woken_by_a_frame_and_takes_none_when_it_leaves() {
         let wide = bound(100, 1_000);
         let outbound = Outbound::new();
+        let shared = shared_of_no_transport();
         {
-            let mut waiting = pin!(outbound.next());
+            let mut waiting = pin!(outbound.next(&shared));
             let first = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
             assert_eq!(first, Poll::Pending);
             assert_eq!(outbound.offer(Lane::Data, vec![1], wide), QUEUED);
             assert_eq!(waiting.await, vec![1]);
         }
         assert_eq!(outbound.offer(Lane::Data, vec![2], wide), QUEUED);
-        assert_eq!(outbound.next().await, vec![2]);
+        assert_eq!(outbound.next(&shared).await, vec![2]);
         {
-            let mut left = pin!(outbound.next());
+            let mut left = pin!(outbound.next(&shared));
             let polled = poll_fn(|cx| Poll::Ready(left.as_mut().poll(cx))).await;
             assert_eq!(polled, Poll::Pending);
         }
         assert_eq!(outbound.offer(Lane::Control, vec![3], wide), QUEUED);
         assert_eq!(outbound.waiting(Lane::Control), (1, 1));
-        assert_eq!(outbound.next().await, vec![3]);
+        assert_eq!(outbound.next(&shared).await, vec![3]);
     }
 
     // The class of a message says which queue its frame waits in.
@@ -1923,6 +2018,7 @@ mod tests {
             const LANES: [Lane; 3] = [Lane::Control, Lane::Data, Lane::Recovery];
             let limit = bound(frames, bytes);
             let outbound = Outbound::new();
+            let shared = shared_of_no_transport();
             let place = |lane: Lane| LANES.iter().position(|l| *l == lane).expect("one of three");
             let mut queued: [Vec<Vec<u8>>; 3] = Default::default();
             let mut written: [Vec<Vec<u8>>; 3] = Default::default();
@@ -1945,7 +2041,7 @@ mod tests {
                     queued[place(lane)].push(payload);
                 } else {
                     let before = LANES.map(|lane| outbound.waiting(lane).0);
-                    if let Some(payload) = outbound.take(true) {
+                    if let Some(payload) = take(&outbound, Some(&shared)) {
                         let from = place(lane_of(&payload));
                         prop_assert!(before[..from].iter().all(|waiting| *waiting == 0));
                         written[from].push(payload);
