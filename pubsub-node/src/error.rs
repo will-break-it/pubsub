@@ -26,6 +26,8 @@ pub enum ConfigError {
     ///
     /// A node's configuration file is never refused with this variant,
     /// which repeats what the file holds: see [`Syntax`](Self::Syntax).
+    /// The `prototype` command, which is handed any file as a registry
+    /// file, prints such a refusal as a `Syntax` too, and not as it is.
     #[error("failed to parse TOML config {path:?}: {source}")]
     Parse {
         path: PathBuf,
@@ -34,7 +36,8 @@ pub enum ConfigError {
 
     /// The text of a node's configuration file is not a configuration: it
     /// is not TOML, a table has a key it does not take or lacks one it
-    /// needs, or a value is not of the type of its key.
+    /// needs, or a value is not of the type of its key. A command also
+    /// prints the [`Parse`](Self::Parse) of a registry file in this form.
     ///
     /// Nothing the file holds as a value is in the error, neither in its
     /// message nor in its debug form: what is handed to a node as its

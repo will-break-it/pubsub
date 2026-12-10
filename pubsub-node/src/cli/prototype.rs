@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
+use crate::config::without_the_text;
 use crate::{
     selection_seed_bytes, AcceptanceParams, FanoutStrategyKind, InMemoryNetwork,
     InMemorySubscriptionRegistry, InMemoryTopicRegistry, LinkKind, MockCryptoScheme, Node,
@@ -143,10 +144,13 @@ pub async fn run(args: PrototypeArgs) -> u8 {
 
     // The mock subscription registry, seeded from the subscription-list file
     // (the stand-in for the on-chain subscription list / operator registration).
+    // A file the parser does not read is refused without its text, here and
+    // below: any file can be named as a registry file, a secret key file
+    // among them.
     let registry = match InMemorySubscriptionRegistry::from_file(&args.subscription_list) {
         Ok(registry) => Arc::new(registry),
         Err(e) => {
-            eprintln!("pubsub-node: {e}");
+            eprintln!("pubsub-node: {}", without_the_text(e));
             return EXIT_USAGE;
         }
     };
@@ -156,7 +160,7 @@ pub async fn run(args: PrototypeArgs) -> u8 {
     let topic_registry = match InMemoryTopicRegistry::from_file(&args.topic_registry) {
         Ok(registry) => Arc::new(registry),
         Err(e) => {
-            eprintln!("pubsub-node: {e}");
+            eprintln!("pubsub-node: {}", without_the_text(e));
             return EXIT_USAGE;
         }
     };

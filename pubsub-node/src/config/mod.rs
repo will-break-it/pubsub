@@ -48,6 +48,8 @@
 mod raw;
 mod validate;
 
+pub(crate) use validate::without_the_text;
+
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::net::SocketAddr;

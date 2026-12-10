@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 
-use super::validate::parse_at;
+use super::validate::{parse_at, without_the_text};
 use super::{
     load, parse, AdversaryIdentities, Build, ChainSection, ControlAddr, ControlAddrError,
     ControlSection, DeploymentSection, DevnetClockKind, LogFormat, LogSection, LoopbackAddr,
@@ -2107,6 +2107,116 @@ fn a_refusal_of_text_that_is_not_toml_says_where() {
         "{error}"
     );
     assert!(!shown(&error).contains("oops"), "{}", shown(&error));
+}
+
+// ---------------------------------------------------------------------
+// What a refusal of a registry file shows, where a command prints it.
+
+/// The refusal of a registry loader for `text`, which no table of whole
+/// numbers is: the parser's own error, with the text in it.
+fn loader_refusal(text: &str) -> ConfigError {
+    type Tables = std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>;
+    ConfigError::Parse {
+        path: PathBuf::from("registry.toml"),
+        source: toml::from_str::<Tables>(text).expect_err("the text is refused"),
+    }
+}
+
+// The text of a secret key file, which is one line and no TOML: the
+// refusal of a loader holds it, and what a command prints of the refusal
+// does not. It has the file and the place.
+#[test]
+fn a_loaders_refusal_is_printed_without_the_text_it_refused() {
+    let secret = "pubsub_sk1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3cr3t";
+    let held = loader_refusal(&format!("{secret}\n"));
+    assert!(
+        shown(&held).contains(secret),
+        "the loader's refusal holds it"
+    );
+
+    let printed = without_the_text(held);
+    let said = shown(&printed);
+    assert!(!said.contains(secret), "{said}");
+    assert!(!said.contains("pubsub_sk"), "{said}");
+    assert!(!said.contains("s3cr3t"), "{said}");
+    let column = secret.len() + 1;
+    assert!(
+        matches!(
+            &printed,
+            ConfigError::Syntax { path, at, .. }
+                if path == Path::new("registry.toml") && *at == Some((1, column))
+        ),
+        "{printed:?}"
+    );
+    assert_eq!(
+        printed.to_string(),
+        format!(
+            "failed to parse TOML config \"registry.toml\" at line 1, column {column}: expected `.`, `=`"
+        )
+    );
+}
+
+// A value of another type than its key takes: the place is the value's,
+// its line and its column counted from 1 and the column in characters,
+// and what is said is what the key takes.
+#[test]
+fn a_loaders_refusal_of_a_value_says_where_and_what_was_expected() {
+    // Two characters of two bytes each before the value.
+    let printed = without_the_text(loader_refusal(
+        "[first]\none = 1\n\"\u{e9}\u{e9}\" = \"s3cr3t\"\n",
+    ));
+    assert!(!shown(&printed).contains("s3cr3t"), "{}", shown(&printed));
+    assert!(
+        matches!(
+            &printed,
+            ConfigError::Syntax { at, message, .. }
+                if *at == Some((3, 8)) && message == "expected u64"
+        ),
+        "{printed:?}"
+    );
+}
+
+// A parser's error that names no place has none, and its sentence is cut
+// as any other.
+#[test]
+fn a_loaders_refusal_that_names_no_place_has_none() {
+    let source = <toml::de::Error as serde::de::Error>::custom(
+        "invalid value: string \"s3cr3t\", expected a node",
+    );
+    let printed = without_the_text(ConfigError::Parse {
+        path: PathBuf::from("registry.toml"),
+        source,
+    });
+    assert_eq!(
+        printed.to_string(),
+        "failed to parse TOML config \"registry.toml\": expected a node"
+    );
+    assert!(!shown(&printed).contains("s3cr3t"), "{}", shown(&printed));
+}
+
+// Every refusal that is not the parser's is printed as it is.
+#[test]
+fn a_refusal_that_is_not_the_parsers_is_printed_as_it_is() {
+    let others = || {
+        [
+            ConfigError::Io {
+                path: PathBuf::from("registry.toml"),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            },
+            ConfigError::InvalidPeer("registry.toml: empty".to_owned()),
+            ConfigError::DuplicateSubscriptionEntry("node-a".to_owned()),
+            ConfigError::DuplicateTopicEntry("weather".to_owned()),
+            ConfigError::Syntax {
+                path: PathBuf::from("node.toml"),
+                at: Some((2, 3)),
+                message: "expected a string".to_owned(),
+            },
+            refused(&with(DEVNET, &["profile", "pick_count"], 0)),
+        ]
+    };
+    for (given, printed) in others().into_iter().zip(others().map(without_the_text)) {
+        assert_eq!(shown(&printed), shown(&given));
+    }
 }
 
 // A file with no directory in its path is read where the process is.

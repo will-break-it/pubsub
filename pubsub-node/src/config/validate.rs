@@ -102,6 +102,45 @@ fn not_a_configuration(text: &str, origin: &Path, error: &toml::de::Error) -> Co
     }
 }
 
+/// A refusal by a reader of a TOML file as it can be written where what
+/// the file holds must not be: a terminal, a log.
+///
+/// The loaders of the prototype profile's registry files refuse text
+/// their parser did not read with [`ConfigError::Parse`], which holds the
+/// parser's own error and so the text. A command is handed any file as a
+/// registry file, a secret key file among them. Such a refusal is given
+/// back as [`ConfigError::Syntax`]: the file, the place and the parser's
+/// sentence without the value it found, as for a node's configuration.
+/// Every other refusal is given back as it is.
+pub(crate) fn without_the_text(error: ConfigError) -> ConfigError {
+    match error {
+        ConfigError::Parse { path, source } => ConfigError::Syntax {
+            path,
+            at: place_said(&source),
+            message: without_values(source.message()),
+        },
+        other => other,
+    }
+}
+
+/// The line and the column a parser's error names, each counted from 1.
+///
+/// The error keeps the text it refused and gives back neither the text
+/// nor the line: it gives a place in bytes, and writes the line and the
+/// column in the first line of its own text, "TOML parse error at line L,
+/// column C". They are read from there. Two numbers are all that is taken
+/// from that text; an error that names no place, or one that words the
+/// line otherwise, has none.
+fn place_said(error: &toml::de::Error) -> Option<(usize, usize)> {
+    let said = error.to_string();
+    let place = said
+        .lines()
+        .next()?
+        .strip_prefix("TOML parse error at line ")?;
+    let (line, column) = place.split_once(", column ")?;
+    Some((line.parse().ok()?, column.parse().ok()?))
+}
+
 /// The line and the column of the byte at `offset` in `text`, each counted
 /// from 1, the column in characters.
 fn line_and_column(text: &str, offset: usize) -> (usize, usize) {

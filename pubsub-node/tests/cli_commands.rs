@@ -186,6 +186,91 @@ mod prototype {
         assert!(said.contains("no-such-registry.toml"), "{said}");
     }
 
+    /// Runs the prototype with the two registry files and returns what it
+    /// wrote to standard error. It is to end at once with the code of a
+    /// usage error and nothing on standard output.
+    fn refused_with(subscription_list: &str, topic_registry: &str) -> String {
+        let output = run(&[
+            "prototype",
+            "--self-id",
+            "alice",
+            "--subscription-list",
+            subscription_list,
+            "--topic-registry",
+            topic_registry,
+        ]);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stdout(&output).is_empty());
+        stderr(&output)
+    }
+
+    // A secret key file named as either registry file is refused, and
+    // nothing of the key is written: the same binary makes key files, and
+    // what it writes to standard error is read on a terminal and kept in
+    // logs. The refusal still says which file, and where in it.
+    #[test]
+    fn a_key_file_named_as_a_registry_file_is_refused_and_not_shown() {
+        use pubsub_node::crypto::keyfile::{write_new_secret, SECRET_HRP};
+
+        let dir = tempfile::tempdir().expect("a directory for the test");
+        let key = dir.path().join("node.sk");
+        write_new_secret(&key, &pubsub_node::Ed25519Signer::from_seed(&[7; 32]))
+            .expect("a key file");
+        let secret = std::fs::read_to_string(&key).expect("the key file is text");
+        let secret = secret.trim_end();
+        assert!(secret.starts_with(SECRET_HRP) && secret.len() > 40);
+        let key = key.to_str().expect("the path is UTF-8");
+
+        for said in [
+            refused_with(key, &fixture("topic-registry.toml")),
+            refused_with(&fixture("subscription-list.toml"), key),
+        ] {
+            assert!(!said.contains(secret), "{said}");
+            assert!(!said.contains(SECRET_HRP), "{said}");
+            let data = &secret[SECRET_HRP.len()..];
+            for part in [&data[..12], &data[20..32], &data[data.len() - 12..]] {
+                assert!(!said.contains(part), "{said}");
+            }
+            assert!(said.contains("node.sk"), "{said}");
+            assert!(said.contains("line 1"), "{said}");
+            assert_eq!(said.lines().count(), 1, "{said}");
+        }
+    }
+
+    // A registry file with a value of another type than its key takes, or
+    // with a key the format does not have: the refusal says where, what
+    // the key takes and which key is not known, and not what the file has
+    // there.
+    #[test]
+    fn a_refused_registry_file_is_told_by_place_and_key_and_not_by_value() {
+        let dir = tempfile::tempdir().expect("a directory for the test");
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).expect("the file is written");
+            path.to_str().expect("the path is UTF-8").to_owned()
+        };
+
+        let wrong_type = "[[entry]]\nnode_id = \"a\"\ntopics = \"s3cr3t\"\n";
+        let said = refused_with(
+            &write("subscriptions.toml", wrong_type),
+            &fixture("topic-registry.toml"),
+        );
+        assert!(!said.contains("s3cr3t"), "{said}");
+        assert!(said.contains("subscriptions.toml"), "{said}");
+        assert!(said.contains("line 3, column 10"), "{said}");
+        assert!(said.contains("expected a sequence"), "{said}");
+
+        let unknown_key = "[[topic]]\nid = \"weather\"\nowner = \"s3cr3t\"\n";
+        let said = refused_with(
+            &fixture("subscription-list.toml"),
+            &write("topics.toml", unknown_key),
+        );
+        assert!(!said.contains("s3cr3t"), "{said}");
+        assert!(said.contains("topics.toml"), "{said}");
+        assert!(said.contains("line 3"), "{said}");
+        assert!(said.contains("unknown field `owner`"), "{said}");
+    }
+
     // Started with files it can read, the prototype runs until it is
     // interrupted, and then ends by itself with the code of success.
     //
