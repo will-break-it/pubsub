@@ -33,7 +33,7 @@ mod in_memory;
 pub(crate) mod probe;
 pub(crate) mod tcp;
 
-pub use directory::PeerDirectory;
+pub use directory::{PeerDirectory, SessionPolicy};
 pub use in_memory::InMemoryNetwork;
 pub use tcp::{QueueBound, TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats};
 
@@ -96,9 +96,12 @@ pub trait Network: Send + Sync + 'static {
 /// The sending half of a [`NetworkHandle`], one variant for each network.
 ///
 /// Beside sending, it is how the node tells its network what the network
-/// cannot know by itself: that a peer broke the rules of the link
-/// handshake ([`report_violation`](Self::report_violation)), and that the
-/// node is shutting down ([`flush_and_close`](Self::flush_and_close)).
+/// cannot know by itself: which peers a session has a use with and which
+/// it holds links with
+/// ([`attach_session_policy`](Self::attach_session_policy)), that a peer
+/// broke the rules of the link handshake
+/// ([`report_violation`](Self::report_violation)), and that the node is
+/// shutting down ([`flush_and_close`](Self::flush_and_close)).
 #[derive(Clone)]
 pub(crate) enum NetworkSender {
     /// The in-process network.
@@ -130,6 +133,25 @@ impl NetworkSender {
                 sender.sent(to, message);
                 Ok(())
             }
+        }
+    }
+
+    /// Give the network the node's answers about its peers: whether a
+    /// session with a peer has any use to the node, and which peers it
+    /// holds links with. A network that holds sessions asks the first
+    /// before it answers a peer that opens a connection, and the second
+    /// before it closes a session to make room for another. Until it is
+    /// given them it takes every registered peer and holds no peer to be
+    /// linked.
+    ///
+    /// The in-memory network has no session to refuse or to close, and
+    /// does nothing with them.
+    pub(crate) fn attach_session_policy(&self, policy: Arc<dyn SessionPolicy>) {
+        match self {
+            Self::InMemory(_) => {}
+            Self::Tcp(sender) => sender.attach_session_policy(policy),
+            #[cfg(test)]
+            Self::Probe(sender) => sender.attached(policy),
         }
     }
 

@@ -6,7 +6,9 @@
 //! the test itself, which speaks the handshake and the frames by hand and
 //! can therefore say what no node would.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod limits;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -41,7 +43,9 @@ use crate::error::NetworkError;
 use crate::message::{
     ConnectionAction, LinkMessage, Message, MessagePayload, PlainLink, PlainMessage, PublisherId,
 };
-use crate::network::{Inbound, Network, NetworkHandle, NetworkSender, PeerDirectory};
+use crate::network::{
+    Inbound, Network, NetworkHandle, NetworkSender, PeerDirectory, SessionPolicy,
+};
 use crate::peer::PeerId;
 use crate::profile::{CipProfile, DeploymentId, Profile};
 use crate::recovery::{CatchUpRequest, RecoveryMessage};
@@ -254,6 +258,41 @@ impl PeerDirectory for Registry {
 
     fn is_registered(&self, peer: &PeerId) -> bool {
         self.nodes.lock().expect("not poisoned").contains_key(peer)
+    }
+}
+
+/// The answers of a node about its peers, as a test sets them.
+#[derive(Default)]
+struct Answers {
+    admissible: Mutex<BTreeSet<PeerId>>,
+    linked: Mutex<BTreeSet<PeerId>>,
+}
+
+impl Answers {
+    /// The answers by which a session with the numbered nodes has a use,
+    /// and with no other; the node holds no link.
+    fn admitting(nodes: impl IntoIterator<Item = u8>) -> Arc<Self> {
+        let answers = Arc::new(Self::default());
+        for n in nodes {
+            answers.admit(n);
+        }
+        answers
+    }
+
+    /// From now on a session with node `n` has a use.
+    fn admit(&self, n: u8) {
+        let mut admissible = self.admissible.lock().expect("not poisoned");
+        admissible.insert(identity(n));
+    }
+}
+
+impl SessionPolicy for Answers {
+    fn admissible(&self, peer: &PeerId) -> bool {
+        self.admissible.lock().expect("not poisoned").contains(peer)
+    }
+
+    fn linked(&self) -> BTreeSet<PeerId> {
+        self.linked.lock().expect("not poisoned").clone()
     }
 }
 
@@ -561,6 +600,12 @@ impl Node {
 
     fn sender(&self) -> NetworkSender {
         self.handle.sender()
+    }
+
+    /// Gives the transport the node's answers about its peers.
+    fn answers(&self, answers: &Arc<Answers>) {
+        self.sender()
+            .attach_session_policy(Arc::clone(answers) as Arc<dyn SessionPolicy>);
     }
 
     fn stats(&self) -> TransportStats {

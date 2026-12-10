@@ -6,11 +6,19 @@
 //! last read: where the peer can be reached, and whether it is registered
 //! at all.
 //!
+//! [`SessionPolicy`] is the two questions it has for the node itself:
+//! whether a session with a peer has any use to the node as it stands,
+//! and which peers the node holds links with. The first is asked before a
+//! peer that opens a connection is answered; the second before a session
+//! is closed to make room for another.
+//!
 //! The answers are read at the confirmed tip and not from an epoch's
 //! snapshot, because reachability is not something the topology is derived
 //! from: a node that changes its address is found again as soon as the
 //! change is confirmed (CIP, "Address resolution" and "Lifecycle and the
 //! registration cutoff").
+
+use std::collections::BTreeSet;
 
 use crate::chain::Endpoint;
 use crate::peer::PeerId;
@@ -45,4 +53,29 @@ pub trait PeerDirectory: Send + Sync + 'static {
     /// not the membership check of a link, which the node's state makes
     /// against the epoch's snapshot on every request.
     fn is_registered(&self, peer: &PeerId) -> bool;
+}
+
+/// The node's answers about its peers, for the transport: what a
+/// registered identity needs beside its registration to hold a session,
+/// and whose session is never closed for want of room.
+///
+/// The node's shell implements it over the node's state and answers from
+/// the state as its last transition left it, not from a copy. Both answers
+/// come from memory. Neither decides anything about a link: the node's
+/// state puts every request to the checks of the link handshake, whatever
+/// was answered here.
+pub trait SessionPolicy: Send + Sync + 'static {
+    /// Whether a session with `peer` has any use to the node now: the
+    /// node holds a link with it or is dialling it, the two share a topic
+    /// on which their pair passes the gate, or both are members of a topic
+    /// in an epoch the node has prepared and not entered yet.
+    ///
+    /// A registered peer for which this does not hold is not answered.
+    fn admissible(&self, peer: &PeerId) -> bool;
+
+    /// The peers the node holds a link with, in either direction and any
+    /// state, a dial that is pending among them. The session of a peer
+    /// named here is never closed to make room for another, and such a
+    /// peer is never told that the node has no room.
+    fn linked(&self) -> BTreeSet<PeerId>;
 }

@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use super::{Inbound, InboundWindow, Network, NetworkHandle, NetworkSender, RoutingFrame};
+use super::{
+    Inbound, InboundWindow, Network, NetworkHandle, NetworkSender, RoutingFrame, SessionPolicy,
+};
 use crate::error::NetworkError;
 use crate::message::Message;
 use crate::peer::PeerId;
@@ -23,6 +25,8 @@ struct Asked {
     /// How many messages had been sent each time the node had the network
     /// write what waited and close.
     flushed_after: Vec<usize>,
+    /// The node's answers about its peers, once the node gave them.
+    policy: Option<Arc<dyn SessionPolicy>>,
 }
 
 /// The sender of a [`ProbeNetwork`]: it keeps what it is asked.
@@ -40,6 +44,11 @@ impl ProbeSender {
     pub(super) fn reported(&self, peer: &PeerId) {
         let mut asked = self.asked.lock().expect("not poisoned");
         asked.reported.push(peer.clone());
+    }
+
+    pub(super) fn attached(&self, policy: Arc<dyn SessionPolicy>) {
+        let mut asked = self.asked.lock().expect("not poisoned");
+        asked.policy = Some(policy);
     }
 
     pub(super) fn flushed(&self) {
@@ -155,6 +164,13 @@ impl Probe {
     pub(crate) fn flushed_after(&self) -> Vec<usize> {
         let asked = self.sender.asked.lock().expect("not poisoned");
         asked.flushed_after.clone()
+    }
+
+    /// The node's answers about its peers, as the node gave them to its
+    /// network; `None` if it gave none.
+    pub(crate) fn policy(&self) -> Option<Arc<dyn SessionPolicy>> {
+        let asked = self.sender.asked.lock().expect("not poisoned");
+        asked.policy.clone()
     }
 
     /// The peers the node reported, in order.

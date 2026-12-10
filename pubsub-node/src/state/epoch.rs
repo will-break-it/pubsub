@@ -314,6 +314,21 @@ impl EpochState {
         })
     }
 
+    /// Whether the entries of `own` and of `peer` are both active and list
+    /// a common topic that is live, in an epoch that is prepared and not
+    /// installed. `false` in a state that has none prepared.
+    pub(super) fn share_a_prepared_topic(&self, own: &PublicKey, peer: &PublicKey) -> bool {
+        self.prepared.values().any(|inputs| {
+            let nodes = &inputs.snapshot.nodes;
+            let active = |key: &PublicKey| nodes.get(key).filter(|record| record.active);
+            let (Some(own), Some(peer)) = (active(own), active(peer)) else {
+                return false;
+            };
+            let mut shared = own.topics.intersection(&peer.topics);
+            shared.any(|topic| inputs.snapshot.topic_live(topic, inputs.index))
+        })
+    }
+
     /// What is left at the chain tip of the publication policy of `topic`
     /// in the epoch the node installed last; `None` if no policy state of
     /// the topic was confirmed since the epoch's cutoff, and in a state

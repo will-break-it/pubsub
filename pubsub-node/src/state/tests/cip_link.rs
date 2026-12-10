@@ -206,6 +206,23 @@ fn picking_with_handle(
     (set, picks)
 }
 
+/// Symmetric relay strategies for a node that picks the peers numbered
+/// `picks` where they are members, whatever the gate says of them, and
+/// admits by the gate at `buckets` buckets with no bound on admissions:
+/// for a test that needs a dial the acceptance side would not have
+/// granted.
+pub(super) fn picking_gated(
+    picks: impl IntoIterator<Item = u16>,
+    buckets: usize,
+) -> NodeStrategies {
+    let picks: Picks = Arc::new(Mutex::new(ids(picks)));
+    let accept = UnifiedAcceptance::new(id(NODE))
+        .with_symmetric(true)
+        .with_gate(Some(buckets));
+    NodeStrategies::relay_only(Arc::new(Picking(picks)), Arc::new(accept))
+        .with_symmetric_edges(true)
+}
+
 /// [`picking_with_handle`] for a test that leaves the picks as they are.
 pub(super) fn picking(
     picks: impl IntoIterator<Item = u16>,
@@ -1594,7 +1611,7 @@ fn a_node_in_no_epoch_reports_a_forwarded_message_and_a_bad_signature() {
 
 /// Whether the pair (node, `n`) passes the CIP's gate at `buckets` under
 /// the randomness of the fixtures' epoch `epoch`.
-fn gate_holds(epoch: u64, n: u16, buckets: u64) -> bool {
+pub(super) fn gate_holds(epoch: u64, n: u16, buckets: u64) -> bool {
     cip::gate::holds(
         cip_eta(epoch).as_bytes(),
         &TOPIC_ID,

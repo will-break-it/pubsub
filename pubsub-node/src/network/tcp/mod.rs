@@ -67,7 +67,9 @@ use self::limits::Counters;
 pub use self::limits::{QueueBound, TransportLimits, TransportStats};
 use self::manager::Table;
 use self::peer::{accept_session, deadline, run_session, Lane};
-use super::{Inbound, InboundWindow, Network, NetworkHandle, NetworkSender, PeerDirectory};
+use super::{
+    Inbound, InboundWindow, Network, NetworkHandle, NetworkSender, PeerDirectory, SessionPolicy,
+};
 use crate::crypto::ed25519::PUBLIC_KEY_LEN;
 use crate::crypto::{Signer, Verifier};
 use crate::error::NetworkError;
@@ -255,6 +257,7 @@ impl<F: Fabric> Transport<F> {
             directory,
             resolver,
             allow_private: config.allow_private_addresses,
+            policy: Mutex::new(None),
             stats: Counters::default(),
             window: Arc::new(InboundWindow::new(limits.inbound_window)),
             pending: Arc::new(Semaphore::new(limits.max_pending_inbound)),
@@ -373,6 +376,15 @@ impl TcpSender {
         self.shared.offer(to, lane, payload)
     }
 
+    /// Gives the network the node's answers about its peers. From now on
+    /// a registered peer that opens a connection is answered only if a
+    /// session with it has a use to the node. A second call replaces the
+    /// answers of the first.
+    pub(crate) fn attach_session_policy(&self, policy: Arc<dyn SessionPolicy>) {
+        let attached = self.shared.policy.lock();
+        *attached.unwrap_or_else(PoisonError::into_inner) = Some(policy);
+    }
+
     /// The node's state reported `peer` for a link message it had no right
     /// to deliver: the session with it, if there is one, is closed with
     /// `Close(Violation)`.
@@ -420,6 +432,9 @@ pub(crate) struct Shared {
     directory: Arc<dyn PeerDirectory>,
     resolver: Resolver,
     allow_private: bool,
+    /// The node's answers about its peers, from the moment the node gave
+    /// them. Until then a registered peer is taken as it is.
+    policy: Mutex<Option<Arc<dyn SessionPolicy>>>,
     limits: TransportLimits,
     stats: Counters,
     /// The bound on the frames delivered to the node and not yet applied.
@@ -470,6 +485,14 @@ impl Shared {
                 () = task => {}
             }
         });
+    }
+
+    /// The node's answers about its peers, if the node gave them. Asked
+    /// with none of the transport's locks held: the answer is read from
+    /// the node's state, under the state's own lock.
+    fn policy(&self) -> Option<Arc<dyn SessionPolicy>> {
+        let attached = self.policy.lock();
+        attached.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn next_session_number(&self) -> u64 {

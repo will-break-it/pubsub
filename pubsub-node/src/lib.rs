@@ -177,8 +177,8 @@ pub use message::{
     PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,
 };
 pub use network::{
-    InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, TcpConfig, TcpNetwork,
-    TransportError, TransportLimits, TransportStats,
+    InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, SessionPolicy, TcpConfig,
+    TcpNetwork, TransportError, TransportLimits, TransportStats,
 };
 pub use node::{Node, NodeParts};
 pub use peer::{PeerId, PeerIdError};

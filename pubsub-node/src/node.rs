@@ -18,7 +18,7 @@ use crate::strategies::config::NodeStrategies;
 use crate::strategies::fanout::FanoutStrategy;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::network::{Inbound, Network, NetworkHandle, NetworkSender};
+use crate::network::{Inbound, Network, NetworkHandle, NetworkSender, SessionPolicy};
 use crate::peer::PeerId;
 use crate::received::ReceivedDelivery;
 use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig};
@@ -468,6 +468,9 @@ impl Node {
 
         let state: Arc<Mutex<NodeState>> = Arc::new(Mutex::new(state));
         let state_for_task = Arc::clone(&state);
+        // The network asks the state itself, under its lock, whom a
+        // session has a use with and whom the node holds links with.
+        sender.attach_session_policy(Arc::new(StatePolicy(Arc::clone(&state))));
 
         let publish_waiters = Arc::new(Mutex::new(PublishWaiters::default()));
         let waiters_for_task = Arc::clone(&publish_waiters);
@@ -980,6 +983,36 @@ impl Drop for Node {
         for producer in &self.producers {
             producer.abort();
         }
+    }
+}
+
+/// The node's answers to its network about its peers
+/// ([`SessionPolicy`]), read from the node's state under its lock: what
+/// the network is told is what the last transition left, not a copy made
+/// at some earlier time.
+///
+/// The network asks from its own tasks and never while it holds a lock of
+/// its own, and the event loop holds the state's lock across a transition
+/// and not across what it then asks of the network, so neither waits on
+/// the other for longer than a transition takes.
+struct StatePolicy(Arc<Mutex<NodeState>>);
+
+impl StatePolicy {
+    /// The state, also after a transition panicked with the lock held:
+    /// the node has stopped then, and the network is answered from the
+    /// state as that transition left it until the process ends.
+    fn state(&self) -> MutexGuard<'_, NodeState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl SessionPolicy for StatePolicy {
+    fn admissible(&self, peer: &PeerId) -> bool {
+        self.state().session_admissible(peer)
+    }
+
+    fn linked(&self) -> BTreeSet<PeerId> {
+        self.state().linked_peers()
     }
 }
 
@@ -2657,6 +2690,34 @@ mod tests {
             assert!(during.iter().all(|taken| *taken == 1), "{during:?}");
             assert_eq!(linked(&node), BTreeSet::from([identity(2)]));
             assert_eq!(places(&probe), (0, 1));
+        }
+
+        // The node gives its network its answers about its peers when it
+        // is built, and what the network is then told is the state as it
+        // is at the moment it asks: nothing before the node's first epoch,
+        // the members and the dials of the epoch once it is installed,
+        // and no link with a peer whose session ended.
+        #[tokio::test(start_paused = true)]
+        async fn the_node_answers_its_network_about_its_peers_from_its_state_as_it_is() {
+            let (node, probe) = probed(None).await;
+            let policy = probe.policy().expect("the node gave its answers");
+            assert!(!policy.admissible(&identity(2)), "in no epoch");
+            assert!(policy.linked().is_empty());
+
+            let queue = node.events();
+            queue.push(Event::SlotTick { slot: Slot(0) });
+            queue.push(Event::EpochInputs(Box::new(inputs(0, &[1, 2]))));
+            settle().await;
+            assert!(policy.admissible(&identity(2)), "a member of the topic");
+            assert!(!policy.admissible(&identity(3)), "no member of anything");
+            assert!(!policy.admissible(&identity(1)), "the node itself");
+            // The node dialled its one peer: the dial is a link entry.
+            assert_eq!(policy.linked(), BTreeSet::from([identity(2)]));
+
+            probe.disconnect(identity(2));
+            settle().await;
+            assert!(policy.linked().is_empty(), "the dial went with the session");
+            assert!(policy.admissible(&identity(2)), "still a member");
         }
 
         // A node over a network that has no window gives nothing back and

@@ -914,6 +914,10 @@ pub(super) enum Refused {
     NotAKey,
     /// The identity the Hello claims is not registered.
     Unregistered,
+    /// The identity the Hello claims is registered, and a session with it
+    /// has no use to the node: it shares no topic with the node on which
+    /// the pair passes the gate, and the node holds no link with it.
+    Inadmissible,
     /// The Reply could not be made or written, or the Finish did not
     /// arrive in time.
     NoFinish,
@@ -930,7 +934,10 @@ pub(super) enum Refused {
 /// 1. Exactly 129 bytes within the deadline of the Hello.
 /// 2. The magic and the version; then the deployment, the responder named
 ///    and that the initiator is not this node. Comparisons of bytes.
-/// 3. The identity claimed is parsed as a key, and must be registered.
+/// 3. The identity claimed is parsed as a key, and must be registered; and,
+///    once the node has given its answers about its peers, a session with
+///    it must have a use to the node
+///    ([`SessionPolicy`](crate::network::SessionPolicy)).
 /// 4. One ephemeral key, one signature, and the Reply.
 /// 5. Exactly 64 bytes within the deadline of the handshake, counted from
 ///    `accepted`; the signature must verify under the identity claimed.
@@ -961,6 +968,13 @@ where
     let initiator = PeerId::from_ed25519(&hello.initiator).map_err(|_| Refused::NotAKey)?;
     if !shared.directory.is_registered(&initiator) {
         return Err(Refused::Unregistered);
+    }
+    // Until the node has given its answers, registration is all that is
+    // asked.
+    if let Some(policy) = shared.policy() {
+        if !policy.admissible(&initiator) {
+            return Err(Refused::Inadmissible);
+        }
     }
 
     let (responder, reply) = Responder::reply(

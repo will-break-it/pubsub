@@ -29,7 +29,7 @@ use crate::peer::PeerId;
 use crate::profile::{CipProfile, Profile, ProfileError};
 use crate::received::{Origin, ReceivedDelivery};
 use crate::recovery::{AppNotification, DeliverySource, Recovery, RecoveryConfig};
-use crate::strategies::acceptance::ConnectionAcceptanceStrategy;
+use crate::strategies::acceptance::{Admission, ConnectionAcceptanceStrategy};
 use crate::strategies::config::NodeStrategies;
 use crate::strategies::connection::ConnectionStrategy;
 use crate::strategies::fanout::FanoutStrategy;
@@ -429,6 +429,64 @@ impl NodeState {
     /// and no epoch: its epoch is a nonce, not an installed one.
     pub(crate) fn epoch_status(&self) -> EpochStatus {
         self.epoch_state.status()
+    }
+
+    /// Every peer the node holds a link entry with: in either direction,
+    /// of either kind, on any topic and in any state, a dial that is still
+    /// pending among them.
+    ///
+    /// The node's network asks this before it closes a session to make
+    /// room for another: it never closes the session of a peer named
+    /// here. It decides nothing about a link.
+    pub(crate) fn linked_peers(&self) -> BTreeSet<PeerId> {
+        let entries = self.upstream.keys().chain(self.downstream.keys());
+        entries.map(|key| key.peer.clone()).collect()
+    }
+
+    /// Whether a session with `peer` has any use to the node as it stands:
+    /// what the node's network asks before it answers a peer that opens a
+    /// connection.
+    ///
+    /// Never while the node is in no epoch, and never for the node itself.
+    /// In an epoch, when one of these holds:
+    ///
+    /// - the node holds a link entry with the peer, a dial that is still
+    ///   pending among them;
+    /// - the peer is a member of a topic the node subscribes to, and the
+    ///   node's acceptance strategy finds the pair legitimate there: the
+    ///   gate of the topic in the node's epoch, where the topic has one.
+    ///   Whether the admission budget has room is not asked: a session is
+    ///   what a refusal for capacity is answered over;
+    /// - the peer and the node are both active members of a topic that is
+    ///   live in an epoch the chain reader prepared and the node has not
+    ///   installed. A peer that entered that epoch first asks for its
+    ///   links there, and the node answers once it has entered it too.
+    ///
+    /// It is a guard on what holds a session, and decides nothing about a
+    /// link: every request is put to the checks of the link handshake
+    /// whatever was answered here. A registered peer that shares no topic
+    /// with the node, or whose pair fails the gate of every topic they
+    /// share, is refused a session by it.
+    pub(crate) fn session_admissible(&self, peer: &PeerId) -> bool {
+        if !self.epoch_state.in_epoch() || *peer == self.self_id {
+            return false;
+        }
+        let linked =
+            |links: &BTreeMap<LinkKey, LinkState>| links.keys().any(|key| key.peer == *peer);
+        if linked(&self.upstream) || linked(&self.downstream) {
+            return true;
+        }
+        let view = self.view();
+        let legitimate = self.subscriptions.iter().any(|topic| {
+            matches!(
+                self.acceptance_strategy.admit(peer, topic, &view),
+                Admission::Accept | Admission::RejectOverCapacity
+            )
+        });
+        legitimate
+            || self
+                .epoch_state
+                .share_a_prepared_topic(self.self_id.as_public_key(), peer.as_public_key())
     }
 
     /// Whether `key` may publish on `topic`: the one authorisation
