@@ -313,6 +313,17 @@ impl MessageStore {
             .map(|(sequence, _)| *sequence)
     }
 
+    /// The lowest sequence number of `stream`, at least `from`, at which a
+    /// body is held.
+    pub(crate) fn lowest_held(&self, stream: &StreamKey, from: u64) -> Option<u64> {
+        // As above: a slot lives only while it holds a body.
+        self.stream(stream)?
+            .slots
+            .range(from..)
+            .next()
+            .map(|(sequence, _)| *sequence)
+    }
+
     /// The publishers of `topic` with at least one held body, in ascending
     /// order of their keys, strictly after `after` if one is given.
     pub(crate) fn streams_of_topic<'a>(
@@ -1794,6 +1805,29 @@ mod tests {
         store.evict_expired(epoch(2));
         assert_eq!(store.highest_held(&key, u64::MAX), Some(7));
         assert_eq!(store.highest_held(&key, 6), None);
+    }
+
+    #[test]
+    fn the_lowest_held_sequence_is_looked_up_from_a_floor() {
+        let mut store = roomy();
+        let key = stream(1, 1);
+        assert_eq!(store.lowest_held(&key, 0), None);
+        put(&mut store, 1, 1, 3, 0, 300, 0, 1); // expires at 2
+        put(&mut store, 1, 1, 7, 0, 300, 0, 5);
+        put(&mut store, 1, 1, 20, 0, 300, 0, 5);
+        put(&mut store, 1, 2, 1, 0, 300, 0, 5); // another stream
+
+        assert_eq!(store.lowest_held(&key, 0), Some(3));
+        assert_eq!(store.lowest_held(&key, 3), Some(3));
+        assert_eq!(store.lowest_held(&key, 4), Some(7));
+        assert_eq!(store.lowest_held(&key, 7), Some(7));
+        assert_eq!(store.lowest_held(&key, 8), Some(20));
+        assert_eq!(store.lowest_held(&key, 21), None);
+        assert_eq!(store.lowest_held(&key, u64::MAX), None);
+
+        // Only a held body counts.
+        store.evict_expired(epoch(2));
+        assert_eq!(store.lowest_held(&key, 0), Some(7));
     }
 
     #[test]

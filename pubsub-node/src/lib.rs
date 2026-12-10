@@ -157,12 +157,24 @@
 //!   and the proof that binds a key to an operator credential), and
 //!   `prototype`, the single-process command of the prototype profile
 //!   with the flags it always had.
+//! - [`runtime`] — what the process around a node of the reference
+//!   implementation is assembled from. [`runtime::NotificationHub`] is the
+//!   [`NotificationSink`] of a node with a local interface: a ring of the
+//!   latest notifications, each with a cursor, that the node's loop never
+//!   waits on.
+//! - [`control`] — the local interface, protocol 1: lines of JSON over a
+//!   Unix socket or a loopback TCP socket, by which an application on the
+//!   node's machine publishes, reads the node's notifications and status,
+//!   and asks what the node holds of a stream.
+//!   [`control::ControlServer`] is the node's side, answered through a
+//!   [`NodeHandle`]; [`control::ControlClient`] the application's.
 
 pub mod chain;
 pub mod cip;
 pub mod cli;
 pub mod config;
 mod connection_state;
+pub mod control;
 pub mod crypto;
 pub mod epoch;
 mod error;
@@ -176,6 +188,7 @@ mod peer;
 mod profile;
 mod received;
 pub mod recovery;
+pub mod runtime;
 mod state;
 mod strategies;
 mod subscription_registry;
@@ -201,7 +214,7 @@ pub use network::{
     InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, Rate, SessionPolicy,
     TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats,
 };
-pub use node::{Node, NodeParts};
+pub use node::{Node, NodeHandle, NodeParts};
 pub use peer::{PeerId, PeerIdError};
 pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};
 pub use received::{Origin, ReceivedDelivery};
@@ -213,7 +226,8 @@ pub use recovery::{
 };
 pub use state::{
     CoreStatus, DropCause, EpochConfig, EpochPhase, EpochStatus, EpochView, LinkStatus, PolicyKind,
-    PopulationRange, PublishOutcome, PublishRejection, TopicStatus, MAX_REVOKED_SHOWN,
+    PopulationRange, PublishOutcome, PublishRejection, RetainedPage, TopicStatus,
+    MAX_REVOKED_SHOWN,
 };
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{

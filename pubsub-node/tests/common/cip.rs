@@ -52,6 +52,7 @@ use pubsub_node::epoch::{
     derive_eta_deterministic, slot_ticker, EpochRandomness, ManualClock, SlotClock, WallClock,
 };
 use pubsub_node::recovery::Delivery;
+use pubsub_node::runtime::NotificationHub;
 use pubsub_node::{
     AppNotification, CipProfile, CipStrategyParams, DeploymentId, Ed25519Signer, Ed25519Verifier,
     EpochConfig, EpochIndex, EpochPhase, ForwardToAll, InMemoryNetwork, LinkState, MessageHash,
@@ -370,6 +371,19 @@ impl Told {
     }
 }
 
+/// A sink that hands every notification to a [`Told`] and to a hub.
+struct Both(Arc<Told>, Arc<NotificationHub>);
+
+impl NotificationSink for Both {
+    fn notify(&self, notification: AppNotification) {
+        self.0.notify(notification.clone());
+        self.1.notify(notification);
+    }
+}
+
+/// How many notifications the hub of a member keeps.
+pub const HUB_CAPACITY: usize = 4096;
+
 // ---- the world ----------------------------------------------------------------------
 
 /// One node of a world, with what the test reads of it.
@@ -380,6 +394,9 @@ pub struct Member {
     pub node: Node,
     /// What the node told its application.
     pub told: Arc<Told>,
+    /// The same, as a local interface serves it: the hub is told every
+    /// notification `told` is.
+    pub hub: Arc<NotificationHub>,
     /// What the node's follower wrote for a transport.
     pub book: AddressBook,
 }
@@ -555,6 +572,7 @@ impl World {
         let signer = Arc::new(signer(n));
         let id = identity(n);
         let told = Arc::new(Told::default());
+        let hub = Arc::new(NotificationHub::new(HUB_CAPACITY));
         let strategies = NodeStrategies::cip(CipStrategyParams {
             self_id: id.clone(),
             pick_count: 3,
@@ -574,7 +592,7 @@ impl World {
             fanout_strategy: Arc::new(ForwardToAll),
             epoch: EpochConfig::default(),
             recovery: RecoveryConfig::default(),
-            notifications: told.clone(),
+            notifications: Arc::new(Both(told.clone(), hub.clone())),
             population: PopulationRange::ANY,
             local_signers: Vec::new(),
         })
@@ -613,6 +631,7 @@ impl World {
             id,
             node,
             told,
+            hub,
             book,
         });
         self.members.len() - 1

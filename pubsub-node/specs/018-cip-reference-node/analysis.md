@@ -5216,3 +5216,358 @@ before), the other test binaries as they were, and the six of the pin
 with their recorded digests. The whole suite was run three times for
 these commits and F333 did not fail in them. `cargo doc` gives no
 warning. `Cargo.lock` is unchanged.
+
+## Addendum 55 — 2026-12-10 (found while WP27 was built: F337, F338)
+
+Numbered in the lane that built WP27. Two things about records and
+about the design of a later package, neither of them in the code of
+this one. What WP27 itself corrected while it was built is in
+`deviations.md`, section WP27 (W27-8, W27-11 and W27-16), and is not
+repeated here.
+
+- **F337 (MINOR; two records name different packages for `ctl`)** —
+  `design/PLAN.md` and `tasks.md` have `src/cli/ctl.rs` and "`ctl` exit
+  codes against an in-process node" in WP29 (T104, T105). ADR 0060
+  names WP30: in its head ("the devnet commands by WP29 and `ctl` by
+  WP30"), in its table of commands and in difference 1, and
+  `deviations.md` W25-4 follows it. Checked: by reading the four
+  places. Nothing is built from the ADR's line, and the plan is what a
+  package is built from. **Not resolved**: the lines are WP25's and
+  were left as they are; whichever package builds `ctl` amends the
+  ADR with what it built, and can correct the head then.
+
+- **F338 (not graded here; three errors of the runtime's design print
+  values of the configuration)** — appendix E 2.5 gives `RuntimeError`
+  the variants `Control { addr, source }` ("local interface {addr}:
+  …"), `AlreadyRunning(String)` ("a node is already running on {0}")
+  and `DataDir { path, source }`. The address, the socket's path and
+  the data directory are values of the node's configuration, and ADR
+  0060 has, since F320, "no refusal repeats a value of the file", for
+  the reason that a secret may have been written where a name belongs.
+  F334 held a path of the file to that rule. Checked: by reading the
+  appendix against the ADR; the appendix is older than the rule.
+  WP27's own errors were made to hold it (`deviations.md`, W27-8), so
+  `ControlError` gives the runtime no path to print. **Not resolved**:
+  the three variants are WP28's to build. Either they name the setting
+  and not its value, as `ControlError` and `TokenFileError` do, or the
+  owner decides that a path which the node has opened with success is
+  no longer the kind of value the rule is about. The note at WP28 in
+  `tasks.md` says so.
+
+Gates after the package: formatting clean; clippy clean with all
+targets and all features; 2,494 tests pass in the library (2,418
+before), 23 in `tests/control_interface.rs`, the other test binaries as
+they were, and the six of the pin with their recorded digests.
+`Cargo.lock` is unchanged. F333 did not fail in the runs made for these
+commits.
+
+## Addendum 56 — 2026-12-10 (the review of WP27: F339–F354)
+
+Numbered in the lane that built WP27. The review read the package's
+commits (`92a9f61..94e102d`) and found sixteen things, four of them
+graded major. Each was checked against the code, the design and the
+records before anything was changed; each holds, and none was rejected.
+What was built for them is in `deviations.md`, W27-18 and the entries it
+names (W27-5, W27-6, W27-7, W27-11 to W27-15). The grades are the
+review's.
+
+- **F339 (MAJOR; a status that keeps changing is never shown to a
+  watcher)** — the task that orders the watched statuses began a
+  settling time of 25 ms for every status it had not seen, also when
+  what woke it was the end of the settling time before. While the
+  node's status changed more often than every 25 ms, which a node under
+  load does for as long as the load lasts, a watcher was shown its
+  first status and nothing after it. Checked: by reading `pump_status`,
+  and by a test with the clock paused, 500 changes 10 ms apart, that
+  fails with the old condition. **Resolution**: the end of a settling
+  time shows the status as it then is. No change waits longer than
+  25 ms; a status that changes without end is shown 25 ms after each
+  first change not yet shown (not "every 25 ms", as this entry said
+  until F358). The
+  rule that a change the task meets at a tick settles first (F183's
+  reason) stands. W27-11, ADR 0060 and the page said "within 25 ms" or
+  "a few hundredths of a second" of something that had no bound; they
+  state the bound now.
+
+- **F340 (MINOR; `LineReader::next` was not cancel safe)** — the part of
+  a line a call had read was in the call, and a caller that dropped the
+  call (a stream read under a deadline, or in a `select!`) lost it and
+  read the rest of the line as a line of its own, which is a protocol
+  error or, worse, an event. Checked: a test written first, which
+  failed on the code of `94e102d`. **Resolution**: the reader keeps the
+  part. `EventStream::next` and `StatusStream::next` say that they may
+  be dropped, and `request` that it may not.
+
+- **F341 (MINOR; a command this version does not have, sent with a
+  field it does not have, was `bad_request`)** — the fields were read
+  before the command, so a client of a later protocol could not tell an
+  older node from its own mistake; and the reader's sentence for an
+  unknown field, which ends with the list of the fields it expected,
+  was told as "a field is not of its form". Checked: a test written
+  first, which failed on the code of `94e102d`. **Resolution**: the
+  `cmd` is read before the fields and answered `unknown_command` if
+  this version has none of that name; a field the protocol does not
+  have is told so.
+
+- **F342 (MINOR; the cut of the reader's sentence found "expected"
+  inside "unexpected")** — and the refusal then began in the middle of
+  a word. Checked: by reading; the test of F341 has a line whose
+  reader's sentence holds "unexpected", and fails with the old cut put
+  back. **Resolution**: the cut is at
+  ", expected ", or the sentence is kept whole where it begins with
+  "expected "; any other sentence is replaced by one of the
+  interface's. A value of the line that itself holds ", expected " is
+  still not repeated: the test states one.
+
+- **F343 (MAJOR; a `shutdown` whose answer could not be written was
+  lost)** — the signal to the runtime was given after the write, and
+  the write's error ended the connection's task first. A client that
+  sends the request and closes, which is what a script with a short
+  timeout does, left the node running. Checked: by reading, and by two
+  tests that fail with the old order. **Resolution**: the signal is
+  given whatever became of the write.
+
+- **F344 (MINOR; four things the code did had no test)** — that a
+  stream which is closed gives its place back, the bound in bytes of a
+  page of `messages` at the interface, the closing of the connections
+  made before the socket's mode was set, and that bytes sent after
+  `subscribe` or `watch_status` are ignored. Checked: by looking for a
+  test of each; there was none. **Resolution**: a test for each; the third
+  needed its loop as a function of its own.
+
+- **F345 (MINOR; the client's bound on a line and the refusal of a
+  token file that is no regular file had no test)** — **Resolution**: a
+  test for each. The second names a pipe: with the check taken out the
+  test would wait for a writer, so it runs under a deadline.
+
+- **F346 (MINOR; the property of the rendering did not go back, and no
+  answer or status was generated)** — the plan has "rendering is
+  faithful"; the property compared chosen fields of the line.
+  **Resolution**: the property builds the notification again from the
+  event read back from its line, by a function written for the test,
+  and compares the whole; two more properties do the round trip for any
+  answer of every request and for any status.
+
+- **F347 (MINOR; two scenarios of the plan's list were missing)** —
+  `catch_up_pending` before the first catch-up round, and
+  `publisher_not_authorized` on a topic with a list. **Resolution**:
+  both are in `tests/control_interface.rs`.
+
+- **F348 (MINOR; a test held a constant to its literal)** — it could
+  fail only if somebody changed both. **Resolution**: removed; a test
+  of what the constant does is in its place.
+
+- **F349 (MINOR; ADR 0060 said one test was written first, the record
+  two)** — two (W27-8). **Resolution**: the ADR says two.
+
+- **F350 (MAJOR; a TCP connection took one of the 64 places before it
+  had stated the token)** — DESIGN 15.4 has "at most 64 connections; a
+  65th is answered `busy`" and does not say when a connection that has
+  yet to be let in counts. As built, any user of the machine could hold
+  all 64 with connections that say nothing, 5 seconds each and made
+  again without end, and the owner's own `ctl shutdown` was told
+  `busy`. W27-7 had recorded this as left. Checked: by reading `accept`,
+  which took the place before the connection's task was started; a
+  test that opens silent connections three times over, more than there
+  are places, and then connects with the token fails with a place held
+  from the first line on. **Resolution**: a connection takes its place
+  when it has proven the token. Until then it is one of at most 64
+  unproven connections, held apart, and the oldest of them is closed for one
+  more; `busy` is told after the proof only. The deadline stays at 5
+  seconds where the review proposed about one: with the pool its
+  length does not decide who is served. **What is left**: whoever
+  opens connections faster than a client answers its challenge, 64 in
+  that time, can have the client's connection closed before it is
+  proven; the client connects again. The Unix socket has no such
+  neighbour, and the page says to prefer it where the machine has
+  other users.
+
+- **F351 (MAJOR; against DESIGN 15.4: the token was written to whoever
+  listened on the port)** — the design's first line of a TCP connection
+  is `{"token":"<content of token_file>"}`. A port on the loopback
+  interface is bound by whichever process asks first. While the node
+  is not running, between two starts or before the first, any user of
+  the machine can listen on it, and a client that connects hands it
+  the token; the node, started later on the same file, lets that user
+  in, to publish under the node's key and to shut it down. Checked: by
+  reading the client, which wrote the token before it had read
+  anything. **Resolution, a departure from the design**: the token
+  crosses no connection. The node writes a challenge of 32 random
+  bytes drawn for the connection, and the client answers with
+  HMAC-SHA-256 of the challenge's digits under the token. What a
+  listener in the node's place is told of a challenge of its own
+  answers no challenge the node will draw, and a test holds that: a
+  client connects to a listener that is not the node, and what it
+  wrote there is refused by the node. That closed less than this entry
+  said until addendum 57: a listener that kept the client's connection
+  until the node was up was let in by handing the node's challenge to
+  the client (F355, where the proof is bound to the connection; F356
+  for what the records had claimed). The other remedy the review
+  names, a new token at every start,
+  was not taken: it replaces a file the operator may have written, and
+  every client's copy with it. **For the owner**: to confirm the
+  challenge as protocol 1's, or to choose the other; DESIGN 15.4 and
+  appendix E 2.6 still have the token's line. **What is left**: the
+  proof shows the node that the client knows the token, and not the
+  client that what answers is the node. A listener in the node's place
+  can still answer `hello` and be handed a payload to publish. A proof
+  in the other direction would close that and is a further line of the
+  protocol; it is not built. (Since F355 that is all that is left: the
+  listener cannot pass what it is handed on to the node.)
+
+- **F352 (MINOR; the closing of early connections stopped at 4,096, and
+  the directory of the socket is not looked at)** — after 4,096 the
+  loop went on to serve, with whatever still waited. Checked: by
+  reading. **Resolution**: it closes until none waits; if 1,048,576
+  were closed and one still waits, the socket is removed and `bind`
+  fails. **Not resolved**: `bind` does not refuse a socket path in a
+  directory that grants something to group or other. The data
+  directory and its mode are `run`'s, and the item is an acceptance
+  item of WP28 (the note there in `tasks.md`; `deviations.md`,
+  W27-17).
+
+- **F353 (MINOR; the hub's bound in bytes counted payloads only)** — a
+  message without a payload counted for nothing, so
+  `notification_buffer = 1048576` and that many empty messages, which
+  whoever may publish on a topic can send, held several hundred
+  megabytes under a bound that read 0. **Resolution**: every
+  notification counts for itself, its place in the ring and what it
+  holds. A test fills a ring of the largest capacity with 200,000
+  empty messages and finds fewer kept. A ring therefore keeps fewer
+  notifications than `notification_buffer` says when that is large;
+  `docs/configuration.md` says so.
+
+- **F354 (MINOR; "the server keeps no token" did not hold for its
+  memory)** — it kept a keyed digest, and the line in which a
+  connection stated the token stayed in the reader's buffer and in the
+  line read from it, neither of which is cleared. **Resolution**: with
+  F351 no line holds the token. The server keeps the token itself, in
+  memory that is cleared when it is dropped, and the records say that
+  and no more.
+
+Of the order of the tests: those of F340 and F341 were written first
+and failed. The others were written with their changes; each was then
+held against its fault put back, 25 single changes of which each made
+a test fail (`deviations.md`, W27-18).
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,514 tests pass in the library (2,494
+before), 30 in `tests/control_interface.rs` (23 before), the other
+test binaries as they were, and the six of the pin with their recorded
+digests. `Cargo.lock` is unchanged. `cargo doc` gives no warning. The
+whole suite was run four times in the checkout for these commits, and
+twice in a copy outside it for the two states between the commits.
+F333 failed in the first of the six and in no other; the file proptest
+wrote for it was removed, and nothing under `src/state` or
+`src/network` is changed by these commits.
+
+## Addendum 57 — 2026-12-10 (the check of the fixes of the WP27 review: F355–F358)
+
+Numbered in the lane that built WP27, like addenda 55 and 56.
+
+The fixes of the review of WP27 (`f789eca`, `56fd14e`, `30ddcd9`,
+`a29bfee`) were checked in their turn. The check found F351 resolved in
+part only, the records of it saying more than was built, a wrong
+reference and a sentence of the page that the code does not keep. Each
+was checked against the code before anything was changed, the first by
+a test over the loopback interface that failed. All four hold and none is
+rejected; two things the check names beside them are not done, with the
+reason, under F355. What was built is in `deviations.md`, W27-7 and
+W27-19, and in the commit `bb272dc`.
+
+- **F355 (MAJOR; the proof was of the challenge alone, and a listener
+  that kept a client's connection was let in with it)** — F351 closed
+  the replay of a line. It left this: while the node is down another
+  user's process listens on the node's port and accepts the owner's
+  client, which waits for a challenge. The process closes its listening
+  socket and keeps the accepted connection; the node starts and binds
+  the port, which the open connection does not prevent. The process
+  connects to the node, hands the node's challenge to the waiting
+  client and the client's proof to the node, and is served: its `hello`
+  was answered and its `shutdown` was told to the runtime, without the
+  token. That is the harm F351 named. Checked: by the test
+  `a_listener_that_passes_the_challenge_on_to_a_waiting_client_is_not_let_in`
+  in `tests/control_interface.rs`, written first, which does exactly
+  this over the loopback interface and failed at `30ddcd9` with the
+  node's answer to `hello` in its hand.
+  **Resolution, a second departure from DESIGN 15.4**: the proof is of
+  the connection. Its message is the challenge's 64 digits, a space,
+  the client's end, a space and the node's end, an end being the
+  address and port as text (`127.0.0.1:50000`, `[::1]:50000`). Each
+  side reads the two ends from its own socket: the client its local
+  and its peer address, the node its peer and its local address
+  (`control::token::Ends`). The node does not ask for them. The
+  client's answer is of the client's connection; the node expects the
+  proof of the connection it accepted, which is the process's own and
+  comes from another port, so the answer is refused. The process
+  cannot come to the node from the client's port: a system has no two
+  TCP connections at once with the same two ends, and the client's
+  connection is there for as long as the client answers on it. The
+  test holds that too, with a socket that asks for the client's port
+  with both reuse options set and is refused by the system.
+  **What it costs**: a connection that reaches the node through
+  something that forwards it (an SSH tunnel to the port, a proxy) is
+  refused `unauthorized`, because the two sides see different ends.
+  The page says to forward the Unix socket. Every client of another
+  language computes the longer message; the page has it with two test
+  values computed apart from the code.
+  **Not done, with the reason**: (1) a deadline of the client's own
+  for the challenge. The check names its absence as a condition of the
+  relay and says itself that a deadline narrows the window and does
+  not close it. With the proof bound to the connection the wait gives
+  a listener nothing; it stays the caller's to bound, as the client's
+  documentation says. (2) A new token at every start, which would also
+  void such a proof: it replaces a file the operator may have written
+  and every client's copy, and it is the owner's to choose (F351).
+  **For the owner**: DESIGN 15.4 and appendix E 2.6 still have
+  `{"token":…}` as the first line. The design documents are not edited
+  by a package; the challenge, and now the ends in its proof, stand in
+  `deviations.md` (W27-7) and ADR 0060 until the owner confirms them as
+  protocol 1's or chooses otherwise.
+  **What is left**: nothing shows the client that what answers is the
+  node. A process in the node's place can answer every request as it
+  likes and is handed what the client sends; it cannot pass it on.
+  Whoever can change the machine's network (address translation on the
+  loopback interface) is not held by the two ends; that takes the
+  administrator's rights, which read the token file as well.
+
+- **F356 (MINOR; the records of F351 said more than was built)** —
+  `docs/local-interface.md` said that a process on the node's port
+  "learns nothing from a client that connects to it that would let it
+  in to the node later"; F351 above and W27-7 said the same in other
+  words; and the page advised to "check `node_id` in the answer to
+  `hello`" against a listener that is not the node. The first was
+  untrue for a listener that keeps the client's connection (F355). The
+  advice detects nothing: `node_id` is the node's public key, which a
+  process in the node's place can state, and which a relay passes
+  through as it is. **Resolution**: with F355 built the page says what
+  the proof protects against, in three steps, and what it does not;
+  the advice is gone, and the page says in its place that `node_id` is
+  no secret. F351 above carries a pointer here, and W27-7 states what
+  is built.
+
+- **F357 (MINOR; a wrong reference in `deviations.md`)** — W27-7 named
+  F339 for why the token's line was given up. F339 is the finding of
+  the watched status; the token's is F351. **Resolution**: corrected.
+
+- **F358 (MINOR; "shown every 25 milliseconds" is not what is built)**
+  — the page, F339 above and W27-11 said that a status that keeps
+  changing is shown every 25 ms. A status is shown 25 ms after the
+  first change not yet shown, so the time from one status to the next
+  is 25 ms and the time until the next change: with a change every
+  24 ms a status every 48 ms, with one every 10 ms every 30 ms (the
+  check measured both with the clock paused). The bound that matters,
+  that no change waits longer than 25 ms, holds and is tested.
+  **Resolution**: the page, W27-11, F339 and the comment at
+  `pump_status` say what is built. No code changed for it.
+
+Of the order of the tests: that of F355 was written first and failed.
+The others were written with the change; each was then held against a
+fault put back, eight single changes of which each made a test fail
+(`deviations.md`, W27-19).
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,516 tests pass in the library (2,514
+before), 32 in `tests/control_interface.rs` (30 before), the other
+test binaries as they were, and the six of the pin with their recorded
+digests. `Cargo.lock` is unchanged.

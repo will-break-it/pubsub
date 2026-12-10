@@ -2956,7 +2956,7 @@ never sent as a token.
 `ProfileSection::digest` is the digest `hello` shows. `serde_json` is a
 dependency of every build since this package.
 
-- [ ] T098 [US6] Tests first (one process, in-memory network, memory chain),
+- [x] T098 [US6] Tests first (one process, in-memory network, memory chain),
       failing for the right reason before T099: golden request and response
       lines; `publish` then a `message` event with `origin: local`; topic
       filter and cursor on `subscribe`; property on the hub: cursors strictly
@@ -2966,19 +2966,79 @@ dependency of every build since this package.
       `busy`; TCP without a token, with a wrong token, with the right one; the
       token file is created with mode 0600; an unknown notification variant
       renders as `unknown`; the status view golden.
-- [ ] T099 [US6] Implement. Scope: DESIGN 15.4, 15.5 (`StatusView`); App E 2.5
+      Done, with one difference in the order: the lines of the fixtures
+      were written by hand from the design's examples before the code was
+      compared with them, and the other tests were written beside and
+      after the code. Each was then shown to fail by a single change to
+      the code, 53 in all, of which three passed every test and were
+      dealt with (`deviations.md`, W27-16). The box is ticked for the
+      tests that exist, not for their order, which the plan's rule 2 asks
+      for and which cannot be made good; it is the owner's to accept, as
+      for T095. Every item above has its test; "an unknown notification
+      variant" is a notification protocol 1 has no line for, because a
+      variant that does not exist cannot be made (W27-9). 11 tests of the
+      hub (the property among them), 27 of the lines (four properties),
+      12 of the token file, 10 of the server over a pipe in memory, 4 of
+      the client, 12 of the queries and the handle, and 23 in
+      `tests/control_interface.rs`; four fixture files in
+      `tests/fixtures/control/`.
+- [x] T099 [US6] Implement. Scope: DESIGN 15.4, 15.5 (`StatusView`); App E 2.5
       (hub), 2.6. Requests `hello`, `status`, `watch_status`, `publish`,
       `publish_signed`, `subscribe`, `shutdown`; `gaps`, `equivocation` and
       `messages` answer from what exists and are completed in WP36. Files:
       `src/control/{mod,codec,server,client}.rs`, `src/runtime/{mod,hub}.rs`,
       `src/lib.rs`, `tests/control_interface.rs`,
       `tests/fixtures/control/*.jsonl`, `docs/local-interface.md`.
-- [ ] T100 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      Done. Where the build differs from the design is in `deviations.md`,
+      W27-1 to W27-15, and ADR 0060 has "As built by WP27": a handle on
+      the node for the server's tasks (W27-2); the three queries answered
+      in full (W27-3); a page of `messages` and the hub's ring bounded by
+      bytes as well (W27-4, W27-5); `id` and `topics` bounded and a
+      request read into typed values (W27-6); on TCP a challenge and
+      its proof in place of the token's line, the code `unauthorized`,
+      a deadline and the rule for a token file (W27-7); no error names
+      a path or an address (W27-8); the status flat, and watched
+      through one task (W27-10, W27-11); `shutdown` tells the runtime and stops nothing
+      (W27-12); the socket never takes the place of a file (W27-13); the
+      files beyond this list (W27-1). No command binds the interface
+      yet: that is `run`, WP28.
+- [x] T100 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: not touched. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
-      it has none; `git status` clean.
+      it has none; `git status` clean. Done: the three gates pass; 2,494
+      tests in the library where 2,418 were, 23 in
+      `tests/control_interface.rs`, the other test binaries as they were,
+      the six pin tests with their recorded digests; no dependency
+      changed. The corrections are in `deviations.md`, section WP27, and
+      two findings for later packages in `analysis.md`, addendum 55.
+
+**Note (the review of WP27)**: the review found sixteen things, four of
+them major, and each was confirmed and dealt with (`analysis.md`,
+addendum 56, F339 to F354; `deviations.md`, W27-18). What changed for
+whoever uses the interface: a TCP connection answers a challenge with
+the proof of its token and never writes the token (F351, which departs
+from DESIGN 15.4 and is the owner's to confirm); it takes a place only
+once it has proven the token (F350); a watched status is shown within
+25 ms however often it changes (F339); `shutdown` is told though its
+answer could not be written (F343); a `cmd` this version does not have
+is `unknown_command` whatever else the request holds (F341); the hub's
+64 MiB count every notification with what it holds (F353). The library
+has 2,514 tests where it had 2,494, and `tests/control_interface.rs` 30
+where it had 23.
+
+**Note (the check of the fixes of the WP27 review)**: the check found
+the fix of F351 open in one way and three things in the records, and
+each was confirmed and dealt with (`analysis.md`, addendum 57, F355 to
+F358; `deviations.md`, W27-19). What changed for whoever uses the
+interface: the proof a TCP connection answers the challenge with is of
+the challenge and of the connection's two ends, the address and port of
+each side as its own socket has them, so a proof lets nobody in on
+another connection (F355); a connection that is forwarded to the node's
+port is therefore refused, and the page says to forward the Unix
+socket. Like the challenge itself this departs from DESIGN 15.4 and is
+the owner's to confirm.
 
 ---
 
@@ -3139,6 +3199,41 @@ reads the variable, and the token is never logged or printed.
 `cli::Command` has `Key` and `Prototype`; `Run` is added here, and all
 five exit codes exist in `cli`.
 
+**Note (from WP27)**: what the runtime gets from the local interface and
+what it still has to do (`deviations.md`, W27-17; ADR 0060, "As built by
+WP27"). The hub is `runtime::NotificationHub::new(control.notification_buffer)`,
+handed to the node as its sink and to the server. The server is
+`control::ControlServer::bind(&config.control, ServerParts { node:
+node.handle(), hub, profile_digest, shell })`, called inside the
+runtime; it refuses with `ControlError::SocketExists` when anything is
+at the socket's path and removes nothing, so E9's check (connect, ask
+`hello`, remove a leftover) comes before it, with
+`control::ControlClient`. For a TCP address `ControlClient::connect`
+waits for the node's challenge for as long as whatever listens there
+takes, so E9's check puts it under a deadline; a listener that asks for
+anything but the proof is `ClientError::NoChallenge`, and is not the
+node. The data directory's mode 0700 is what protects the socket between
+its creation and its `chmod` (W27-13). **Acceptance item from the
+review of WP27** (`analysis.md`, F352): `ControlServer::bind` does not
+look at the directory a Unix socket is in. `run` either refuses a
+`control.listen` whose directory grants anything to group or other, or
+this package records why it does not; a test holds whichever it is.
+`shell` is the runtime's `ShellStatusSource`: `starting` until the clock
+anchor is read, the transport's bound address and connected peers, and
+whether persistence was given up; it is read at every status and must
+not wait. `wait` selects on `server.shutdown_requested()`, which
+resolves once a `shutdown` request was read, whether or not its answer
+could be written, and stops nothing;
+`shutdown` calls `server.stop()`, which closes every connection and
+removes the socket if it is still the server's own. The server's tasks
+hold a `NodeHandle`, not the node: `Node::shutdown(self)` is the
+runtime's to call (W27-2). The interface logs nothing; what `run` logs
+of it is this package's, and no line may hold the token or a line of a
+connection. `ControlError` and `TokenFileError` name no path and no
+address, and three variants of the design's `RuntimeError` would
+(`analysis.md`, F338): they are this package's to word under ADR 0060's
+rule that no refusal repeats a value of the file.
+
 - [ ] T101 [US6] Tests first, failing for the right reason before T102:
       started on a temporary devnet directory the node reaches phase
       `running`; while the clock anchor is unavailable (a source that fails a
@@ -3216,6 +3311,20 @@ and `cli::EXIT_TIMEOUT` (4) exist and nothing returns them until `ctl`
 does. `cli::key::parse_hash28` reads 56 hexadecimal digits for a command
 line. `tests/cli_commands.rs` has a `run` that stops a command that does
 not end, and one module of tests for each command.
+
+**Note (from WP27)**: `ctl` is a use of `control::ControlClient`
+(`deviations.md`, W27-15; `docs/local-interface.md`).
+`ControlClient::connect(&addr, token_file)` states the token of a TCP
+address itself and never sends a file that holds a secret key; each
+request has a method, and `request` sends any `control::Request`. A
+refusal is `ClientError::Refused { code, message }`, whose code is the
+stable name an exit code is chosen by (`ClientError::code`); the
+message repeats nothing of the request. `subscribe` and `watch_status`
+consume the client and give a stream; `EventStream::cursor` is the
+cursor to go on from. No error of the client names a path or an
+address (W27-8), so what `ctl` prints of one is `ctl`'s to word under
+the same rule. ADR 0060 names WP30 for `ctl` where the plan names this
+package (`analysis.md`, F337).
 
 - [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`
@@ -3942,6 +4051,16 @@ the install, fifteen ticks under the defaults: until then the range
 waits for another link, and a scenario with two nodes that waits for
 `NoPeerHadIt` waits that long. A peer whose link forms within that
 time is asked at the next tick.
+
+**Note (from WP27)**: the three queries answer in full already
+(`deviations.md`, W27-3, W27-4): `gaps` from the tracker's entries,
+`equivocation` with the two signed messages the store holds at one
+sequence number, and `messages` as a page of at most 64 messages and
+1 MiB of payload with `next`, the sequence number to ask from for the
+rest. They are held by tests in one process
+(`src/state/tests/cip_queries.rs`, `tests/control_interface.rs`). What
+this package adds is its scenarios across processes and whatever they
+show to be missing; a scenario that reads a long range follows `next`.
 
 - [ ] T127 [US7] Tests first (separate processes), failing for the right
       reason before T128: a node that was down during publications reports the

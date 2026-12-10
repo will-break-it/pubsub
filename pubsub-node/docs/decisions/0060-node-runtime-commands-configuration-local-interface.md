@@ -498,6 +498,100 @@ fraction and each end of the range by itself, and fails for each of nine
 lines taken out of the digest, four of which the first property let
 pass.
 
+## As built by WP27
+
+### What exists
+
+- `src/runtime/hub.rs`: `NotificationHub`, the node's notification sink
+  in the CIP profile's runtime. A ring with cursors that the event loop
+  tells without ever waiting; a reader asks for what came after a cursor
+  and is told how many notifications it missed. It also keeps the topics
+  a catch-up round has ended on, for the status.
+- `src/control/mod.rs`: the values of protocol 1 (requests, answers,
+  stream events, the status) and its limits.
+- `src/control/codec.rs`: the lines. A bounded line reader; any bytes
+  read as a request or as a refusal; the rendering of a notification
+  and of the status.
+- `src/control/token.rs`: the token of a TCP address and its file.
+- `src/control/server.rs`: `ControlServer`, which binds a Unix socket or
+  a loopback TCP socket and serves at most 64 connections, each in a
+  task of its own.
+- `src/control/client.rs`: `ControlClient`, for `ctl` and for tests.
+- `src/node.rs`: `NodeHandle`, what the server's tasks ask the node
+  through; `src/state/queries.rs`: the three queries of a stream.
+- `docs/local-interface.md`: the page for whoever writes an application.
+
+No command uses any of it yet: `run` (WP28) builds the hub and binds the
+server, and `ctl` is the client.
+
+### What an application can rely on
+
+- A line from outside is bounded before anything is kept of it: 140,000
+  bytes for a request, 512 for the proof line of a TCP connection, 128
+  for an `id`, 256 topics in a subscription. One answer to `messages`
+  holds at most 64 messages and 1 MiB of payload and says where to go
+  on.
+- A refusal has a stable code and a sentence that repeats nothing of
+  the request, and no error of the interface names a path or an address
+  of the configuration ("no refusal repeats a value of the file",
+  above).
+- A line that is not a JSON object, and a line that is too long, end the
+  connection after one `bad_request`. Any other mistake is refused and
+  the connection stays.
+- A TCP connection first proves that it knows the token, within five
+  seconds, and is otherwise told `unauthorized` and closed. The token is
+  never written on a connection: the node writes a challenge it draws
+  for the connection, and the client answers with HMAC-SHA-256, under
+  the token, of the challenge and of the connection's two ends, the
+  address and port of each side. So whoever listens on the node's port
+  in the node's place is not told the token, and the proof a client
+  gives it is of the client's connection and lets it in on no other,
+  also if it hands the node's own challenge to the client. A
+  connection that is forwarded to the node is refused for the same
+  reason. Nothing shows the client that what answers is the node. The
+  node creates
+  the token file with mode 0600, refuses one that is open to group or
+  other or that holds a secret key, and never logs or prints the token.
+- A TCP connection has one of the 64 places only once it has proven the
+  token. Of connections that have not, the node holds 64 and closes the
+  oldest for one more, so they keep nobody out.
+- `shutdown` is told to the runtime once the request was read, whether
+  or not its answer could be written.
+- Notifications are delivered at most once and in order. The node never
+  waits for a subscriber; one that falls behind is told the exact count
+  of what it missed.
+- The watched status is shown in order. Changes that follow one another
+  within 25 ms are shown as one, and no change waits longer than 25 ms
+  to be shown, however often the status changes.
+
+### Where the design documents differ, and what was built
+
+The differences are recorded in `specs/018-cip-reference-node/deviations.md`,
+W27-1 to W27-19, each with its reason. In short: a handle on the node,
+because `Node::shutdown` consumes it (W27-2); the three queries answered
+in full where the plan left them for WP36 (W27-3); a bound in bytes on a
+page of `messages` and on the hub's ring (W27-4, W27-5); `id` and
+`topics` bounded, and requests read into typed values (W27-6); a
+challenge and its proof where the design has the token on the line, the
+code `unauthorized`, the deadline, the unproven connections and the
+rule for a token (W27-7); errors
+without paths (W27-8); what `unknown` is rendered for (W27-9); a flat
+status with the fields WP26's status has beyond appendix E (W27-10); one
+task that orders the watched statuses (W27-11); `shutdown` as a signal
+to the runtime (W27-12); a socket that never takes the place of a file
+(W27-13); the client's signature and errors (W27-15). The tests were not
+written first, except for the fixtures and two tests; what stands in for
+the order, and the single changes each test was shown to fail for, are
+in W27-16. The review of the package found sixteen things, four of them
+major; what each was and what was changed for it is in W27-18 and in
+`analysis.md`, addendum 56 (F339 to F354). The check of those fixes
+found the proof of the challenge alone open to a listener that hands
+challenge and proof across, and three things in the records; the proof
+is of the connection's two ends as well since then (W27-19; addendum
+57, F355 to F358). The challenge in place of the token's line, with the
+ends in its proof, is the one change that departs from DESIGN 15.4 in
+what crosses a connection, and is put to the owner there (F351, F355).
+
 ## Consequences
 
 - An operator's mistake in a file stops the node at start with the key

@@ -21,10 +21,13 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::network::{Inbound, Network, NetworkHandle, NetworkSender, SessionPolicy};
 use crate::peer::PeerId;
 use crate::received::ReceivedDelivery;
-use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig};
+use crate::recovery::{
+    AppNotification, EquivocationEvidence, GapEntry, NotificationSink, RecoveryConfig, SeqRange,
+    StreamKey,
+};
 use crate::state::{
     apply, CipParts, CoreStatus, Effect, EpochConfig, EpochStatus, NodeState, PopulationRange,
-    PublishOutcome, PublishRejection,
+    PublishOutcome, PublishRejection, RetainedPage,
 };
 use crate::subscription_registry::{MembershipEvent, SubscriptionRegistry};
 use crate::topic::TopicId;
@@ -89,18 +92,41 @@ pub struct Node {
     // Producer tasks the node owns (the network adapter, plus any attached via
     // `spawn_producer`); all aborted on drop.
     producers: Vec<JoinHandle<()>>,
+    // What asks the node from another task holds a copy of this: the
+    // requests to publish with their answers, and the status with its
+    // watchers. The node's own methods of the same names go through it.
+    requests: NodeHandle,
+    // Whether the event loop has stopped by itself. Written once, by the
+    // loop's task as it ends.
+    stopped: watch::Sender<bool>,
+}
+
+/// A handle on a node for whoever asks it something from a task of its
+/// own: the connections of the local interface, each of which publishes,
+/// reads the status and watches it while the node's owner keeps the
+/// [`Node`].
+///
+/// A handle is made by [`Node::handle`] and can be cloned. It asks what
+/// the node's methods of the same names ask, and is answered alike. It
+/// does not keep the node running: when the node was shut down or
+/// dropped, a request to publish is answered
+/// [`PublishRejection::NodeStopped`], and the status and the queries
+/// answer from the state the node left.
+#[derive(Clone)]
+pub struct NodeHandle {
+    id: PeerId,
+    // The node's state, for the getters to read.
+    state: Arc<Mutex<NodeState>>,
+    events: EventQueue,
     // The id the next request to publish is given. An id names one request
-    // for the life of the node.
-    next_request_id: AtomicU64,
+    // for the life of the node, whichever handle made it.
+    next_request_id: Arc<AtomicU64>,
     // The requests to publish that wait for their answer. The event loop
     // answers them, and closes the list when it ends.
     publish_waiters: Arc<Mutex<PublishWaiters>>,
     // What the node last reported of itself to those who watch it. The
     // event loop refreshes it after a transition while somebody watches.
     status: Arc<StatusFeed>,
-    // Whether the event loop has stopped by itself. Written once, by the
-    // loop's task as it ends.
-    stopped: watch::Sender<bool>,
 }
 
 /// The requests to publish that wait for their answer, by request id.
@@ -549,15 +575,21 @@ impl Node {
             }
         });
 
+        let requests = NodeHandle {
+            id: handle.id().clone(),
+            state: Arc::clone(&state),
+            events: events.clone(),
+            next_request_id: Arc::new(AtomicU64::new(0)),
+            publish_waiters,
+            status,
+        };
         let mut node = Self {
             handle,
             state,
             events,
             event_loop,
             producers: Vec::new(),
-            next_request_id: AtomicU64::new(0),
-            publish_waiters,
-            status,
+            requests,
             stopped,
         };
         // The first node-owned producer, a named async fn handed to
@@ -660,13 +692,7 @@ impl Node {
         publisher: Option<PublicKey>,
         payload: Arc<[u8]>,
     ) -> impl Future<Output = PublishOutcome> + Send + 'static {
-        self.request_publication(|request_id| Event::PublishLocal {
-            request_id,
-            topic,
-            publisher,
-            payload,
-            timestamp: Timestamp::now(),
-        })
+        self.requests.publish_local(topic, publisher, payload)
     }
 
     /// Publish `message`, which is signed already. The future resolves
@@ -686,45 +712,14 @@ impl Node {
         &self,
         message: SignedMessage,
     ) -> impl Future<Output = PublishOutcome> + Send + 'static {
-        self.request_publication(|request_id| Event::PublishSigned {
-            request_id,
-            message,
-        })
+        self.requests.publish_signed(message)
     }
 
-    /// Put a request to publish on the event queue under a new id, and
-    /// give the future of its answer. `event` builds the request's event
-    /// from the id.
-    fn request_publication(
-        &self,
-        event: impl FnOnce(u64) -> Event,
-    ) -> impl Future<Output = PublishOutcome> + Send + 'static {
-        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let (answer, answered) = oneshot::channel();
-        // The waiter is listed before the event is queued, so the answer
-        // finds it. Once the loop has ended nothing is listed or queued,
-        // and the sending half is dropped here: the future below resolves
-        // at once.
-        let listed = {
-            let mut waiters = self
-                .publish_waiters
-                .lock()
-                .expect("request_publication: waiters mutex poisoned");
-            if waiters.stopped {
-                false
-            } else {
-                waiters.pending.insert(request_id, answer);
-                true
-            }
-        };
-        if listed {
-            self.events.push(event(request_id));
-        }
-        async move {
-            answered
-                .await
-                .unwrap_or(PublishOutcome::Rejected(PublishRejection::NodeStopped))
-        }
+    /// A handle on this node for a task that asks it things while the
+    /// node's owner keeps the node: see [`NodeHandle`].
+    #[must_use]
+    pub fn handle(&self) -> NodeHandle {
+        self.requests.clone()
     }
 
     /// The state, for a getter to read.
@@ -746,7 +741,7 @@ impl Node {
     /// tip has revoked, and the counters of its recovery state.
     #[must_use]
     pub fn status(&self) -> CoreStatus {
-        self.read_state().status()
+        self.requests.status()
     }
 
     /// A receiver of what the node reports of itself. It holds what
@@ -766,19 +761,7 @@ impl Node {
     /// called while the caller itself holds a borrow, it never returns.
     #[must_use]
     pub fn watch_status(&self) -> watch::Receiver<Arc<CoreStatus>> {
-        // The receiver first: from here on the loop refreshes the value
-        // after every event, so no change after the reading below is
-        // missed. Then the status of this moment, read under the state's
-        // lock and offered with the lock released, as the loop does.
-        let mut receiver = self.status.value.subscribe();
-        let reading = {
-            let state = self.read_state();
-            self.status.read(&state)
-        };
-        self.status.offer(reading);
-        // What the receiver holds now is where it starts from.
-        receiver.mark_unchanged();
-        receiver
+        self.requests.watch_status()
     }
 
     /// Resolves when the node's event loop has stopped by itself: it was
@@ -974,6 +957,169 @@ impl Node {
         self.handle.sender().flush_and_close().await;
         // `self` drops here: `Drop` aborts the producers (and the
         // already-finished loop, a no-op).
+    }
+}
+
+impl NodeHandle {
+    /// The node's identifier.
+    #[must_use]
+    pub fn id(&self) -> &PeerId {
+        &self.id
+    }
+
+    /// As [`Node::publish_local`].
+    pub fn publish_local(
+        &self,
+        topic: TopicId,
+        publisher: Option<PublicKey>,
+        payload: Arc<[u8]>,
+    ) -> impl Future<Output = PublishOutcome> + Send + 'static {
+        self.request_publication(|request_id| Event::PublishLocal {
+            request_id,
+            topic,
+            publisher,
+            payload,
+            timestamp: Timestamp::now(),
+        })
+    }
+
+    /// As [`Node::publish_signed`].
+    pub fn publish_signed(
+        &self,
+        message: SignedMessage,
+    ) -> impl Future<Output = PublishOutcome> + Send + 'static {
+        self.request_publication(|request_id| Event::PublishSigned {
+            request_id,
+            message,
+        })
+    }
+
+    /// Put a request to publish on the event queue under a new id, and
+    /// give the future of its answer. `event` builds the request's event
+    /// from the id.
+    fn request_publication(
+        &self,
+        event: impl FnOnce(u64) -> Event,
+    ) -> impl Future<Output = PublishOutcome> + Send + 'static {
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (answer, answered) = oneshot::channel();
+        // The waiter is listed before the event is queued, so the answer
+        // finds it. Once the loop has ended nothing is listed or queued,
+        // and the sending half is dropped here: the future below resolves
+        // at once.
+        let listed = {
+            // The list is a map and a flag, and nothing panics while it
+            // is held. Were it poisoned all the same, it is read as it
+            // is: whoever asks is answered and not made to panic.
+            let mut waiters = self
+                .publish_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if waiters.stopped {
+                false
+            } else {
+                waiters.pending.insert(request_id, answer);
+                true
+            }
+        };
+        if listed {
+            self.events.push(event(request_id));
+        }
+        async move {
+            answered
+                .await
+                .unwrap_or(PublishOutcome::Rejected(PublishRejection::NodeStopped))
+        }
+    }
+
+    /// The state, for a getter to read: see [`Node::read_state`].
+    fn read_state(&self) -> MutexGuard<'_, NodeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// As [`Node::status`].
+    #[must_use]
+    pub fn status(&self) -> CoreStatus {
+        self.read_state().status()
+    }
+
+    /// As [`Node::watch_status`].
+    #[must_use]
+    pub fn watch_status(&self) -> watch::Receiver<Arc<CoreStatus>> {
+        // The receiver first: from here on the loop refreshes the value
+        // after every event, so no change after the reading below is
+        // missed. Then the status of this moment, read under the state's
+        // lock and offered with the lock released, as the loop does.
+        let mut receiver = self.status.value.subscribe();
+        let reading = {
+            let state = self.read_state();
+            self.status.read(&state)
+        };
+        self.status.offer(reading);
+        // What the receiver holds now is where it starts from.
+        receiver.mark_unchanged();
+        receiver
+    }
+
+    /// The missing ranges of the stream of `publisher` on `topic`, in
+    /// ascending order: what the node's requests for ranges go by. Empty
+    /// for a stream the node does not track, and for a node of the
+    /// prototype profile.
+    ///
+    /// An entry says whether the application was told of the range, and
+    /// how the last pass of requests for it ended, if one failed.
+    #[must_use]
+    pub fn gap_report(&self, topic: &TopicId, publisher: &PublicKey) -> Vec<GapEntry> {
+        self.read_state().gap_report(&stream_of(topic, publisher))
+    }
+
+    /// The two messages the node holds at `sequence` of the stream of
+    /// `publisher` on `topic`, in the order it accepted them, if it holds
+    /// two: what shows that the publisher signed two contents for one
+    /// sequence number. `None` once either has left the store.
+    #[must_use]
+    pub fn equivocation(
+        &self,
+        topic: &TopicId,
+        publisher: &PublicKey,
+        sequence: u64,
+    ) -> Option<EquivocationEvidence> {
+        self.read_state()
+            .equivocation(&stream_of(topic, publisher), sequence)
+    }
+
+    /// The messages the node holds of the stream of `publisher` on
+    /// `topic` at the sequence numbers of `range`, in ascending order of
+    /// their sequence numbers, the two of one number in the order the
+    /// node accepted them.
+    ///
+    /// The page ends before the sequence number whose messages would make
+    /// it longer than `max_messages` or carry more than `max_payload_bytes`
+    /// of payload, and holds those of one sequence number at the least.
+    /// [`RetainedPage::next`] then names the sequence number to ask from.
+    #[must_use]
+    pub fn retained_messages(
+        &self,
+        topic: &TopicId,
+        publisher: &PublicKey,
+        range: SeqRange,
+        max_messages: usize,
+        max_payload_bytes: usize,
+    ) -> RetainedPage {
+        self.read_state().retained_messages(
+            &stream_of(topic, publisher),
+            range,
+            max_messages,
+            max_payload_bytes,
+        )
+    }
+}
+
+/// The stream of `publisher` on `topic`.
+fn stream_of(topic: &TopicId, publisher: &PublicKey) -> StreamKey {
+    StreamKey {
+        topic: topic.clone(),
+        publisher: publisher.clone().into(),
     }
 }
 
@@ -1749,7 +1895,10 @@ mod tests {
         use crate::peer::PeerId;
         use crate::profile::{CipProfile, DeploymentId, Profile, ProfileError};
         use crate::received::Origin;
-        use crate::recovery::{AppNotification, NotificationSink, RecoveryConfig, RecoveryMessage};
+        use crate::recovery::{
+            AppNotification, EquivocationEvidence, NotificationSink, RecoveryConfig,
+            RecoveryMessage, SeqRange,
+        };
         use crate::state::{EpochConfig, EpochPhase, LinkStatus, PopulationRange};
         use crate::strategies::acceptance::UnifiedAcceptance;
         use crate::strategies::config::{CipStrategyParams, NodeStrategies};
@@ -3687,6 +3836,156 @@ mod tests {
                 .expect("the watcher is woken once it has let go")
                 .expect("the node lives");
             assert_eq!(watcher.borrow_and_update().now_slot, Slot(9));
+        }
+
+        // ---- the handle ---------------------------------------------------------
+
+        // A handle asks what the node asks. Its requests are answered by
+        // the node's loop and numbered with the node's own, it reads the
+        // status the node reads, and what it watches is woken as the
+        // node's watchers are.
+        #[tokio::test(start_paused = true)]
+        async fn a_handle_is_answered_as_the_node_is() {
+            let (nodes, sinks) = pair().await;
+            let handle = nodes[0].handle();
+            assert_eq!(handle.id(), nodes[0].id());
+            assert_eq!(handle.status(), nodes[0].status());
+
+            let by_the_handle = handle.publish_local(topic(), None, payload(b"by the handle"));
+            let by_the_node = nodes[0].publish_local(topic(), None, payload(b"by the node"));
+            // The requests were made in this order, whichever answer is
+            // awaited first: the ids of a handle are the node's.
+            let second = answered(by_the_node).await;
+            let first = answered(by_the_handle).await;
+            assert!(
+                matches!(
+                    first,
+                    PublishOutcome::Accepted {
+                        sequence: 0,
+                        forwarded_to: 1,
+                        ..
+                    }
+                ),
+                "{first:?}"
+            );
+            assert!(
+                matches!(second, PublishOutcome::Accepted { sequence: 1, .. }),
+                "{second:?}"
+            );
+            let signed = answered(handle.clone().publish_signed(signed_by(2, 0, b"signed"))).await;
+            assert!(
+                matches!(signed, PublishOutcome::Accepted { sequence: 0, .. }),
+                "{signed:?}"
+            );
+            settle().await;
+            assert_eq!(deliveries(&sinks[0]).len(), 3);
+
+            let mut watcher = handle.watch_status();
+            assert_eq!(**watcher.borrow(), nodes[0].status());
+            nodes[0].events().push(Event::SlotTick {
+                slot: Slot(PAIRED_AT.0 + 1),
+            });
+            settle().await;
+            assert!(watcher.has_changed().expect("the node lives"));
+            assert_eq!(**watcher.borrow_and_update(), nodes[0].status());
+            assert_eq!(handle.status().now_slot, Slot(PAIRED_AT.0 + 1));
+        }
+
+        // A handle does not keep its node: once the node was shut down a
+        // request through the handle is answered that the node stopped,
+        // and the handle reads the state the node left.
+        #[tokio::test(start_paused = true)]
+        async fn a_handle_outlives_its_node_and_is_told_that_it_stopped() {
+            let (mut nodes, _) = pair().await;
+            let node = nodes.remove(0);
+            let handle = node.handle();
+            let outcome = answered(handle.publish_local(topic(), None, payload(b"kept"))).await;
+            assert!(
+                matches!(outcome, PublishOutcome::Accepted { sequence: 0, .. }),
+                "{outcome:?}"
+            );
+            let before = handle.status();
+            assert_eq!(before.topics[0].links.len(), 1);
+
+            node.shutdown().await;
+            assert_eq!(
+                answered(handle.publish_local(topic(), None, payload(b"too late"))).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+            assert_eq!(
+                answered(handle.publish_signed(signed_by(2, 0, b"too late"))).await,
+                PublishOutcome::Rejected(PublishRejection::NodeStopped)
+            );
+            // The node gave up its links as it shut down, and the handle
+            // shows that.
+            let after = handle.status();
+            assert_eq!(after.node_id, before.node_id);
+            assert!(after.topics.iter().all(|topic| topic.links.is_empty()));
+            // What the node held it still names.
+            let held = handle.retained_messages(
+                &topic(),
+                &signer(1).public_key(),
+                SeqRange::new(0, u64::MAX).expect("a range"),
+                64,
+                1 << 20,
+            );
+            assert_eq!(held.messages.len(), 1);
+            assert_eq!(&*held.messages[0].plain.payload.opaque_bytes(), b"kept");
+        }
+
+        // The three queries of a stream, through a handle: the missing
+        // ranges, the two messages of one sequence number, and what the
+        // node holds.
+        #[tokio::test(start_paused = true)]
+        async fn a_handle_answers_the_queries_of_a_stream() {
+            let (nodes, _) = pair().await;
+            let handle = nodes[0].handle();
+            let publisher = signer(2).public_key();
+            assert_eq!(handle.gap_report(&topic(), &publisher), vec![]);
+            assert_eq!(handle.equivocation(&topic(), &publisher, 0), None);
+
+            let one = signed_by(2, 0, b"one");
+            let other = signed_by(2, 0, b"other");
+            let later = signed_by(2, 3, b"later");
+            for message in [&one, &other, &later] {
+                let outcome = answered(handle.publish_signed(message.clone())).await;
+                assert!(
+                    matches!(outcome, PublishOutcome::Accepted { .. }),
+                    "{outcome:?}"
+                );
+            }
+            assert_eq!(
+                handle.equivocation(&topic(), &publisher, 0),
+                Some(EquivocationEvidence {
+                    first: one.clone(),
+                    second: other.clone(),
+                })
+            );
+            let gaps = handle.gap_report(&topic(), &publisher);
+            let ranges: Vec<SeqRange> = gaps.iter().map(|gap| gap.range).collect();
+            assert_eq!(ranges, vec![SeqRange::new(1, 2).expect("a range")]);
+            let held = handle.retained_messages(
+                &topic(),
+                &publisher,
+                SeqRange::new(0, 3).expect("a range"),
+                64,
+                1 << 20,
+            );
+            assert_eq!(held.messages, vec![one, other, later]);
+            assert_eq!(held.next, None);
+            // The stream of the node's own key holds nothing.
+            assert_eq!(
+                handle
+                    .retained_messages(
+                        &topic(),
+                        &signer(1).public_key(),
+                        SeqRange::new(0, 3).expect("a range"),
+                        64,
+                        1 << 20,
+                    )
+                    .messages,
+                vec![]
+            );
         }
     }
 }
