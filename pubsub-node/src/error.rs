@@ -5,9 +5,12 @@ use crate::peer::PeerId;
 use crate::profile::ProfileError;
 use crate::wire::WireError;
 
-/// Failure modes returned by the TOML file loaders of the in-memory
-/// registries ([`InMemorySubscriptionRegistry::from_file`](crate::InMemorySubscriptionRegistry::from_file),
-/// [`InMemoryTopicRegistry::from_file`](crate::InMemoryTopicRegistry::from_file)).
+/// Failure modes returned by the readers of TOML files: the loaders of the
+/// in-memory registries
+/// ([`InMemorySubscriptionRegistry::from_file`](crate::InMemorySubscriptionRegistry::from_file),
+/// [`InMemoryTopicRegistry::from_file`](crate::InMemoryTopicRegistry::from_file))
+/// and the reader of a node's configuration file
+/// ([`config::load`](crate::config::load)).
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The configuration file could not be read from disk.
@@ -17,13 +20,40 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    /// The file's contents could not be parsed as TOML matching the
-    /// node-config schema. The error's `Display` chain includes line and
-    /// column.
+    /// The contents of a registry file could not be parsed as TOML
+    /// matching its schema. The error's `Display` chain includes line and
+    /// column, and the line of the file the parser stopped at.
+    ///
+    /// A node's configuration file is never refused with this variant,
+    /// which repeats what the file holds: see [`Syntax`](Self::Syntax).
+    /// The `prototype` command, which is handed any file as a registry
+    /// file, prints such a refusal as a `Syntax` too, and not as it is.
     #[error("failed to parse TOML config {path:?}: {source}")]
     Parse {
         path: PathBuf,
         source: toml::de::Error,
+    },
+
+    /// The text of a node's configuration file is not a configuration: it
+    /// is not TOML, a table has a key it does not take or lacks one it
+    /// needs, or a value is not of the type of its key. A command also
+    /// prints the [`Parse`](Self::Parse) of a registry file in this form.
+    ///
+    /// Nothing the file holds as a value is in the error, neither in its
+    /// message nor in its debug form: what is handed to a node as its
+    /// configuration may be a key file or a token file, and a secret may
+    /// have been written where a file's name belongs. A key that no table
+    /// takes is named, and so is one that is missing or stated twice.
+    #[error("failed to parse TOML config {path:?}{}: {message}", at_line(*.at))]
+    Syntax {
+        /// The file.
+        path: PathBuf,
+        /// The line and the column the parser stopped at, each counted
+        /// from 1, the column in characters. `None` where the parser
+        /// names no place.
+        at: Option<(usize, usize)>,
+        /// What is wrong there, without a value of the file.
+        message: String,
     },
 
     /// A subscription-list entry parsed successfully but its `node_id` failed
@@ -49,6 +79,58 @@ pub enum ConfigError {
     /// hex decoding to public-key bytes.
     #[error("invalid publisher key in topic-registry file: {0}")]
     InvalidPublisherKey(String),
+
+    /// A setting of a node's configuration file has a value it does not
+    /// take. `key` is the setting as the file writes it, table first.
+    #[error("{key}: {reason}")]
+    Invalid {
+        /// The setting.
+        key: &'static str,
+        /// What the setting takes.
+        reason: String,
+    },
+
+    /// A setting that the chain source of a node's configuration file
+    /// needs is not stated.
+    #[error("{key} is required when chain.source = \"{source_kind}\"")]
+    MissingFor {
+        /// The setting.
+        key: &'static str,
+        /// The chain source, as the file names it.
+        source_kind: &'static str,
+    },
+
+    /// A setting is stated that the chain source of a node's configuration
+    /// file does not take.
+    #[error("{key} is not allowed when chain.source = \"{source_kind}\"")]
+    NotAllowedFor {
+        /// The setting.
+        key: &'static str,
+        /// The chain source, as the file names it.
+        source_kind: &'static str,
+    },
+
+    /// A node's configuration file names the indexer, and this build
+    /// cannot read one.
+    #[error("this build has no indexer support; rebuild with the `indexer` feature to use chain.source = \"koios\"")]
+    IndexerNotBuilt,
+
+    /// A node's configuration file is longer than a configuration file
+    /// may be. It was not parsed.
+    #[error("config file {path:?} is longer than {limit} bytes")]
+    FileTooLarge {
+        /// The file.
+        path: PathBuf,
+        /// The most bytes a configuration file may have.
+        limit: usize,
+    },
+}
+
+/// " at line L, column C", or nothing for no place.
+fn at_line(at: Option<(usize, usize)>) -> String {
+    at.map_or_else(String::new, |(line, column)| {
+        format!(" at line {line}, column {column}")
+    })
 }
 
 /// Failure modes returned by [`Network`](crate::Network) implementations.

@@ -142,9 +142,26 @@
 //!   reports it through [`Node::epoch_status`] and [`Node::epoch_context`].
 //! - [`ConfigError`], [`NetworkError`], [`NodeError`], [`PeerIdError`],
 //!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
+//! - [`config`], [`NodeConfig`] — the configuration file of a node of the
+//!   reference implementation: one TOML file, read once
+//!   ([`config::load`]), in which a key the format does not know is an
+//!   error, the deployment's published profile has no default, and the
+//!   profile's digest ([`config::ProfileSection::digest`]) is one value
+//!   that operators of a deployment can compare. Some keys the format
+//!   knows are read and checked and acted on by nothing yet: the limits
+//!   kept for the transport to take up
+//!   ([`config::PendingTransportLimits`]) and the seed of its waits.
+//! - [`cli`] — the commands of the `pubsub-node` binary, as functions the
+//!   binary's `main` dispatches to: `key` (`generate`, `show` and
+//!   `registration-proof`: a new secret key file, the public key of one,
+//!   and the proof that binds a key to an operator credential), and
+//!   `prototype`, the single-process command of the prototype profile
+//!   with the flags it always had.
 
 pub mod chain;
 pub mod cip;
+pub mod cli;
+pub mod config;
 mod connection_state;
 pub mod crypto;
 pub mod epoch;
@@ -166,6 +183,7 @@ mod topic;
 mod topic_registry;
 pub mod wire;
 
+pub use config::NodeConfig;
 pub use connection_state::{LinkKey, LinkKind, LinkState};
 pub use crypto::ed25519::{parse_public_key, Ed25519KeyError, Ed25519Signer, Ed25519Verifier};
 pub use crypto::mock::{derive_public, KeyPair, MockCryptoScheme, TestSigner, TestVerifier};

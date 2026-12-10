@@ -451,7 +451,15 @@ answer to such a request (`Requester::survey`, `Requester::ask_ranges`;
 the rules are in the documentation of `src/recovery/requester.rs`). The
 order, the peer asked after progress, the range that has nobody to ask
 and what a look costs are as the review of the package left them
-(`analysis.md`, addendum 33; `deviations.md`, W34-17).
+(`analysis.md`, addendum 33; `deviations.md`, W34-17). The check of the
+review's fixes bounded the preference for a peer whose parts come at
+once, keeps a pass from ending with every linked peer asked while the
+links of an epoch form, and put numbers to what the bound on a look
+costs (`analysis.md`, addendum 50; `deviations.md`, W34-19). The review
+of that check gave each range a record of the peers it was asked of,
+where the bound rested on the turns of the topic, and lengthens a row
+of parts after a request that came back late (`analysis.md`, addendum
+51; `deviations.md`, W34-21).
 
 - **What the node is doing about a range is the requester's.** The tracks
   say which positions are missing. Whom the node asked for a range, how
@@ -477,7 +485,10 @@ and what a look costs are as the review of the package left them
 - **How many.** `max_inflight_total` (8) requests for ranges at once,
   and `max_inflight_per_peer` (2) requests at one peer, the requests of
   the catch-up rounds counted with them. `max_inflight_total` is not held
-  against the rounds, which have their own bound.
+  against the rounds, which have their own bound. One request for a
+  range is not held to the limit at one peer: the one that goes to a
+  peer without room where the range would otherwise be asked of
+  another peer a second time (below, a peer without room).
 - **Whom.** The peer whose delivery revealed the range, once: an answer
   of it that brings nothing ends that. After an answer that brought a
   message, the peer that sent it, if the answer came within a tick of
@@ -486,6 +497,65 @@ and what a look costs are as the review of the package left them
   the linked peers of the topic in turn, in the order of their keys, the
   turn passing from range to range. A stream keeps a hint for each range
   it may track and no more.
+- **The turns of a range.** The turns of a topic are one place among
+  its linked peers, which every request by the turns for a range of the
+  topic moves on. What one range is owed does not rest on that place:
+  the requests for other ranges move it, and a peer that may publish
+  on the topic can have such requests made when it likes. A range
+  keeps the peers it was asked of (`Hunt::turned`). A request by the
+  turns goes to the next peer in turn that can be asked and is not
+  among them, and when every peer that can be asked is, the record
+  begins anew with that request. So the turns of a range come to each
+  peer that can be asked before they come to any a second time. A peer
+  that cannot be asked when the turn of a range comes (it has as many
+  requests as one peer may, said `Busy`, or did not answer a moment
+  ago) is passed over and was not asked: once it can be asked, the
+  turns come to it before they have come to any other peer twice.
+- **A peer without room.** A peer that said `Busy` or did not answer
+  is passed over on its own word, until it can be asked. A peer that
+  has as many requests pending as one peer may have is passed over
+  only while another peer can be asked that the range was not asked
+  of. Where the request would go to a peer the range was asked of
+  already, because the turns would begin anew or because the peer
+  asked first would be asked beyond its row for want of another, a
+  peer that the range was not asked of and that lacks nothing but
+  room is asked in its stead, over `max_inflight_per_peer`: once in a
+  round of the turns of a range. The room of a peer is taken by the
+  requests for other ranges, and a peer that may publish on the topic
+  has the node make those when it likes, by gaps in streams of its
+  own that it sends through the peer that holds a range; were that
+  peer passed over like the others, it could be kept from the range
+  for as long as another hands the range over a message at a time. A
+  range that has no peer it could be asked of a second time waits for
+  room as every range does: it is idle when the room is there.
+- **Parts in a row.** A peer is not preferred without end for parts
+  that come at once. After two answers in a row that each brought a
+  part of what was asked (`PART_ANSWERS`), the next request for the
+  range goes by the turns of the range, to another peer than the one
+  that brought them. If that peer brings nothing the first is asked
+  again, as often, and then the peer the turns come to next; if it
+  brings a part at once it is the one asked first from then on. An
+  answer that brings all that was asked ends a row, and while no other
+  peer can be asked, nor any lacks only room, the first is asked on.
+  Two, because a part is what
+  an honest peer sends where its response ended for its size or where
+  it holds no more, and a second can be what it holds below a gap of
+  its own.
+- **A request after a row that comes back late** (later than a tick
+  after it was sent) and without a message has cost the range that
+  time: its peer answered late that it holds nothing or is busy, or
+  let the request run out. Each time, the rows of the peer asked first
+  become two parts longer (`Hunt::row`): two, four, six. An honest peer
+  whose answers are all parts, because its messages are large, loses
+  `n` requests so among its first `(n + 1) * (n + 2)` answers, and
+  not one for every two. A request that comes back at once leaves the
+  row as it was, one that ends with its peer's session is not held to
+  be late, and one that brings a message makes its peer the one asked
+  first, with a row of two. An answer of the peer asked first that
+  brings all that was asked ends its row and leaves its rows as long
+  as they had become: an honest peer answers some requests with a
+  part and others with all, and loses as many requests as half its
+  longest run of parts, whatever the length of the range.
 - **A pass** is `range_peers_per_pass` (3) peers asked one after the
   other without a message of the range. It ends there, or when every
   linked peer that may be asked was. The application is told once
@@ -498,6 +568,21 @@ and what a look costs are as the review of the package left them
   the next look and is not rested. The gap report shows how the last pass
   for a range ended (`GapEntry::unrecoverable`) until the range makes
   progress or an epoch is installed.
+- **While the links of an epoch form**, a pass does not end because
+  every linked peer was asked: at the first ticks of an epoch "every
+  linked peer" is whoever linked first. Until `catchup_fallback_ticks`
+  and `request_timeout_ticks` have passed since the install, the range
+  waits, nobody is told, and the first look that finds a link with a
+  peer that was not asked asks it. The exception is a range for which
+  `range_peers_per_pass` peers were asked in the pass: the look that
+  finds the new link ends that pass as a pass of three ends, the
+  application is told that no peer had the range on the word of the
+  three that linked first, and the peer that linked since is asked
+  when the range has rested for `retry_ticks` (60). When the time of
+  the links is over and every linked peer was asked, the pass ends,
+  the application is told and the range rests for `reask_ticks`. A
+  range that ended its pass so at the first tick with a link rested
+  for `reask_ticks` beside the links that formed a tick later.
 - **Nobody to ask.** A range is not rested while the node holds no link
   on the topic with a peer it may ask: the first look that finds such a
   link asks. The application is told once that the range has nobody to
@@ -563,8 +648,9 @@ and what a look costs are as the review of the package left them
   filled position is held with a content recorded below it and a body
   above it, incomplete otherwise.
 - **An epoch install** lets go of the requests, the exclusions, the
-  waits for busy peers, the turns of the peers, the hints (those that
-  wait for a range to be declared among them) and the passes of the
+  waits for busy peers, the turns of the topics and of the ranges, the
+  hints (those that wait for a range to be declared among them), the
+  rows and the passes of the
   epoch before: every range is one nobody was asked for, and is asked
   for at the first tick the node holds a link. A range keeps its age and
   a stream its turn.
@@ -576,7 +662,16 @@ and what a look costs are as the review of the package left them
   over at this tick and no other. Two things go through more, each
   once: an epoch install goes through every range, and a review of the
   publishers' standing, which reads every track as it did, names every
-  stream that has a missing range as changed.
+  stream that has a missing range as changed. **The price of the
+  bound**: a stream that waits and cannot be asked about takes its turn
+  all the same (its allowance covers no recovered message, no peer is
+  free for its ranges, the node holds no link on its topic, or its
+  linked peers were all asked while the links form), and a stream that
+  can be asked about waits one look for every thirty-two such streams
+  before it. Behind `n` of them it is reached at look `n / 32 + 1`: the
+  32nd behind 1,000 and the 2,049th behind 65,536, as many as a topic
+  may have streams by default; a look is a tick while no request is
+  pending.
 
 ### Persistence (WP35 builds it)
 
@@ -674,14 +769,73 @@ is what keeps a restarted node from numbering over itself.
   late passes the turn to the next peer, so a peer that drips a range
   out at the last moment of each request has one request in as many as
   the range has peers; the review measured the form before it at one
-  position in nine ticks with nobody else asked. What is left: a peer
-  that answers at once with one message of sixty-four keeps the
-  preference, at one position for each exchange, and costs the range no
-  more time than its own answers take; and a peer that answers at the
-  last moment with all of each request keeps it at sixty-four positions
-  for each. Whether that is enough, or a
-  share of the chunk should be asked as well, is the owner's to say
-  (`deviations.md`, W34-15).
+  position in nine ticks with nobody else asked. What this record said
+  was left, that a peer which answers at once with one message of
+  sixty-four "keeps the preference, at one position for each exchange,
+  and costs the range no more time than its own answers take", was
+  wrong: such a peer was the only one asked, and its own answers took
+  a tick for each position of the range. The check of the review's
+  fixes measured 150 positions filled at slot 151 by that peer alone,
+  beside two peers that held all of it. With the bound on parts in a
+  row the same range is filled at the third slot, and beside one peer
+  that holds it behind four that do not, at the eleventh. What this
+  record said was left after that check understated two things, which
+  the review of the check found (`analysis.md`, addendum 51). It said
+  that the turns are those of the topic, "so the requests for its
+  other ranges move them": with a second range on the topic handed
+  over in step, the request after each row of the first went to the
+  same peer every time, and a peer that held the range was not asked
+  in sixty slots; a peer that may publish on the topic can arrange
+  that. And it said that an honest peer whose answers are all parts
+  "is left for every third request", and not what that costs beside
+  peers that do not answer: a request's time for every two answers,
+  150 positions that come eight at a time filled at slot 91 where
+  they were filled at the first. Both are changed: a range has its
+  own record of the peers it was asked of, and a row is two parts
+  longer after each request that came back late. Measured through
+  `apply`: the range beside a second one is filled by the fifth slot,
+  and the 150 positions at slot 31, after three requests that ran out
+  and not nine. What is left now: a peer that hands a range over a
+  message at a time has two requests in three for it until its turns
+  have come to a peer that holds it, two ticks for each of the other
+  peers and the time each of those takes to answer; beside `m` peers
+  that answer late or not at all its rows are the longer ones too, and
+  it brings `m * (m + 1)` messages at the most before the range was
+  asked of them all, where it brought two for each; a peer that is kept
+  at its limit of requests whenever the turn of the range comes is not
+  reached, and the range goes on between the one peer and the others;
+  an honest peer whose answers are all parts still loses the time of a
+  request to peers that do not answer, three times in nineteen answers;
+  and a peer that answers at the last moment with all of each request
+  keeps the preference at sixty-four positions for each. Whether two
+  is the number, whether a row should grow by two, whether a range
+  should wait for a peer that only lacks room, and whether a share of
+  the chunk should be asked of a second peer as well, is the owner's
+  to say (`deviations.md`, W34-15). Two items of that list were not
+  remainders, which the check of those fixes found (`analysis.md`,
+  addendum 52). The peer "kept at its limit of requests" is kept
+  there by whoever may publish on the topic: two gaps of other
+  streams revealed through the holder in every slot, and under the
+  defaults a range of sixty positions was not filled in sixty slots,
+  with no request to the peer that held it. And the longer rows held
+  for a peer "whose answers are all parts" alone: every whole answer
+  made the rows two parts long again, and 1,000 positions that come
+  one, one and sixty-four at a time beside five peers that do not
+  answer were filled at slot 161, after sixteen requests that ran
+  out. Both are changed: a peer that lacks nothing but room is asked
+  over its limit where the range would otherwise be asked of another
+  peer a second time, and a whole answer of the peer asked first
+  leaves its rows as they were. Measured through `apply`: the range
+  beside the crowded holder is filled at the eighth slot, and the
+  1,000 positions at the eleventh, after one request that ran out.
+  What is left after that: the first, third and last items of the
+  list above; a peer that said `Busy` or did not answer is passed
+  over for its wait, and what a peer that may publish can do to the
+  serving allowance the node has at a holder, so that the holder says
+  `Busy`, is not measured; and a peer can have more requests pending
+  than `max_inflight_per_peer`, which DESIGN 14.7 does not provide
+  for and which is the owner's to accept (`deviations.md`, W34-15,
+  item 13).
 - **One stream takes one request in as many as there are streams that
   wait**, whatever it has missing. A stream with one gap beside twenty
   streams of sixty-four ranges each that nobody can fill is asked about
@@ -696,6 +850,20 @@ is what keeps a restarted node from numbering over itself.
   at once**: fifteen ticks after the install under the defaults. An
   application that reads `NoPeers` as the state of the node's links at
   this tick reads it late.
+- **A node with three links or fewer tells its application that no
+  peer had a range at the same time and not sooner**: while the links
+  of an epoch form, the word of every peer linked so far does not end
+  a pass. A peer that links within that time is asked at the next look.
+  One that links after it, beside peers that were all asked, is asked
+  when the range's rest is over, `reask_ticks`, or in the next epoch:
+  nothing wakes a resting range when a link becomes active.
+- **A stream that can be asked about waits behind those that cannot**,
+  a look for every thirty-two of them. A publisher can hold a stream
+  of its own in that line, by publishing at the rate of its allowance
+  beside a gap; the registration of a key and the bound on the streams
+  of a topic limit how many. Whether thirty-two is the number, and
+  whether such a stream should stand in the line, is the owner's to
+  say (`deviations.md`, W34-15).
 - **A peer that sends what no response may be keeps its link.** It is
   asked nothing more in the epoch and the operator's log names it; the
   network is not told. Whether such a peer should lose its links, or be
@@ -713,6 +881,36 @@ is what keeps a restarted node from numbering over itself.
   they were not all written before the code they hold, and which of
   them fail against the code as the review found it is said there.
   Whether the package is taken with this is the owner's to say.
+- **The check of those fixes found two of them incomplete**: the peer
+  that brings a message at once kept a range to itself, and a range
+  that the peers linked first in an epoch had nothing of rested beside
+  the links that formed after (`analysis.md`, addendum 50). The rules
+  above are as they stand after it: the bound on parts in a row, and
+  the pass that does not end while the links of an epoch form
+  (`deviations.md`, W34-19 and W34-20). An attempt at them that was
+  interrupted left one of the single changes of its test runs in the
+  working tree; the single changes are run in a copy outside the
+  checkout since.
+- **The review of that check found the bound on parts incomplete in
+  its turn** (`analysis.md`, addendum 51; `deviations.md`, W34-21 and
+  W34-22): it rested on the turns of the topic, which other requests
+  move, and it cost an honest peer that answers in parts a request's
+  time for every two answers beside peers that do not answer. Three
+  findings were major, and the two rules above that name the record
+  of a range and the request that comes back late are what they
+  changed. Two statements of this record were wrong and are corrected:
+  that the turns "pass over no peer", and that while the links of an
+  epoch form a new link is always asked at the next look.
+- **The check of those fixes found both changes incomplete**
+  (`analysis.md`, addendum 52; `deviations.md`, W34-23 and W34-24).
+  The record of a range passed over a peer without room, which a
+  peer that may publish can arrange; the fix before had named that
+  and called it a question for the owner. And the fix for the rows
+  had introduced a reset of their length by every whole answer, which
+  no record stated and no test held. The rules above on a peer
+  without room and on a whole answer of the peer asked first are what
+  this check changed, and with the first a peer can have more
+  requests pending than `max_inflight_per_peer`.
 - Range recovery writes to the operator's log a request for a range that
   failed and why (`range_request_failed`) and a response that was refused
   for its structure (`recovery_violation`, beside `peer_struck`). No test
@@ -811,7 +1009,82 @@ is what keeps a restarted node from numbering over itself.
 - **Waking a rested range when a link becomes active**, as the
   appendix's `on_link_active` does, in place of not resting it. It puts
   the requester into the handshake's transition, as asking on link
-  activation would have put the rounds there.
+  activation would have put the rounds there. The check of the
+  review's fixes named it again, for the range that every peer linked
+  so far was asked for; that range is not rested either while the
+  links of the epoch form, and the link that forms after that time is
+  left.
+- **Resting a range that every linked peer was asked for until the
+  links of the epoch have had their time**, in place of not ending its
+  pass. A peer that links at the second tick is then asked at the
+  fifteenth, the application is told that no peer had the range on the
+  word of whoever linked first, and every range rested so wakes at one
+  tick.
+- **One part, or none, before the turn passes.** A part is what an
+  honest peer sends when a response ended for its size, and it is the
+  best there is to ask for what is left; with the turn passing after
+  every part, a range of large messages is asked of every peer in
+  turn, those that hold nothing among them.
+- **Turns of its own for every range, in place of those of the
+  topic**, so that the requests for other ranges do not move them: a
+  place among the peers for each range. The turns of the topic spread
+  the requests of many ranges over the peers, which turns that each
+  begin at the first peer would not. What is built since the review of
+  the check keeps both: the turns of the topic say where a request by
+  the turns begins, and the record of the range says which peers it
+  passes over. A place alone, kept by the range, was the smaller
+  change the review named; it passes a peer over for good that has no
+  room when the place comes to it, where the record leaves that peer
+  one the range was not asked of.
+- **Twice as long a row after each request that came back late**, as
+  the review of the check proposed, in place of two parts longer. An
+  honest peer then loses the time of a request a logarithmic number of
+  times and not `n` times in `(n + 1) * (n + 2)` answers. The price
+  is on the other side: a peer that hands a range over a message at a
+  time beside `m` peers that answer late brings more than `2^m`
+  messages before the range was asked of them all, where it brings
+  `m * (m + 1)` now, and a bound on the length of a row is one more
+  number. For the lengths a range has the two differ little: three
+  requests lost in nineteen answers either way, seventeen against
+  seven in 342.
+- **Lengthening a row after every request that brought nothing**,
+  those that came back at once among them. A peer that says at once
+  that it holds nothing costs the range no time, and with it the peer
+  that hands a range over would have four slots for the second of the
+  other peers and six for the third.
+- **Giving the range back to the first peer when the request after a
+  row has no answer within a tick**, the other of the two the review
+  of the check named. The request is then pending beside the next one
+  for its range, where a range has one request at a time, or it is
+  let go, and a peer that does not answer is never excluded for it;
+  and under times as short as those of the tests it is the same as the
+  request's own time.
+- **Keeping a range waiting for a peer that only lacks room**, so that
+  no peer is passed over when the turn comes to it. The range is then
+  idle when that peer's answers come, and the streams whose requests
+  those answers end are before it in the line: they take the room
+  again. It would need a place kept for the range at the peer.
+- **A place kept at the peer for the range**, which the entry above
+  ends on: the peer's next free place is not given to another range
+  until the range that was passed by has asked. It keeps the limit of
+  requests at one peer whole. It is a record of claims beside the
+  ranges, to be let go with every way a range ends, and it gives a
+  peer that hands ranges over a way to hold the places of an honest
+  peer against the ranges of others, for a request's time at each
+  claim. The request over the limit needs no record and holds no
+  place.
+- **No limit at one peer for any request after a row**, which the
+  check of the fixes named as an example. The requests after the rows
+  of every range would go to the first peer in turn that the range
+  was not asked of, whatever that peer has pending; and a range with
+  no peer asked first, whose turns began anew without the holder in
+  the same way, would not be reached by it. The request goes over the
+  limit only where every peer with room was asked.
+- **Passing over a peer without room like one that said `Busy`**, as
+  it was built until the check of the fixes. That it has no room is
+  not its own word: under the defaults two gaps a slot, revealed
+  through it, kept a holder from a range for as long as another peer
+  handed the range over.
 - **Telling `NoPeers` at once**, as the package first built it. The tick
   of an install finds no link, so every range was reported at every
   install.

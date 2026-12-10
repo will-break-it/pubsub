@@ -2708,7 +2708,7 @@ zero, and answers the same error. The `indexer` feature enables
 `serde_json` beside `ureq` until this package makes `serde_json`
 unconditional (ADR 0054, difference 38).
 
-- [ ] T091 [US6] Tests first, failing for the right reason before T092: golden
+- [x] T091 [US6] Tests first, failing for the right reason before T092: golden
       files parse to the expected `NodeConfig`; an unknown key anywhere is
       rejected; each validation rule (indexer needs magic and token; plain
       HTTP only to loopback; TCP control needs loopback and a token file;
@@ -2717,8 +2717,27 @@ unconditional (ADR 0054, difference 38).
       the feature); the profile digest vector and its sensitivity to each
       field; the moved prototype flag tests pass; `key generate` refuses to
       overwrite and prints Bech32 then hex; `key show` round trip; the printed
-      registration proof verifies.
-- [ ] T092 [US6] Implement. Scope: DESIGN 15.1, 15.2, 18 (`serde_json`
+      registration proof verifies. Done: 66 tests of the configuration
+      (`src/config/tests.rs`), 15 of the key commands (`src/cli/key.rs`),
+      the six moved flag tests (`src/cli/prototype.rs`) and 14 process
+      tests (`tests/cli_commands.rs`). The process tests failed against the
+      binary before each command existed; the tests of the configuration
+      could not compile before the code and were shown to fail by 48
+      single changes to it, those of the key commands by 15
+      (`deviations.md`, W25-2).
+      After the review of the package (addendum 53, F320–F332): nine
+      tests of the configuration, one of the key commands and four
+      process tests are added, which makes 75, 16 and 18. The property
+      of the digest's sensitivity changed parts and not fields, and
+      passed with four numbers left out of the digest; a second
+      property changes one number at a time. Two bounds had no test of
+      their accepted edge and have one (`deviations.md`, W25-5).
+      After the check of those fixes (addendum 54, F334–F336): five
+      tests of the configuration and two process tests are added, which
+      makes 80, 16 and 20. The property that no refusal shows a value
+      of the file did not reach the tables of `[[publisher]]`, and does
+      (`deviations.md`, W25-6).
+- [x] T092 [US6] Implement. Scope: DESIGN 15.1, 15.2, 18 (`serde_json`
       unconditional, feature table); App E 2.2, 2.3. The `prototype`
       subcommand is today's `main` moved; `key generate | show |
       registration-proof`. Files: `Cargo.toml`, `src/main.rs`,
@@ -2726,19 +2745,56 @@ unconditional (ADR 0054, difference 38).
       `src/error.rs`, `src/lib.rs`, `tests/fixtures/config/*.toml`,
       `tests/cli_commands.rs`,
       `docs/decisions/0060-node-runtime-commands-configuration-local-interface.md`,
-      `docs/configuration.md`.
-- [ ] T093 [US6] Write ADR 0060 (Node runtime: commands, configuration and the
+      `docs/configuration.md`. Done, with the tests in
+      `src/config/tests.rs`. `Command` has `Key` and `Prototype`; `run`,
+      `devnet` and `ctl` come with WP28, WP29 and WP30. The limits of the
+      transport that this tree's transport has no field for are checked
+      and kept apart for WP28 to map (the note at WP28).
+- [x] T093 [US6] Write ADR 0060 (Node runtime: commands, configuration and the
       local interface) in
       `docs/decisions/0060-node-runtime-commands-configuration-local-interface.md`,
       in the existing ADR format, with the decision summarised in DESIGN 19,
-      and add it to `docs/decisions/README.md`.
-- [ ] T094 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      and add it to `docs/decisions/README.md`. Done; ADR 0037 says that it
+      is superseded on one point.
+- [x] T094 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: `main.rs` becomes a dispatcher
       and its body moves to `cli/prototype.rs`; the experiments binary is
       separate and untouched. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: the three gates pass, and `cargo doc` without a warning; 2,403
+      tests in the library where 2,316 were and none in the binary where
+      six were (the six flag tests moved; this line had 2,322, the
+      library after the package's first commit: F332), 14 in
+      `tests/cli_commands.rs`,
+      a new test binary, the other test binaries as they were, the six pin
+      tests with their recorded digests. `Cargo.lock` is unchanged. The
+      corrections are in ADR 0060 ("As built by WP25", twelve differences);
+      `deviations.md`, section WP25, has how the tests were shown to fail
+      and what is left to later packages.
+      After the review of the package (addendum 53, F320–F332; commits
+      `c18d577`, `95e3d0c`): all three gates pass and `cargo doc` gives
+      no warning; 2,413 tests in the library, 18 in
+      `tests/cli_commands.rs`, the six pin tests with their recorded
+      digests, `Cargo.lock` unchanged. ADR 0060 has thirteen differences:
+      a refusal of text that is not a configuration is
+      `ConfigError::Syntax` and repeats no value of the file (13), and
+      difference 4 has three more rules (a floor of 263,168 bytes for
+      `transport.limits.max_frame_payload`; a second indexer compared by
+      scheme, host, port and path; no token file, socket or node's
+      directory at the path of a secret key file).
+      After the check of those fixes (addendum 54, F334–F336; commits
+      `7a9b25c`, `f31877c`): all three gates pass and `cargo doc` gives
+      no warning; 2,418 tests in the library, 20 in
+      `tests/cli_commands.rs`, the six pin tests with their recorded
+      digests, `Cargo.lock` unchanged. ADR 0060 has fourteen
+      differences: a `[[publisher]]` key file stated twice is refused
+      by the places of its two tables and not by its path (4), and
+      `prototype` prints a registry file its loader could not parse
+      without the file's text (14). Three things are put to the owner
+      there: the loaders' own `Parse`, a secret key written into a
+      registry file, and the `experiments` binary.
 
 ---
 
@@ -2880,6 +2936,26 @@ appears to the application through the notification sink as any delivery
 does, with the local origin; the answer to the request comes after it in
 the same batch of effects.
 
+**Note (from WP25)**: what the configuration gives the interface (ADR
+0060, "As built by WP25"). `NodeConfig.control` is a `ControlSection`:
+`listen` is a `ControlAddr`, `Unix(path)` or `Tcp(LoopbackAddr)`, and a
+`LoopbackAddr` cannot hold another address than a loopback one, so the
+listener needs no check of its own; `token_file` is `Some` exactly when
+the address is TCP; `notification_buffer` is between 16 and 1,048,576.
+The token file is a path and nothing more: the configuration does not
+open it. Reading it (a bound on its size before it is read, its mode,
+what a token may consist of), comparing a presented token without a
+time that depends on it, and never logging it are this package's.
+Since the review of WP25 (F324) the configuration refuses a
+`token_file`, a socket path and a `data_dir` that is the stated path of
+a secret key file, the node's or a publisher's. It follows no link, so
+a token file that is a key file by another path passes it: this
+package, which opens the file, is where what the file holds can be
+looked at (the text of a secret key begins with `pubsub_sk`) and a key
+never sent as a token.
+`ProfileSection::digest` is the digest `hello` shows. `serde_json` is a
+dependency of every build since this package.
+
 - [ ] T098 [US6] Tests first (one process, in-memory network, memory chain),
       failing for the right reason before T099: golden request and response
       lines; `publish` then a `message` event with `origin: local`; topic
@@ -2995,6 +3071,74 @@ answered, and the answer shows where the node stood, not a state to
 continue from. `Node::shutdown` on a stopped node returns without
 sending a notice, the loop that would send them being gone.
 
+**Note (from WP25)**: what the runtime gets from the configuration and
+what it still has to do with it (ADR 0060, "As built by WP25").
+`config::load(path)` gives a `NodeConfig` or a `ConfigError`, which is
+exit code 2 (`cli::EXIT_USAGE`). The configuration opens no file but its
+own: the key files, the data directory and the token file are paths, and
+that they exist and can be used is found at start. Since the review of
+WP25 (F320, and F334 for a key file stated twice) no `ConfigError` of
+`load` repeats a value of the file, in its message or in its debug form,
+so the error can be printed and logged as it is; text that is not a
+configuration is `ConfigError::Syntax`. A `ConfigError` of another
+reader of TOML is not so: the registry loaders of the prototype profile
+return `Parse`, which holds the file's text, and a command that prints
+one passes it through `config::without_the_text` first, as `prototype`
+does (F335).
+`limits.max_frame_payload` is at least `config::MIN_FRAME_PAYLOAD`
+(F323).
+
+*The transport settings await mapping.* `NodeConfig.transport` is a
+`TransportSection { listen, allow_private_addresses, jitter_seed, limits,
+pending }`. `limits` is a complete `TransportLimits` as the transport of
+WP22 and WP23 has it. `pending` is a `PendingTransportLimits`: the
+limits of DESIGN 13.4 that this transport had no field for when the
+configuration was built, each an `Option` that is `None` when the file
+does not state the key. They are `max_sessions`, `max_inbound_sessions`,
+`max_pending_per_source`, `accept_rate_per_source`, `ping_after`,
+`dead_after`, `unlinked_grace`, `maintenance_interval`, `stable_after`,
+`violation_cooloff`, `command_queue`, `control_in`, `data_in_frames`,
+`data_in_bytes`, `recovery_request_in`, `recovery_response_in_frames`,
+`recovery_response_in_bytes` and `recovery_out_rate`. **Nothing reads
+them yet**, and `transport.jitter_seed` has no field in `TcpConfig` to
+go to either. Once WP24's fields are in the same tree, each key moves in
+`src/config/validate.rs` from the `pending_*!` list to the `counted!`,
+`timed!` or `queued!` list of the field it now has, `PendingTransportLimits`
+loses the field, and the type goes when it is empty; the every-key
+fixture and its expected value in `src/config/tests.rs` say which keys
+are where. What to look at when doing so:
+- a key whose limit WP24 names otherwise than DESIGN 13.4 follows the
+  field's name, as the built queues do (`control_queue`, `data_queue`
+  and `recovery_queue` are the design's `control_out_frames`, `data_out`
+  and `recovery_out`); the fixtures and `docs/configuration.md` change
+  with it;
+- `command_queue` bounds the manager task of the design, which the
+  transport does not have (`deviations.md`, W23-7). If WP24 does not add
+  one, the key bounds nothing and is to be removed from the file format,
+  with ADR 0060 saying so;
+- the two relations (`max_inbound_sessions` not above `max_sessions`,
+  `dead_after` above `ping_after`) are checked only when the file states
+  both values. Against a default they can be checked once the default is
+  a field of `TransportLimits`;
+- `docs/configuration.md` says of the eighteen keys that the transport
+  does not act on them yet. That sentence goes when they are mapped.
+
+The runtime builds the `TcpConfig` (`listen`, `allow_private_addresses`,
+`limits`, and the jitter seed when there is a field for it).
+
+*The rest.* `NodeConfig.epoch` is the engine's `EpochConfig` as it is.
+`NodeConfig.recovery` is a `RecoveryConfig` that passed its own
+`validate` and always has `DeliveryRecord::NotificationsOnly`: a file
+cannot state otherwise, so the test T101 adds holds for every node
+started from a file. `profile.population` is the `PopulationRange` of
+`NodeParts.population`; `publishers` are the paths of the key files of
+`NodeParts.local_signers`, read with `crypto::keyfile::read_secret`.
+`ChainSection::Koios.token_env` is the name of a variable: the runtime
+reads the variable, and the token is never logged or printed.
+`node.worker_threads` is `None` when the file leaves it to the machine.
+`cli::Command` has `Key` and `Prototype`; `Run` is added here, and all
+five exit codes exist in `cli`.
+
 - [ ] T101 [US6] Tests first, failing for the right reason before T102:
       started on a temporary devnet directory the node reaches phase
       `running`; while the clock anchor is unavailable (a source that fails a
@@ -3058,6 +3202,20 @@ at 0, as `LogClock` holds one, appends nothing when it is read. For ADR
 0061: the devnet verifies no signature and runs no script; a line that is
 not a record is a block with nothing in it; the lock is a file and orders
 only the writers that keep to it.
+
+**Note (from WP25)**: what the commands of this package find (ADR 0060,
+"As built by WP25"). "Every written `node.toml` validates" is
+`config::parse(text, base)`, which reads text without a file and resolves
+relative paths against `base`; `tests/fixtures/config/devnet-node.toml`
+is a file of a devnet node that the tests read into an exact value. A
+devnet file sets `allow_private_addresses`, states no `network_magic`
+(refused on a devnet) and states all ten keys of `[profile]`.
+`DevnetClockKind` derives `clap::ValueEnum`. `cli::Command` has `Key` and
+`Prototype`; `Devnet` and `Ctl` are added here. `cli::EXIT_REFUSED` (3)
+and `cli::EXIT_TIMEOUT` (4) exist and nothing returns them until `ctl`
+does. `cli::key::parse_hash28` reads 56 hexadecimal digits for a command
+line. `tests/cli_commands.rs` has a `run` that stops a command that does
+not end, and one module of tests for each command.
 
 - [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`
@@ -3561,6 +3719,34 @@ its allowance meanwhile.
       first holds "without exclusion" and the second moves the honest
       peer; W34-18 has the single change each fails under and which of
       them failed against the code as the review found it.
+      After the check of the review's fixes (addendum 50, F300–F304):
+      twelve tests are added, four through `apply` and eight beside the
+      requester, and seven are changed that had a pass end with every
+      linked peer asked within the first fifteen ticks of an epoch.
+      Three, for F301 and F304, were written before the code was
+      changed and seen to fail against it; W34-20 has that, and the
+      single change each of the twelve fails under.
+      After the review of that check (addendum 51, F305–F314): ten
+      tests are added, three through `apply` (one a property over
+      peers that hand a range over a message at a time) and seven
+      beside the requester, and three are changed: the property has an
+      honest peer that answers in parts, with its bound; the test
+      behind five silent peers holds that bound; and the count of
+      looks behind 65,536 streams is measured. Nine were written
+      before the code was changed, and five of them were seen to fail
+      against it; the tenth was written after, when a single change
+      was found to fail no test. W34-22 has that, and the single
+      change each fails under.
+      After the check of those fixes (addendum 52, F315–F318): twelve
+      tests are added, three through `apply` and nine beside the
+      requester, one of which takes the place of a test that held the
+      rule the check found wrong; the two properties are changed, so
+      that the honest peer of the first answers with parts and whole
+      answers in turn and the holder of the second is kept at its
+      limit of requests in half of its cases. Ten were written before
+      the code was changed, and six of them were seen to fail against
+      it; two were written after. W34-24 has that, and the single
+      change each fails under.
 - [x] T122 [US7] Implement. Scope: DESIGN 14.7; the scheduling, range-response
       and timeout algorithms of App D section 3. Files:
       `src/recovery/requester.rs`, `src/state/recovery.rs`,
@@ -3591,6 +3777,28 @@ its allowance meanwhile.
       changed and turns to a bounded number of streams (W34-2,
       W34-13); `Busy` is counted in a row, and an install ends the
       hints that wait. Twelve things for the owner: W34-15.
+      After the check of the review's fixes (W34-19): a peer that
+      brings a part at once is asked for the rest twice in a row, and
+      the request after that goes by the turns to another peer
+      (W34-4); a pass does not end with every linked peer asked while
+      the links of an epoch form (W34-5); a look comes to every stream
+      that waits, and what its bound costs is stated with its numbers
+      (W34-2). Fourteen things for the owner: W34-15.
+      After the review of that check (W34-21): a range keeps the peers
+      it was asked of, and its turns come to each peer that can be
+      asked before they come to any a second time, wherever the turns
+      of the topic are; and a row of parts is two parts longer after
+      each request in its stead that came back late (W34-4). The
+      fourteen things for the owner stand, two of them reworded (items
+      13 and 14).
+      After the check of those fixes (W34-23): a whole answer of the
+      peer asked first leaves its rows as long as they had become; and
+      a peer that lacks nothing but room is asked over
+      `max_inflight_per_peer` where the range would otherwise be asked
+      of another peer a second time, which DESIGN 14.7 does not
+      provide for (W34-4). The fourteen things for the owner stand;
+      item 13 has that request over the limit in the place of a
+      question that was a defect, and the figures for a long range.
 - [x] T123 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
@@ -3605,6 +3813,16 @@ its allowance meanwhile.
       After the review (addendum 33): all three pass at each of its
       commits; 2159 tests in the library (2138), and the six pin tests
       with their recorded digests.
+      After the check of the review's fixes (addendum 50): all three
+      pass at each of its commits; 2265 tests in the library (2253,
+      with what was merged from the other lane since), and the six pin
+      tests with their recorded digests.
+      After the review of that check (addendum 51): all three pass at
+      each of its commits; 2275 tests in the library (2265), and the
+      six pin tests with their recorded digests.
+      After the check of those fixes (addendum 52): all three pass at
+      each of its commits; 2286 tests in the library (2275), and the
+      six pin tests with their recorded digests.
 
 ---
 
@@ -3714,6 +3932,16 @@ scenario that waits for `NoPeers` waits that long. And the ranges of
 several streams are asked for in turns, one request for each stream,
 so a scenario with gaps on more than one stream does not see them
 asked for in the order they went missing (W34-3).
+
+**Note (from the check of the WP34 fixes)**: one more
+(`analysis.md`, addendum 50; `deviations.md`, W34-5). A node says
+`NoPeerHadIt` of a range on the word of every peer it holds a link
+with, where they are three or fewer, only once
+`catchup_fallback_ticks` and `request_timeout_ticks` have passed since
+the install, fifteen ticks under the defaults: until then the range
+waits for another link, and a scenario with two nodes that waits for
+`NoPeerHadIt` waits that long. A peer whose link forms within that
+time is asked at the next tick.
 
 - [ ] T127 [US7] Tests first (separate processes), failing for the right
       reason before T128: a node that was down during publications reports the

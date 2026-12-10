@@ -53,7 +53,8 @@ pub struct RecoveryConfig {
     pub retry_ticks: u64,
     /// The longest a peer or a range is left alone after repeated failures,
     /// in ticks: a peer that keeps letting requests run out, and a range
-    /// that every linked peer was asked for.
+    /// that every linked peer was asked for. A range is not left alone so
+    /// while the links of its epoch are forming (`catchup_fallback_ticks`).
     pub reask_ticks: u64,
     /// How many peers a catch-up round asks.
     pub catchup_peers: u8,
@@ -64,7 +65,14 @@ pub struct RecoveryConfig {
     /// How long a catch-up round asks only the peers the node selected
     /// itself before it asks others, in ticks. A round that no peer has
     /// answered does not end before this and `request_timeout_ticks` have
-    /// passed since it began.
+    /// passed since it began. That is the time the links of an epoch are
+    /// given to form: until it has passed since the install, a node
+    /// without a link does not report that it has nobody to ask for a
+    /// missing range, and a range that every linked peer was asked for is
+    /// not left alone but asked for at the first tick with another link.
+    /// A range for which `range_peers_per_pass` peers were asked is the
+    /// exception: its pass ends at that tick, and the peer that linked
+    /// since is asked when the range has rested for `retry_ticks`.
     pub catchup_fallback_ticks: u64,
     /// How long after a catch-up round that opened the node's numbering
     /// the next begins, which asks one peer, in ticks. Zero: never.
@@ -98,7 +106,11 @@ pub struct RecoveryConfig {
     /// own bound in `catchup_peers_max`.
     pub max_inflight_total: u8,
     /// How many requests to one peer may be unanswered at once, those for
-    /// missing ranges and those of the catch-up rounds together.
+    /// missing ranges and those of the catch-up rounds together. A
+    /// request for a range goes to a peer that has as many where the
+    /// range would otherwise be asked of another peer a second time
+    /// before it was asked of this one: one such request for a range at
+    /// a time, and `max_inflight_total` holds for them.
     pub max_inflight_per_peer: u8,
     /// How far below a stream's head missing positions are asked for, in
     /// sequence numbers.

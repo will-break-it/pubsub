@@ -4351,3 +4351,868 @@ Gates after the change: formatting clean; clippy clean with all
 targets and all features; 2,403 tests pass in the library (2,398
 before), 15 in `tests/tcp_transport.rs`, and the six of the pin with
 their recorded digests.
+
+## Addendum 50 — 2026-12-10 (the check of the WP34 fixes: F300–F304)
+
+Numbered in the lane that built WP33 and WP34, like addendum 33. Two
+lanes write to this ledger at once: this one numbers its findings from
+F300 and its addenda from 50, and leaves F241 to F299 and the addenda
+36 to 49 to the other.
+
+The check of the fixes for F211–F224 (`d44878f`) made four findings:
+one major, one medium, one minor and a nit. Each was checked against
+the code, DESIGN 14.7, the appendix's R10 and ADR 0059. All four are
+confirmed; none is rejected. A fifth was found while the second was
+fixed (F304). Two change the schedule of the requests, one a look, and
+three more things wait for the owner (`deviations.md`, W34-15, items 12
+to 14). An earlier attempt at the four was interrupted and left changes
+in the working tree, uncommitted; what of it was kept and what was
+replaced is in W34-19. Three tests, for F301 and F304, were written
+before the code was changed and seen to fail against it; those for
+F300 came with the attempt's code and fail against the code without
+the bound; two were written after the code they hold; each of the
+twelve fails under a single change (W34-20). The code and its tests
+are `be1f065`, `b100553`, `15d4583` and `cf7745c`. ADR 0059 is
+amended.
+
+- **F300 (MAJOR; what was left of F212 and F223: a peer that answers at
+  once with one message keeps a range to itself)** — the review's rule
+  prefers the peer that brought a message if its answer came within a
+  tick of the request (`PROMPT_TICKS`) or brought all that was asked,
+  and `Hunt::take` kept the preference for every such answer, with no
+  bound. A linked peer that answered each request one tick later with
+  the highest message alone was the only peer asked for the range: the
+  check measured 150 missing positions filled at slot 151 by that peer,
+  with no request to two peers that held all of it. W34-15 (item 10),
+  W34-17 and ADR 0059 called it a preference kept "at one position for
+  each exchange" and left a bound to the owner. Checked: confirmed in
+  `Hunt::take` and `pursue`; against the code without the bound the
+  test of 150 positions does not fill its range in the sixty slots it
+  runs, after fifty-nine answers of the one peer and none of another.
+  **Resolution**: a bound on parts in a row. After two answers in a
+  row that each brought a part of what was asked (`PART_ANSWERS`,
+  `Hunt::parts`), the next request for the range goes by the turns, to
+  another peer than the one that brought them (`Requester::whom`). If
+  that peer brings nothing the first is asked again, twice, and then
+  the peer the turns come to next; if it brings a part at once, it is
+  the one asked first from then on; an answer that brings all that was
+  asked ends a row; and while no other peer can be asked at the tick
+  the first is asked on. One request for a range in three at the least
+  goes by the turns. Two and not one, because a part is what an honest
+  peer sends where its response ended for its size or where it holds
+  no more. The preference is not dropped after a part, for the reason
+  addendum 33 gives. Tests:
+  `a_peer_that_drips_a_range_out_a_tick_at_a_time_is_asked_twice_and_then_another`
+  (150 positions beside two peers that hold them: filled at the third
+  slot, two answers of the one peer),
+  `a_peer_that_drips_a_range_out_from_below_a_tick_at_a_time_is_asked_twice_too`,
+  `a_peer_that_drips_a_range_out_has_it_for_two_slots_for_each_other_peer`
+  (the stated bound: one peer that holds the range, the last the turns
+  come to behind four that hold nothing; filled at the eleventh slot,
+  ten answers of the one peer), and four beside the requester
+  (W34-20). **Left, and for the owner** (W34-15, item 13): such a peer
+  has two requests in three for a range until the turns have come to a
+  peer that holds it; the turns are those of the topic, so the requests
+  for its other ranges move them; and beside an honest peer whose
+  answers are all parts every third request goes to another peer.
+- **F301 (MEDIUM; made reachable by the fix for F211: a range that the
+  peers linked first had nothing of rests for `reask_ticks` beside the
+  links that form after)** — since `d44878f` a range is asked for at
+  the first tick with a link after an install. The links of an epoch
+  form one after the other, `pursue` ended the pass when every peer
+  linked at that look was asked, and nothing wakes a resting range
+  when a link becomes active: the range rested for 1,800 ticks under
+  the defaults though a second link formed a tick later. Before
+  `d44878f` the range rested at the install itself (F211), so the path
+  was not reached. Checked: confirmed in `pursue`, and through `apply`
+  in the order a running node installs (the inputs prepared, the tick
+  of the first slot, the default settings but for the grace of a gap):
+  the first peer's `Empty` answer ended the pass, the gap report read
+  `NoPeerHadIt`, and the peer that linked a slot later was not asked.
+  **Resolution**: the first of the two the check named. Until
+  `catchup_fallback_ticks + request_timeout_ticks` have passed since
+  the install (`AskLimits::forming_ticks`, the time after which
+  `NoPeers` is told), a pass does not end because every linked peer
+  was asked: the range waits, nobody is told, and the first look that
+  finds a link with a peer that was not asked asks it. When the time
+  is over and every linked peer was asked, the pass ends as before.
+  Waking the resting ranges of a topic when a link on it becomes
+  active, the second, was not taken: it puts the requester into the
+  handshake's transition, which ADR 0059 rejects for the rounds and
+  addendum 33 for F211. The interrupted attempt had ended the pass and
+  rested the range until the links had had their time; that was
+  replaced (W34-19). Tests:
+  `a_link_that_forms_after_the_first_peer_had_nothing_is_asked_at_the_next_tick`
+  (production order; the second peer is asked at the tick after its
+  link formed, the application is told once at the fifteenth slot, and
+  a third link after that is not asked in the epoch),
+  `a_pass_does_not_end_with_every_linked_peer_asked_while_the_links_of_the_epoch_form`
+  and `three_linked_peers_all_asked_do_not_end_a_pass_while_the_links_form`
+  (beside the requester). Six tests through `apply` and one beside the
+  requester, whose passes ended with every linked peer asked within
+  the first fifteen ticks of an epoch, read with the end at the tick
+  the links have had their time. **Left, and for the owner** (W34-15,
+  item 14): a peer whose link forms after that time, beside peers that
+  were all asked, is asked when the range's rest is over or in the
+  next epoch; and `NoPeerHadIt` on the word of three linked peers or
+  fewer, who are all there are, is told at the fifteenth tick of an
+  epoch at the earliest.
+- **F302 (MINOR; what `LOOK_SPAN` costs is not stated)** — the
+  module's documentation, W34-2 and W34-15 (item 12) said that a look
+  turns to thirty-two streams it cannot ask about and that "the looks
+  that follow come to every stream", "some looks later". Checked:
+  confirmed;
+  the count follows from `ask_ranges`. A stream that can be asked
+  about waits one look for every thirty-two streams before it that
+  cannot: it is reached at look `n / 32 + 1` behind `n` of them, the
+  32nd behind 1,000 and the 2,049th behind 65,536
+  (`max_streams_per_topic`), for each request it makes, and a look is
+  a tick while no request is pending. **Resolution**: stated with the
+  numbers in the module's documentation, at the constant, in W34-2,
+  W34-15 and ADR 0059, with the four kinds of stream that take a turn
+  they cannot use. Nothing a node does is changed for it. Test:
+  `a_stream_behind_others_that_cannot_be_asked_about_waits_a_look_for_every_thirty_two`
+  (the count at 0, 31, 32, 63, 64, 999 and 1,000 streams, and the
+  number given for the default bound). **For the owner** (W34-15, item
+  12): whether thirty-two is the number, and whether a stream whose
+  allowance covers no recovered message, which its publisher can hold
+  it in, should stand in the line.
+- **F303 (NIT; one line of the module's documentation over its
+  width)** — line 194 of `src/recovery/requester.rs`, in the paragraph
+  on whom the node asks, was 110 columns wide, where `rustfmt` leaves
+  comments as they are. Checked: confirmed. **Resolution**: the
+  paragraph is wrapped, and the rule of F300 has a paragraph of its
+  own after it.
+- **F304 (MINOR; found while F301 was fixed: a look stops before it
+  has come to every stream that waits)** — `ask_ranges` ended a look
+  when as many turns in a row had brought no request as streams were
+  in the line. A stream whose ranges all went to rest at its turn left
+  the line and was counted all the same. Of two streams whose passes
+  ended at one tick the second was ended, and its application told, a
+  look later; of `n`, about half at each look. In the code since
+  `d44878f`; it shows where several passes end at one tick, which the
+  fix for F301 makes the common case at the tick the links of an epoch
+  have had their time. Checked: reproduced beside the requester before
+  the change, and through `apply` in
+  `a_timeout_excludes_the_peer_for_a_doubling_period_and_a_valid_answer_clears_it`,
+  where one of two reports came a slot late. **Resolution**: a stream
+  that left the line is not counted in that row; the bound of
+  thirty-two turns in vain for a look is as it was. Test:
+  `a_look_comes_to_the_stream_behind_one_whose_range_went_to_rest`.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 2,265 tests pass in the library (2,253 before), and
+the six of the pin with their recorded digests.
+
+## Addendum 51 — 2026-12-10 (the review of the check of the WP34 fixes: F305–F314)
+
+Numbered in the lane that built WP33 and WP34, like addenda 33 and 50.
+
+The fixes of the check (`be1f065`, `b100553`, `15d4583`, `cf7745c`) were
+reviewed, and the review made ten findings: three major and seven
+minor. Each was checked against the code, DESIGN 14.7, the appendix's
+R10 and ADR 0059. All ten are confirmed and none is rejected. Two pairs
+are one defect seen twice: F308 and F313, and F307 and F314. Two
+change what a node does (F305; F308 with F313), three correct what the
+records said (F306; F307 with F314), and four are tests that were
+missing (F309 to F312). Nothing is deferred (*not so*, addendum 52:
+F305 and F313 were not resolved by these fixes); what the fixes leave
+to the owner is in `deviations.md`, W34-15, items 13 and 14. Ten tests
+are added. Nine were written before the code was changed, and five of
+them were seen to fail against it; the tenth was written after, when
+a single change to the code was found to fail no test (W34-22). The
+commits are `e52083a`, `e090777` and `d450fa1`. ADR 0059 is amended.
+
+- **F305 (MAJOR; the bound of F300 costs an honest peer that answers
+  in parts a request's time for every two answers)** — after two parts
+  in a row the next request for a range went to another peer, and a
+  range has one request at a time. Beside peers that do not answer,
+  that request ran out each time. The review measured through `apply`,
+  six linked peers of which five are silent, default settings but for
+  the grace of a gap: 150 positions that come eight at a time filled
+  at slot 91 where the code before the bound filled them at the first
+  slot; thirty-two at a time, slot 21 against 1; and under the
+  settings of the package's property, sixty-five positions that come
+  one at a time at slot 65, where the property's bound is 18. The
+  property did not see it, since its honest peer never answered in
+  parts, and W34-4 and ADR 0059 gave "every third request goes to
+  another peer" as the price without what it costs. Checked: confirmed
+  in `Requester::whom` and `Hunt::take`; the test written for it read
+  slot 91 and nine requests that ran out against the code as the
+  review found it. **Resolution**: the first of the two the review
+  named, in another measure. A request after a row that ends later
+  than a tick after it was sent, without a message of the range, makes
+  the rows of the peer asked first two parts longer (`Hunt::row`): two,
+  four, six. Among the first `(n + 1) * (n + 2)` answers of a peer
+  that answers in parts, `n` requests at the most are lost so. A
+  request that comes back at once leaves the row as it was; one that
+  ends with its peer's session is not held to be late; one that brings
+  a message makes its peer the one asked first, with a row of two.
+  **Two more, and not twice as many**, which the review proposed: the
+  peer that hands a range over a message at a time has the longer rows
+  too, `m * (m + 1)` messages beside `m` peers that answer late before
+  the range was asked of them all, against `2^(m+1) - 2`; the honest
+  peer loses three requests in nineteen answers either way. **Only
+  after a late one**: lengthening after every request that brought
+  nothing would give the peer that hands a range over four slots for
+  the second of the other peers and six for the third. The second the
+  review named, giving the range back after a tick, was not taken: the
+  request is then pending beside the next for its range, or let go
+  without its peer being excluded, and under short times it is the
+  request's own time (ADR 0059, alternatives). Measured now: slot 31
+  after three requests that ran out, slot 11 after one, slot 15 after
+  seven. Tests:
+  `an_honest_peer_that_answers_in_parts_loses_few_requests_to_peers_that_do_not_answer`,
+  `a_row_is_two_parts_longer_after_a_request_in_its_stead_that_came_back_late`,
+  `every_late_end_without_a_message_lengthens_the_row`,
+  `a_late_request_by_the_turns_for_want_of_the_first_peer_leaves_its_row_as_it_was`
+  (only a request in the stead of the peer asked first lengthens its
+  row); the property
+  `with_one_honest_peer_the_range_is_filled_within_a_bounded_number_of_ticks`
+  has an honest peer that answers in parts in half of its cases, one
+  to eight messages for each answer, with the bound stated for it, and
+  `the_honest_peer_is_reached_behind_five_silent_ones` holds that
+  bound behind five silent peers. **Left, and for the owner** (W34-15,
+  item 13): the measure of the growth, and that an honest peer still
+  loses the time of a request to peers that do not answer.
+- **F306 (MINOR; the stated bound does not hold beside a peer at its
+  limit of requests)** — the module's documentation said that the
+  turns "pass over no peer", and W34-4 that the bound holds for a
+  range that is the only one asked for on its topic. A peer with
+  `max_inflight_per_peer` requests pending, of any topic and of the
+  rounds, is passed over when the turn comes, and a peer that holds
+  two other long ranges has a new request in the look in which its
+  answer comes, so it has no room whenever the dripped range is idle.
+  Checked: confirmed in `Requester::is_free` and `whom`. **Resolution**:
+  the second of the two the review named, the claim. The documentation,
+  W34-4, W34-15 (item 13) and ADR 0059 say that the bound holds for
+  the peers that can be asked when the turn of the range comes, and
+  that a peer kept at its limit at those moments is not reached. With
+  the record of F308 such a peer is not among the peers asked, so once
+  it has room the turns of the range come to it before they have come
+  to any other peer twice. Keeping the range waiting for it was not
+  taken: the range is then idle when that peer's answers come, and the
+  streams those answers belong to are before it in the line (ADR
+  0059, alternatives). Test:
+  `a_peer_without_room_is_passed_over_and_asked_once_it_has_room`.
+- **F307 and F314 (MINOR; what is said of a new link while the links
+  of an epoch form is wrong once three peers were asked)** — the
+  module's documentation, the documentation of
+  `catchup_fallback_ticks` and ADR 0059 said that a waiting range is
+  asked of a new peer by the first look that finds its link. With
+  `range_peers_per_pass` peers asked, that look ends the pass: the
+  application is told `NoPeerHadIt` at the tick the link arrives, on
+  the word of the three that linked first, and the new peer is asked
+  `retry_ticks` later. Only W34-5 said so, and
+  `three_linked_peers_all_asked_do_not_end_a_pass_while_the_links_form`
+  holds it. Checked: confirmed in `pursue`. **Resolution**: the three
+  texts state the exception. What a node does is not changed: a pass
+  of three is DESIGN 14.7's, and whether it should end by its count
+  while the links form is put to the owner (W34-15, item 14).
+- **F308 and F313 (MAJOR; F300 was not closed: the request after a row
+  went by the turns of the topic, which other requests move)** — the
+  request after two parts took its peer from the cursor of the topic,
+  and the range kept nothing of the peers its turns had come to: the
+  peers asked in a pass are cleared by every part. With a second range
+  of the topic handed over in step by the same peer, the request after
+  each row of the first range went to the same peer every time. The
+  review ran it through `apply`: three linked peers, sixty positions
+  of each of two streams, the peer first in turn holds the one; not
+  filled in sixty slots, fifty-nine answers of the one peer, no
+  request to the peer that holds the range. And when a request by the
+  turns is made for another range is for a peer that may publish on
+  the topic to arrange (a gap in a stream of its own, an answer of
+  nothing at a moment it chooses, the message it withheld), so the
+  bound did not hold against the peer it was built against. W34-4,
+  W34-15 (item 13), W34-17 and W34-19 called it an accident of other
+  requests, said that a peer which knows the order learns "nothing it
+  can use", and that F300 "is closed". Checked: confirmed in `whom`
+  and `pursue`; the test written for it was not filled in sixty slots
+  against the code as the review found it, and beside the requester
+  the three requests after the rows of a range went to one peer.
+  **Resolution**: a range keeps the peers it was asked of
+  (`Hunt::turned`). A request by the turns goes to the next peer after
+  the cursor of the topic that can be asked and is not among them;
+  when every peer that can be asked is among them, the record begins
+  anew with that request. An answer that brings a message does not
+  clear it; an epoch install does. The turns of a range so come to
+  each peer that can be asked before they come to any a second time,
+  wherever the cursor is. This holds for every request by the turns
+  and not only for the one after a row: the same cursor served a
+  range whose first peer has no room, which that peer can arrange
+  too. The cursor of the topic is kept for where a request by the
+  turns begins. A place among the peers kept by the range, the
+  smaller change the review named, passes over for good a peer that
+  has no room when the place comes to it, and was not taken. Tests:
+  `a_peer_that_drips_two_ranges_of_a_topic_out_keeps_neither_from_the_peer_that_holds_it`
+  (filled by the fifth slot, one request to the peer that holds it),
+  `the_request_after_a_row_comes_to_every_other_peer_whatever_moves_the_turns_of_the_topic`,
+  and the property of F311.
+- **F309 (MINOR; no test holds the bound on a look for streams that
+  leave the line)** — since F304 a stream whose ranges went to rest is
+  not counted in the row that ends a look; that it still counts among
+  the thirty-two turns in vain is what bounds the passes a look ends,
+  and a single change that drops it passed every test. Checked:
+  confirmed. **Resolution**:
+  `a_look_ends_the_passes_of_thirty_two_streams_and_the_next_look_the_rest`:
+  forty streams whose passes end at one tick, thirty-two ended by the
+  look of that tick and eight by the next.
+- **F310 (MINOR; no test holds what follows a request after a row
+  that ends without an answer of the range)** — the row begins anew
+  when that request is sent, so after `Busy`, an answer the allowance
+  did not cover, or a lost session the first peer is asked again.
+  Checked: confirmed; moving the reset to the answer passed every
+  test. **Resolution**:
+  `a_request_after_a_row_that_ends_without_an_answer_gives_the_range_back_to_the_first_peer`,
+  with each of the three.
+- **F311 (MINOR; the bound of F300 is a rule for all cases held by
+  one)** — one test fixed the peer that drips, the peer that holds
+  the range, four empty peers and one range, and no generated peer of
+  the property brought a part at once. Checked: confirmed.
+  **Resolution**: a second property,
+  `beside_peers_that_hand_a_range_over_a_message_at_a_time_its_holder_is_asked_within_a_bound`:
+  any subset of six peers, any of them the holder, the gap revealed by
+  any or by none, one range or two on the topic, and for each other
+  peer any pattern of five manners, two of which hand over one message
+  a slot later, the highest or the lowest. The peer that holds a range
+  of 150 positions is asked within `(m + 1) * (m + 2) + 4 * m + 10`
+  slots for `m` other peers, 72 for five.
+- **F312 (MINOR; the figure for 65,536 streams is arithmetic on two
+  constants)** — the last assertion of the test for F302 ran no code
+  of the requester. Checked: confirmed. **Resolution**: the test
+  counts the looks behind 65,536 streams, and reads 2,049.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 2,275 tests pass in the library (2,265 before), and
+the six of the pin with their recorded digests.
+
+## Addendum 52 — 2026-12-10 (the check of the fixes of addendum 51: F315–F318)
+
+Numbered in the lane that built WP33 and WP34, like addenda 33, 50 and
+51.
+
+The fixes of the review of the check (`e52083a`, `e090777`, `d450fa1`,
+`df27fc0`) were checked in their turn, and the check found four things:
+two of the findings of addendum 51 were not resolved, one of them
+through a defect its fix introduced; the records said more than was
+so; and what the rule chosen for F305 costs a long range was not in
+them. Each was checked against the code and against the measurements
+the check gave, which were taken again here by the tests written for
+them. All four are confirmed and none is rejected. Two change what a
+node does (F315, F316), two correct the records (F317, F318). Addendum
+51 said "Nothing is deferred"; F305 and F313 were open when it said
+so. One thing is for the owner to accept and is not the implementer's
+to settle: a request over the limit of requests at one peer (F316;
+`deviations.md`, W34-15, item 13). Twelve tests are added, one of
+them in the place of a test that is removed, and two properties are
+changed. The commits are `be93cd9` and `86ea84f`. ADR 0059 is
+amended.
+
+- **F315 (MAJOR; F305 was resolved only for a peer all of whose
+  answers are parts: a whole answer of the peer asked first made its
+  rows two parts long again)** — introduced by `e52083a`. `Hunt::take`
+  called `Hunt::prefer` for every answer that brought all that was
+  asked, and `prefer` had come to set the length of a row
+  (`Hunt::row`) back to two as well as the count of its parts, for the
+  peer that was asked first already like for another. An honest peer
+  whose answers are parts for some requests and whole for others, as a
+  stream of small and large messages makes them, lost a request's time
+  for every two parts again, and the time to fill a range grew with
+  its length. The check measured through `apply`, six linked peers of
+  which five are silent, a gap declared at once, 1,000 positions, the
+  honest peer answering at once: answers of one, one and sixty-four
+  messages in turn, filled at slot 161 after sixteen requests that ran
+  out; of one, one, one, one and sixty-four, slot 151 after fifteen;
+  with the five answering late that they hold nothing, slots 33 and
+  31. The records did not state the reset: the field's documentation
+  had a row last "since the peer became the one asked first", W34-4
+  said "and so does every other change of the peer asked first", and
+  the bound was stated and tested for all-part answers alone. Checked:
+  confirmed in `Hunt::take` and `Hunt::prefer`; the test written for
+  it read slot 161 and sixteen requests against the code as the check
+  found it, and beside the requester the third part after a whole
+  answer went to another peer. **Resolution**: the change the check
+  named. An answer of the peer asked first that brings all that was
+  asked ends the row and leaves the rows as long as they had become; a
+  whole answer of another peer makes that peer the one asked first,
+  with rows of two, as before. A peer whose longest run of parts
+  between two whole answers is `k` loses `k / 2` requests, rounded
+  down, whatever the length of the range. The peer that hands a range
+  over gains nothing by it: a whole answer is every sequence number a
+  request named. Measured now: slot 11 after one request that ran out,
+  and slot 21 after two. Tests:
+  `a_whole_answer_of_the_peer_asked_first_leaves_its_rows_as_long_as_they_were`
+  (at once and late),
+  `a_whole_answer_of_another_peer_begins_rows_of_two`,
+  `an_honest_peer_whose_answers_are_parts_and_whole_ones_loses_few_requests_too`;
+  the property
+  `with_one_honest_peer_the_range_is_filled_within_a_bounded_number_of_ticks`
+  has an honest peer whose answers bring one to eight messages or all
+  that was asked, in a pattern of one to three.
+- **F316 (MAJOR; F313 was not closed: a peer that may publish keeps
+  the holder of a range at its limit of requests, and the requests
+  after the rows of the range do not reach it)** — the lever F313
+  named, the cursor of the topic, was closed by the record of a range
+  (`Hunt::turned`). The defect as F300 and F313 stated it was not. A
+  peer with `max_inflight_per_peer` requests pending was not one that
+  can be asked; when it was the only peer the range had not been asked
+  of, the request went to a peer already asked and the record began
+  anew without it. Requests to a peer are made for other ranges, and
+  a peer that may publish has them made when it likes: a message of a
+  stream of its own that reveals a gap, sent through the holder, makes
+  the holder the first asked for the gap. The check measured through
+  `apply`, four linked peers, the holder first in turn, the other peer
+  answering a slot later with the highest message, two gaps of two
+  other streams revealed through the holder so that two requests are
+  pending at it when that answer comes: under the defaults, two such
+  messages a slot, a range of sixty positions not filled in sixty
+  slots, fifty-eight answers of the one peer, no request to the holder
+  and all twenty-nine requests after a row to the two peers that hold
+  nothing; with a gap declared at once and the messages at the odd
+  slots alone, the same with fifty-nine answers. Without the other
+  gaps: filled at slot 4, and at slot 3. That is about a tick for
+  each position, which F300 was raised for. The fix before had named
+  it (W34-21, "what is left to an adversary"; W34-15, item 13; ADR
+  0059, alternatives) as a question for the owner and "not an open
+  defect", had not measured it, and no test had a holder at its limit
+  against a peer that hands a range over: the property never had.
+  Checked: confirmed in `Requester::whom`; the test written for it
+  read "not filled, none to the holder" against the code as the check
+  found it, with fifty-nine requests to the one peer under the
+  defaults and sixty with a gap declared at once, and the property
+  fails against that code since its holder can be kept at its limit.
+  **Resolution**: the first of the two the check named, a rule; the
+  second, saying that F300 is open, is not taken.
+  Where a request for a range would go to a peer the range was asked
+  of already (the turns of the range would begin anew, or the peer
+  asked first would be asked beyond its row for want of another) and
+  a linked peer that the range was not asked of lacks nothing but
+  room, the request goes to that peer, over `max_inflight_per_peer`
+  (`Requester::whom`, `Requester::is_open`). Such a peer is not
+  struck, not excluded, did not say `Busy` within the wait, and did
+  not say since the range last made progress that it holds nothing of
+  it. Once in a round of the turns of a range; a peer with room still
+  comes first; and a range that has no peer it could be asked of a
+  second time waits for room as before. **Narrower and wider than the
+  example the check gave** (the request after a row not counted
+  against the limit): a request goes over the limit only where every
+  peer with room was asked, and the rule holds for a request by the
+  turns of a range that has no peer asked first, whose turns began
+  anew without the holder in the same way. **Not taken**: a place
+  kept at the peer for the range, which keeps the limit whole and
+  needs a record of claims that a peer handing ranges over can use to
+  hold the places of an honest peer; and keeping the range waiting
+  (ADR 0059, alternatives). **What it costs, and what is the
+  owner's**: DESIGN 14.7 has "two per peer" without an exception. A
+  peer can now have one request more for each range that would
+  otherwise be asked of another peer a second time, and
+  `max_inflight_total` for all ranges. Measured now: filled at slot 8
+  under the defaults and at slot 7 with a gap declared at once, after
+  one request to each of the two peers that hold nothing and one to
+  the holder. Tests:
+  `a_peer_that_keeps_the_holder_at_its_limit_does_not_keep_a_range_from_it`,
+  `a_holder_with_room_is_asked_after_the_first_row` (the two
+  controls),
+  `a_peer_without_room_is_asked_over_its_limit_before_another_is_asked_again`
+  (which replaces
+  `a_peer_without_room_is_passed_over_and_asked_once_it_has_room`),
+  `a_peer_without_room_is_asked_before_the_peer_that_brings_parts_is_asked_on`,
+  `the_turns_of_a_range_come_to_a_peer_without_room_before_they_begin_anew`,
+  `a_range_that_no_peer_would_be_asked_for_again_waits_for_room`,
+  `a_peer_that_holds_nothing_of_a_range_is_not_asked_over_its_limit_again`,
+  `a_peer_that_said_busy_or_did_not_answer_is_passed_over_until_it_can_be_asked`;
+  the property
+  `beside_peers_that_hand_a_range_over_a_message_at_a_time_its_holder_is_asked_within_a_bound`
+  keeps its holder at its limit in half of its cases, with the bound
+  it had. **Left, stated and not measured**: a peer that said `Busy`
+  is passed over for its wait, and a peer that may publish could have
+  the node draw down the allowance it has at a holder, by ranges of
+  large messages revealed through that holder, until the holder says
+  `Busy`; nobody ran that.
+- **F317 (MINOR; the records said more than was so)** — W34-17 ended
+  on "They are the range's own since the review of the check", after
+  '"Closed" was said too soon', and read as if the bound against a
+  peer that hands a range over then held; W34-21 named a holder kept
+  at its limit among what is left, without a measurement and without
+  saying that a peer which may publish can arrange it; and addendum 51
+  and the summary of the fix said that nothing was deferred and that
+  what was left were no open defects. Checked: confirmed; the probe of
+  F316 shows a publishing peer defeating the bound under the defaults.
+  **Resolution**: W34-17, W34-21, W34-4, W34-15 (item 13) and ADR 0059
+  say what was found and what is built; W34-23 lists what is left with
+  what of it was measured.
+- **F318 (MINOR; what the growth by two parts costs a long range was
+  not in the records)** — W34-15 (item 13) put the measure of the
+  growth to the owner with the figures for 150 positions alone, where
+  the two measures differ little. The check ran 1,000 positions that
+  come a message at a time beside five silent peers: 420 of them
+  after 191 slots, twenty requests run out, where twice as long a row
+  each time needs about nine. Checked: confirmed, and taken again.
+  Through `apply` the fixture's epoch ends the run at slot 191 with
+  420 positions filled and twenty requests run out, as the check had
+  it. Beside the requester, where the clock runs on, under the
+  defaults: filled at tick 201 after twenty requests that ran out.
+  The rows alone would let thirty-one run out among 1,000 answers;
+  the exclusion of a peer that does not answer, which is eighty ticks
+  after its fourth request, longer than the turns take to come back
+  to it, leaves nobody else to ask from the twenty-first row on, and
+  the peer that brings the parts is asked on. With twice as long a
+  row each time, in a copy of the crate: filled at tick 91 after nine
+  (a row is counted in eight bits, so the eighth is 255 parts and not
+  256, and a ninth request runs out). **Resolution**:
+  the figures are in W34-15 (item 13) and W34-4, and a test holds the
+  first:
+  `a_long_range_that_comes_a_part_at_a_time_loses_twenty_requests_to_silent_peers`.
+  The rule is not changed: which measure is the owner's to say, and
+  the price of the other, more than `2^m` messages to a peer that
+  hands a range over beside `m` peers that answer late, is as ADR
+  0059 has it.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 2,286 tests pass in the library (2,275 before), and
+the six of the pin with their recorded digests.
+
+## Addendum 53 — 2026-12-10 (the review of WP25: F320–F332; and F333, found by the gates)
+
+Numbered in the lane that built WP25.
+
+The review of WP25 (`5835266` to `e80f523`) made seventeen findings.
+Several say the same thing from different reviewers; counted once they
+are thirteen, two of them major. Each was checked against the code, the
+design and the CIP before anything was changed: by a test written first
+and seen to fail where the finding is of what the code does, and by a
+single change to the code that the tests let pass where the finding is
+of a test. All thirteen are confirmed, one of them in part (F329).
+None is rejected and none is deferred. What changed is in
+`deviations.md`, W25-5, in ADR 0060, and in the commits `c18d577`
+(the configuration) and `95e3d0c` (the commands).
+
+- **F320 (MAJOR; a refusal of the configuration shows what the file
+  holds)** — `parse_at` wrapped the parser's error in
+  `ConfigError::Parse`, whose message is the parser's and whose debug
+  form holds the parser's copy of the whole text. `config::load` reads
+  any regular file of UTF-8 text. DESIGN 17 has "never logged" for a
+  secret key, and the module said that the file holds no secret, which
+  says nothing of a file that is not the configuration. Checked:
+  confirmed by three tests written first. A key file written by
+  `write_new_secret` and read by `load` gave a message with the whole
+  `pubsub_sk1…` text, and a debug form that holds it; `indexer_token =
+  "s3cr3t-bearer-value"` in the preview file gave the line; a value of
+  the wrong type gave the value in the parser's sentence. No command
+  calls `load` yet; `run` and `ctl` will. **Resolution**:
+  `ConfigError::Syntax { path, at, message }` for a node's
+  configuration: the file, the line and column, and the parser's
+  sentence without the value it found (ADR 0060, difference 13). A
+  sentence that repeats a value keeps only what was expected, cut at
+  the last "expected", so that a value which holds the word is not let
+  through; a test states such a value. A key no table takes is still
+  named. A property puts a marked text or number at any key of the
+  every-key file and finds the mark in no refusal. `ConfigError::Parse`
+  stays for the registry loaders of the prototype profile, whose
+  messages do not change. This departs from `design/runtime-devnet.md`
+  2.3, which names `Parse` for an unknown key.
+
+- **F321 (MAJOR; the page for operators gives the digest's length
+  prefix as eight bytes)** — found twice. `docs/configuration.md` said
+  "`LP(x)` is the length of `x` as such a `u64`". The crate's prefix is
+  four bytes (`cip::lp::lp_into`; DESIGN 4; the CIP, "Canonical
+  encoding and domain separation"). Checked: confirmed by computing the
+  digest of the page's own small file outside the crate, with four
+  bytes `c3f5d9c8…67a753`, which is the value the page quotes and the
+  test pins, and with eight `bf9d9468…927c99e6`. The page is the only
+  definition of the digest an operator reads, and comparing digests is
+  what the digest is for. **Resolution**: the page says four bytes,
+  and gives the prefix of the tag in hexadecimal digits. The code and
+  ADR 0060 were right and are unchanged.
+
+- **F322 (MINOR; the second indexer was compared with the first by
+  spelling)** — found twice. `check_base_url` returns the authority as
+  written, and the rule of ADR 0060 (difference 4) compared the two
+  kept strings. Checked: confirmed by the test, written first:
+  `https://PREVIEW.koios.rest/api/v1` and
+  `https://preview.koios.rest:443/api/v1` were each accepted beside
+  `https://preview.koios.rest/api/v1`. The cross-check of DESIGN 11.9
+  then asks one indexer twice. **Resolution**: the two are compared by
+  scheme, host, port and path: a name without regard to letter case, an
+  IPv6 address by its value, a port that is not written as its
+  scheme's. A path is compared as written. `check_base_url`, which
+  another package owns and the reader uses, is not changed, and the
+  addresses are kept as before. Two different addresses of one server
+  are not found, and the page says that choosing two parties is the
+  operator's.
+
+- **F323 (MINOR; the frame size was taken from 1)** — found twice.
+  `transport.limits.max_frame_payload` had the range 1 to 1,048,576.
+  A reader refuses a longer frame as `BadLength` and closes the
+  session, and `send` refuses a longer message as `NotEncodable`, so a
+  node with a limit below a frame its peers send closes the session of
+  every honest peer that sends one and forwards nothing of that size:
+  a message of the largest payload is 65,728 bytes encoded, a recovery
+  response up to 262,144 bytes of messages. Checked: confirmed; 1,
+  1,000 and the fixture's own 70,000 were accepted. `wire` already
+  says of the limit that it is "the same in every node of a
+  deployment". **Resolution**: the key has a floor,
+  `config::MIN_FRAME_PAYLOAD` = `recovery::MAX_RESPONSE_BYTES` + 1,024
+  = 263,168, which is the figure `design/recovery.md` asks of the
+  transport's frame cap ("From area C"). A test builds the longest
+  catch-up response (128 heads and a next page), the longest range
+  response (64 and 64 messages) and the longest published message,
+  each accepted by its own `validate`, and holds each frame to the
+  floor. The fixture states 300,000 and its queues follow. Recovery
+  has no key that turns it off, so the floor does not depend on one.
+
+- **F324 (MINOR; a key file could be named where another path
+  belongs)** — `control.token_file`, the path of a Unix control socket
+  and `node.data_dir` were each accepted at the path of
+  `node.key_file` or of a publisher's key file. Checked: confirmed by
+  the test, written first. By DESIGN 15.4 a client of a TCP control
+  address sends the content of the token file on its first line, so
+  with the node's key file there the token is the secret key's text,
+  sent to whatever holds the port. The interface is not built yet
+  (WP27, WP30); the acceptance is what was verified. **Resolution**:
+  the three are refused at the path of any secret key file the file
+  names, the default socket in the node's directory included. Paths
+  are compared as stated and resolved against the file's directory,
+  component by component, as the publishers' files are compared with
+  each other; the configuration opens no file but its own, so a link
+  or a `..` that leads two paths to one file is not followed. WP27,
+  which reads the token file, is told so (`tasks.md`).
+
+- **F325 (MINOR; `key generate` took two spellings of one path for two
+  files)** — `--out a.sk --public-out ./a.sk` passed the comparison
+  and the look at the public path, wrote the secret key file, printed
+  the public key, failed on the public file and exited with 2, leaving
+  the key file. No key was replaced or shown. Checked: confirmed by a
+  process test and a unit test, written first. **Resolution**: the
+  two paths are compared with the directory of each resolved by the
+  system, before a key is made, so a leading `./`, a path through `..`
+  and a path through a link to the directory are found. On a file
+  system that takes two letter cases for one name, two such names are
+  not found; the late failure still prints the key and names the file
+  that was written.
+
+- **F326 (MINOR; the digest's sensitivity was tested by parts, not by
+  field)** — PLAN has "its sensitivity to each field".
+  `the_digest_changes_with_each_part_of_the_profile` replaced the
+  population range whole and each fraction whole by those of another
+  profile. Checked: confirmed by nine single changes to
+  `ProfileSection::digest`, each a line taken out. The property passed
+  with the numerators, the denominators, the lower end and the upper
+  end of the population left out, four of the nine; the pinned vectors
+  caught all four. **Resolution**: a second property,
+  `the_digest_changes_with_each_single_number_of_the_profile`, changes
+  one number at a time in every case: each term of each fraction with
+  the other in lowest terms as it was, each end of the range, the
+  count of identities apart from whether there is one. It fails for
+  each of the nine. The first property stays for the direction it
+  alone tests (equal parts, equal digest).
+
+- **F327 (MINOR; two bounds were tested on the refused side only, and
+  the records said otherwise)** — ADR 0060 (difference 4) has "each
+  with a test at both edges" and W25-2 "none survived". The review
+  made two single changes that every test let pass: the length of the
+  name of the token's variable held to below 128, and a redial
+  interval of one slot refused. Checked: confirmed by reading; no test
+  stated a name of 128 characters or an interval of one slot.
+  **Resolution**: both are tested as accepted, and each of the two
+  changes, made here after that, fails the test that gained the edge
+  and no other. ADR 0060 and W25-2 say what the first run had not
+  covered.
+
+- **F328 (MINOR; an assertion compared a constant with a constant)** —
+  `assert_eq!(TABLES.len() + 1, 12)` beside an array declared with
+  eleven entries. A table added to the format would have had to be
+  stated by the fixture and not walked by the tests of unknown keys.
+  Checked: confirmed by reading. **Resolution**: the tables walked are
+  compared with the tables of the every-key fixture, found by walking
+  it, which the lines before hold to the keys of the raw structures;
+  the one array of tables is asserted to be `publisher`. The property
+  of unknown keys takes its range from the list.
+
+- **F329 (MINOR; the exits of the moved prototype command were tested
+  for one case)** — confirmed in part. No process test read both
+  files, reached the topic registry's failure, or interrupted a
+  running prototype. Checked: confirmed by two single changes (the
+  code of the topic registry's failure; the code after an interrupt),
+  each of which fails one of the two tests added and none of the
+  fourteen there were. **Resolution**: two process tests. A readable subscription list with a topic registry that is
+  not there exits 2 and names the file. A prototype started with the
+  two fixtures is interrupted and exits 0; the test sends the signal
+  once `/proc` shows that the process catches it, and again until the
+  process ends, since a signal sent before the handler is installed
+  would end the process as the system ends any. It is compiled on
+  Linux only. What stays untested, and why: the failure of the
+  strategies and of the node's construction, which by reading no flags
+  that pass the check reach; and that `node.shutdown().await` stands
+  where `drop(node)` stood, which one node in one process with an
+  in-memory network shows to nobody outside it. A change back to
+  `drop` passes every test.
+
+- **F330 (MINOR; the crate documentation said two things that were
+  not so)** — found twice. "A key the node would not act on is an
+  error" (`lib.rs`, `config/mod.rs`) beside eighteen limits and a seed
+  that are read and acted on by nothing; and `cli` listed with
+  `prototype` alone, where `key` came a commit later. Checked:
+  confirmed. **Resolution**: "a key the format does not know", with
+  the exception named and linked (`PendingTransportLimits`,
+  `TransportSection::jitter_seed`); `key` and its three commands are
+  in the entry.
+
+- **F331 (MINOR; the program's help began with a sentence about the
+  type)** — clap took the documentation line of `Cli`, "The command
+  line of `pubsub-node`", for the description. Checked: confirmed by
+  running `--help`. **Resolution**: the description is stated, "The
+  pubsub node: its key files, and the single-process prototype", a
+  process test holds the first line of the help to it, and the
+  packages that add `run`, `devnet` and `ctl` extend it.
+
+- **F332 (MINOR; the count of tests before the package was wrong in
+  the records)** — T094 and W25-2 gave the library 2,322 tests before
+  the package and 81 gained. Checked: the six flag tests were in
+  `src/main.rs` at `6283c1f` (six `#[test]` there) and were moved into
+  the library by the package's first commit, and 66, 15 and 6 are 87,
+  not 81. The library's count at `6283c1f` was not taken again here;
+  2,403 less 87 is the 2,316 the review counted on an extract of that
+  commit. **Resolution**: the records say library 2,316 and binary 6
+  before, library 2,403 and binary 0 after the package.
+
+One more thing was found, by the gates and not by the review, and it
+is not of this package:
+
+- **F333 (not graded here; a property of WP23 has a case that fails,
+  and the test gate is not reliably green)** — of five runs of the
+  whole suite made for these fixes, four passed and one failed in
+  `state::tests::cip_session_pairs::two_nodes_come_to_hold_the_same_links_whatever_becomes_of_their_sessions`
+  (`4b9f04e`, 2,000 cases drawn anew in each run). The case, as the
+  property shrank it: `picks = (1, 0), steps = [Complete { which: 0 },
+  Write { at: 0 }, Read { at: 1, which: 0 }, DiesAt { at: 0 },
+  Tick { at: 0, by: 1 }, DiesAt { at: 0 }]`, after which the smaller
+  key holds its link on the topic as active and the larger key holds
+  nothing: "topic 1: (Some(Active), true) at the smaller key, (None,
+  false) at the larger". Checked: it is a case and not chance. With the
+  line proptest wrote for it in
+  `proptest-regressions/state/tests/cip_session_pairs.txt`,
+
+  `cc ea858a0d0c5525789c7796ca0ad973155e67eed0a8254e63aa5596727fe183d8`
+
+  the test fails in every run. WP25 changed nothing under `src/state`
+  or `src/network` (`git diff 6283c1f..HEAD` is empty there), so the
+  case fails at the package's starting commit as well. Whether the
+  model of the network in that test file takes a step the transport
+  cannot (the session dies a second time at the same end after a tick)
+  or the state keeps a link it should let go was not looked into here.
+  **Not resolved**: it is the property of another package, in the
+  other lane's hands with WP24 building on it, and this task is the
+  review of WP25. The file proptest wrote is not in the tree: with it
+  every run of the gates fails. Whoever takes the finding puts the line
+  above in that file to have the case back.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,413 tests pass in the library (2,403
+before: nine of the configuration, one of the key commands), 18 in
+`tests/cli_commands.rs` (14 before), the other test binaries as they
+were, and the six of the pin with their recorded digests, in the runs
+that F333 did not fail. `cargo doc` gives no warning. `Cargo.lock` is
+unchanged.
+
+## Addendum 54 — 2026-12-10 (the check of the fixes of the WP25 review: F334–F336)
+
+Numbered in the lane that built WP25, like addendum 53.
+
+The fixes of the review of WP25 (`c18d577`, `95e3d0c`, `f67f24b`) were
+checked in their turn, and the check found two things: a refusal that
+breaks the rule the fix had just stated, and the exposure of F320 still
+reachable through the one command the binary has that reads a file.
+Each was checked against the code and by running the binary before
+anything was changed. Both are confirmed and neither is rejected. One
+more thing was found while the second was checked (F336); it is not
+resolved and is put to the owner. What changed is in `deviations.md`,
+W25-6, in ADR 0060 (difference 14), and in the commits `7a9b25c` (the
+configuration) and `f31877c` (the command).
+
+- **F334 (MINOR; introduced by the fix of F320: one refusal repeats a
+  value of the file)** — `docs/configuration.md`, the module
+  documentation of `config` and ADR 0060 state, without exception,
+  that no refusal repeats a value of the file. `publisher_files`
+  answered two `[[publisher]]` tables with one `key_file` by the path:
+  `key_file = "S3CR3T"` stated twice gave `publisher.key_file:
+  /etc/pubsub/S3CR3T is stated twice`. The property
+  `no_refusal_shows_a_value_of_the_file` could not see it:
+  `collect_leaves` skipped the array of the publishers' tables, and a
+  mark put in one table is not a value stated twice. Checked:
+  confirmed by a test written first, and by the property once it could
+  reach the tables, which failed on its ninth case with the path in
+  the message. Every other refusal of `validate.rs` was read for a
+  value: the four that pass on another error's text (`check_base_url`,
+  `Ratio`, `ControlAddr`, `RecoveryConfig::validate`) pass on sentences
+  that hold none. **Resolution**: the refusal names the two tables by
+  their places in the file, counted from 1, and no path ("tables 2 and
+  4 of [[publisher]] name one file; a key file is stated once"). The
+  property walks the keys of an array's tables, draws one of them in
+  half its cases and puts the mark at that table alone or at the same
+  key of every table of the array. The rule now holds as the three
+  documents state it, and they state how a value stated twice is
+  refused.
+
+- **F335 (MAJOR; the class of F320, left open by its scope: `prototype`
+  prints a secret key file that is named as a registry file)** — the
+  loaders of the registry files
+  (`subscription_registry/in_memory.rs`, `topic_registry/in_memory.rs`)
+  refuse text their parser did not read with `ConfigError::Parse`, and
+  `prototype` printed it. Checked: confirmed with a build of `f67f24b`.
+  `pubsub-node key generate --out node.sk`, then `pubsub-node prototype
+  --self-id a --subscription-list node.sk --topic-registry node.sk`,
+  exits 2 and writes "failed to parse TOML config "node.sk": TOML parse
+  error at line 1, column 69", the line of the file, which is the whole
+  key, and "expected `.`, `=`"; the same with a subscription list that
+  can be read and the key file as the topic registry. Addendum 53 and
+  ADR 0060 (difference 13) said that no command calls `load` yet and
+  that the loaders keep `Parse`; neither weighed that the binary which
+  now makes secret key files has a command that reads any file as a
+  registry file. DESIGN 17, "never logged", was not held by the binary.
+  The loaders are older than the package and unchanged by it, and what
+  they return is specified by features 001, 002 and 013 ("an unknown
+  field ⇒ `ConfigError::Parse`") and held by their tests; the
+  prototype profile is to keep what it does. **Resolution**: at the
+  command, which is the package's. `prototype` passes a loader's
+  refusal through `config::without_the_text`, which gives a `Parse`
+  back as a `Syntax`: the file, the line and the column, and the
+  parser's sentence without the value it found, on one line; every
+  other refusal and every exit code is as it was. The loaders are not
+  changed, and a caller of the library that prints their `Parse` shows
+  the file. Two process tests were written first and failed; four
+  tests hold the function; six single changes to it and to the two
+  places it is called at each fail a test. Whether the loaders
+  themselves should change is put to the owner (ADR 0060, difference
+  14). This departs from DESIGN 15.1, "runs today's `main` body", in
+  what one refusal looks like.
+
+- **F336 (not graded here; found while F335 was checked: two more
+  places where a secret key named or written by mistake is printed)**
+  — neither is of the package's code, and neither is resolved.
+  (a) A topic registry whose `publishers` holds an entry that is not
+  hexadecimal digits is refused with the entry: with the text of a
+  secret key file there, `prototype` writes "invalid publisher key in
+  topic-registry file: …: invalid hex string "pubsub_sk1…"", the whole
+  key. A node or a topic stated twice is printed with its name. These
+  are the loaders' own sentences with the value in them
+  (`InvalidPublisherKey`, `DuplicateSubscriptionEntry`,
+  `DuplicateTopicEntry`); the command cannot cut the value out of them
+  without guessing at their wording, and the remedy is in the loaders.
+  (b) The `experiments` binary prints a sweep description it cannot
+  parse with the parser's own error (`SweepConfigError::Parse`):
+  `experiments --config node.sk --out …` exits 2 and writes the key
+  file's line. Checked: both by running the binaries. **Not resolved**:
+  (a) changes what the prototype profile's loaders say, and (b) what
+  the experiments framework says, and both are held to what they do;
+  it is the owner's to decide whether "never logged" is to hold for a
+  key that is written into a registry file, and for the second binary
+  of the crate.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,418 tests pass in the library (2,413
+before: five of the configuration), 20 in `tests/cli_commands.rs` (18
+before), the other test binaries as they were, and the six of the pin
+with their recorded digests. The whole suite was run three times for
+these commits and F333 did not fail in them. `cargo doc` gives no
+warning. `Cargo.lock` is unchanged.

@@ -16,13 +16,17 @@ path = "src/bin/experiments.rs"
 required-features = ["experiments"]
 
 [features]
-experiments = ["dep:serde_json"]
-indexer = ["dep:ureq", "dep:serde_json"]
+# The experiments module and its binary. It has no dependency of its own
+# since `serde_json` is one of the crate's.
+experiments = []
+# The reader of a Koios indexer. Not a default feature: a default build has
+# no TLS stack, and a devnet needs none.
+indexer = ["dep:ureq"]
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
