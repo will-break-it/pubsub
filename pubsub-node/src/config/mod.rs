@@ -41,8 +41,9 @@
 //! where a name belongs. So a refusal repeats no value of the file. Text
 //! the parser does not read is refused with
 //! [`ConfigError::Syntax`], which has the place and what was expected
-//! there and nothing of what was found, and a value out of its range with
-//! the key and what the key takes.
+//! there and nothing of what was found, a value out of its range with
+//! the key and what the key takes, and a value stated twice with the
+//! places it is stated at.
 
 mod raw;
 mod validate;

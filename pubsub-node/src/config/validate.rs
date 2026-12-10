@@ -819,10 +819,17 @@ fn publisher_files(raw: Vec<RawPublisher>, base: &Path) -> Result<Vec<PathBuf>, 
     let mut files: Vec<PathBuf> = Vec::with_capacity(raw.len());
     for publisher in raw {
         let file = path("publisher.key_file", &publisher.key_file, base)?;
-        if files.contains(&file) {
+        // The tables are named by their place, counted from 1. The path is
+        // not repeated: what is written where a file's name belongs may be
+        // something else.
+        if let Some(first) = files.iter().position(|stated| *stated == file) {
             return Err(invalid(
                 "publisher.key_file",
-                format!("{} is stated twice", file.display()),
+                format!(
+                    "tables {} and {} of [[publisher]] name one file; a key file is stated once",
+                    first.saturating_add(1),
+                    files.len().saturating_add(1),
+                ),
             ));
         }
         files.push(file);

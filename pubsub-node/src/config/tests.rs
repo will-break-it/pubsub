@@ -1758,6 +1758,44 @@ fn the_publisher_key_files_are_kept_in_the_order_of_the_file() {
     assert!(is_parse_error(&refused(&unnamed)));
 }
 
+// One file stated by two tables is refused by where it is stated, the
+// tables counted from 1 in the order of the file, and not by what is
+// stated there: text written where a file's name belongs is not shown.
+#[test]
+fn a_publisher_key_file_stated_twice_is_named_by_its_tables_and_not_shown() {
+    let tables = |files: &[&str]| {
+        let mut text = DEVNET.to_owned();
+        for file in files {
+            write!(text, "\n[[publisher]]\nkey_file = \"{file}\"\n")
+                .expect("text is written to a string");
+        }
+        text
+    };
+    let error = refused(&tables(&["a.sk", "S3CR3T", "c.sk", "S3CR3T"]));
+    assert!(
+        matches!(&error, ConfigError::Invalid { key, .. } if *key == "publisher.key_file"),
+        "{error}"
+    );
+    let said = shown(&error);
+    assert!(!said.contains("S3CR3T"), "{said}");
+    assert!(
+        error
+            .to_string()
+            .contains("tables 2 and 4 of [[publisher]]"),
+        "{error}"
+    );
+    // The same file by a relative and an absolute path, which are one
+    // path once the first is resolved.
+    let error = refused(&tables(&["/etc/pubsub/S3CR3T", "S3CR3T"]));
+    assert!(!shown(&error).contains("S3CR3T"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("tables 1 and 2 of [[publisher]]"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_file_states_so_many_publisher_keys_and_no_more() {
     let publishers = |count: usize| {
@@ -3089,19 +3127,28 @@ proptest! {
 
     // Whatever a file has at a key, a refusal of the file does not show
     // it: text or a number put at any key of the file with every key is
-    // in no message and in no debug form.
+    // in no message and in no debug form. A key of a table of an array is
+    // one of them, and there the same value in every table of the array
+    // is another file: one with a value stated twice.
     #[test]
     fn no_refusal_shows_a_value_of_the_file(
         at in any::<proptest::sample::Index>(),
         mark in 0_u64..1_000_000_000_000,
         as_text in any::<bool>(),
+        in_an_array in any::<bool>(),
+        in_each_table in any::<bool>(),
     ) {
         let root: toml::Table = EVERY_KEY.parse().expect("the fixture is TOML");
         let mut leaves = Vec::new();
         collect_leaves(&root, &mut Vec::new(), &mut leaves);
         prop_assert!(leaves.len() > 80, "{}", leaves.len());
-        let path = &leaves[at.index(leaves.len())];
-        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        let (in_arrays, of_tables): (Vec<Leaf>, Vec<Leaf>) =
+            leaves.into_iter().partition(|leaf| leaf.table.is_some());
+        prop_assert_eq!(in_arrays.len(), 2, "the two tables of [[publisher]]");
+        // Half the cases are of the few keys an array's tables have, which
+        // a draw among all the keys would seldom reach.
+        let leaves = if in_an_array { in_arrays } else { of_tables };
+        let leaf = &leaves[at.index(leaves.len())];
         let number = 7_000_000_000_000 + mark;
         let (value, marker) = if as_text {
             let text = format!("S3cr3t-{number}");
@@ -3109,9 +3156,11 @@ proptest! {
         } else {
             (int(number), number.to_string())
         };
-        if let Err(error) = parse_at(&with(EVERY_KEY, &path, value), base(), base(), WITH_INDEXER) {
+        let written = with_leaf(EVERY_KEY, leaf, &value, in_each_table);
+        prop_assert!(written.contains(&marker), "{}", written);
+        if let Err(error) = parse_at(&written, base(), base(), WITH_INDEXER) {
             let shown = shown(&error);
-            prop_assert!(!shown.contains(&marker), "{:?}: {}", path, shown);
+            prop_assert!(!shown.contains(&marker), "{:?}: {}", leaf, shown);
         }
     }
 
@@ -3234,18 +3283,70 @@ fn the_greatest_number_a_file_can_state_is_read_or_refused() {
     }
 }
 
-/// The path of every key of `table` that holds a value and not a table.
-fn collect_leaves(table: &toml::Table, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+/// Where a file has a value: the tables that lead to its key and the key,
+/// and, for a key of a table of an array of tables, which table of the
+/// array, counted from 0. The array is then the last name before the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Leaf {
+    path: Vec<String>,
+    table: Option<usize>,
+}
+
+/// Every key of `table` that holds a value and not a table, the keys of
+/// the tables of an array of tables among them.
+fn collect_leaves(table: &toml::Table, prefix: &mut Vec<String>, out: &mut Vec<Leaf>) {
     for (key, value) in table {
         prefix.push(key.clone());
         match value {
             toml::Value::Table(inner) => collect_leaves(inner, prefix, out),
-            // The array of the publishers' tables has no value of its own.
-            toml::Value::Array(items) if items.iter().all(toml::Value::is_table) => {}
-            _ => out.push(prefix.clone()),
+            // An array of tables has no value of its own; its tables have.
+            // The fixture nests no table in one.
+            toml::Value::Array(items) if items.iter().all(toml::Value::is_table) => {
+                for (index, item) in items.iter().enumerate() {
+                    let item = item.as_table().expect("a table of the array");
+                    for (inner, value) in item {
+                        assert!(!value.is_table() && !value.is_array(), "{key}.{inner}");
+                        let mut path = prefix.clone();
+                        path.push(inner.clone());
+                        out.push(Leaf {
+                            path,
+                            table: Some(index),
+                        });
+                    }
+                }
+            }
+            _ => out.push(Leaf {
+                path: prefix.clone(),
+                table: None,
+            }),
         }
         prefix.pop();
     }
+}
+
+/// `text` with `value` at `leaf`. For a key of a table of an array, at
+/// that table alone, or at the same key of every table of the array.
+fn with_leaf(text: &str, leaf: &Leaf, value: &toml::Value, in_each_table: bool) -> String {
+    let path: Vec<&str> = leaf.path.iter().map(String::as_str).collect();
+    let Some(index) = leaf.table else {
+        return with(text, &path, value.clone());
+    };
+    let mut root: toml::Table = text.parse().expect("the text is TOML");
+    let (key, tables) = path.split_last().expect("a path names a key");
+    let (array, tables) = tables.split_last().expect("an array has a name");
+    let array = table_at(&mut root, tables)
+        .get_mut(*array)
+        .and_then(toml::Value::as_array_mut)
+        .expect("the array of tables");
+    for (at, table) in array.iter_mut().enumerate() {
+        if in_each_table || at == index {
+            table
+                .as_table_mut()
+                .expect("a table of the array")
+                .insert((*key).to_owned(), value.clone());
+        }
+    }
+    toml::to_string(&root).expect("a table is written")
 }
 
 /// The path of every key of `table` that holds a whole number or an array

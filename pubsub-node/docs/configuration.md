@@ -274,7 +274,9 @@ more secret key file the node may sign publications with.
 | --- | --- | --- |
 | `key_file` | yes | The path of a secret key file. |
 
-At most 256 tables, and no file twice.
+At most 256 tables, and no file twice. Two tables that name one file are
+refused by their places in the file, counted from 1 ("tables 2 and 4 of
+[[publisher]]"), and not by the path they state.
 
 ## `[recovery]`
 
