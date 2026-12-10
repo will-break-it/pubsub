@@ -173,6 +173,7 @@ mod peer;
 mod profile;
 mod received;
 pub mod recovery;
+pub mod runtime;
 mod state;
 mod strategies;
 mod subscription_registry;
