@@ -69,6 +69,10 @@ pub enum Line {
 /// Reads the lines of a connection, each within a limit.
 pub struct LineReader<R> {
     inner: BufReader<R>,
+    /// What was taken from the connection of a line whose end has not
+    /// come yet. Kept here and not in a call of [`next`](Self::next), so
+    /// that a call that is dropped loses nothing of the line.
+    partial: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> LineReader<R> {
@@ -76,6 +80,7 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner: BufReader::new(inner),
+            partial: Vec::new(),
         }
     }
 
@@ -83,22 +88,36 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
     /// newline. No more than `limit` bytes and one are kept for it,
     /// whatever the other side sends, and no more is taken from the
     /// connection than that and what the reader takes at a time.
+    ///
+    /// A call may be dropped before it returns, as a deadline around it
+    /// does: what it took of a line is kept, and the next call goes on
+    /// with the same line.
     pub async fn next(&mut self, limit: usize) -> io::Result<Line> {
-        let mut line = Vec::new();
-        let most = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-        (&mut self.inner)
-            .take(most)
-            .read_until(b'\n', &mut line)
-            .await?;
-        if line.last() == Some(&b'\n') {
-            line.pop();
-            return Ok(Line::Complete(line));
+        let most = limit.saturating_add(1);
+        loop {
+            let room = most.saturating_sub(self.partial.len());
+            if room == 0 {
+                self.partial = Vec::new();
+                return Ok(Line::TooLong);
+            }
+            let read = self.inner.fill_buf().await?;
+            if read.is_empty() {
+                // The end, at once or after bytes that no newline
+                // followed.
+                self.partial = Vec::new();
+                return Ok(Line::End);
+            }
+            let within = read.get(..room).unwrap_or(read);
+            if let Some(at) = within.iter().position(|byte| *byte == b'\n') {
+                self.partial
+                    .extend_from_slice(within.get(..at).unwrap_or(within));
+                self.inner.consume(at.saturating_add(1));
+                return Ok(Line::Complete(std::mem::take(&mut self.partial)));
+            }
+            let taken = within.len();
+            self.partial.extend_from_slice(within);
+            self.inner.consume(taken);
         }
-        Ok(if line.len() > limit {
-            Line::TooLong
-        } else {
-            Line::End
-        })
     }
 
     /// Resolves when the other side has closed its end, or the
@@ -179,6 +198,27 @@ struct IdOnly {
     #[serde(default)]
     id: Option<RequestId>,
 }
+
+/// The `cmd` of a line, whatever else the line holds.
+#[derive(Deserialize)]
+struct CommandOnly {
+    #[serde(default)]
+    cmd: Option<String>,
+}
+
+/// The commands of this version of the protocol, as a line names them.
+const COMMANDS: [&str; 10] = [
+    "hello",
+    "status",
+    "watch_status",
+    "publish",
+    "publish_signed",
+    "subscribe",
+    "gaps",
+    "equivocation",
+    "messages",
+    "shutdown",
+];
 
 /// A request as it is written: the fields of its command, in the order
 /// the protocol's page lists them.
@@ -294,15 +334,34 @@ fn bad_request(message: impl Into<String>) -> Refusal {
     Refusal::new(code::BAD_REQUEST, message)
 }
 
+/// The refusal of a request for a command this version does not have.
+fn no_such_command() -> Refusal {
+    Refusal::new(code::UNKNOWN_COMMAND, "the interface has no such command")
+}
+
 /// What a reader's refusal of a line says, without what the line held.
 ///
 /// The reader's sentences that repeat a value state the value first and
-/// what was expected after it, so what is kept of a sentence is its part
-/// from the last "expected" on, where it has one, with the place in the
-/// line. A sentence without the word is not passed on at all.
+/// what was expected after a comma, so what is kept of such a sentence is
+/// its part from the last ", expected" on, with the place in the line. A
+/// sentence that begins with "expected" is one of the fixed sentences of
+/// the protocol's own forms and is kept whole. A field the protocol does
+/// not have is told as that, without its name. Any other sentence is not
+/// passed on at all.
 fn without_the_value(error: &serde_json::Error) -> String {
+    const SEPARATOR: &str = ", expected ";
     let sentence = error.to_string();
-    match sentence.rfind("expected").and_then(|at| sentence.get(at..)) {
+    if sentence.starts_with("unknown field ") {
+        return "the request has a field the protocol does not have".to_owned();
+    }
+    let expected = if sentence.starts_with("expected ") {
+        Some(sentence.as_str())
+    } else {
+        sentence
+            .rfind(SEPARATOR)
+            .and_then(|at| sentence.get(at.saturating_add(2)..))
+    };
+    match expected {
         Some(expected) => format!("a field is not of its form: {expected}"),
         None => format!(
             "a field is stated twice or is not of its form, at column {}",
@@ -345,6 +404,15 @@ pub fn decode_request(line: &[u8]) -> Decoded {
             )
         }
     };
+    // The command is looked at before the other fields are: a line that
+    // names a command this version does not have is told that, whatever
+    // fields of a later version it carries. A `cmd` that cannot be read
+    // here is refused by the reader below, with why.
+    if let Ok(CommandOnly { cmd: Some(command) }) = serde_json::from_slice(line) {
+        if !COMMANDS.contains(&command.as_str()) {
+            return refused(id, no_such_command());
+        }
+    }
     let mut raw = match serde_json::from_slice::<RawRequest>(line) {
         Ok(raw) => raw,
         Err(error) => return refused(id, bad_request(without_the_value(&error))),
@@ -409,12 +477,7 @@ fn request_of(command: &str, raw: &mut RawRequest) -> Result<Request, Refusal> {
                     .ok_or_else(|| bad_request("`first` is above `last`"))?,
             }
         }
-        _ => {
-            return Err(Refusal::new(
-                code::UNKNOWN_COMMAND,
-                "the interface has no such command",
-            ))
-        }
+        _ => return Err(no_such_command()),
     })
 }
 

@@ -14,7 +14,11 @@ use tokio::io::ReadBuf;
 
 use super::*;
 use crate::cip::message::MessageFields;
-use crate::control::{Ack, Hex8, Published, Subscribed, MAX_REQUEST_LINE, MAX_SUBSCRIBE_TOPICS};
+use crate::control::{
+    Ack, ChainView, EquivocationReply, GapsReply, Hello, Hex8, LinkStateView, LinkView,
+    MessagesReply, PhaseView, PolicyView, Published, RecoveryView, StatusReply, Subscribed,
+    TopicView, MAX_REQUEST_LINE, MAX_SUBSCRIBE_TOPICS,
+};
 use crate::crypto::ed25519::Ed25519Signer;
 use crate::crypto::{Signature, Timestamp};
 use crate::epoch::EpochIndex;
@@ -109,6 +113,46 @@ async fn a_long_line_is_not_read_to_its_end() {
         "{} bytes were read of a line whose limit is 100",
         read.load(Ordering::Relaxed)
     );
+}
+
+// A deadline around a call ends the call wherever it stands. What the
+// call had taken of a line is the reader's, and the next call has it.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_is_dropped_in_the_middle_of_a_line_loses_nothing_of_it() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut theirs, ours) = tokio::io::duplex(64);
+    let mut reader = LineReader::new(ours);
+    let wait = Duration::from_millis(100);
+
+    theirs
+        .write_all(b"first\n{\"event\":")
+        .await
+        .expect("written");
+    assert_eq!(reader.next(100).await.expect("read"), complete("first"));
+    for part in [&b"\"unknown\","[..], b"", b"\"cursor\"", b":1"] {
+        assert!(
+            tokio::time::timeout(wait, reader.next(100)).await.is_err(),
+            "a line without its end was handed out"
+        );
+        theirs.write_all(part).await.expect("written");
+    }
+    theirs.write_all(b"}\nnext\n").await.expect("written");
+    assert_eq!(
+        tokio::time::timeout(wait, reader.next(100))
+            .await
+            .expect("the line has ended")
+            .expect("read"),
+        complete(r#"{"event":"unknown","cursor":1}"#)
+    );
+    assert_eq!(reader.next(100).await.expect("read"), complete("next"));
+
+    // The limit holds for what the dropped calls took as well.
+    theirs.write_all(&[b'a'; 6]).await.expect("written");
+    assert!(tokio::time::timeout(wait, reader.next(10)).await.is_err());
+    theirs.write_all(&[b'a'; 5]).await.expect("written");
+    assert_eq!(reader.next(10).await.expect("read"), Line::TooLong);
 }
 
 // ---- requests ------------------------------------------------------------------------
@@ -211,7 +255,6 @@ fn an_object_that_is_no_request_is_refused_and_the_connection_stays() {
     no_such(r#"{"cmd":""}"#);
     no_such(r#"{"cmd":"Hello"}"#);
     no_such(r#"{"cmd":"hello "}"#);
-
     let bad = |line: &str, says: &str| {
         let (_, refusal) = refusal_of_line(line);
         assert_eq!(refusal.code, code::BAD_REQUEST, "{line}");
@@ -226,7 +269,6 @@ fn an_object_that_is_no_request_is_refused_and_the_connection_stays() {
     bad(r#"{"cmd":null}"#, "`cmd` is missing");
     bad(r#"{"cmd":7}"#, "expected a string");
     bad(r#"{"cmd":"hello","cmd":"status"}"#, "stated twice");
-    bad(r#"{"cmd":"hello","colour":"red"}"#, "expected one of");
     bad(r#"{"cmd":"publish"}"#, "`topic` is missing");
     bad(
         &format!(r#"{{"cmd":"publish","topic":"{TOPIC}"}}"#),
@@ -295,6 +337,60 @@ fn an_object_that_is_no_request_is_refused_and_the_connection_stays() {
     bad(
         r#"{"cmd":"shutdown","payload_hex":""}"#,
         "a field that `shutdown` does not take",
+    );
+}
+
+// A client of a later version of the protocol is told which of two
+// things this node lacks: the command, or a field of a command it has.
+#[test]
+fn a_command_and_a_field_this_version_does_not_have_are_told_apart() {
+    let code_of = |line: &str| refusal_of_line(line).1.code;
+    // A command of a later version is told as that whatever fields it
+    // carries: of this version, of a later one, or none.
+    assert_eq!(
+        refusal_of_line(r#"{"cmd":"peers","limit":5,"id":9}"#),
+        (
+            Some(RequestId::Unsigned(9)),
+            Refusal::new(code::UNKNOWN_COMMAND, "the interface has no such command")
+        )
+    );
+    assert_eq!(code_of(r#"{"cmd":"peers","id":9}"#), code::UNKNOWN_COMMAND);
+    assert_eq!(
+        code_of(&format!(
+            r#"{{"cmd":"peers","topic":"{TOPIC}","after":"soon"}}"#
+        )),
+        code::UNKNOWN_COMMAND
+    );
+    // Two commands are no command, whether or not this version has both.
+    let (_, twice) = refusal_of_line(r#"{"cmd":"peers","cmd":"hello"}"#);
+    assert_eq!(twice.code, code::BAD_REQUEST);
+    assert!(twice.message.contains("stated twice"), "{}", twice.message);
+
+    // A field the protocol does not have is told as that, and not as a
+    // field of the wrong form.
+    for line in [r#"{"cmd":"hello","colour":"red"}"#, r#"{"colour":"red"}"#] {
+        assert_eq!(
+            refusal_of_line(line).1,
+            Refusal::new(
+                code::BAD_REQUEST,
+                "the request has a field the protocol does not have"
+            )
+        );
+    }
+    // What the reader did not expect is not told as what it expected.
+    assert_eq!(
+        refusal_of_line(r#"{"cmd":"publish","topic":"\ud800"}"#)
+            .1
+            .message,
+        "a field is stated twice or is not of its form, at column 33"
+    );
+    // A value that reads like the reader's own sentence is not taken for
+    // one.
+    assert_eq!(
+        refusal_of_line(r#"{"cmd":"publish","topic":"a, expected nothing","payload_hex":""}"#)
+            .1
+            .message,
+        "a field is not of its form: expected 64 hexadecimal digits at line 1 column 46"
     );
 }
 
@@ -943,21 +1039,29 @@ fn any_notification() -> impl Strategy<Value = AppNotification> {
         ),
         (
             (1u8..8, any::<u64>(), proptest::option::of(hash())),
-            proptest::collection::vec(any::<u8>(), 0..64),
+            (
+                proptest::collection::vec(any::<u8>(), 0..64),
+                any::<[u8; 32]>(),
+                any::<u64>()
+            ),
             (hash(), proptest::option::of(1u8..8), source),
             (any::<bool>(), proptest::option::of(hash()), any::<u64>()),
         )
             .prop_map(
                 |(
                     (publisher, sequence, parent),
-                    payload,
+                    (payload, topic, timestamp),
                     (hash, from, source),
                     (late, rival, epoch),
                 )| {
                     AppNotification::Delivered(Box::new(Delivery {
                         message: SignedMessage {
-                            plain: plain(publisher, sequence, parent, &payload),
-                            signature: Signature::new(vec![0; 64]),
+                            plain: PlainMessage {
+                                topic: TopicId::from_id(topic),
+                                timestamp: Timestamp::from_millis(timestamp),
+                                ..plain(publisher, sequence, parent, &payload)
+                            },
+                            signature: unsigned(),
                         },
                         hash,
                         origin: from
@@ -972,21 +1076,400 @@ fn any_notification() -> impl Strategy<Value = AppNotification> {
     ]
 }
 
+/// The signature of the generated deliveries. An event does not carry a
+/// message's signature, so the way back gives every message this one.
+fn unsigned() -> Signature {
+    Signature::new(vec![0; 64])
+}
+
+/// The notification an event tells, made from the event's fields alone:
+/// the way back from a line to what the node told. Written apart from
+/// [`render`], each name of the protocol mapped to the node's value by
+/// hand.
+#[allow(clippy::too_many_lines)] // One arm for each event.
+fn notification_of(event: &StreamEvent) -> AppNotification {
+    let key = |key: &Hex32| PublicKey::new(key.0.to_vec());
+    let stream = |topic: &Hex32, publisher: &Hex32| StreamKey {
+        topic: TopicId::from_id(topic.0),
+        publisher: PublisherId::new(key(publisher)),
+    };
+    let hash = |hash: &Hex32| MessageHash::new(hash.0);
+    let range = |first: u64, last: u64| SeqRange::new(first, last).expect("in order");
+    match event {
+        StreamEvent::Message(told) => AppNotification::Delivered(Box::new(Delivery {
+            message: SignedMessage {
+                plain: PlainMessage {
+                    topic: TopicId::from_id(told.topic.0),
+                    publisher_id: PublisherId::new(key(&told.publisher)),
+                    parent_hash: (told.parent.0 != [0; 32]).then(|| hash(&told.parent)),
+                    sequence: told.sequence,
+                    timestamp: Timestamp::from_millis(told.timestamp_ms),
+                    payload: MessagePayload::Opaque(Arc::from(told.payload_hex.0.as_slice())),
+                },
+                signature: unsigned(),
+            },
+            hash: hash(&told.hash),
+            origin: match (told.origin, &told.from) {
+                (OriginView::Local, None) => Origin::Local,
+                (OriginView::Peer, Some(from)) => Origin::Peer(PeerId::new(key(from))),
+                other => panic!("an origin and a peer that do not go together: {other:?}"),
+            },
+            source: match told.source {
+                SourceView::Publish => DeliverySource::Publish,
+                SourceView::Dissemination => DeliverySource::Dissemination,
+                SourceView::CatchUp => DeliverySource::CatchUp,
+                SourceView::Recovery => DeliverySource::Recovery,
+            },
+            late: told.late,
+            conflicts_with: told.conflicts_with.as_ref().map(hash),
+            first_epoch: EpochIndex::new(told.first_epoch),
+        })),
+        StreamEvent::GapDetected {
+            topic,
+            publisher,
+            first,
+            last,
+            ..
+        } => AppNotification::GapDetected {
+            stream: stream(topic, publisher),
+            range: range(*first, *last),
+        },
+        StreamEvent::GapUpdated {
+            topic,
+            publisher,
+            before,
+            after,
+            chain,
+            ..
+        } => AppNotification::GapUpdated {
+            stream: stream(topic, publisher),
+            before: range(before[0], before[1]),
+            after: after
+                .iter()
+                .map(|[first, last]| range(*first, *last))
+                .collect(),
+            chain: match chain {
+                ChainCheckView::Verified => ChainCheck::Verified,
+                ChainCheckView::Incomplete => ChainCheck::Incomplete,
+                ChainCheckView::Conflict => ChainCheck::Conflict,
+            },
+        },
+        StreamEvent::GapUnrecoverable {
+            topic,
+            publisher,
+            first,
+            last,
+            reason,
+            given_up,
+            ..
+        } => AppNotification::GapUnrecoverable {
+            stream: stream(topic, publisher),
+            range: range(*first, *last),
+            reason: match reason {
+                ReasonView::NoPeerHadIt => UnrecoverableReason::NoPeerHadIt,
+                ReasonView::NoPeers => UnrecoverableReason::NoPeers,
+                ReasonView::PublisherNotAcceptable => UnrecoverableReason::PublisherNotAcceptable,
+                ReasonView::BeyondBackfillWindow => UnrecoverableReason::BeyondBackfillWindow,
+                ReasonView::HorizonPassed => UnrecoverableReason::HorizonPassed,
+                ReasonView::TooManyGaps => UnrecoverableReason::TooManyGaps,
+                ReasonView::TopicEnded => UnrecoverableReason::TopicEnded,
+            },
+            given_up: *given_up,
+        },
+        StreamEvent::ChainConflict {
+            topic,
+            publisher,
+            sequence,
+            message,
+            parent_claimed,
+            predecessors,
+            ..
+        } => AppNotification::ChainConflict {
+            stream: stream(topic, publisher),
+            sequence: *sequence,
+            message: hash(message),
+            parent_claimed: parent_claimed.as_ref().map(hash),
+            predecessors: predecessors.iter().map(hash).collect(),
+        },
+        StreamEvent::Equivocation {
+            topic,
+            publisher,
+            sequence,
+            first,
+            second,
+            ..
+        } => AppNotification::Equivocation {
+            stream: stream(topic, publisher),
+            sequence: *sequence,
+            first: hash(first),
+            second: hash(second),
+        },
+        StreamEvent::CatchUpCompleted {
+            topic,
+            epoch,
+            asked,
+            answered,
+            ..
+        } => AppNotification::CatchUpCompleted {
+            topic: TopicId::from_id(topic.0),
+            epoch: EpochIndex::new(*epoch),
+            asked: *asked,
+            answered: *answered,
+        },
+        other @ (StreamEvent::Status { .. }
+        | StreamEvent::Lagged { .. }
+        | StreamEvent::Unknown { .. }) => panic!("no notification is told as {other:?}"),
+    }
+}
+
+fn reason_view_of() -> impl Strategy<Value = ReasonView> {
+    prop_oneof![
+        Just(ReasonView::NoPeerHadIt),
+        Just(ReasonView::NoPeers),
+        Just(ReasonView::PublisherNotAcceptable),
+        Just(ReasonView::BeyondBackfillWindow),
+        Just(ReasonView::HorizonPassed),
+        Just(ReasonView::TooManyGaps),
+        Just(ReasonView::TopicEnded),
+    ]
+}
+
+fn hex_bytes() -> impl Strategy<Value = HexBytes> {
+    proptest::collection::vec(any::<u8>(), 0..80).prop_map(HexBytes)
+}
+
+fn any_topic_view() -> impl Strategy<Value = TopicView> {
+    let link = (
+        hex32(),
+        prop_oneof![
+            Just(LinkStateView::AwaitingAccept),
+            Just(LinkStateView::Active)
+        ],
+    )
+        .prop_map(|(peer, state)| LinkView { peer, state });
+    (
+        (hex32(), any::<u64>(), any::<u64>(), any::<bool>()),
+        prop_oneof![Just(PolicyView::Open), Just(PolicyView::Restricted)],
+        proptest::option::of(any::<u64>()),
+        proptest::collection::vec(link, 0..4),
+        (
+            any::<u64>(),
+            proptest::collection::vec(hex32(), 0..3),
+            any::<u64>(),
+        ),
+    )
+        .prop_map(
+            |(
+                (topic, members, bucket_count, population_in_range),
+                policy,
+                retention,
+                links,
+                (admissions_granted, revoked, revoked_total),
+            )| TopicView {
+                topic,
+                members,
+                bucket_count,
+                population_in_range,
+                policy,
+                retention,
+                links,
+                admissions_granted,
+                revoked,
+                revoked_total,
+            },
+        )
+}
+
+fn any_status() -> impl Strategy<Value = StatusView> {
+    let phase = prop_oneof![
+        Just(PhaseView::Starting),
+        Just(PhaseView::Idle),
+        Just(PhaseView::Running),
+        Just(PhaseView::Overrun),
+        Just(PhaseView::Stopped),
+    ];
+    let chain = prop_oneof![
+        Just(ChainView::Healthy),
+        Just(ChainView::Unavailable),
+        Just(ChainView::DeepRollback),
+        Just(ChainView::ParameterUnreadable),
+        Just(ChainView::ScheduleInconsistent),
+        Just(ChainView::SnapshotDiverged),
+    ];
+    let epoch = (
+        any::<u64>(),
+        any::<u64>(),
+        any::<u64>(),
+        hex_bytes(),
+        hex32(),
+    )
+        .prop_map(
+            |(index, start_slot, end_slot, eta, snapshot_digest)| EpochLine {
+                index,
+                start_slot,
+                end_slot,
+                eta,
+                snapshot_digest,
+            },
+        );
+    let recovery = any::<[u64; 6]>().prop_map(
+        |[streams, cached_messages, cached_bytes, declared_gaps, outstanding_requests, struck_peers]| {
+            RecoveryView {
+                streams,
+                cached_messages,
+                cached_bytes,
+                declared_gaps,
+                outstanding_requests,
+                struck_peers,
+            }
+        },
+    );
+    (
+        (hex32(), phase, proptest::option::of(epoch), any::<u64>()),
+        (
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(chain),
+            proptest::option::of(any::<u64>()),
+            any::<bool>(),
+        ),
+        proptest::collection::vec(any_topic_view(), 0..3),
+        proptest::option::of(recovery),
+        (
+            proptest::option::of("\\PC{0,24}"),
+            proptest::collection::vec(hex32(), 0..4),
+            proptest::collection::vec(hex32(), 0..4),
+            hex32(),
+            any::<bool>(),
+        ),
+    )
+        .prop_map(
+            |(
+                (node_id, phase, epoch, now_slot),
+                (overrun_slots, chain, horizon_height, registered),
+                topics,
+                recovery,
+                (listen, connected_peers, caught_up, profile_digest, persistence_degraded),
+            )| StatusView {
+                node_id,
+                phase,
+                epoch,
+                now_slot,
+                overrun_slots,
+                chain,
+                horizon_height,
+                registered,
+                topics,
+                recovery,
+                listen,
+                connected_peers,
+                caught_up,
+                profile_digest,
+                persistence_degraded,
+            },
+        )
+}
+
+/// An answer is its line, and its line is the answer: with any `id` or
+/// none.
+fn read_back<T>(id: Option<&RequestId>, body: &T) -> Result<(), TestCaseError>
+where
+    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug + Clone,
+{
+    let line = encode_ok(id, body);
+    prop_assert!(!line.contains('\n'));
+    prop_assert_eq!(
+        decode_reply::<T>(&line),
+        Ok(Reply {
+            id: id.cloned(),
+            result: Ok(body.clone()),
+        })
+    );
+    Ok(())
+}
+
 proptest! {
+    // What the stream tells of a notification is the notification: made
+    // again from the fields of its event, and of its event read from its
+    // line, it is the one the node told, in every field.
     #[test]
-    fn a_notification_is_one_line_with_its_cursor_that_is_read_back(
+    fn a_notification_is_told_in_every_field_and_is_read_back_from_its_line(
         notification in any_notification(),
         cursor in any::<u64>(),
     ) {
         let event = render(cursor, &notification);
         prop_assert!(!matches!(event, StreamEvent::Unknown { .. }), "{:?} has a line", notification);
         prop_assert_eq!(event.cursor(), Some(cursor));
+        prop_assert_eq!(&notification_of(&event), &notification);
+        let line = encode_event(&event);
+        prop_assert!(!line.contains('\n'));
+        let read = decode_event(&line);
+        prop_assert_eq!(read.as_ref(), Ok(&event));
+        prop_assert_eq!(read.as_ref().map(notification_of), Ok(notification));
+    }
+
+    #[test]
+    fn a_status_is_read_back_from_its_line(status in any_status(), id in request_id()) {
+        let event = StreamEvent::Status { status: Box::new(status.clone()) };
         let line = encode_event(&event);
         prop_assert!(!line.contains('\n'));
         prop_assert_eq!(decode_event(&line), Ok(event));
-        // The line names the topic the notification is about.
-        let topic = hex::encode(topic_of(&notification).id().expect("an identifier"));
-        prop_assert!(line.contains(&topic));
+        read_back(id.as_ref(), &StatusReply { status })?;
+    }
+
+    #[test]
+    fn every_answer_is_read_back_from_its_line(
+        id in request_id(),
+        (keys, numbers, flags) in (any::<[[u8; 32]; 2]>(), any::<[u64; 3]>(), any::<[bool; 2]>()),
+        (texts, session, count) in (("\\PC{0,24}", "\\PC{0,24}"), any::<[u8; 8]>(), any::<u32>()),
+        gaps in proptest::collection::vec(
+            (any::<u64>(), any::<u64>(), any::<bool>(), proptest::option::of(reason_view_of())),
+            0..4,
+        ),
+        messages in proptest::collection::vec(hex_bytes(), 0..4),
+        evidence in proptest::option::of((hex_bytes(), hex_bytes())),
+        next in proptest::option::of(any::<u64>()),
+    ) {
+        let id = id.as_ref();
+        read_back(id, &Ack {})?;
+        read_back(id, &Hello {
+            protocol: count,
+            version: texts.0.clone(),
+            node_id: Hex32(keys[0]),
+            node_id_bech32: texts.1.clone(),
+            session: Hex8(session),
+            profile_digest: Hex32(keys[1]),
+            cursor: numbers[0],
+        })?;
+        read_back(id, &Published {
+            sequence: numbers[1],
+            hash: Hex32(keys[0]),
+            forwarded_to: count,
+            duplicate: flags[0],
+        })?;
+        read_back(id, &Subscribed { cursor: numbers[2] })?;
+        read_back(id, &GapsReply {
+            gaps: gaps
+                .into_iter()
+                .map(|(first, last, declared, unrecoverable)| GapView {
+                    first,
+                    last,
+                    declared,
+                    unrecoverable,
+                })
+                .collect(),
+        })?;
+        read_back(id, &EquivocationReply {
+            evidence: evidence.map(|(first_hex, second_hex)| EvidenceView { first_hex, second_hex }),
+        })?;
+        read_back(id, &MessagesReply { messages, next })?;
+        // A refusal, with any sentence.
+        let refusal = Refusal::new(&texts.0, texts.1.clone());
+        let line = encode_refusal(id, &refusal);
+        prop_assert!(!line.contains('\n'));
+        prop_assert_eq!(
+            decode_reply::<Ack>(&line),
+            Ok(Reply { id: id.cloned(), result: Err(refusal) })
+        );
     }
 }
 
