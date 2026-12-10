@@ -20,13 +20,37 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    /// The file's contents could not be parsed as TOML matching the
-    /// node-config schema. The error's `Display` chain includes line and
-    /// column.
+    /// The contents of a registry file could not be parsed as TOML
+    /// matching its schema. The error's `Display` chain includes line and
+    /// column, and the line of the file the parser stopped at.
+    ///
+    /// A node's configuration file is never refused with this variant,
+    /// which repeats what the file holds: see [`Syntax`](Self::Syntax).
     #[error("failed to parse TOML config {path:?}: {source}")]
     Parse {
         path: PathBuf,
         source: toml::de::Error,
+    },
+
+    /// The text of a node's configuration file is not a configuration: it
+    /// is not TOML, a table has a key it does not take or lacks one it
+    /// needs, or a value is not of the type of its key.
+    ///
+    /// Nothing the file holds as a value is in the error, neither in its
+    /// message nor in its debug form: what is handed to a node as its
+    /// configuration may be a key file or a token file, and a secret may
+    /// have been written where a file's name belongs. A key that no table
+    /// takes is named, and so is one that is missing or stated twice.
+    #[error("failed to parse TOML config {path:?}{}: {message}", at_line(*.at))]
+    Syntax {
+        /// The file.
+        path: PathBuf,
+        /// The line and the column the parser stopped at, each counted
+        /// from 1, the column in characters. `None` where the parser
+        /// names no place.
+        at: Option<(usize, usize)>,
+        /// What is wrong there, without a value of the file.
+        message: String,
     },
 
     /// A subscription-list entry parsed successfully but its `node_id` failed
@@ -97,6 +121,13 @@ pub enum ConfigError {
         /// The most bytes a configuration file may have.
         limit: usize,
     },
+}
+
+/// " at line L, column C", or nothing for no place.
+fn at_line(at: Option<(usize, usize)>) -> String {
+    at.map_or_else(String::new, |(line, column)| {
+        format!(" at line {line}, column {column}")
+    })
 }
 
 /// Failure modes returned by [`Network`](crate::Network) implementations.

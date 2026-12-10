@@ -5,17 +5,26 @@
 //! nothing else in the crate reads one:
 //!
 //! 1. `raw` holds the structures the text is parsed into. Every table
-//!    refuses a key it does not know, so a setting the node would not act
-//!    on stops it instead of being ignored.
+//!    refuses a key it does not know, so a key that is misspelt, or that
+//!    another version has, stops the node instead of being ignored.
 //! 2. `validate` turns those into a [`NodeConfig`], whose values are
 //!    typed and in range, with every relative path resolved against the
 //!    directory of the file.
+//!
+//! A key the format knows is not always one the node acts on yet. The
+//! limits of [`PendingTransportLimits`] and
+//! [`TransportSection::jitter_seed`] are read, checked and kept, and the
+//! transport of this tree has no field for them: stating one changes
+//! nothing until it has.
 //!
 //! What the file cannot say: the epoch length, the registry scripts, the
 //! beacon, the registration cutoff, the deposit and the node's topics are
 //! read from the chain, and the bucket table and the payload limit are
 //! constants of the software. None of them is a key here, so writing one
-//! into a file is an unknown key and an error.
+//! into a file is an unknown key and an error. The frame size of the
+//! transport is a key, and cannot be stated below the longest message of
+//! the protocol ([`MIN_FRAME_PAYLOAD`]): no file makes a node refuse what
+//! its peers may send.
 //!
 //! What the file must say: the deployment's published profile
 //! ([`ProfileSection`]), all ten values, with no default for any of them.
@@ -26,6 +35,14 @@
 //! file names; the indexer's token is in an environment variable, which
 //! the file names; the token of a TCP control address is in a file, which
 //! the file names. This module opens none of them.
+//!
+//! A file that is refused may hold one all the same: a key file or a
+//! token file named as the configuration by mistake, or a token written
+//! where a name belongs. So a refusal repeats no value of the file. Text
+//! the parser does not read is refused with
+//! [`ConfigError::Syntax`], which has the place and what was expected
+//! there and nothing of what was found, and a value out of its range with
+//! the key and what the key takes.
 
 mod raw;
 mod validate;
@@ -42,11 +59,13 @@ use sha2::{Digest, Sha256};
 
 use crate::chain::Hash28;
 use crate::cip::lp::lp_into;
+use crate::cip::message::MAX_ENCODED_LEN;
 use crate::cip::tags::PROFILE_DIGEST_V1;
 use crate::error::ConfigError;
 use crate::network::TransportLimits;
-use crate::recovery::RecoveryConfig;
+use crate::recovery::{RecoveryConfig, MAX_RESPONSE_BYTES};
 use crate::state::{EpochConfig, PopulationRange};
+use crate::wire::MAX_FRAME_PAYLOAD;
 
 /// The most bytes a configuration file may have. A longer file is refused
 /// before it is parsed, and no more than this and one byte is read of it.
@@ -55,6 +74,22 @@ pub const MAX_CONFIG_BYTES: usize = 262_144;
 /// The least confirmation depth a profile may state for a Cardano network,
 /// in blocks.
 pub const MIN_CARDANO_CONFIRMATION_DEPTH: u64 = 10;
+
+/// The least frame size a file may state for the transport,
+/// `transport.limits.max_frame_payload`: room for the longest response of
+/// the recovery exchange, which is the longest message of the protocol,
+/// with the bytes that frame its embedded messages.
+///
+/// A node whose frame limit is below a frame its peers send closes the
+/// session of every honest peer that sends one, and forwards nothing of
+/// that size. With this floor the limit refuses no valid frame, whatever
+/// a file states.
+pub const MIN_FRAME_PAYLOAD: usize = MAX_RESPONSE_BYTES + 1_024;
+
+/// The floor is a frame size: at most the protocol's own, and room for
+/// the longest published message in its envelope behind the type byte.
+const _: () =
+    assert!(MIN_FRAME_PAYLOAD <= MAX_FRAME_PAYLOAD && MIN_FRAME_PAYLOAD > 3 + MAX_ENCODED_LEN);
 
 /// The longest time a setting in milliseconds may state: one day.
 pub const MAX_SETTING_MS: u64 = 86_400_000;
@@ -106,7 +141,8 @@ pub struct NodeConfig {
 pub struct NodeSection {
     /// The secret key file of the node's identity.
     pub key_file: PathBuf,
-    /// The directory the node keeps its files in.
+    /// The directory the node keeps its files in. Not the path of a
+    /// secret key file, the node's or a publisher's.
     pub data_dir: PathBuf,
     /// How many threads run the node; the machine's parallelism if not
     /// stated. At most [`MAX_WORKER_THREADS`].
@@ -147,7 +183,10 @@ pub enum ChainSection {
         /// `https://`, or `http://` to a loopback address written out.
         url: String,
         /// The address of a second indexer whose answers must agree with
-        /// the first's, under the same policy and different from `url`.
+        /// the first's, under the same policy and another address than
+        /// `url`: another scheme, host, port or path, whatever the letter
+        /// case of the host and whether or not the scheme's own port is
+        /// written.
         secondary_url: Option<String>,
         /// The name of the environment variable that holds the indexer's
         /// bearer token. The token itself is never in the file.
@@ -198,7 +237,8 @@ pub struct TransportSection {
     /// waits repeat from run to run; it is for tests.
     pub jitter_seed: Option<u64>,
     /// The bounds the transport has a field for: its defaults, with what
-    /// `[transport.limits]` states in their place.
+    /// `[transport.limits]` states in their place. The frame size is at
+    /// least [`MIN_FRAME_PAYLOAD`].
     pub limits: TransportLimits,
     /// The bounds `[transport.limits]` states that the transport has no
     /// field for yet.
@@ -531,7 +571,9 @@ impl std::fmt::Display for ControlAddr {
 
 /// `[control]`: the local interface.
 ///
-/// `token_file` is stated exactly when `listen` is a TCP address.
+/// `token_file` is stated exactly when `listen` is a TCP address. Neither
+/// it nor the path of a Unix socket is the path of a secret key file, the
+/// node's or a publisher's, as the file states the paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlSection {
     /// Where the interface listens: stated, or the socket `control.sock`

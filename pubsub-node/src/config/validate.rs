@@ -5,7 +5,7 @@
 //! and says what the key takes. The first setting found wrong, in the
 //! order of the tables below, is the one reported.
 
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -20,7 +20,7 @@ use super::{
     DevnetClockKind, LogFormat, LogSection, NodeConfig, NodeSection, PendingTransportLimits,
     ProfileSection, Rate, Ratio, TransportSection, MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES,
     MAX_PUBLISHERS, MAX_SETTING_MS, MAX_WORKER_THREADS, MIN_CARDANO_CONFIRMATION_DEPTH,
-    NOTIFICATION_BUFFER_RANGE,
+    MIN_FRAME_PAYLOAD, NOTIFICATION_BUFFER_RANGE,
 };
 use crate::chain::Hash28;
 use crate::epoch::DegradedPolicy;
@@ -80,11 +80,75 @@ pub(super) fn parse_at(
             limit: MAX_CONFIG_BYTES,
         });
     }
-    let raw: RawConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
-        path: origin.to_path_buf(),
-        source,
-    })?;
+    let raw: RawConfig =
+        toml::from_str(text).map_err(|error| not_a_configuration(text, origin, &error))?;
     validate(raw, base, build)
+}
+
+/// The refusal of text the parser did not read into the tables of a
+/// configuration.
+///
+/// The parser's own error is not kept. It holds the whole text and shows
+/// the line it stopped at, and the text of a file that is not a
+/// configuration can be a secret: a key file or a token file named by
+/// mistake, or a token written under a key of the wrong name or type.
+/// What is kept is the place and the parser's sentence without the value
+/// it found.
+fn not_a_configuration(text: &str, origin: &Path, error: &toml::de::Error) -> ConfigError {
+    ConfigError::Syntax {
+        path: origin.to_path_buf(),
+        at: error.span().map(|span| line_and_column(text, span.start)),
+        message: without_values(error.message()),
+    }
+}
+
+/// The line and the column of the byte at `offset` in `text`, each counted
+/// from 1, the column in characters.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.as_bytes().get(..offset).unwrap_or(text.as_bytes());
+    let mut lines = before.split(|byte| *byte == b'\n');
+    // What is before the place on its own line. A character is one byte
+    // that does not continue another.
+    let characters = lines
+        .next_back()
+        .unwrap_or_default()
+        .iter()
+        .filter(|byte| **byte & 0xc0 != 0x80)
+        .count();
+    (
+        lines.count().saturating_add(1),
+        characters.saturating_add(1),
+    )
+}
+
+/// The sentences of the parser that repeat the value they refuse: each
+/// goes on with the value and ends in what was expected in its place.
+const REPEATS_A_VALUE: [&str; 3] = ["invalid type: ", "invalid value: ", "unknown variant `"];
+
+/// A parser's sentence without the value of the file it repeats, on one
+/// line.
+///
+/// Of a sentence that repeats a value only its end is kept, from the last
+/// "expected": what a key takes is the program's text, and a value that
+/// holds the word itself is before that end. Every other sentence names
+/// keys and tables at the most, and is kept.
+fn without_values(message: &str) -> String {
+    let said = if REPEATS_A_VALUE
+        .iter()
+        .any(|start| message.starts_with(start))
+    {
+        message.rsplit_once(", expected ").map_or_else(
+            || "a value its key does not take".to_owned(),
+            |(_, expected)| format!("expected {expected}"),
+        )
+    } else {
+        message.to_owned()
+    };
+    said.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn validate(raw: RawConfig, base: &Path, build: Build) -> Result<NodeConfig, ConfigError> {
@@ -96,6 +160,7 @@ fn validate(raw: RawConfig, base: &Path, build: Build) -> Result<NodeConfig, Con
     let profile = profile_section(&raw.profile, &chain)?;
     let control = control_section(raw.control, base, &node.data_dir)?;
     let publishers = publisher_files(raw.publisher, base)?;
+    keys_apart(&node, &control, &publishers)?;
     let recovery = recovery_config(&raw.recovery)?;
     let log = log_section(&raw.log);
     Ok(NodeConfig {
@@ -237,7 +302,10 @@ fn chain_section(raw: RawChain, base: &Path, build: Build) -> Result<ChainSectio
                 .indexer_url_secondary
                 .map(|address| indexer_address("chain.indexer_url_secondary", &address))
                 .transpose()?;
-            if secondary_url.as_ref() == Some(&url) {
+            if secondary_url
+                .as_deref()
+                .is_some_and(|secondary| same_endpoint(secondary, &url))
+            {
                 return Err(invalid(
                     "chain.indexer_url_secondary",
                     "is the address of chain.indexer_url: a second indexer is asked so that the first is checked, and must be another",
@@ -267,6 +335,52 @@ fn indexer_address(key: &'static str, address: &str) -> Result<String, ConfigErr
 #[cfg(not(feature = "indexer"))]
 fn indexer_address(_key: &'static str, _address: &str) -> Result<String, ConfigError> {
     Err(ConfigError::IndexerNotBuilt)
+}
+
+/// Whether two indexer addresses, each as [`indexer_address`] returned
+/// it, are one address: the same scheme, host, port and path, however
+/// they are written.
+///
+/// A host's name is the same in any letter case, an IPv6 address in any
+/// spelling of its groups, and a port that is not written is the port of
+/// the scheme. A path is compared as it is written: a server may tell two
+/// paths apart by their case.
+fn same_endpoint(one: &str, other: &str) -> bool {
+    endpoint(one) == endpoint(other)
+}
+
+/// The parts of an indexer address that say where it leads: the scheme,
+/// the host in one spelling, the port, and the path.
+fn endpoint(address: &str) -> (&str, String, Option<u16>, &str) {
+    let (scheme, rest) = address.split_once("://").unwrap_or(("", address));
+    let (authority, path) = match rest.find('/') {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        // An IPv6 address in brackets, whose colons are not a port's.
+        let (inside, after) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+        let host = inside.parse::<Ipv6Addr>().map_or_else(
+            |_| inside.to_ascii_lowercase(),
+            |address| address.to_string(),
+        );
+        (host, after.strip_prefix(':'))
+    } else {
+        let (name, port) = match authority.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (authority, None),
+        };
+        (name.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        Some(port) => port.parse::<u16>().ok(),
+        None => match scheme {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        },
+    };
+    (scheme, host, port, path)
 }
 
 /// A name an environment variable can have: letters, digits and
@@ -431,7 +545,19 @@ fn transport_limits(
         };
     }
 
-    counted!(max_frame_payload, MAX_FRAME_PAYLOAD);
+    if let Some(value) = raw.max_frame_payload {
+        limits.max_frame_payload = usize::try_from(value)
+            .ok()
+            .filter(|value| (MIN_FRAME_PAYLOAD..=MAX_FRAME_PAYLOAD).contains(value))
+            .ok_or_else(|| {
+                invalid(
+                    limit_key!(max_frame_payload),
+                    format!(
+                        "must be between {MIN_FRAME_PAYLOAD} and {MAX_FRAME_PAYLOAD}: a smaller frame could not carry every message the protocol has, and the node would close the session of a peer that sends one"
+                    ),
+                )
+            })?;
+    }
     counted!(max_pending_inbound, MAX_SESSION_COUNT);
     timed!(hello_timeout_ms, hello_timeout);
     timed!(handshake_timeout_ms, handshake_timeout);
@@ -702,6 +828,52 @@ fn publisher_files(raw: Vec<RawPublisher>, base: &Path) -> Result<Vec<PathBuf>, 
         files.push(file);
     }
     Ok(files)
+}
+
+// ---------------------------------------------------------------------
+// The paths that must not be a secret key file's.
+
+/// Refuses a configuration in which the token file, the control socket
+/// or the node's directory is at the path of a secret key file, the
+/// node's or a publisher's.
+///
+/// What the token file holds is presented by every client of a TCP
+/// control address to whatever listens at it: a key file named there
+/// would be sent as a token. A socket or a directory at a key file's path
+/// is a node that cannot start, or one that puts something else where its
+/// key was.
+///
+/// Paths are compared as the file states them, resolved against its
+/// directory, component by component. Two paths that reach one file by a
+/// link or through `..` are not found here.
+fn keys_apart(
+    node: &NodeSection,
+    control: &ControlSection,
+    publishers: &[PathBuf],
+) -> Result<(), ConfigError> {
+    let is_key_file =
+        |path: &Path| path == node.key_file || publishers.iter().any(|file| path == file);
+    if is_key_file(&node.data_dir) {
+        return Err(invalid(
+            "node.data_dir",
+            "is the path of a secret key file: the node's directory is a directory of its own",
+        ));
+    }
+    if let ControlAddr::Unix(socket) = &control.listen {
+        if is_key_file(socket) {
+            return Err(invalid(
+                "control.listen",
+                "the socket is at the path of a secret key file: state another path with unix:<path>, or move the key file",
+            ));
+        }
+    }
+    if control.token_file.as_deref().is_some_and(is_key_file) {
+        return Err(invalid(
+            "control.token_file",
+            "is a secret key file: what the token file holds is presented by every client of the control address, and a key must never be",
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------

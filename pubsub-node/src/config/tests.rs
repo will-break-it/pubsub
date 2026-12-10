@@ -16,14 +16,19 @@ use super::{
     ControlSection, DeploymentSection, DevnetClockKind, LogFormat, LogSection, LoopbackAddr,
     NodeConfig, NodeSection, PendingTransportLimits, ProfileSection, Rate, Ratio, RatioError,
     TransportSection, MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES, MAX_PUBLISHERS, MAX_SETTING_MS,
-    MAX_WORKER_THREADS,
+    MAX_WORKER_THREADS, MIN_FRAME_PAYLOAD,
 };
+use crate::cip::message::{encode_cbor, DecodedMessage, MAX_ENCODED_LEN};
 use crate::epoch::DegradedPolicy;
 use crate::error::ConfigError;
 use crate::network::{QueueBound, TransportLimits};
-use crate::recovery::{DeliveryRecord, PersistenceMode, RecoveryConfig};
+use crate::recovery::wire::{CatchUpResponseBody, RangeResponseBody, ResponseStatus};
+use crate::recovery::{
+    DeliveryRecord, PersistenceMode, RecoveryConfig, MAX_HEAD_MESSAGES, MAX_RESPONSE_BYTES,
+    MAX_RUN_MESSAGES,
+};
 use crate::state::{EpochConfig, PopulationRange};
-use crate::wire::MAX_FRAME_PAYLOAD;
+use crate::wire::{WireMessage, MAX_FRAME_PAYLOAD};
 
 const DEVNET: &str = include_str!("../../tests/fixtures/config/devnet-node.toml");
 #[cfg(feature = "indexer")]
@@ -189,7 +194,7 @@ fn default_limits() -> TransportLimits {
 /// defaults.
 fn every_key_limits() -> TransportLimits {
     let mut limits = default_limits();
-    limits.max_frame_payload = 70_000;
+    limits.max_frame_payload = 300_000;
     limits.max_pending_inbound = 11;
     limits.hello_timeout = ms(1_001);
     limits.handshake_timeout = ms(1_002);
@@ -204,20 +209,20 @@ fn every_key_limits() -> TransportLimits {
     limits.inbound_window = 99;
     limits.control_queue = QueueBound {
         frames: 12,
-        bytes: 100_001,
+        bytes: 300_001,
     };
     limits.data_queue = QueueBound {
         frames: 13,
-        bytes: 100_002,
+        bytes: 300_002,
     };
     limits.recovery_queue = QueueBound {
         frames: 14,
-        bytes: 100_003,
+        bytes: 300_003,
     };
     limits.shutdown_flush = ms(1_008);
     limits.dial_queue = QueueBound {
         frames: 15,
-        bytes: 100_004,
+        bytes: 300_004,
     };
     limits.dial_queue_age = ms(1_009);
     limits
@@ -412,8 +417,10 @@ fn accepted(text: &str) -> NodeConfig {
     parse_at(text, base(), base(), WITH_INDEXER).expect("the configuration is accepted")
 }
 
+/// Whether the text was refused by the parser: text that is not TOML, an
+/// unknown or missing key, a value of another type than its key's.
 fn is_parse_error(error: &ConfigError) -> bool {
-    matches!(error, ConfigError::Parse { .. })
+    matches!(error, ConfigError::Syntax { .. })
 }
 
 // ---------------------------------------------------------------------
@@ -491,8 +498,43 @@ fn the_every_key_file_states_every_key_but_those_of_a_cardano_network() {
     assert_eq!(stated(&["recovery"]), known(RawRecovery::KEYS, &[]));
     assert_eq!(stated(&["log"]), known(RawLog::KEYS, &[]));
     assert_eq!(RawPublisher::KEYS, ["key_file"]);
-    // And the tables the tests of unknown keys walk are all of them.
-    assert_eq!(TABLES.len() + 1, 12);
+    // And the tables the tests of unknown keys walk are the tables of the
+    // fixture, which by the lines above are the tables of the format: a
+    // table the format gains has to be stated by the fixture, and is then
+    // one that has to be walked.
+    let mut tables = vec![Vec::new()];
+    collect_tables(&root, &mut Vec::new(), &mut tables);
+    tables.sort();
+    let mut walked: Vec<Vec<String>> = TABLES
+        .iter()
+        .map(|path| path.iter().map(|name| (*name).to_owned()).collect())
+        .collect();
+    walked.sort();
+    assert_eq!(walked, tables);
+    // The one key that is neither a value nor a table is the array of the
+    // publishers' tables, which those tests walk apart.
+    let arrays_of_tables: Vec<&String> = root
+        .iter()
+        .filter(|(_, value)| {
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().all(toml::Value::is_table))
+        })
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(arrays_of_tables, ["publisher"]);
+}
+
+/// The path of every table below `table`.
+fn collect_tables(table: &toml::Table, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    for (key, value) in table {
+        if let toml::Value::Table(inner) = value {
+            prefix.push(key.clone());
+            out.push(prefix.clone());
+            collect_tables(inner, prefix, out);
+            prefix.pop();
+        }
+    }
 }
 
 // "Pointed at a public test network by changing configuration only": the
@@ -739,12 +781,67 @@ fn an_indexer_over_plain_http_is_reached_at_a_loopback_address_only() {
 #[cfg(feature = "indexer")]
 #[test]
 fn the_second_indexer_is_another_than_the_first() {
-    let text = with(
-        PREVIEW,
-        &["chain", "indexer_url_secondary"],
+    let second = |address: &str| with(PREVIEW, &["chain", "indexer_url_secondary"], address);
+    // The first, `https://preview.koios.rest/api/v1`, however it is
+    // written: with a slash at its end, with other letters in the host's
+    // name, with the port its scheme has anyway.
+    for address in [
+        "https://preview.koios.rest/api/v1",
         "https://preview.koios.rest/api/v1/",
-    );
-    assert_eq!(invalid(&text), "chain.indexer_url_secondary");
+        "https://PREVIEW.koios.rest/api/v1",
+        "https://Preview.Koios.Rest/api/v1//",
+        "https://preview.koios.rest:443/api/v1",
+        "https://preview.koios.rest:0443/api/v1",
+        "https://PREVIEW.KOIOS.REST:443/api/v1/",
+    ] {
+        assert_eq!(
+            invalid(&second(address)),
+            "chain.indexer_url_secondary",
+            "{address}"
+        );
+    }
+    // Another port, another path, another host: another address. A path
+    // is told apart by its letters' case, which a server may do.
+    for address in [
+        "https://preview.koios.rest:8443/api/v1",
+        "https://preview.koios.rest:80/api/v1",
+        "https://preview.koios.rest/api/v0",
+        "https://preview.koios.rest/API/v1",
+        "https://preview.koios.rest",
+        "https://preprod.koios.rest/api/v1",
+        "http://127.0.0.1:443/api/v1",
+    ] {
+        let config = accepted(&second(address));
+        assert!(
+            matches!(&config.chain, ChainSection::Koios { secondary_url: Some(kept), .. }
+                if kept == address),
+            "{address}"
+        );
+    }
+    // Over plain HTTP the port a scheme has anyway is 80, and an IPv6
+    // address is one address however its groups are written.
+    let both = |first: &str, second: &str| {
+        with(
+            &with(PREVIEW, &["chain", "indexer_url"], first),
+            &["chain", "indexer_url_secondary"],
+            second,
+        )
+    };
+    for (first, second) in [
+        ("http://127.0.0.1/api", "http://127.0.0.1:80/api"),
+        ("http://127.0.0.1:80", "http://127.0.0.1/"),
+        ("http://[::1]:8080/api", "http://[0:0:0:0:0:0:0:1]:8080/api"),
+        ("http://[::1]", "http://[0::1]:80"),
+    ] {
+        assert_eq!(
+            invalid(&both(first, second)),
+            "chain.indexer_url_secondary",
+            "{first} and {second}"
+        );
+    }
+    accepted(&both("http://127.0.0.1/api", "http://127.0.0.1:443/api"));
+    accepted(&both("http://127.0.0.1:8080", "http://[::1]:8080"));
+    accepted(&both("http://127.0.0.1:8080", "http://127.0.0.2:8080"));
 }
 
 #[cfg(feature = "indexer")]
@@ -757,6 +854,19 @@ fn the_token_is_named_by_a_variable_and_never_stated() {
     let long = "A".repeat(129);
     let text = with(PREVIEW, &["chain", "indexer_token_env"], long);
     assert_eq!(invalid(&text), "chain.indexer_token_env");
+    // The longest name, and the shortest.
+    for name in ["A".repeat(128), "_".to_owned(), "a1".to_owned()] {
+        let config = accepted(&with(
+            PREVIEW,
+            &["chain", "indexer_token_env"],
+            name.clone(),
+        ));
+        assert!(
+            matches!(&config.chain, ChainSection::Koios { token_env: Some(kept), .. }
+                if *kept == name),
+            "{name}"
+        );
+    }
     // The key that would hold the token itself does not exist.
     let text = with(PREVIEW, &["chain", "indexer_token"], "secret");
     assert!(is_parse_error(&refused(&text)));
@@ -910,6 +1020,8 @@ fn the_worker_threads_are_between_one_and_the_most() {
 fn the_epoch_settings_are_read_and_a_redial_interval_of_no_slot_is_refused() {
     let text = with(DEVNET, &["epoch", "redial_interval_slots"], 0);
     assert_eq!(invalid(&text), "epoch.redial_interval_slots");
+    let text = with(DEVNET, &["epoch", "redial_interval_slots"], 1);
+    assert_eq!(accepted(&text).epoch.redial_interval_slots, 1);
     let text = with(
         &with(DEVNET, &["epoch", "degraded_policy"], "stop"),
         &["epoch", "max_hold_epochs"],
@@ -1021,7 +1133,6 @@ fn every_limit_is_held_to_its_range() {
     }
     let frame = i64::try_from(MAX_FRAME_PAYLOAD).expect("a megabyte");
     for (key, most) in [
-        ("max_frame_payload", frame),
         ("max_pending_inbound", 65_536),
         ("max_name_lookups", 1_024),
         ("max_endpoints_per_peer", 64),
@@ -1079,23 +1190,145 @@ fn every_limit_is_held_to_its_range() {
     }
 }
 
+// A frame limit below the largest frame the protocol makes would close
+// the session of every honest peer that sends one, and the node could
+// forward nothing that large. The least a file can state holds them all.
+#[test]
+fn the_frame_size_is_at_least_the_largest_frame_of_the_protocol() {
+    let key = ["transport", "limits", "max_frame_payload"];
+    let least = i64::try_from(MIN_FRAME_PAYLOAD).expect("a small size");
+    let most = i64::try_from(MAX_FRAME_PAYLOAD).expect("a megabyte");
+    assert_eq!(MIN_FRAME_PAYLOAD, 263_168);
+    for value in [0, 1, 1_000, 65_536, 70_000, 262_144, least - 1, most + 1] {
+        let error = refused(&with(DEVNET, &key, value));
+        assert!(
+            matches!(&error, ConfigError::Invalid { key: "transport.limits.max_frame_payload", reason }
+                if reason.contains("263168") && reason.contains("1048576")),
+            "{value}: {error}"
+        );
+    }
+    for value in [least, most] {
+        let stated = usize::try_from(value).expect("above zero");
+        assert_eq!(
+            accepted(&with(DEVNET, &key, value))
+                .transport
+                .limits
+                .max_frame_payload,
+            stated
+        );
+    }
+}
+
+/// A message with a payload of `payload` bytes.
+fn message_with_payload(payload: usize) -> DecodedMessage {
+    DecodedMessage {
+        topic: [0x11; 32],
+        publisher: [0x22; 32],
+        parent: [0x33; 32],
+        sequence: u64::MAX,
+        timestamp_ms: u64::MAX,
+        payload: vec![0x5a; payload],
+        signature: [0x44; 64],
+    }
+}
+
+/// How long `message` is as a response embeds it.
+fn embedded_len(message: &DecodedMessage) -> usize {
+    encode_cbor(&message.fields(), &message.signature).len()
+}
+
+/// A message whose encoding is `len` bytes long.
+fn message_of_len(len: usize) -> DecodedMessage {
+    let empty = embedded_len(&message_with_payload(0));
+    (len.saturating_sub(empty + 8)..=len)
+        .map(message_with_payload)
+        .find(|message| embedded_len(message) == len)
+        .expect("a message of the length exists")
+}
+
+// The floor against the frames themselves: a frame is one type byte and
+// one message, and the longest messages there are, each built to its
+// limits and accepted by its own check, fit the least frame size a file
+// can state.
+#[test]
+fn the_least_frame_size_holds_the_longest_message_of_every_kind() {
+    let frame = |message: &WireMessage| 1 + crate::wire::encode(message).len();
+    // As many messages as a response holds, of all the bytes it holds:
+    // three of the longest, one that fills the rest, and the others
+    // without a payload.
+    let small = embedded_len(&message_with_payload(0));
+    let filled = |count: usize| {
+        let rest = MAX_RESPONSE_BYTES - 3 * MAX_ENCODED_LEN - (count - 4) * small;
+        let mut messages = vec![message_of_len(MAX_ENCODED_LEN); 3];
+        messages.push(message_of_len(rest));
+        messages.resize(count, message_with_payload(0));
+        assert_eq!(
+            messages.iter().map(embedded_len).sum::<usize>(),
+            MAX_RESPONSE_BYTES
+        );
+        messages
+    };
+
+    let published = WireMessage::Dissemination(message_of_len(MAX_ENCODED_LEN));
+    assert_eq!(frame(&published), 1 + 2 + MAX_ENCODED_LEN);
+    assert!(frame(&published) <= MIN_FRAME_PAYLOAD);
+
+    let heads = CatchUpResponseBody {
+        request_id: u64::MAX,
+        status: ResponseStatus::Partial,
+        heads: filled(MAX_HEAD_MESSAGES),
+        next: Some([0xff; 32]),
+    };
+    assert_eq!(heads.validate(), Ok(()));
+    let mut conflicts = filled(2 * MAX_RUN_MESSAGES);
+    let run = conflicts.split_off(MAX_RUN_MESSAGES);
+    let range = RangeResponseBody {
+        request_id: u64::MAX,
+        status: ResponseStatus::Partial,
+        run,
+        conflicts,
+    };
+    assert_eq!(range.validate(), Ok(()));
+    // One byte more in either and it is no response.
+    let mut over = range.clone();
+    over.run[0] = message_with_payload(1);
+    assert!(over.validate().is_err());
+
+    for response in [
+        WireMessage::CatchUpResponse(heads),
+        WireMessage::RangeResponse(range),
+    ] {
+        let len = frame(&response);
+        assert!(len > MAX_RESPONSE_BYTES, "{len}");
+        assert!(len <= MIN_FRAME_PAYLOAD, "{len}");
+    }
+}
+
 // A queue's room in bytes is measured against the frame size the file
 // states, where it states one.
 #[test]
 fn a_queue_has_room_for_one_frame_of_the_size_the_file_states() {
-    let small = with(DEVNET, &["transport", "limits", "max_frame_payload"], 1_000);
-    let text = with(&small, &["transport", "limits", "data_queue"], pair(4, 999));
+    let small = with(
+        DEVNET,
+        &["transport", "limits", "max_frame_payload"],
+        300_000,
+    );
+    let text = with(
+        &small,
+        &["transport", "limits", "data_queue"],
+        pair(4, 299_999),
+    );
     assert_eq!(invalid(&text), "transport.limits.data_queue");
     let text = with(
         &small,
         &["transport", "limits", "data_queue"],
-        pair(4, 1_000),
+        pair(4, 300_000),
     );
     assert_eq!(
         accepted(&text).transport.limits.data_queue,
         QueueBound {
             frames: 4,
-            bytes: 1_000
+            bytes: 300_000
         }
     );
 }
@@ -1386,6 +1619,67 @@ fn a_unix_socket_takes_no_token_file() {
     );
 }
 
+// The content of the token file is what every client of a TCP control
+// address presents, to whatever listens there. A secret key file named
+// as the token file would be sent as that token. And a socket or a
+// directory at the path of a key file is a node that cannot start, or a
+// key file replaced.
+#[test]
+fn a_secret_key_file_is_no_other_path_of_the_file() {
+    let publisher = format!("{DEVNET}\n[[publisher]]\nkey_file = \"keys/p0.sk\"\n");
+    let tcp = |text: &str, token: &str| {
+        with(
+            &with(text, &["control", "listen"], "tcp:127.0.0.1:4200"),
+            &["control", "token_file"],
+            token,
+        )
+    };
+    // The token file: the node's key file, a publisher's, and the first
+    // by another spelling.
+    for (text, token) in [
+        (DEVNET, "node.sk"),
+        (DEVNET, "./node.sk"),
+        (DEVNET, "/etc/pubsub/node.sk"),
+        (publisher.as_str(), "keys/p0.sk"),
+    ] {
+        assert_eq!(invalid(&tcp(text, token)), "control.token_file", "{token}");
+    }
+    assert_eq!(
+        accepted(&tcp(&publisher, "control.token"))
+            .control
+            .token_file,
+        Some(base().join("control.token"))
+    );
+
+    // The socket: stated, and where the node's directory puts it.
+    for (text, socket) in [
+        (DEVNET, "unix:node.sk"),
+        (DEVNET, "unix:/etc/pubsub/node.sk"),
+        (publisher.as_str(), "unix:keys/p0.sk"),
+    ] {
+        assert_eq!(
+            invalid(&with(text, &["control", "listen"], socket)),
+            "control.listen",
+            "{socket}"
+        );
+    }
+    let text = with(DEVNET, &["node", "key_file"], "data/control.sock");
+    assert_eq!(invalid(&text), "control.listen");
+
+    // The node's directory.
+    assert_eq!(
+        invalid(&with(DEVNET, &["node", "data_dir"], "node.sk")),
+        "node.data_dir"
+    );
+    assert_eq!(
+        invalid(&with(&publisher, &["node", "data_dir"], "keys/p0.sk")),
+        "node.data_dir"
+    );
+    // A key file inside the node's directory is none of these.
+    let text = with(DEVNET, &["node", "key_file"], "data/node.sk");
+    assert_eq!(accepted(&text).node.key_file, base().join("data/node.sk"));
+}
+
 #[test]
 fn the_notification_buffer_is_held_to_its_range() {
     let key = ["control", "notification_buffer"];
@@ -1674,8 +1968,107 @@ fn a_refusal_names_the_file() {
     let dir = tempfile::tempdir().expect("a directory for the test");
     let path = write(dir.path(), "node.toml", b"[node]\nt_epoch = 5\n");
     let error = load(&path).expect_err("not a configuration");
-    assert!(matches!(&error, ConfigError::Parse { path: named, .. } if *named == path));
+    assert!(matches!(&error, ConfigError::Syntax { path: named, .. } if *named == path));
     assert!(error.to_string().contains("node.toml"));
+}
+
+// ---------------------------------------------------------------------
+// What a refusal shows of the file.
+
+/// Everything a refusal can be made to show: its message and its debug
+/// form.
+fn shown(error: &ConfigError) -> String {
+    format!("{error}\n{error:?}")
+}
+
+// A secret key file handed to the node as its configuration is refused,
+// and the refusal shows nothing of the key: not on the line an operator
+// reads, and not in the form a log of the error would hold.
+#[test]
+fn a_secret_key_file_read_as_a_configuration_is_not_shown() {
+    use crate::crypto::keyfile::{write_new_secret, SECRET_HRP};
+
+    let dir = tempfile::tempdir().expect("a directory for the test");
+    let path = dir.path().join("node.sk");
+    write_new_secret(&path, &crate::Ed25519Signer::from_seed(&[1; 32])).expect("a key file");
+    let secret = std::fs::read_to_string(&path).expect("the key file is text");
+    let secret = secret.trim_end();
+    assert!(secret.starts_with(SECRET_HRP) && secret.len() > 40);
+
+    let error = load(&path).expect_err("a key file is no configuration");
+    assert!(is_parse_error(&error), "{error}");
+    let shown = shown(&error);
+    assert!(!shown.contains(secret), "{shown}");
+    assert!(!shown.contains(SECRET_HRP), "{shown}");
+    assert!(!shown.contains(&secret[SECRET_HRP.len()..SECRET_HRP.len() + 12]));
+    // It still says which file, and where in it.
+    assert!(error.to_string().contains("node.sk"), "{error}");
+    assert!(error.to_string().contains("line 1"), "{error}");
+}
+
+// A token written under a key the format does not have: the key is
+// named, the token is not.
+#[cfg(feature = "indexer")]
+#[test]
+fn a_value_under_a_key_the_format_does_not_know_is_not_shown() {
+    let text = with(PREVIEW, &["chain", "indexer_token"], "s3cr3t-bearer-value");
+    let error = refused(&text);
+    assert!(is_parse_error(&error), "{error}");
+    assert!(error.to_string().contains("indexer_token"), "{error}");
+    assert!(!shown(&error).contains("s3cr3t"), "{}", shown(&error));
+}
+
+// A value of another type than its key takes, or one that is none of
+// the words its key takes: the refusal says what the key takes and not
+// what the file has there.
+#[test]
+fn a_value_that_is_not_of_its_keys_type_is_not_shown() {
+    let cases: [(&[&str], toml::Value); 9] = [
+        (&["node", "key_file"], 5_318_008.into()),
+        (&["node", "worker_threads"], "s3cr3t".into()),
+        (&["chain", "source"], "s3cr3t".into()),
+        (&["chain", "poll_interval_ms"], "s3cr3t".into()),
+        (&["profile", "pick_count"], "s3cr3t".into()),
+        (&["profile", "adversary_identities"], "s3cr3t".into()),
+        (&["transport", "limits", "data_queue"], "s3cr3t".into()),
+        (&["log", "level"], "s3cr3t".into()),
+        // Text made to look like the end of the message it is cut from.
+        (&["profile", "pick_count"], "x, expected s3cr3t".into()),
+    ];
+    for (path, value) in cases {
+        let error = refused(&with(DEVNET, path, value));
+        assert!(is_parse_error(&error), "{path:?}: {error}");
+        let shown = shown(&error);
+        assert!(!shown.contains("s3cr3t"), "{path:?}: {shown}");
+        assert!(!shown.contains("5318008"), "{path:?}: {shown}");
+        assert!(error.to_string().contains("expected"), "{path:?}: {error}");
+        assert!(error.to_string().contains("line "), "{path:?}: {error}");
+    }
+    // A number where the name of the token's variable belongs.
+    #[cfg(feature = "indexer")]
+    {
+        let text = with(PREVIEW, &["chain", "indexer_token_env"], 123_456_789);
+        assert!(!shown(&refused(&text)).contains("123456789"));
+    }
+}
+
+// A refusal of text that is not TOML says where the text stops being
+// TOML, counted in lines and characters from 1.
+#[test]
+fn a_refusal_of_text_that_is_not_toml_says_where() {
+    // Two characters of two bytes each before the place: a column is
+    // counted in characters.
+    let text = format!("{DEVNET}\n[log]\n\"\u{e9}\u{e9}\" = oops\n");
+    let line = DEVNET.lines().count() + 3;
+    let error = refused(&text);
+    assert!(is_parse_error(&error), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("line {line}, column 8")),
+        "{error}"
+    );
+    assert!(!shown(&error).contains("oops"), "{}", shown(&error));
 }
 
 // A file with no directory in its path is read where the process is.
@@ -1791,9 +2184,179 @@ fn with_part_of(profile: ProfileSection, other: ProfileSection, part: usize) -> 
     changed
 }
 
+/// A fraction either of whose terms can change while the other stays as
+/// it is, both in lowest terms: not zero, which has one denominator, and
+/// not a half, which has one numerator.
+fn arb_ratio_of_two_free_terms() -> impl Strategy<Value = Ratio> {
+    arb_ratio().prop_filter("each term can change alone", |ratio| {
+        !ratio.is_zero() && ratio.denominator() != 2
+    })
+}
+
+/// `ratio` with another numerator and its denominator.
+fn with_other_numerator(ratio: Ratio) -> Ratio {
+    let denominator = ratio.denominator();
+    let numerator = match (ratio.numerator(), denominator) {
+        // One whole: the only other fraction over one is zero.
+        (_, 1) => 0,
+        // One and the denominator less one share no factor with it.
+        (1, _) => denominator - 1,
+        _ => 1,
+    };
+    let other = self::ratio(numerator, denominator);
+    assert_eq!(other.denominator(), denominator);
+    assert_ne!(other.numerator(), ratio.numerator());
+    other
+}
+
+/// `ratio` with another denominator and its numerator.
+fn with_other_denominator(ratio: Ratio) -> Ratio {
+    // What shares no factor with the denominator shares none with the sum.
+    let other = self::ratio(ratio.numerator(), ratio.denominator() + ratio.numerator());
+    assert_eq!(other.numerator(), ratio.numerator());
+    assert_ne!(other.denominator(), ratio.denominator());
+    other
+}
+
+/// Every profile that differs from `profile` in one term of one fraction
+/// and in nothing else, each under the name of what was changed.
+fn single_changes_of_fractions(profile: ProfileSection) -> Vec<(&'static str, ProfileSection)> {
+    vec![
+        (
+            "adversarial_fraction, numerator",
+            ProfileSection {
+                adversarial_fraction: with_other_numerator(profile.adversarial_fraction),
+                ..profile
+            },
+        ),
+        (
+            "adversarial_fraction, denominator",
+            ProfileSection {
+                adversarial_fraction: with_other_denominator(profile.adversarial_fraction),
+                ..profile
+            },
+        ),
+        (
+            "failure_target, numerator",
+            ProfileSection {
+                failure_target: with_other_numerator(profile.failure_target),
+                ..profile
+            },
+        ),
+        (
+            "failure_target, denominator",
+            ProfileSection {
+                failure_target: with_other_denominator(profile.failure_target),
+                ..profile
+            },
+        ),
+        (
+            "honest_downtime, numerator",
+            ProfileSection {
+                honest_downtime: with_other_numerator(profile.honest_downtime),
+                ..profile
+            },
+        ),
+        (
+            "honest_downtime, denominator",
+            ProfileSection {
+                honest_downtime: with_other_denominator(profile.honest_downtime),
+                ..profile
+            },
+        ),
+    ]
+}
+
+/// Every profile that differs from `profile` in one number of the digest
+/// and in nothing else, each under the name of what was changed. The
+/// fractions of `profile` are of two free terms and its population range
+/// is not a single number.
+fn single_changes(profile: ProfileSection) -> Vec<(&'static str, ProfileSection)> {
+    let (min, max) = (profile.population.min(), profile.population.max());
+    let mut changes = single_changes_of_fractions(profile);
+    changes.extend([
+        (
+            "pick_count",
+            ProfileSection {
+                pick_count: nonzero(profile.pick_count.get() + 1),
+                ..profile
+            },
+        ),
+        (
+            "admission_budget",
+            ProfileSection {
+                admission_budget: profile.admission_budget + 1,
+                ..profile
+            },
+        ),
+        (
+            "adversary_identities, all or a count",
+            ProfileSection {
+                adversary_identities: match profile.adversary_identities {
+                    AdversaryIdentities::All => AdversaryIdentities::Count(0),
+                    AdversaryIdentities::Count(_) => AdversaryIdentities::All,
+                },
+                ..profile
+            },
+        ),
+        (
+            "confirmation_depth",
+            ProfileSection {
+                confirmation_depth: profile.confirmation_depth + 1,
+                ..profile
+            },
+        ),
+        (
+            "population_min",
+            ProfileSection {
+                population: range(min + 1, max),
+                ..profile
+            },
+        ),
+        (
+            "population_max",
+            ProfileSection {
+                population: range(min, max + 1),
+                ..profile
+            },
+        ),
+        (
+            "beacon_bias_bits",
+            ProfileSection {
+                beacon_bias_bits: if profile.beacon_bias_bits == 0 {
+                    1
+                } else {
+                    profile.beacon_bias_bits - 1
+                },
+                ..profile
+            },
+        ),
+    ]);
+    if let AdversaryIdentities::Count(count) = profile.adversary_identities {
+        changes.push((
+            "adversary_identities, the count",
+            ProfileSection {
+                adversary_identities: AdversaryIdentities::Count(count + 1),
+                ..profile
+            },
+        ));
+    }
+    changes
+}
+
 fn arb_path() -> impl Strategy<Value = PathBuf> {
     proptest::collection::vec("[a-z0-9_.-]{1,8}", 1..4)
         .prop_map(|parts| PathBuf::from(format!("/{}", parts.join("/"))))
+}
+
+/// A path under `/<root>`. The key files, the node's directory, the
+/// socket and the token file of a generated configuration are each under
+/// a root of their own, so that none is at the path of a key file.
+fn arb_path_under(root: &'static str) -> impl Strategy<Value = PathBuf> {
+    arb_path().prop_map(move |path| {
+        let below = path.strip_prefix("/").expect("the path begins at the root");
+        Path::new("/").join(root).join(below)
+    })
 }
 
 fn arb_millis() -> impl Strategy<Value = Duration> {
@@ -1810,7 +2373,7 @@ fn arb_queue(frame: usize) -> impl Strategy<Value = QueueBound> {
 }
 
 fn arb_limits() -> impl Strategy<Value = TransportLimits> {
-    (1..=MAX_FRAME_PAYLOAD).prop_flat_map(|frame| {
+    (MIN_FRAME_PAYLOAD..=MAX_FRAME_PAYLOAD).prop_flat_map(|frame| {
         (
             (
                 1_usize..=65_536,
@@ -2077,8 +2640,8 @@ fn arb_network() -> impl Strategy<Value = Network> {
 
 fn arb_control() -> impl Strategy<Value = ControlSection> {
     let listen = prop_oneof![
-        arb_path().prop_map(|path| (ControlAddr::Unix(path), None)),
-        (any::<u16>(), arb_path()).prop_map(|(port, token)| {
+        arb_path_under("socket").prop_map(|path| (ControlAddr::Unix(path), None)),
+        (any::<u16>(), arb_path_under("token")).prop_map(|(port, token)| {
             let address = SocketAddr::from(([127, 0, 0, 1], port));
             let address = LoopbackAddr::new(address).expect("a loopback address");
             (ControlAddr::Tcp(address), Some(token))
@@ -2095,8 +2658,8 @@ fn arb_control() -> impl Strategy<Value = ControlSection> {
 
 fn arb_config() -> impl Strategy<Value = NodeConfig> {
     let node = (
-        arb_path(),
-        arb_path(),
+        arb_path_under("key"),
+        arb_path_under("data"),
         proptest::option::of(1..=MAX_WORKER_THREADS),
     )
         .prop_map(|(key_file, data_dir, threads)| NodeSection {
@@ -2129,7 +2692,7 @@ fn arb_config() -> impl Strategy<Value = NodeConfig> {
             LogFormat::Text
         },
     });
-    let publishers = proptest::collection::btree_set(arb_path(), 0..4)
+    let publishers = proptest::collection::btree_set(arb_path_under("publisher"), 0..4)
         .prop_map(|paths| paths.into_iter().collect::<Vec<_>>());
     (
         node,
@@ -2497,7 +3060,7 @@ proptest! {
     #[test]
     fn an_unknown_key_is_refused_wherever_it_is(
         config in arb_config(),
-        table in 0_usize..12,
+        table in 0..=TABLES.len(),
         name in "x_[a-z_]{1,12}",
         value in prop_oneof![
             Just(toml::Value::Integer(1)),
@@ -2524,6 +3087,34 @@ proptest! {
         prop_assert!(error.to_string().contains(&name), "{}", error);
     }
 
+    // Whatever a file has at a key, a refusal of the file does not show
+    // it: text or a number put at any key of the file with every key is
+    // in no message and in no debug form.
+    #[test]
+    fn no_refusal_shows_a_value_of_the_file(
+        at in any::<proptest::sample::Index>(),
+        mark in 0_u64..1_000_000_000_000,
+        as_text in any::<bool>(),
+    ) {
+        let root: toml::Table = EVERY_KEY.parse().expect("the fixture is TOML");
+        let mut leaves = Vec::new();
+        collect_leaves(&root, &mut Vec::new(), &mut leaves);
+        prop_assert!(leaves.len() > 80, "{}", leaves.len());
+        let path = &leaves[at.index(leaves.len())];
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        let number = 7_000_000_000_000 + mark;
+        let (value, marker) = if as_text {
+            let text = format!("S3cr3t-{number}");
+            (toml::Value::String(text.clone()), text)
+        } else {
+            (int(number), number.to_string())
+        };
+        if let Err(error) = parse_at(&with(EVERY_KEY, &path, value), base(), base(), WITH_INDEXER) {
+            let shown = shown(&error);
+            prop_assert!(!shown.contains(&marker), "{:?}: {}", path, shown);
+        }
+    }
+
     // Two profiles have one digest exactly when they are equal: a change
     // to any one of the nine parts changes it.
     #[test]
@@ -2540,6 +3131,38 @@ proptest! {
                 "part {}", part
             );
         }
+    }
+
+    // The digest is sensitive to each number of the profile by itself: a
+    // change of one of them, with every other as it was, changes it. Both
+    // terms of each fraction, both ends of the population range, and the
+    // count of the adversary's identities apart from whether there is one.
+    #[test]
+    fn the_digest_changes_with_each_single_number_of_the_profile(
+        profile in arb_profile(0),
+        fractions in proptest::array::uniform3(arb_ratio_of_two_free_terms()),
+        (least, span) in (0_u64..=5_000, 1_u64..=5_000),
+    ) {
+        let profile = ProfileSection {
+            adversarial_fraction: fractions[0],
+            failure_target: fractions[1],
+            honest_downtime: fractions[2],
+            population: range(least, least + span),
+            ..profile
+        };
+        let changes = single_changes(profile);
+        let counted = matches!(profile.adversary_identities, AdversaryIdentities::Count(_));
+        prop_assert_eq!(changes.len(), if counted { 14 } else { 13 });
+        let mut digests = vec![profile.digest()];
+        for (what, changed) in changes {
+            prop_assert_ne!(changed, profile, "{}", what);
+            prop_assert_ne!(changed.digest(), profile.digest(), "{}", what);
+            digests.push(changed.digest());
+        }
+        // And no two of the changes give one digest.
+        digests.sort_unstable();
+        digests.dedup();
+        prop_assert_eq!(digests.len(), if counted { 15 } else { 14 });
     }
 
     // A fraction is the same fraction whatever common factor its terms are
@@ -2608,6 +3231,20 @@ fn the_greatest_number_a_file_can_state_is_read_or_refused() {
         for value in [i64::MAX, 0] {
             let _ = parse(&with(EVERY_KEY, &path, pair(value, value)), base());
         }
+    }
+}
+
+/// The path of every key of `table` that holds a value and not a table.
+fn collect_leaves(table: &toml::Table, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    for (key, value) in table {
+        prefix.push(key.clone());
+        match value {
+            toml::Value::Table(inner) => collect_leaves(inner, prefix, out),
+            // The array of the publishers' tables has no value of its own.
+            toml::Value::Array(items) if items.iter().all(toml::Value::is_table) => {}
+            _ => out.push(prefix.clone()),
+        }
+        prefix.pop();
     }
 }
 

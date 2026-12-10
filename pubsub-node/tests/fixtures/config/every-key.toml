@@ -27,7 +27,7 @@ allow_private_addresses = true
 jitter_seed = 7
 
 [transport.limits]
-max_frame_payload = 70000
+max_frame_payload = 300000
 max_pending_inbound = 11
 hello_timeout_ms = 1001
 handshake_timeout_ms = 1002
@@ -40,11 +40,11 @@ max_addrs_per_name = 2
 write_timeout_ms = 1006
 close_drain_ms = 1007
 inbound_window = 99
-control_queue = [12, 100001]
-data_queue = [13, 100002]
-recovery_queue = [14, 100003]
+control_queue = [12, 300001]
+data_queue = [13, 300002]
+recovery_queue = [14, 300003]
 shutdown_flush_ms = 1008
-dial_queue = [15, 100004]
+dial_queue = [15, 300004]
 dial_queue_age_ms = 1009
 max_sessions = 100
 max_inbound_sessions = 80

@@ -141,10 +141,13 @@
 //!   [`TopicIdError`], [`ProfileError`] — typed failure modes.
 //! - [`config`], [`NodeConfig`] — the configuration file of a node of the
 //!   reference implementation: one TOML file, read once
-//!   ([`config::load`]), in which a key the node would not act on is an
+//!   ([`config::load`]), in which a key the format does not know is an
 //!   error, the deployment's published profile has no default, and the
 //!   profile's digest ([`config::ProfileSection::digest`]) is one value
-//!   that operators of a deployment can compare.
+//!   that operators of a deployment can compare. Some keys the format
+//!   knows are read and checked and acted on by nothing yet: the limits
+//!   kept for the transport to take up
+//!   ([`config::PendingTransportLimits`]) and the seed of its waits.
 //! - [`cli`] — the commands of the `pubsub-node` binary, as functions the
 //!   binary's `main` dispatches to: `prototype`, the single-process
 //!   command of the prototype profile with the flags it always had.

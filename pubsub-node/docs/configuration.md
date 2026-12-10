@@ -18,6 +18,10 @@ The same rules hold for every file:
 - **No secret is written in the file.** The file names the files that hold
   secret keys and the control token, and the environment variable that
   holds the indexer's token. It never holds any of them.
+- **A refusal does not repeat what the file holds.** The message names the
+  file, the line and the column, or the key, and says what belongs there.
+  It never shows the value it found, so a key file or a token file named
+  as the configuration by mistake is not printed.
 - A time is stated in milliseconds, in a key that ends in `_ms`, and is
   between 1 and 86,400,000 (one day).
 
@@ -73,6 +77,9 @@ The tables `[node]`, `[deployment]`, `[chain]`, `[transport]` and
 A path is not empty and holds no NUL character. The files themselves are
 opened when the node starts, not when the configuration is read.
 
+`data_dir` is not the path of a secret key file, neither `key_file` nor
+the `key_file` of a `[[publisher]]` table.
+
 ## `[deployment]`
 
 | Key | Required | Takes |
@@ -93,7 +100,7 @@ of it is a key of this file, and a file that states one is refused.
 | `devnet_dir` | with `"devnet"` | The directory of the devnet's chain. Refused with `"koios"`. |
 | `devnet_clock` | no | `"system"` (default) or `"chain-log"`: where a devnet node takes the time from. Refused with `"koios"`. |
 | `indexer_url` | with `"koios"` | The address of the indexer. Refused with `"devnet"`. |
-| `indexer_url_secondary` | no | The address of a second indexer, asked so that the first is checked. It must be another address than `indexer_url`. Refused with `"devnet"`. |
+| `indexer_url_secondary` | no | The address of a second indexer, asked so that the first is checked. It must be another address than `indexer_url`: see below. Refused with `"devnet"`. |
 | `indexer_token_env` | no | The **name** of the environment variable that holds the indexer's token: letters, digits and underscores, not beginning with a digit, 128 characters at most. Refused with `"devnet"`. |
 | `poll_interval_ms` | no | How long the reader waits between two readings of the chain. Default 200 with a devnet, 5,000 with an indexer. |
 
@@ -101,6 +108,14 @@ An indexer's address is `https://…`, or `http://…` to a loopback address
 written out (`http://127.0.0.1:…`, `http://[::1]:…`). A name is not taken
 over `http://`, not even `localhost`, and an address with user
 information, a query or a fragment is refused over either scheme.
+
+Two addresses are the same address when their scheme, host, port and
+path are the same. The host's name is compared without regard to letter
+case, and a port that is not written is the port of the scheme (443 for
+`https://`, 80 for `http://`), so `https://Indexer.Example:443/api/` and
+`https://indexer.example/api` are one address and are refused as a pair.
+The node cannot tell whether two different addresses lead to one server:
+choosing two indexers run by two parties is the operator's part.
 
 `source = "koios"` needs a build with the `indexer` feature. A build
 without it refuses the file and says so; the default build has no TLS
@@ -134,11 +149,11 @@ source you are willing to ride through with stale policies, and no more.
 ### `[transport.limits]`
 
 Every key is optional. A key that is absent leaves the transport's own
-default in place. A count is 1 at the least.
+default in place. A count is 1 at the least, except the frame size.
 
 | Key | Default | Takes |
 | --- | --- | --- |
-| `max_frame_payload` | 1,048,576 | The largest frame, in bytes. At most 1,048,576. |
+| `max_frame_payload` | 1,048,576 | The largest frame, in bytes. At least 263,168, which holds the longest message of the protocol, and at most 1,048,576. Leave it out unless you have a reason: a smaller value saves nothing a peer can make the node spend. |
 | `max_pending_inbound` | 64 | Accepted connections that are in their handshake at once. One accepted beyond that is closed at once. At most 65,536. |
 | `hello_timeout_ms` | 1,000 | The time an accepted connection has to send its first handshake message. |
 | `handshake_timeout_ms` | 5,000 | The time a handshake has in all. |
@@ -232,9 +247,11 @@ SHA-256( LP("pubsub-node/profile/v1")
          ‖ u64(beacon_bias_bits) )
 ```
 
-where `u64` is eight bytes, most significant first, `LP(x)` is the length
-of `x` as such a `u64` followed by `x`, and each fraction is in lowest
-terms. The profile of the small file above has the digest
+where `u64(n)` is the number `n` as eight bytes, most significant first,
+`LP(x)` is the length of `x` in bytes as **four** bytes, most significant
+first, followed by `x` (here `00 00 00 16` and the 22 bytes of the tag),
+and each fraction is in lowest terms. The profile of the small file above
+has the digest
 `c3f5d9c80fe13127a14a0add821491d04487e44702b937d4dc11d2e0fd67a753`.
 
 ## `[control]`
@@ -244,8 +261,8 @@ publishes and is told what arrives.
 
 | Key | Default | Takes |
 | --- | --- | --- |
-| `listen` | `unix:<data_dir>/control.sock` | `unix:<path>` for a Unix socket, or `tcp:<address>:<port>` for TCP on a loopback address (`tcp:127.0.0.1:4200`, `tcp:[::1]:4200`). Any other address is refused. |
-| `token_file` | none | The path of the file that holds the token a TCP connection has to present. Required with `tcp:`. Refused with `unix:`, where the mode of the socket's file is the protection. |
+| `listen` | `unix:<data_dir>/control.sock` | `unix:<path>` for a Unix socket, or `tcp:<address>:<port>` for TCP on a loopback address (`tcp:127.0.0.1:4200`, `tcp:[::1]:4200`). Any other address is refused. The socket's path is not the path of a secret key file. |
+| `token_file` | none | The path of the file that holds the token a TCP connection has to present. Required with `tcp:`. Refused with `unix:`, where the mode of the socket's file is the protection. Never a secret key file: what this file holds is sent by every client that connects. |
 | `notification_buffer` | 4,096 | How many notifications are kept for an application that reads slowly. 16 to 1,048,576. |
 
 ## `[[publisher]]`
@@ -314,7 +331,8 @@ A file that states `delivery_record` is refused like any unknown key.
 key file, readable by its owner only. It refuses a path where anything
 exists, so a key file is never replaced. It prints the public key as two
 lines: the Bech32 form (`pubsub1…`) and 64 hexadecimal digits.
-`--public-out <file>` also writes the public key to a file.
+`--public-out <file>` also writes the public key to a file, which must be
+another file than `--out`.
 
 `pubsub-node key show --key node.sk` prints the same two lines for an
 existing key file.
