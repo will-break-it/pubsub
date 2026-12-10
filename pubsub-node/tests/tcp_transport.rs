@@ -573,4 +573,53 @@ async fn dropping_a_network_and_its_handle_closes_its_sessions_and_frees_its_por
     }
     let connected: BTreeSet<PeerId> = a.network.connected_peers();
     assert!(connected.is_empty());
+    // The node at the other end was told that its session ended, once.
+    assert_eq!(a.network.stats().disconnects_reported, 1);
+}
+
+// A simultaneous open over sockets: each of two nodes sends the other a
+// message while neither holds a session, so each dials. Both handshakes
+// complete, each node closes one of its two sessions, and the two are
+// left with one session between them, which carries what they send next.
+//
+// Which of the two stays, and what each node is told, is tested inside
+// the crate, where a test can hold a handshake where it wants it.
+#[tokio::test]
+async fn a_simultaneous_open_over_sockets_ends_with_one_session() {
+    let (a, b) = (Member::start(1).await, Member::start(2).await);
+    a.knows(2, &b);
+    b.knows(1, &a);
+
+    // Neither send waits: both dials are asked for before either runs.
+    a.send(&b.id, published(1, 0, b"from a")).await;
+    b.send(&a.id, published(2, 0, b"from b")).await;
+    until("each has closed one of two sessions", || {
+        [&a, &b].iter().all(|member| {
+            let stats = member.network.stats();
+            (stats.sessions_established, stats.sessions_closed) == (2, 1)
+        })
+    })
+    .await;
+    assert_eq!(a.connected(), std::slice::from_ref(&b.id));
+    assert_eq!(b.connected(), std::slice::from_ref(&a.id));
+    for member in [&a, &b] {
+        let stats = member.network.stats();
+        assert_eq!(stats.sessions_replaced + stats.sessions_refused, 1);
+        assert_eq!(stats.disconnects_reported, stats.sessions_replaced);
+        assert_eq!((stats.dials_failed, stats.violations), (0, 0));
+        assert_eq!(stats.dropped_outbound_session_ended, 0);
+    }
+
+    let arrived = (a.network.stats().frames_in, b.network.stats().frames_in);
+    a.send(&b.id, link_message(1, 2)).await;
+    b.send(&a.id, link_message(2, 1)).await;
+    until("both arrived", || {
+        let now = (a.network.stats().frames_in, b.network.stats().frames_in);
+        now == (arrived.0 + 1, arrived.1 + 1)
+    })
+    .await;
+    for member in [&a, &b] {
+        let stats = member.network.stats();
+        assert_eq!((stats.sessions_established, stats.sessions_closed), (2, 1));
+    }
 }
