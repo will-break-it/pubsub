@@ -70,6 +70,9 @@ pub struct RecoveryConfig {
     /// without a link does not report that it has nobody to ask for a
     /// missing range, and a range that every linked peer was asked for is
     /// not left alone but asked for at the first tick with another link.
+    /// A range for which `range_peers_per_pass` peers were asked is the
+    /// exception: its pass ends at that tick, and the peer that linked
+    /// since is asked when the range has rested for `retry_ticks`.
     pub catchup_fallback_ticks: u64,
     /// How long after a catch-up round that opened the node's numbering
     /// the next begins, which asks one peer, in ticks. Zero: never.
