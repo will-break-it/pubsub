@@ -136,7 +136,8 @@ What the rules are:
   variable.
 - **No refusal repeats a value of the file.** What a node is handed as
   its configuration may be a key file or a token file, and a secret may
-  have been written where a name belongs (difference 13 below).
+  have been written where a name belongs (difference 13 below). A value
+  stated twice is refused by the places it is stated at.
 
 The ten values of the profile have a digest, shown by the local
 interface's `hello` and by the status so that operators can compare nodes:
@@ -193,7 +194,9 @@ No other dependency is added by WP25. `tokio`'s `net`, `io-util` and
 - `src/cli/mod.rs`: `Cli`, `Command` with `Key` and `Prototype`, the five
   exit codes, `run`.
 - `src/cli/prototype.rs`: the former body of `main.rs`, with its flags and
-  its six flag tests, unchanged in what it accepts and refuses.
+  its six flag tests, unchanged in what it accepts and refuses. Since the
+  check of the review's fixes it prints a registry file that its loader
+  could not parse without the file's text (difference 14).
 - `src/cli/key.rs`: `KeyCommand` and its `run`, which writes to two
   streams it is given.
 - `src/config/{mod,raw,validate}.rs`: `NodeConfig` and its sections,
@@ -304,7 +307,10 @@ that cannot be written to standard output exits with 1.
      longest catch-up response, the longest range response and the
      longest published message and measures their frames against it;
    - `node.worker_threads` is between 1 and 1,024;
-   - at most 256 `[[publisher]]` tables, and no file twice;
+   - at most 256 `[[publisher]]` tables, and no file twice: two tables
+     that name one file are refused by their places in the file, counted
+     from 1, and not by the path (as first built, and after the review,
+     the refusal printed the path, which is a value of the file);
    - `profile.beacon_bias_bits` is at most 256, the length of the epoch
      randomness; `profile.pick_count` is at least 1; the adversarial
      fraction and the honest downtime are below 1 and the failure target
@@ -412,6 +418,50 @@ that cannot be written to standard output exits with 1.
     shown. The registry loaders of the prototype profile keep `Parse`
     and their messages, which are unchanged.
 
+14. **`prototype` prints a registry file its loader could not parse as
+    `ConfigError::Syntax`** (added by the check of the review's fixes).
+    DESIGN 15.1 has the command run "today's `main` body", and that body
+    printed the loader's error as it is. The loaders of the two registry
+    files refuse text their parser did not read with
+    `ConfigError::Parse`, and the command is handed any file as a
+    registry file: `key generate --out node.sk` and then `prototype
+    --subscription-list node.sk …` wrote the whole secret key to standard
+    error, from the binary that had just made the file. Difference 13
+    left the loaders their `Parse` on the ground that no command reads a
+    configuration yet, and did not weigh that this command reads the
+    registry files today. The command now passes a loader's refusal
+    through `config::without_the_text` before it prints it. A `Parse` is
+    given back as a `Syntax`: the file, the line and the column, and the
+    parser's sentence without the value it found, on one line. Every
+    other refusal is printed as it was, and the exit codes are as they
+    were. The parser's error gives a place in bytes and keeps the text
+    to itself, so the line and the column are read from the first line
+    of its own text ("TOML parse error at line L, column C"), and two
+    numbers are all that is taken from it; a parser that worded that
+    line otherwise would leave the refusal without a place, and a test
+    holds the place.
+
+    The loaders themselves are not changed. `from_file` returns `Parse`
+    with the parser's error, which is what features 001, 002 and 013
+    specify and what their tests hold, and the prototype profile keeps
+    what it does. So three things remain, and they are put to the owner:
+
+    - a caller of the library that prints a loader's `Parse` shows the
+      file. Whether the loaders should return `Syntax` themselves is a
+      change to what those features specify;
+    - a registry file that is one is still refused with the value: an
+      entry of `publishers` that is not hexadecimal digits is printed
+      (`InvalidPublisherKey`, "invalid hex string …"), and so is a node
+      or a topic stated twice. A secret key written where a public key
+      belongs in a topic registry is therefore shown by `prototype`.
+      These are the loaders' own sentences with the value in them, and
+      cutting them where they are printed would be guessing at their
+      wording; the remedy is in the loaders;
+    - the `experiments` binary prints a sweep description it cannot
+      parse with the parser's own error (`SweepConfigError::Parse`), so
+      a key file named as its `--config` is shown. The experiments
+      framework is held to what it does (EXP) and was not changed.
+
 ### How the tests were shown to be able to fail
 
 The tests of the command line (`tests/cli_commands.rs`) were written
@@ -475,6 +525,11 @@ pass.
   type, says where and what was expected and not what was found. An
   operator reads the place in the file. That costs a glance at the file
   and keeps a key or a token out of a terminal and out of a log.
+- `prototype` answers a registry file that is not TOML, or not of the
+  registry's tables, with one line: the file, the line and the column,
+  and what was expected. It no longer shows the line of the file, which
+  the flat binary did. A script that read the parser's picture of the
+  line from standard error no longer finds it.
 - A file with `transport.limits.max_frame_payload` below 263,168, which
   the package first accepted, is refused. No fixture or documented
   example but the every-key fixture stated one.

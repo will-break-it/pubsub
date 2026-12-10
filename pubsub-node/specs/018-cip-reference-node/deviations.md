@@ -9450,3 +9450,77 @@ in the one after them. ADR 0060 has the corrections to the design
   (14). 2,413 tests pass in the library where 2,403 did. The six of
   the pin pass with their recorded digests, and `Cargo.lock` is
   unchanged.
+
+### W25-6 — the check of the review's fixes: one refusal that showed a value, and the command that still printed a key file
+
+Two findings from the check of the fixes of W25-5, F334 and F335 in
+`analysis.md` (addendum 54), and a third made while the second was
+checked, F336. The first two are confirmed and resolved, in two
+commits (`7a9b25c`, the configuration; `f31877c`, the command); the
+third is not resolved and is put to the owner. ADR 0060 has
+difference 14.
+
+- **A value stated twice was refused with the value** (F334). W25-5
+  gave the rule that no refusal repeats a value of the file, and the
+  refusal of two `[[publisher]]` tables with one `key_file` printed
+  the path. It names the two tables by their places in the file,
+  counted from 1, and no path. The property that puts a mark at every
+  key did not walk the tables of an array; it does, and puts the mark
+  at one table or at the same key of each. The rule holds as
+  `docs/configuration.md`, the module documentation and ADR 0060 state
+  it, and no exception is written into them.
+- **`prototype` printed a key file named as a registry file** (F335).
+  The correction of W25-5 was to the reader of a node's configuration,
+  which no command calls yet. The command that exists reads two
+  registry files through loaders that keep the parser's error, and
+  printed it: a secret key file made by `key generate` and named as
+  either file was written to standard error in full. The correction
+  is at the command and not in the loaders. `prototype` prints a
+  loader's refusal through `config::without_the_text`, which gives a
+  `ConfigError::Parse` back as a `ConfigError::Syntax` (the file, the
+  line and the column, the parser's sentence without the value it
+  found) and every other refusal as it is. The loaders return what
+  they returned, the features that built them (001, 002, 013) specify
+  `Parse` with the parser's error and their tests hold it, and the
+  prototype profile keeps what it does: what changed is one message
+  of one command, which DESIGN 15.1 has as "today's `main` body".
+- **Where the place comes from.** The parser's error gives a place in
+  bytes and does not give back the text it keeps, so a line and a
+  column cannot be counted from it where the text is no longer at
+  hand. They are read from the first line of the error's own text,
+  "TOML parse error at line L, column C", which the parser writes
+  whenever it has a place; two numbers are all that is taken. The
+  version of the parser is held by `Cargo.lock`, and a test holds the
+  place, so a version that words the line otherwise fails a test and
+  does not silently print refusals without one.
+- **What is put to the owner** (F335, F336; ADR 0060, difference 14).
+  (1) Whether the two loaders should return `Syntax` themselves, so
+  that no caller of the library can print the file: it changes what
+  features 001, 002 and 013 specify and two of their tests. (2) A
+  topic registry with a secret key written as an entry of `publishers`
+  is refused with the entry, by `prototype`, in full; a node or a
+  topic stated twice is printed with its name. The value is in the
+  loaders' own sentences and the remedy is there. (3) The
+  `experiments` binary prints a sweep description it cannot parse with
+  the parser's error, so a key file named as its `--config` is shown.
+  Until these are decided, "never logged" (DESIGN 17) holds for a key
+  file that is named as the node's configuration or as a registry
+  file of `prototype`, and not for a key written into a registry file
+  or handed to `experiments`.
+- **How the tests were shown to fail.** The test of the tables and
+  the property were written before the refusal changed and failed
+  with the path in the message; the two process tests were written
+  before the command changed and failed with the key in standard
+  error. The four tests of `without_the_text` were written with it,
+  so nine single changes were then made in the checkout, one at a
+  time, each restored after its run: the function made to give every
+  refusal back as it is, the parser's sentence kept whole, no place,
+  the line and the column exchanged, each of the two places the
+  command calls it at turned back, each of the two table numbers
+  counted from 0, and the path put back into the refusal. Each made
+  at least one test fail; none survived. The files proptest wrote for
+  the failing property were removed, and none is in the tree.
+- **Counts.** 80 tests of the configuration (75 before), of which
+  nine are properties; 16 of the key commands; 20 process tests (18).
+  2,418 tests pass in the library where 2,413 did. The six of the pin
+  pass with their recorded digests, and `Cargo.lock` is unchanged.

@@ -4708,3 +4708,105 @@ before: nine of the configuration, one of the key commands), 18 in
 were, and the six of the pin with their recorded digests, in the runs
 that F333 did not fail. `cargo doc` gives no warning. `Cargo.lock` is
 unchanged.
+
+## Addendum 54 — 2026-12-10 (the check of the fixes of the WP25 review: F334–F336)
+
+Numbered in the lane that built WP25, like addendum 53.
+
+The fixes of the review of WP25 (`c18d577`, `95e3d0c`, `f67f24b`) were
+checked in their turn, and the check found two things: a refusal that
+breaks the rule the fix had just stated, and the exposure of F320 still
+reachable through the one command the binary has that reads a file.
+Each was checked against the code and by running the binary before
+anything was changed. Both are confirmed and neither is rejected. One
+more thing was found while the second was checked (F336); it is not
+resolved and is put to the owner. What changed is in `deviations.md`,
+W25-6, in ADR 0060 (difference 14), and in the commits `7a9b25c` (the
+configuration) and `f31877c` (the command).
+
+- **F334 (MINOR; introduced by the fix of F320: one refusal repeats a
+  value of the file)** — `docs/configuration.md`, the module
+  documentation of `config` and ADR 0060 state, without exception,
+  that no refusal repeats a value of the file. `publisher_files`
+  answered two `[[publisher]]` tables with one `key_file` by the path:
+  `key_file = "S3CR3T"` stated twice gave `publisher.key_file:
+  /etc/pubsub/S3CR3T is stated twice`. The property
+  `no_refusal_shows_a_value_of_the_file` could not see it:
+  `collect_leaves` skipped the array of the publishers' tables, and a
+  mark put in one table is not a value stated twice. Checked:
+  confirmed by a test written first, and by the property once it could
+  reach the tables, which failed on its ninth case with the path in
+  the message. Every other refusal of `validate.rs` was read for a
+  value: the four that pass on another error's text (`check_base_url`,
+  `Ratio`, `ControlAddr`, `RecoveryConfig::validate`) pass on sentences
+  that hold none. **Resolution**: the refusal names the two tables by
+  their places in the file, counted from 1, and no path ("tables 2 and
+  4 of [[publisher]] name one file; a key file is stated once"). The
+  property walks the keys of an array's tables, draws one of them in
+  half its cases and puts the mark at that table alone or at the same
+  key of every table of the array. The rule now holds as the three
+  documents state it, and they state how a value stated twice is
+  refused.
+
+- **F335 (MAJOR; the class of F320, left open by its scope: `prototype`
+  prints a secret key file that is named as a registry file)** — the
+  loaders of the registry files
+  (`subscription_registry/in_memory.rs`, `topic_registry/in_memory.rs`)
+  refuse text their parser did not read with `ConfigError::Parse`, and
+  `prototype` printed it. Checked: confirmed with a build of `f67f24b`.
+  `pubsub-node key generate --out node.sk`, then `pubsub-node prototype
+  --self-id a --subscription-list node.sk --topic-registry node.sk`,
+  exits 2 and writes "failed to parse TOML config "node.sk": TOML parse
+  error at line 1, column 69", the line of the file, which is the whole
+  key, and "expected `.`, `=`"; the same with a subscription list that
+  can be read and the key file as the topic registry. Addendum 53 and
+  ADR 0060 (difference 13) said that no command calls `load` yet and
+  that the loaders keep `Parse`; neither weighed that the binary which
+  now makes secret key files has a command that reads any file as a
+  registry file. DESIGN 17, "never logged", was not held by the binary.
+  The loaders are older than the package and unchanged by it, and what
+  they return is specified by features 001, 002 and 013 ("an unknown
+  field ⇒ `ConfigError::Parse`") and held by their tests; the
+  prototype profile is to keep what it does. **Resolution**: at the
+  command, which is the package's. `prototype` passes a loader's
+  refusal through `config::without_the_text`, which gives a `Parse`
+  back as a `Syntax`: the file, the line and the column, and the
+  parser's sentence without the value it found, on one line; every
+  other refusal and every exit code is as it was. The loaders are not
+  changed, and a caller of the library that prints their `Parse` shows
+  the file. Two process tests were written first and failed; four
+  tests hold the function; six single changes to it and to the two
+  places it is called at each fail a test. Whether the loaders
+  themselves should change is put to the owner (ADR 0060, difference
+  14). This departs from DESIGN 15.1, "runs today's `main` body", in
+  what one refusal looks like.
+
+- **F336 (not graded here; found while F335 was checked: two more
+  places where a secret key named or written by mistake is printed)**
+  — neither is of the package's code, and neither is resolved.
+  (a) A topic registry whose `publishers` holds an entry that is not
+  hexadecimal digits is refused with the entry: with the text of a
+  secret key file there, `prototype` writes "invalid publisher key in
+  topic-registry file: …: invalid hex string "pubsub_sk1…"", the whole
+  key. A node or a topic stated twice is printed with its name. These
+  are the loaders' own sentences with the value in them
+  (`InvalidPublisherKey`, `DuplicateSubscriptionEntry`,
+  `DuplicateTopicEntry`); the command cannot cut the value out of them
+  without guessing at their wording, and the remedy is in the loaders.
+  (b) The `experiments` binary prints a sweep description it cannot
+  parse with the parser's own error (`SweepConfigError::Parse`):
+  `experiments --config node.sk --out …` exits 2 and writes the key
+  file's line. Checked: both by running the binaries. **Not resolved**:
+  (a) changes what the prototype profile's loaders say, and (b) what
+  the experiments framework says, and both are held to what they do;
+  it is the owner's to decide whether "never logged" is to hold for a
+  key that is written into a registry file, and for the second binary
+  of the crate.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,418 tests pass in the library (2,413
+before: five of the configuration), 20 in `tests/cli_commands.rs` (18
+before), the other test binaries as they were, and the six of the pin
+with their recorded digests. The whole suite was run three times for
+these commits and F333 did not fail in them. `cargo doc` gives no
+warning. `Cargo.lock` is unchanged.

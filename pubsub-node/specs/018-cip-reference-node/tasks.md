@@ -2610,6 +2610,11 @@ unconditional (ADR 0054, difference 38).
       passed with four numbers left out of the digest; a second
       property changes one number at a time. Two bounds had no test of
       their accepted edge and have one (`deviations.md`, W25-5).
+      After the check of those fixes (addendum 54, F334–F336): five
+      tests of the configuration and two process tests are added, which
+      makes 80, 16 and 20. The property that no refusal shows a value
+      of the file did not reach the tables of `[[publisher]]`, and does
+      (`deviations.md`, W25-6).
 - [x] T092 [US6] Implement. Scope: DESIGN 15.1, 15.2, 18 (`serde_json`
       unconditional, feature table); App E 2.2, 2.3. The `prototype`
       subcommand is today's `main` moved; `key generate | show |
@@ -2657,6 +2662,17 @@ unconditional (ADR 0054, difference 38).
       `transport.limits.max_frame_payload`; a second indexer compared by
       scheme, host, port and path; no token file, socket or node's
       directory at the path of a secret key file).
+      After the check of those fixes (addendum 54, F334–F336; commits
+      `7a9b25c`, `f31877c`): all three gates pass and `cargo doc` gives
+      no warning; 2,418 tests in the library, 20 in
+      `tests/cli_commands.rs`, the six pin tests with their recorded
+      digests, `Cargo.lock` unchanged. ADR 0060 has fourteen
+      differences: a `[[publisher]]` key file stated twice is refused
+      by the places of its two tables and not by its path (4), and
+      `prototype` prints a registry file its loader could not parse
+      without the file's text (14). Three things are put to the owner
+      there: the loaders' own `Parse`, a secret key written into a
+      registry file, and the `experiments` binary.
 
 ---
 
@@ -2914,9 +2930,14 @@ what it still has to do with it (ADR 0060, "As built by WP25").
 exit code 2 (`cli::EXIT_USAGE`). The configuration opens no file but its
 own: the key files, the data directory and the token file are paths, and
 that they exist and can be used is found at start. Since the review of
-WP25 (F320) no `ConfigError` of `load` repeats a value of the file, in
-its message or in its debug form, so the error can be printed and logged
-as it is; text that is not a configuration is `ConfigError::Syntax`.
+WP25 (F320, and F334 for a key file stated twice) no `ConfigError` of
+`load` repeats a value of the file, in its message or in its debug form,
+so the error can be printed and logged as it is; text that is not a
+configuration is `ConfigError::Syntax`. A `ConfigError` of another
+reader of TOML is not so: the registry loaders of the prototype profile
+return `Parse`, which holds the file's text, and a command that prints
+one passes it through `config::without_the_text` first, as `prototype`
+does (F335).
 `limits.max_frame_payload` is at least `config::MIN_FRAME_PAYLOAD`
 (F323).
 
