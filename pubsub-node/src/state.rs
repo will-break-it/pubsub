@@ -1811,6 +1811,10 @@ pub use status::{
     CoreStatus, EpochView, LinkStatus, PolicyKind, PopulationRange, TopicStatus, MAX_REVOKED_SHOWN,
 };
 
+// What the node answers its application about one stream.
+mod queries;
+pub use queries::RetainedPage;
+
 // Synchronous state-machine tests: construct a NodeState, apply scripted
 // events, assert on state and returned effects after each step. No async
 // runtime, no channels, no tasks; never asserts on log output (constitution:

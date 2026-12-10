@@ -198,7 +198,7 @@ pub use network::{
     InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, TcpConfig, TcpNetwork,
     TransportError, TransportLimits, TransportStats,
 };
-pub use node::{Node, NodeParts};
+pub use node::{Node, NodeHandle, NodeParts};
 pub use peer::{PeerId, PeerIdError};
 pub use profile::{CipProfile, DeploymentId, DeploymentIdError, Profile, ProfileError};
 pub use received::{Origin, ReceivedDelivery};
@@ -210,7 +210,8 @@ pub use recovery::{
 };
 pub use state::{
     CoreStatus, DropCause, EpochConfig, EpochPhase, EpochStatus, EpochView, LinkStatus, PolicyKind,
-    PopulationRange, PublishOutcome, PublishRejection, TopicStatus, MAX_REVOKED_SHOWN,
+    PopulationRange, PublishOutcome, PublishRejection, RetainedPage, TopicStatus,
+    MAX_REVOKED_SHOWN,
 };
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{
