@@ -134,6 +134,9 @@ What the rules are:
 - **No secret is a value of the file.** Key files and the token file are
   named by path, the indexer's token by the name of an environment
   variable.
+- **No refusal repeats a value of the file.** What a node is handed as
+  its configuration may be a key file or a token file, and a secret may
+  have been written where a name belongs (difference 13 below).
 
 The ten values of the profile have a digest, shown by the local
 interface's `hello` and by the status so that operators can compare nodes:
@@ -196,7 +199,8 @@ No other dependency is added by WP25. `tokio`'s `net`, `io-util` and
 - `src/config/{mod,raw,validate}.rs`: `NodeConfig` and its sections,
   `load` and `parse`, `ProfileSection::digest`.
 - `src/error.rs`: `ConfigError` gains `Invalid`, `MissingFor`,
-  `NotAllowedFor`, `IndexerNotBuilt` and `FileTooLarge`.
+  `NotAllowedFor`, `IndexerNotBuilt`, `FileTooLarge` and, since the
+  review of the package, `Syntax`.
 - `tests/fixtures/config/`: three files the tests read into exact values.
 - `docs/configuration.md`: every key, for an operator.
 
@@ -220,7 +224,13 @@ digits.
 
 With `--public-out`, the path is looked at before a key is made, so that a
 path that is taken does not leave a new secret key behind without its
-public file. If the public file cannot be written after the secret file
+public file. The two paths may not name one file, and that is decided
+with the directory of each resolved, so that `a.sk` beside `./a.sk`, a
+path through `..` and a path through a link to the directory are refused
+before a key is made (since the review of the package: the comparison was
+of the two spellings, and another spelling of the secret file's path
+wrote the secret key file and then failed on the public one). If the
+public file cannot be written after the secret file
 was (its directory is gone, say), the public key is still printed, the
 message names the secret key file that now exists, and the command exits
 with 2: the key is not lost and the failure is not hidden.
@@ -283,6 +293,16 @@ that cannot be written to standard output exits with 1.
      most 1,024, endpoints and addresses of one dial at most 64, a queue
      at most 1,048,576 frames and one gibibyte, and at least one frame of
      the largest size; a rate is between 1 and 2^40 in each part;
+   - `transport.limits.max_frame_payload` is at least 263,168
+     (`config::MIN_FRAME_PAYLOAD`, `recovery::MAX_RESPONSE_BYTES` and
+     1,024, the figure `design/recovery.md` asks of the transport's frame
+     cap) and at most the protocol's 1,048,576. As first built the key
+     took any value from 1, and a file could make a node that closes the
+     session of every honest peer that sends it a message of the largest
+     payload or a full recovery response. With the floor no value a file
+     can state refuses a frame the protocol makes; a test builds the
+     longest catch-up response, the longest range response and the
+     longest published message and measures their frames against it;
    - `node.worker_threads` is between 1 and 1,024;
    - at most 256 `[[publisher]]` tables, and no file twice;
    - `profile.beacon_bias_bits` is at most 256, the length of the epoch
@@ -297,9 +317,27 @@ that cannot be written to standard output exits with 1.
    - `chain.indexer_token_env` has the form of a variable's name, so that a
      token pasted where the name belongs is refused, and the refusal does
      not repeat the value;
-   - `chain.indexer_url_secondary` is another address than `indexer_url`;
+   - `chain.indexer_url_secondary` is another address than `indexer_url`:
+     another scheme, host, port or path, where a host's name is compared
+     without regard to letter case, an IPv6 address by its value, and a
+     port that is not written is the scheme's (as first built the two
+     kept strings were compared, and the first indexer written with
+     another letter case or with `:443` passed as a second). Two
+     different addresses that lead to one server are not found: that is
+     not the file's to know;
    - `control.token_file` is refused with a Unix socket, where it would be
-     read by nothing.
+     read by nothing;
+   - `control.token_file`, the path of a Unix control socket (stated, or
+     `control.sock` in the node's directory) and `node.data_dir` are not
+     the path of a secret key file, `node.key_file` or a publisher's
+     (added by the review of the package). What the token file holds is
+     presented by every client of a TCP control address to whatever
+     listens there (DESIGN 15.4), so a key file named as the token file
+     would be sent as a token. The paths are compared as the file states
+     them, resolved against its directory, component by component, as the
+     publishers' files are compared with each other; a link or a `..`
+     that leads two paths to one file is not followed, since the
+     configuration opens no file but its own.
 
    `epoch.max_hold_epochs` has no bound, as the engine has none.
    `docs/configuration.md` says what a long hold costs.
@@ -351,6 +389,29 @@ that cannot be written to standard output exits with 1.
     tests of this package start the binary with the standard library. The
     feature comes with the packages whose harness needs it.
 
+13. **Text that is not a configuration is `ConfigError::Syntax`, not
+    `ConfigError::Parse`** (added by the review of the package).
+    `design/runtime-devnet.md` 2.3 has "an unknown key anywhere is
+    `ConfigError::Parse`", the variant of the registry loaders, which
+    holds the parser's own error. That error keeps the whole text of the
+    file and shows the line it stopped at, and `config::load` reads any
+    regular file of UTF-8 text: a secret key file named as the
+    configuration was printed in full, and so was a token written under a
+    key of the wrong name or type. DESIGN 17 has "never logged" for a
+    secret key. `Syntax { path, at, message }` holds the file, the line
+    and the column (counted from 1, the column in characters), and the
+    parser's sentence without the value it found: of a sentence that
+    repeats a value ("invalid type", "invalid value", "unknown variant")
+    only what was expected is kept, cut at the last "expected" so that a
+    value which holds the word is not let through. A key that no table
+    takes, one that is missing and one stated twice are named: an
+    operator needs them, and a key's name is not where a secret is
+    written. The debug form has the same three fields and no more. What
+    remains: text of the shape `name = value` that is no configuration
+    has its `name` shown, as a key no table takes; its value is not
+    shown. The registry loaders of the prototype profile keep `Parse`
+    and their messages, which are unchanged.
+
 ### How the tests were shown to be able to fail
 
 The tests of the command line (`tests/cli_commands.rs`) were written
@@ -370,6 +431,22 @@ digests by a separate program from the formula above, and the public key,
 the Bech32 text and the registration proof of the seed of 32 bytes `0x01`
 by another Ed25519 implementation. Ed25519 signatures are deterministic,
 so the proof is one value.
+
+The review of the package then found what that run had missed, and the
+two sentences above say more than was so. "A test at both edges"
+(difference 4) did not hold for two bounds: a name of 128 characters for
+the token's variable and a redial interval of one slot were refused by no
+test when the code refused them, and "none of which survived" was true of
+the 48 changes made and not of these two, which were not among them. The
+property of the digest replaced nine parts of a profile by those of
+another and passed with either end of the population range, or either
+term of a fraction, left out of the digest: only the pinned vectors
+caught those. Both are corrected (`analysis.md`, addendum 53;
+`deviations.md`, W25-5): the two accepted edges are tested, and a second
+property changes one number of the profile at a time, each term of each
+fraction and each end of the range by itself, and fails for each of nine
+lines taken out of the digest, four of which the first property let
+pass.
 
 ## Consequences
 
@@ -394,6 +471,13 @@ so the proof is one value.
 - `key generate` followed by a crash between the two files can leave a
   secret key file without its public file. `key show` prints the public
   key of any secret key file, so nothing is lost.
+- A refusal of a file that is not TOML, or whose value is of the wrong
+  type, says where and what was expected and not what was found. An
+  operator reads the place in the file. That costs a glance at the file
+  and keeps a key or a token out of a terminal and out of a log.
+- A file with `transport.limits.max_frame_payload` below 263,168, which
+  the package first accepted, is refused. No fixture or documented
+  example but the every-key fixture stated one.
 
 ## Alternatives considered
 

@@ -4465,3 +4465,246 @@ amended.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 2,286 tests pass in the library (2,275 before), and
 the six of the pin with their recorded digests.
+
+## Addendum 53 — 2026-12-10 (the review of WP25: F320–F332; and F333, found by the gates)
+
+Numbered in the lane that built WP25.
+
+The review of WP25 (`5835266` to `e80f523`) made seventeen findings.
+Several say the same thing from different reviewers; counted once they
+are thirteen, two of them major. Each was checked against the code, the
+design and the CIP before anything was changed: by a test written first
+and seen to fail where the finding is of what the code does, and by a
+single change to the code that the tests let pass where the finding is
+of a test. All thirteen are confirmed, one of them in part (F329).
+None is rejected and none is deferred. What changed is in
+`deviations.md`, W25-5, in ADR 0060, and in the commits `c18d577`
+(the configuration) and `95e3d0c` (the commands).
+
+- **F320 (MAJOR; a refusal of the configuration shows what the file
+  holds)** — `parse_at` wrapped the parser's error in
+  `ConfigError::Parse`, whose message is the parser's and whose debug
+  form holds the parser's copy of the whole text. `config::load` reads
+  any regular file of UTF-8 text. DESIGN 17 has "never logged" for a
+  secret key, and the module said that the file holds no secret, which
+  says nothing of a file that is not the configuration. Checked:
+  confirmed by three tests written first. A key file written by
+  `write_new_secret` and read by `load` gave a message with the whole
+  `pubsub_sk1…` text, and a debug form that holds it; `indexer_token =
+  "s3cr3t-bearer-value"` in the preview file gave the line; a value of
+  the wrong type gave the value in the parser's sentence. No command
+  calls `load` yet; `run` and `ctl` will. **Resolution**:
+  `ConfigError::Syntax { path, at, message }` for a node's
+  configuration: the file, the line and column, and the parser's
+  sentence without the value it found (ADR 0060, difference 13). A
+  sentence that repeats a value keeps only what was expected, cut at
+  the last "expected", so that a value which holds the word is not let
+  through; a test states such a value. A key no table takes is still
+  named. A property puts a marked text or number at any key of the
+  every-key file and finds the mark in no refusal. `ConfigError::Parse`
+  stays for the registry loaders of the prototype profile, whose
+  messages do not change. This departs from `design/runtime-devnet.md`
+  2.3, which names `Parse` for an unknown key.
+
+- **F321 (MAJOR; the page for operators gives the digest's length
+  prefix as eight bytes)** — found twice. `docs/configuration.md` said
+  "`LP(x)` is the length of `x` as such a `u64`". The crate's prefix is
+  four bytes (`cip::lp::lp_into`; DESIGN 4; the CIP, "Canonical
+  encoding and domain separation"). Checked: confirmed by computing the
+  digest of the page's own small file outside the crate, with four
+  bytes `c3f5d9c8…67a753`, which is the value the page quotes and the
+  test pins, and with eight `bf9d9468…927c99e6`. The page is the only
+  definition of the digest an operator reads, and comparing digests is
+  what the digest is for. **Resolution**: the page says four bytes,
+  and gives the prefix of the tag in hexadecimal digits. The code and
+  ADR 0060 were right and are unchanged.
+
+- **F322 (MINOR; the second indexer was compared with the first by
+  spelling)** — found twice. `check_base_url` returns the authority as
+  written, and the rule of ADR 0060 (difference 4) compared the two
+  kept strings. Checked: confirmed by the test, written first:
+  `https://PREVIEW.koios.rest/api/v1` and
+  `https://preview.koios.rest:443/api/v1` were each accepted beside
+  `https://preview.koios.rest/api/v1`. The cross-check of DESIGN 11.9
+  then asks one indexer twice. **Resolution**: the two are compared by
+  scheme, host, port and path: a name without regard to letter case, an
+  IPv6 address by its value, a port that is not written as its
+  scheme's. A path is compared as written. `check_base_url`, which
+  another package owns and the reader uses, is not changed, and the
+  addresses are kept as before. Two different addresses of one server
+  are not found, and the page says that choosing two parties is the
+  operator's.
+
+- **F323 (MINOR; the frame size was taken from 1)** — found twice.
+  `transport.limits.max_frame_payload` had the range 1 to 1,048,576.
+  A reader refuses a longer frame as `BadLength` and closes the
+  session, and `send` refuses a longer message as `NotEncodable`, so a
+  node with a limit below a frame its peers send closes the session of
+  every honest peer that sends one and forwards nothing of that size:
+  a message of the largest payload is 65,728 bytes encoded, a recovery
+  response up to 262,144 bytes of messages. Checked: confirmed; 1,
+  1,000 and the fixture's own 70,000 were accepted. `wire` already
+  says of the limit that it is "the same in every node of a
+  deployment". **Resolution**: the key has a floor,
+  `config::MIN_FRAME_PAYLOAD` = `recovery::MAX_RESPONSE_BYTES` + 1,024
+  = 263,168, which is the figure `design/recovery.md` asks of the
+  transport's frame cap ("From area C"). A test builds the longest
+  catch-up response (128 heads and a next page), the longest range
+  response (64 and 64 messages) and the longest published message,
+  each accepted by its own `validate`, and holds each frame to the
+  floor. The fixture states 300,000 and its queues follow. Recovery
+  has no key that turns it off, so the floor does not depend on one.
+
+- **F324 (MINOR; a key file could be named where another path
+  belongs)** — `control.token_file`, the path of a Unix control socket
+  and `node.data_dir` were each accepted at the path of
+  `node.key_file` or of a publisher's key file. Checked: confirmed by
+  the test, written first. By DESIGN 15.4 a client of a TCP control
+  address sends the content of the token file on its first line, so
+  with the node's key file there the token is the secret key's text,
+  sent to whatever holds the port. The interface is not built yet
+  (WP27, WP30); the acceptance is what was verified. **Resolution**:
+  the three are refused at the path of any secret key file the file
+  names, the default socket in the node's directory included. Paths
+  are compared as stated and resolved against the file's directory,
+  component by component, as the publishers' files are compared with
+  each other; the configuration opens no file but its own, so a link
+  or a `..` that leads two paths to one file is not followed. WP27,
+  which reads the token file, is told so (`tasks.md`).
+
+- **F325 (MINOR; `key generate` took two spellings of one path for two
+  files)** — `--out a.sk --public-out ./a.sk` passed the comparison
+  and the look at the public path, wrote the secret key file, printed
+  the public key, failed on the public file and exited with 2, leaving
+  the key file. No key was replaced or shown. Checked: confirmed by a
+  process test and a unit test, written first. **Resolution**: the
+  two paths are compared with the directory of each resolved by the
+  system, before a key is made, so a leading `./`, a path through `..`
+  and a path through a link to the directory are found. On a file
+  system that takes two letter cases for one name, two such names are
+  not found; the late failure still prints the key and names the file
+  that was written.
+
+- **F326 (MINOR; the digest's sensitivity was tested by parts, not by
+  field)** — PLAN has "its sensitivity to each field".
+  `the_digest_changes_with_each_part_of_the_profile` replaced the
+  population range whole and each fraction whole by those of another
+  profile. Checked: confirmed by nine single changes to
+  `ProfileSection::digest`, each a line taken out. The property passed
+  with the numerators, the denominators, the lower end and the upper
+  end of the population left out, four of the nine; the pinned vectors
+  caught all four. **Resolution**: a second property,
+  `the_digest_changes_with_each_single_number_of_the_profile`, changes
+  one number at a time in every case: each term of each fraction with
+  the other in lowest terms as it was, each end of the range, the
+  count of identities apart from whether there is one. It fails for
+  each of the nine. The first property stays for the direction it
+  alone tests (equal parts, equal digest).
+
+- **F327 (MINOR; two bounds were tested on the refused side only, and
+  the records said otherwise)** — ADR 0060 (difference 4) has "each
+  with a test at both edges" and W25-2 "none survived". The review
+  made two single changes that every test let pass: the length of the
+  name of the token's variable held to below 128, and a redial
+  interval of one slot refused. Checked: confirmed by reading; no test
+  stated a name of 128 characters or an interval of one slot.
+  **Resolution**: both are tested as accepted, and each of the two
+  changes, made here after that, fails the test that gained the edge
+  and no other. ADR 0060 and W25-2 say what the first run had not
+  covered.
+
+- **F328 (MINOR; an assertion compared a constant with a constant)** —
+  `assert_eq!(TABLES.len() + 1, 12)` beside an array declared with
+  eleven entries. A table added to the format would have had to be
+  stated by the fixture and not walked by the tests of unknown keys.
+  Checked: confirmed by reading. **Resolution**: the tables walked are
+  compared with the tables of the every-key fixture, found by walking
+  it, which the lines before hold to the keys of the raw structures;
+  the one array of tables is asserted to be `publisher`. The property
+  of unknown keys takes its range from the list.
+
+- **F329 (MINOR; the exits of the moved prototype command were tested
+  for one case)** — confirmed in part. No process test read both
+  files, reached the topic registry's failure, or interrupted a
+  running prototype. Checked: confirmed by two single changes (the
+  code of the topic registry's failure; the code after an interrupt),
+  each of which fails one of the two tests added and none of the
+  fourteen there were. **Resolution**: two process tests. A readable subscription list with a topic registry that is
+  not there exits 2 and names the file. A prototype started with the
+  two fixtures is interrupted and exits 0; the test sends the signal
+  once `/proc` shows that the process catches it, and again until the
+  process ends, since a signal sent before the handler is installed
+  would end the process as the system ends any. It is compiled on
+  Linux only. What stays untested, and why: the failure of the
+  strategies and of the node's construction, which by reading no flags
+  that pass the check reach; and that `node.shutdown().await` stands
+  where `drop(node)` stood, which one node in one process with an
+  in-memory network shows to nobody outside it. A change back to
+  `drop` passes every test.
+
+- **F330 (MINOR; the crate documentation said two things that were
+  not so)** — found twice. "A key the node would not act on is an
+  error" (`lib.rs`, `config/mod.rs`) beside eighteen limits and a seed
+  that are read and acted on by nothing; and `cli` listed with
+  `prototype` alone, where `key` came a commit later. Checked:
+  confirmed. **Resolution**: "a key the format does not know", with
+  the exception named and linked (`PendingTransportLimits`,
+  `TransportSection::jitter_seed`); `key` and its three commands are
+  in the entry.
+
+- **F331 (MINOR; the program's help began with a sentence about the
+  type)** — clap took the documentation line of `Cli`, "The command
+  line of `pubsub-node`", for the description. Checked: confirmed by
+  running `--help`. **Resolution**: the description is stated, "The
+  pubsub node: its key files, and the single-process prototype", a
+  process test holds the first line of the help to it, and the
+  packages that add `run`, `devnet` and `ctl` extend it.
+
+- **F332 (MINOR; the count of tests before the package was wrong in
+  the records)** — T094 and W25-2 gave the library 2,322 tests before
+  the package and 81 gained. Checked: the six flag tests were in
+  `src/main.rs` at `6283c1f` (six `#[test]` there) and were moved into
+  the library by the package's first commit, and 66, 15 and 6 are 87,
+  not 81. The library's count at `6283c1f` was not taken again here;
+  2,403 less 87 is the 2,316 the review counted on an extract of that
+  commit. **Resolution**: the records say library 2,316 and binary 6
+  before, library 2,403 and binary 0 after the package.
+
+One more thing was found, by the gates and not by the review, and it
+is not of this package:
+
+- **F333 (not graded here; a property of WP23 has a case that fails,
+  and the test gate is not reliably green)** — of five runs of the
+  whole suite made for these fixes, four passed and one failed in
+  `state::tests::cip_session_pairs::two_nodes_come_to_hold_the_same_links_whatever_becomes_of_their_sessions`
+  (`4b9f04e`, 2,000 cases drawn anew in each run). The case, as the
+  property shrank it: `picks = (1, 0), steps = [Complete { which: 0 },
+  Write { at: 0 }, Read { at: 1, which: 0 }, DiesAt { at: 0 },
+  Tick { at: 0, by: 1 }, DiesAt { at: 0 }]`, after which the smaller
+  key holds its link on the topic as active and the larger key holds
+  nothing: "topic 1: (Some(Active), true) at the smaller key, (None,
+  false) at the larger". Checked: it is a case and not chance. With the
+  line proptest wrote for it in
+  `proptest-regressions/state/tests/cip_session_pairs.txt`,
+
+  `cc ea858a0d0c5525789c7796ca0ad973155e67eed0a8254e63aa5596727fe183d8`
+
+  the test fails in every run. WP25 changed nothing under `src/state`
+  or `src/network` (`git diff 6283c1f..HEAD` is empty there), so the
+  case fails at the package's starting commit as well. Whether the
+  model of the network in that test file takes a step the transport
+  cannot (the session dies a second time at the same end after a tick)
+  or the state keeps a link it should let go was not looked into here.
+  **Not resolved**: it is the property of another package, in the
+  other lane's hands with WP24 building on it, and this task is the
+  review of WP25. The file proptest wrote is not in the tree: with it
+  every run of the gates fails. Whoever takes the finding puts the line
+  above in that file to have the case back.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,413 tests pass in the library (2,403
+before: nine of the configuration, one of the key commands), 18 in
+`tests/cli_commands.rs` (14 before), the other test binaries as they
+were, and the six of the pin with their recorded digests, in the runs
+that F333 did not fail. `cargo doc` gives no warning. `Cargo.lock` is
+unchanged.

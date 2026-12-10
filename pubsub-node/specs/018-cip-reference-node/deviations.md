@@ -9257,6 +9257,13 @@ ADR 0060, "Where the design documents differ, and what was built":
   made at least one test fail, and the test that failed was one written
   for the rule changed. None survived. One check was found to be covered twice and simplified
   (the length of a hash is what `hex::decode_to_slice` checks).
+  *Corrected by the review of the package (W25-5, F326, F327)*: none of
+  the 48 survived, and the 48 were not all there was. Two bounds moved
+  by one were not among them and passed every test (the longest name of
+  the token's variable; a redial interval of one slot), and of the
+  parts of the digest left out, the ones tried were caught by the
+  pinned vectors and not by the property written for the purpose,
+  which let four pass.
 - **The key commands.** The unit tests of `src/cli/key.rs` were written
   with the module. Fifteen single changes, each run by itself: the two
   files of `generate` allowed to be one; the public file's path not
@@ -9278,7 +9285,12 @@ ADR 0060, "Where the design documents differ, and what was built":
 - **Counts.** 66 tests of the configuration, of which seven are
   properties; 15 of the key commands; the six flag tests of the
   prototype, moved; 14 process tests. 2,403 tests pass in the library
-  where 2,322 did, and the gates pass at each of the package's commits.
+  where 2,316 did, and none in the binary where six did: the six flag
+  tests were tests of `src/main.rs` at `6283c1f` and are tests of the
+  library since the package's first commit. The library gained 87 (66,
+  15 and the 6 moved). The gates pass at each of the package's
+  commits. *Corrected by the review of the package (F332)*: this entry
+  had "where 2,322 did", which is the library after the first commit.
 
 ### W25-3 — a commit message that names a crate wrongly
 
@@ -9304,7 +9316,137 @@ change.
   names. `tasks.md` has the note.
 - **WP27**: the token file is a path in the configuration. Reading it
   with a bound, its mode, and comparing a token are the interface's.
+  Since the review (W25-5) the configuration refuses a token file, a
+  socket and a node's directory at the stated path of a secret key
+  file. It follows no link and opens nothing, so the interface, which
+  opens the token file, is where a file that *is* a key file by
+  another path can still be refused (by what it holds: the text of a
+  secret key begins with `pubsub_sk`).
 - **WP28, WP29, WP30**: `Run`, `Devnet` and `Ctl` in `cli::Command`.
 - **Not decided here**: whether a file may one day state a key this
   version does not know and be read all the same (a file shared between
   versions). Today it is refused, as DESIGN 15.2 has it.
+
+### W25-5 — the review of the package: what it found and what changed
+
+Seventeen findings from the reviewers, thirteen once those that say
+the same thing are counted once: F320 to F332 in `analysis.md`
+(addendum 53), two of them major. Each was checked against the code,
+the design and the CIP before anything was changed. All thirteen are
+confirmed, F329 in part. The code and the tests changed in two commits
+(`c18d577`, the configuration; `95e3d0c`, the commands); the records
+in the one after them. ADR 0060 has the corrections to the design
+(difference 4, extended; difference 13, new).
+
+- **The major in the code** (F320). A refusal of text that is not a
+  configuration showed the text. `ConfigError::Parse` holds the
+  parser's error, whose message has the line it stopped at and whose
+  debug form has the whole file, and `load` reads any regular file of
+  UTF-8 text: a secret key file named as the configuration was shown
+  in full. Three tests were written first and failed on the code as it
+  was. A node's configuration is now refused with
+  `ConfigError::Syntax`: the file, the line and the column (from 1,
+  the column in characters), and the parser's sentence without the
+  value it found. Which sentences repeat a value was read in the
+  parser's source (`toml` 0.8.23, `toml_edit` 0.22.27): serde's
+  "invalid type", "invalid value" and "unknown variant" do, and they
+  end in what was expected; the others name keys and tables at the
+  most. The three are cut at the *last* "expected", since a value can
+  hold the word. Because the list was read from one version of the
+  parser, a property guards the next: a marked text or number put at
+  any key of the every-key file is in no refusal. **This departs from
+  `design/runtime-devnet.md` 2.3**, which has "an unknown key anywhere
+  is `ConfigError::Parse`". The registry loaders of the prototype
+  profile keep `Parse`, and what they print is unchanged.
+- **The major in the page** (F321). `docs/configuration.md` gave the
+  digest's length prefix as eight bytes. It is four. Recomputed outside
+  the crate for the page's own file, both ways; only four bytes give
+  the digest the page quotes.
+- **Three rules a file slipped past** (F322, F323, F324), each with a
+  test written first and seen to fail (the three rules were then taken
+  out together and the three tests failed, each for its rule).
+  - The second indexer is compared with the first by scheme, host, port
+    and path, not as two strings. `chain::koios::check_base_url`, which
+    WP37 owns and the reader uses, is not changed.
+  - `transport.limits.max_frame_payload` has a floor of 263,168 bytes
+    (`config::MIN_FRAME_PAYLOAD`). The figure is the design's own
+    (`design/recovery.md`, "From area C": the frame cap is at least
+    `MAX_RESPONSE_BYTES + 1,024`), and a test measures the longest
+    response of each kind and the longest published message against
+    it. The every-key fixture stated 70,000, below a recovery response,
+    and states 300,000; its four queues follow, since a queue has room
+    for one frame. **A file that states a smaller frame size was
+    accepted by the package as first built and is refused now.** The
+    transport's own `effective()` still takes any value from 1 for a
+    `TransportLimits` built in code, which the tests of the transport
+    use; the floor is the file format's.
+  - The token file, the control socket and the node's directory are
+    refused at the stated path of a secret key file. The comparison is
+    of paths as the file states them; W25-4 has what that leaves to
+    WP27.
+- **`key generate`** (F325) compares its two paths with the directory
+  of each resolved by the system. What it does not find: two names
+  that differ in letter case on a file system that takes them for one.
+  The command then fails late, as before the fix: the key is printed
+  and the message names the file that was written.
+- **Tests that could not fail** (F326, F327, F328). The first was
+  shown here by single changes to the code that the property let
+  pass; the second by the review's two changes and by reading; the
+  third by reading. After the tests were changed, each change fails.
+  - Nine lines taken out of `ProfileSection::digest`, one at a time:
+    the property of the package passed with four of them (the
+    numerators, the denominators, either end of the population). The
+    new property fails for each of the nine. It needs fractions either
+    of whose terms can change alone, so it draws none that is zero or
+    a half, and a range of more than one number.
+  - `name.len() <= 128` made `<`, and `slots == 0` made `slots <= 1`:
+    no test stated either accepted edge, and each change now fails the
+    test that gained it.
+  - The count of tables was an array's length compared with itself
+    plus one. The list is now compared with the tables found in the
+    every-key fixture.
+- **The process tests of `prototype`** (F329): a topic registry that
+  cannot be read, and an interrupt of a running prototype. Two single
+  changes of an exit code fail one of the two new tests each, and
+  none of the fourteen there were. The interrupt test reads `/proc/<pid>/status` to see
+  that the process catches the signal before sending it, and sends it
+  again every few milliseconds until the process ends; it is compiled
+  on Linux only. Not tested, and said so: that `Node::shutdown` is
+  awaited where the node was dropped (a change back passes every
+  test: one node, in one process, on an in-memory network, has no
+  peer to be told), and the failures of the strategies and of the
+  node's construction, which no flags that pass the check were found
+  to reach.
+- **Words** (F330, F331, F332): the crate documentation says "a key
+  the format does not know" and names the keys that are read and not
+  acted on yet; `cli` lists `key`; the help begins with what the
+  program is; the counts of tests before the package are corrected in
+  W25-2 and in `tasks.md`.
+- **How the single changes were run.** In the checkout, one at a
+  time (the three rules of F322 to F324 together, each with a test of
+  its own), by a script that changes one file, runs the tests named
+  for the change and restores the file, the checkout's own build
+  directory being the only one the disk has room for. Twenty-one
+  changes: nine
+  to the digest, two edges, the frame floor moved by one, two to the
+  cutting of a value from a refusal, the three rules taken out, three
+  to the prototype's exits and one to the comparison of the key
+  command's paths. One survived, the change of `shutdown` back to
+  `drop`, as above. A property that fails writes a file under
+  `proptest-regressions/`; those the changes caused were removed, and
+  none is in the tree.
+- **A property of another package failed once in the gates** (F333).
+  `two_nodes_come_to_hold_the_same_links_whatever_becomes_of_their_sessions`
+  (WP23) failed in one of the five runs of the whole suite made here,
+  on a case it drew: the smaller key left with an active link and the
+  larger with none. The case fails in every run once proptest's line
+  for it is in `proptest-regressions/`; the line and the case are in
+  `analysis.md`, addendum 53. Nothing of this package touches the
+  state or the network, the case was not looked into here, and the
+  file is not in the tree, where it would fail the gates of every
+  commit. It is reported for the lane that holds WP23 and WP24.
+- **Counts.** 75 tests of the configuration (66 before), of which
+  nine are properties; 16 of the key commands (15); 18 process tests
+  (14). 2,413 tests pass in the library where 2,403 did. The six of
+  the pin pass with their recorded digests, and `Cargo.lock` is
+  unchanged.

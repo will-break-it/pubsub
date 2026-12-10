@@ -2603,6 +2603,13 @@ unconditional (ADR 0054, difference 38).
       could not compile before the code and were shown to fail by 48
       single changes to it, those of the key commands by 15
       (`deviations.md`, W25-2).
+      After the review of the package (addendum 53, F320–F332): nine
+      tests of the configuration, one of the key commands and four
+      process tests are added, which makes 75, 16 and 18. The property
+      of the digest's sensitivity changed parts and not fields, and
+      passed with four numbers left out of the digest; a second
+      property changes one number at a time. Two bounds had no test of
+      their accepted edge and have one (`deviations.md`, W25-5).
 - [x] T092 [US6] Implement. Scope: DESIGN 15.1, 15.2, 18 (`serde_json`
       unconditional, feature table); App E 2.2, 2.3. The `prototype`
       subcommand is today's `main` moved; `key generate | show |
@@ -2630,12 +2637,26 @@ unconditional (ADR 0054, difference 38).
       separate and untouched. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
       Done: the three gates pass, and `cargo doc` without a warning; 2,403
-      tests in the library where 2,322 were, 14 in `tests/cli_commands.rs`,
+      tests in the library where 2,316 were and none in the binary where
+      six were (the six flag tests moved; this line had 2,322, the
+      library after the package's first commit: F332), 14 in
+      `tests/cli_commands.rs`,
       a new test binary, the other test binaries as they were, the six pin
       tests with their recorded digests. `Cargo.lock` is unchanged. The
       corrections are in ADR 0060 ("As built by WP25", twelve differences);
       `deviations.md`, section WP25, has how the tests were shown to fail
       and what is left to later packages.
+      After the review of the package (addendum 53, F320–F332; commits
+      `c18d577`, `95e3d0c`): all three gates pass and `cargo doc` gives
+      no warning; 2,413 tests in the library, 18 in
+      `tests/cli_commands.rs`, the six pin tests with their recorded
+      digests, `Cargo.lock` unchanged. ADR 0060 has thirteen differences:
+      a refusal of text that is not a configuration is
+      `ConfigError::Syntax` and repeats no value of the file (13), and
+      difference 4 has three more rules (a floor of 263,168 bytes for
+      `transport.limits.max_frame_payload`; a second indexer compared by
+      scheme, host, port and path; no token file, socket or node's
+      directory at the path of a secret key file).
 
 ---
 
@@ -2787,6 +2808,13 @@ The token file is a path and nothing more: the configuration does not
 open it. Reading it (a bound on its size before it is read, its mode,
 what a token may consist of), comparing a presented token without a
 time that depends on it, and never logging it are this package's.
+Since the review of WP25 (F324) the configuration refuses a
+`token_file`, a socket path and a `data_dir` that is the stated path of
+a secret key file, the node's or a publisher's. It follows no link, so
+a token file that is a key file by another path passes it: this
+package, which opens the file, is where what the file holds can be
+looked at (the text of a secret key begins with `pubsub_sk`) and a key
+never sent as a token.
 `ProfileSection::digest` is the digest `hello` shows. `serde_json` is a
 dependency of every build since this package.
 
@@ -2885,7 +2913,12 @@ what it still has to do with it (ADR 0060, "As built by WP25").
 `config::load(path)` gives a `NodeConfig` or a `ConfigError`, which is
 exit code 2 (`cli::EXIT_USAGE`). The configuration opens no file but its
 own: the key files, the data directory and the token file are paths, and
-that they exist and can be used is found at start.
+that they exist and can be used is found at start. Since the review of
+WP25 (F320) no `ConfigError` of `load` repeats a value of the file, in
+its message or in its debug form, so the error can be printed and logged
+as it is; text that is not a configuration is `ConfigError::Syntax`.
+`limits.max_frame_payload` is at least `config::MIN_FRAME_PAYLOAD`
+(F323).
 
 *The transport settings await mapping.* `NodeConfig.transport` is a
 `TransportSection { listen, allow_private_addresses, jitter_seed, limits,
