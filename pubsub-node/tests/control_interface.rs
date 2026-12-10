@@ -29,7 +29,7 @@ use pubsub_node::control::codec::{
     encode_request, message_to_cbor, refusal_of, render, status_view, Decoded, Line, LineReader,
     Reply,
 };
-use pubsub_node::control::token::{Challenge, Token};
+use pubsub_node::control::token::{Challenge, Ends, Token};
 use pubsub_node::control::{
     code, Ack, ChainView, ClientError, ControlClient, ControlError, ControlServer,
     EquivocationReply, EventStream, EvidenceView, GapView, GapsReply, Hello, Hex32, Hex8, HexBytes,
@@ -2084,21 +2084,6 @@ async fn a_tcp_connection_is_let_in_by_the_token_of_the_token_file() {
         assert_eq!(refused_and_closed(&mut raw).await.code, code::UNAUTHORIZED);
     }
 
-    // The proof, written by hand: the keyed hash of the challenge under
-    // the token.
-    let mut raw = raw_connection().await;
-    let asked = challenge_of(&mut raw).await;
-    let proof = Token::parse(token).expect("a token").proof(&asked);
-    raw.send(format!("{{\"proof\":\"{proof}\"}}\n{{\"cmd\":\"hello\"}}\n").as_bytes())
-        .await;
-    let line = soon("an answer", raw.lines.next(MAX_RESPONSE_LINE))
-        .await
-        .expect("read");
-    let Line::Complete(line) = line else {
-        panic!("an answer: {line:?}");
-    };
-    assert!(line.starts_with(br#"{"ok":true,"protocol":1,"#));
-
     // With a wrong one.
     let other_file = dir.path().join("other.token");
     private_file(&other_file, &format!("{}\n", "f".repeat(64)));
@@ -2137,6 +2122,64 @@ async fn a_tcp_connection_is_let_in_by_the_token_of_the_token_file() {
     .await
     .expect("connected");
     soon("hello", client.hello()).await.expect("let in");
+}
+
+// A client in another language writes the proof itself: the keyed hash,
+// under the token, of the challenge and of the two ends of the
+// connection as the socket that connected has them. It is taken on that
+// connection, and the proof of any other is not.
+#[tokio::test]
+async fn a_proof_written_by_hand_is_taken_on_the_connection_it_is_of_and_on_no_other() {
+    let (node, hub) = idle_node().await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let token_file = dir.path().join("control.token");
+    let server = ControlServer::bind(&tcp(&token_file), parts(&node, &hub, &shell()))
+        .await
+        .expect("bound");
+    let ControlAddr::Tcp(addr) = server.local_addr().clone() else {
+        panic!("a TCP address");
+    };
+    let content = std::fs::read_to_string(&token_file).expect("the token file");
+    let token = Token::parse(content.trim_end()).expect("a token");
+    let connection_and_ends = || async {
+        let stream = soon("connect", TcpStream::connect(addr.get()))
+            .await
+            .expect("connected");
+        let own = stream.local_addr().expect("the socket's own end");
+        let nodes = stream.peer_addr().expect("the socket's other end");
+        (Raw::over(stream), own, nodes)
+    };
+
+    // With the two ends the other way round, or one of them at another
+    // port, it is the proof of another connection.
+    for which in 0..3 {
+        let (mut raw, own, nodes) = connection_and_ends().await;
+        let mut elsewhere = own;
+        elsewhere.set_port(own.port() ^ 1);
+        let not_these = [
+            Ends::new(nodes, own),
+            Ends::new(elsewhere, nodes),
+            Ends::new(own, elsewhere),
+        ][which];
+        let asked = challenge_of(&mut raw).await;
+        let proof = token.proof(&asked, &not_these);
+        raw.send(format!("{{\"proof\":\"{proof}\"}}\n{{\"cmd\":\"hello\"}}\n").as_bytes())
+            .await;
+        assert_eq!(
+            refused_and_closed(&mut raw).await.code,
+            code::UNAUTHORIZED,
+            "ends {which}"
+        );
+    }
+
+    let (mut raw, own, nodes) = connection_and_ends().await;
+    assert_eq!(nodes, addr.get());
+    let asked = challenge_of(&mut raw).await;
+    let proof = token.proof(&asked, &Ends::new(own, nodes));
+    raw.send(format!("{{\"proof\":\"{proof}\"}}\n{{\"cmd\":\"hello\"}}\n").as_bytes())
+        .await;
+    let line = line_of(&mut raw, "an answer").await;
+    assert!(line.starts_with(r#"{"ok":true,"protocol":1,"#), "{line}");
 }
 
 #[tokio::test]
@@ -2242,7 +2285,8 @@ async fn tcp_connections_that_prove_nothing_keep_no_client_with_the_token_out() 
 // Whoever listens on the node's port while the node does not run is
 // connected to by the node's clients. What it is told there lets it in
 // nowhere: the token does not cross the connection, and the proof it is
-// given answers its own challenge only.
+// given is of its own challenge and of the connection the client holds
+// to it.
 #[tokio::test]
 async fn what_another_listener_is_told_by_a_client_lets_nobody_in() {
     let (node, hub) = idle_node().await;
@@ -2262,25 +2306,32 @@ async fn what_another_listener_is_told_by_a_client_lets_nobody_in() {
         let line = format!("{{\"challenge\":\"{its_challenge}\"}}\n");
         tokio::spawn(async move {
             let (stream, _) = other.accept().await.expect("a connection");
+            // The two ends of the client's connection, which this side
+            // accepted.
+            let ends = Ends::new(
+                stream.peer_addr().expect("the client's end"),
+                stream.local_addr().expect("the listener's end"),
+            );
             let mut raw = Raw::over(stream);
             raw.send(line.as_bytes()).await;
             let told = raw.lines.next(MAX_RESPONSE_LINE).await.expect("read");
             let Line::Complete(told) = told else {
                 panic!("a line: {told:?}");
             };
-            String::from_utf8(told).expect("text")
+            (String::from_utf8(told).expect("text"), ends)
         })
     };
     let client = soon("connect", ControlClient::connect(&there, Some(&token_file)))
         .await
         .expect("connected");
-    let told = soon("the listener", listening).await.expect("it ran");
+    let (told, ends) = soon("the listener", listening).await.expect("it ran");
     drop(client);
     assert!(!told.contains(&token), "the token was told: {told}");
-    // It was told the proof of its own challenge, and nothing else.
+    // It was told the proof of its own challenge on the connection the
+    // client held to it, and nothing else.
     let proof = Token::parse(&token)
         .expect("a token")
-        .proof(&Challenge::parse(&its_challenge).expect("64 digits"));
+        .proof(&Challenge::parse(&its_challenge).expect("64 digits"), &ends);
     assert_eq!(told, format!("{{\"proof\":\"{proof}\"}}"));
 
     // The node starts, with the token it had.
@@ -2333,6 +2384,122 @@ async fn what_another_listener_is_told_by_a_client_lets_nobody_in() {
         soon("the listener", listening).await.expect("it ran"),
         Line::End
     );
+}
+
+/// The next line of a TCP connection, in real time.
+async fn line_of(raw: &mut Raw<TcpStream>, what: &str) -> String {
+    let line = soon(what, raw.lines.next(MAX_RESPONSE_LINE))
+        .await
+        .expect("read");
+    let Line::Complete(line) = line else {
+        panic!("{what}: {line:?}");
+    };
+    String::from_utf8(line).expect("text")
+}
+
+// A listener that took the node's port while the node did not run need
+// not let go of a client that came to it. It gives the port up, the node
+// starts there, and the listener stands between the two: it hands the
+// node's challenge to the client that still waits for one, and the
+// client's answer to the node. The answer is of the client's connection
+// and none on the listener's, so the listener is not let in.
+#[tokio::test]
+async fn a_listener_that_passes_the_challenge_on_to_a_waiting_client_is_not_let_in() {
+    let (node, hub) = idle_node().await;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let token_file = dir.path().join("control.token");
+    private_file(&token_file, &format!("{}\n", "0123456789abcdef".repeat(4)));
+
+    // The port is the listener's until it closes its socket, and anyone's
+    // from then until the node has it: taken again if another had it
+    // first.
+    let mut attempts = 0;
+    let (kept, connecting, server) = loop {
+        attempts += 1;
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = other.local_addr().expect("an address").port();
+        let there: ControlAddr = format!("tcp:127.0.0.1:{port}").parse().expect("an address");
+        // The owner's client comes while the node is down, and waits for
+        // a challenge.
+        let connecting = tokio::spawn({
+            let (there, token_file) = (there.clone(), token_file.clone());
+            async move { ControlClient::connect(&there, Some(&token_file)).await }
+        });
+        let (kept, _) = soon("the client", other.accept())
+            .await
+            .expect("a connection");
+        // The listener keeps that connection and gives the port up; the
+        // node starts on it, with the token it had.
+        drop(other);
+        let section = ControlSection {
+            listen: there,
+            token_file: Some(token_file.clone()),
+            notification_buffer: 4096,
+        };
+        match ControlServer::bind(&section, parts(&node, &hub, &shell())).await {
+            Ok(server) => break (kept, connecting, server),
+            Err(ControlError::Bind { .. }) if attempts < 8 => connecting.abort(),
+            Err(error) => panic!("the node did not start on the port: {error:?}"),
+        }
+    };
+    let ControlAddr::Tcp(addr) = server.local_addr().clone() else {
+        panic!("a TCP address");
+    };
+
+    // The listener cannot come to the node from the client's end: that
+    // port is the client's, and the system has no second connection with
+    // the two ends of one that is there. The proof rests on this.
+    let clients_end = kept.peer_addr().expect("the client's end");
+    let from_the_clients_end = async {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.set_reuseport(true)?;
+        socket.bind(clients_end)?;
+        socket.connect(addr.get()).await
+    };
+    let came = soon("the client's port", from_the_clients_end).await;
+    assert!(came.is_err(), "a second connection from the client's end");
+
+    // The listener connects to the node and is asked. It asks the client
+    // the same, and says to the node what the client answered, with
+    // requests of its own after it.
+    let mut kept = Raw::over(kept);
+    let mut between = Raw::over(
+        soon("connect", TcpStream::connect(addr.get()))
+            .await
+            .expect("connected"),
+    );
+    let asked = line_of(&mut between, "the node's challenge").await;
+    kept.send(format!("{asked}\n").as_bytes()).await;
+    let answered = line_of(&mut kept, "the client's answer").await;
+    assert!(answered.starts_with(r#"{"proof":""#), "{answered}");
+    between
+        .send(format!("{answered}\n{{\"cmd\":\"hello\"}}\n{{\"cmd\":\"shutdown\"}}\n").as_bytes())
+        .await;
+    assert_eq!(
+        refused_and_closed(&mut between).await.code,
+        code::UNAUTHORIZED
+    );
+    // Nothing it asked for was done.
+    let asked_to_stop =
+        tokio::time::timeout(Duration::from_millis(100), server.shutdown_requested()).await;
+    assert!(asked_to_stop.is_err(), "the listener stopped the node");
+
+    // The client answered what it took for a node; it cannot tell.
+    soon("the client", connecting)
+        .await
+        .expect("it ran")
+        .expect("connected, as far as it can tell");
+    // A client that comes to the node itself is let in as ever.
+    let mut client = soon(
+        "connect",
+        ControlClient::connect(server.local_addr(), Some(&token_file)),
+    )
+    .await
+    .expect("connected");
+    soon("hello", client.hello()).await.expect("let in");
 }
 
 /// What an error says and holds, with what it was made from.

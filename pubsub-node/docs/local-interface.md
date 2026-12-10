@@ -66,11 +66,32 @@ The client answers with one line and nothing else:
 
 The proof is HMAC-SHA-256 in hexadecimal digits. Its key is the content
 of the token file without its line end, as the bytes that are in the
-file. Its message is the 64 digits of the challenge as they stand in the
-line, as ASCII text, not the 32 bytes they stand for. With the token
-`0123456789abcdef` written four times and the challenge `ab` written 32
-times the proof is
-`ecfc5a0f9e456d5e45d33f36e263de150f49c4f336ff35b2d909a4a85763ae0f`.
+file. Its message is ASCII text in three parts with one space between
+them:
+
+```
+<the challenge> <the client's end> <the node's end>
+```
+
+- The challenge is its 64 digits as they stand in the line, not the 32
+  bytes they stand for.
+- The client's end is the address and port the client's own socket is
+  bound to (`getsockname`), and the node's end is the address and port
+  that socket is connected to (`getpeername`). Read both from the
+  connected socket; do not take the node's end from your configuration.
+- An end is written `127.0.0.1:50000`: the address in dotted decimal, a
+  colon, the port in decimal without leading zeros. Over IP version 6 it
+  is `[::1]:50000`. If your socket is of version 6 and shows a version 4
+  address in its mapped form (`::ffff:127.0.0.1`), write the version 4
+  address.
+
+With the token `0123456789abcdef` written four times, the challenge `ab`
+written 32 times, the client's end `127.0.0.1:50000` and the node's end
+`127.0.0.1:4200`, the message is `abab…ab 127.0.0.1:50000 127.0.0.1:4200`
+and the proof is
+`f65dac86af11cf7616e0a833b172f41a0debbc8309eba800a29df50b2eeb6480`. With
+the ends `[::1]:50000` and `[::1]:4200` it is
+`37373ee73ebba383b34b2e772783a12b516a16c65ec2001bbc48369a7f4cf581`.
 
 The node writes nothing in answer to the right proof: the connection is
 then served like one on the Unix socket. Anything else as the answer, or
@@ -81,14 +102,44 @@ connection is closed:
 {"ok":false,"code":"unauthorized","message":"a TCP connection first answers the node's challenge with the proof of its token"}
 ```
 
-A proof holds for the connection whose challenge it answers and for no
-other. Because the token is not sent, a process that has taken the
-node's port while the node is not running learns nothing from a client
-that connects to it that would let it in to the node later. A client
-must wait for the challenge and never send the token. The proof shows
-the node that the client knows the token. It does not show the client
-that what answers is the node: check `node_id` in the answer to `hello`
-if that matters, and use the Unix socket where it must hold.
+A client must wait for the challenge and never send the token.
+
+What this protects against is a process of another user that has taken
+the node's port while the node was not running, and to which a client
+with the token connects:
+
+- The token is not sent, so that process does not learn it.
+- A proof answers one challenge, so what the client told that process
+  answers no challenge the node asks later.
+- A proof is of one connection. That process can keep the client's
+  connection open, give the port up, wait for the node to start there,
+  and then hand the node's challenge to the client and the client's
+  answer to the node. The client's answer covers the two ends of the
+  client's connection. The node expects the proof of the connection it
+  accepted, which comes from that process's own port, so the answer is
+  refused. A system has no two TCP connections at once with the same two
+  ends, so the process cannot come to the node from the client's port
+  while the client's connection is open.
+
+What it does not protect against:
+
+- The proof shows the node that the client knows the token. Nothing
+  shows the client that what answers is the node. A process that holds
+  the node's port can answer every request as it likes, with the node's
+  own `node_id` in `hello`, which is no secret, and is handed whatever
+  the client sends, such as a payload to publish. It cannot pass any of
+  it on to the node.
+- Whoever can change the machine's network, which takes the rights of
+  its administrator, is not held by the two ends. That user can read
+  the token file as well.
+
+A connection that reaches the node through something that forwards it,
+such as an SSH tunnel to the port or a proxy, is refused `unauthorized`:
+the client and the node then see different ends. Forward the Unix
+socket instead.
+
+Use the Unix socket where the machine has other users. No other user
+can take its place or connect to it.
 
 The node holds at most 64 connections that have not yet proved the
 token. When one more comes, the one that has waited longest is closed
@@ -340,12 +391,15 @@ connection into a stream: the node writes
 {"event":"status","status":{ … }}
 ```
 
-at once, and again whenever what the status shows has changed. Changes
-that follow one another within 25 milliseconds are shown as one, and no
-change waits longer than that to be shown: a status that keeps changing
-is shown every 25 milliseconds as it then is. The node ignores what the
-application sends on the stream, which ends when the application closes
-the connection.
+at once, and again whenever what the status shows has changed. The
+status is shown 25 milliseconds after the first change it has not yet
+shown, as it then is, so changes that follow one another within that
+time are shown as one and no change waits longer than 25 milliseconds
+to be shown. A status that keeps changing is therefore shown once for
+every 25 milliseconds and the time until its next change: with a change
+every 10 milliseconds, every 30. The node ignores what the application
+sends on the stream, which ends when the application closes the
+connection.
 
 ```
 {"node_id":"…","phase":"running",
@@ -440,9 +494,10 @@ while let Some(event) = events.next().await? {
 ```
 
 For a TCP address, `connect` takes the path of the token file as its
-second argument and answers the node's challenge itself. `connect` waits
-for the challenge for as long as whatever listens at the address takes;
-put it under a deadline of your own.
+second argument and answers the node's challenge itself, with the two
+ends of its own connection. `connect` waits for the challenge for as
+long as whatever listens at the address takes; put it under a deadline
+of your own.
 
 `next` of the two streams can be put under a deadline or into a
 `select!`: a call that is dropped loses nothing, and the next call goes

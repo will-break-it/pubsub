@@ -15,9 +15,27 @@
 //! So a client does not state the token. The node writes a
 //! [`Challenge`], 32 random bytes drawn for the connection, and the
 //! client answers with a [proof](Token::proof): HMAC-SHA-256, keyed with
-//! the token, of the challenge. Whoever listens in the node's place
-//! learns a proof of a challenge of its own, which answers no challenge
-//! the node will draw.
+//! the token, of the challenge and of the two [`Ends`] of the
+//! connection, each as the side that computes the proof sees them.
+//!
+//! # A proof is of one connection
+//!
+//! Whoever listens in the node's place can do more than ask a challenge
+//! of its own. It can keep the connection of a client that came to it,
+//! give the port up, and, once the node listens there, hand the node's
+//! challenge to that client and the client's answer to the node. A proof
+//! of the challenge alone would let it in. So the proof also covers the
+//! address and port of the client's end and of the node's end. The
+//! client's answer is of the connection the client holds, and the node
+//! expects the proof of the connection it accepted: the listener's own,
+//! which comes from another port. The two cannot be the same, because a
+//! system has no two TCP connections at once with the same two ends,
+//! and the client's connection is there for as long as the client
+//! answers on it.
+//!
+//! What follows from it: a client whose connection reaches the node
+//! through something that forwards it, so that the two sides see
+//! different ends, is not let in.
 //!
 //! # What is kept and what is shown
 //!
@@ -37,6 +55,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use rand::rngs::OsRng;
@@ -198,18 +217,60 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-impl Token {
-    /// What answers `challenge` for whoever knows this token: HMAC-SHA-256,
-    /// keyed with the token's characters, of the challenge's 64 digits as
-    /// its line has them; 64 hexadecimal digits. A proof answers its own
-    /// challenge and no other, and says nothing of the token.
+/// The two ends of a TCP connection: the address and port of the side
+/// that connected, the client, and of the side that accepted, the node.
+/// Each side reads them from its own socket, and a proof covers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ends {
+    client: SocketAddr,
+    node: SocketAddr,
+}
+
+impl Ends {
+    /// The ends of a connection from `client` to `node`.
+    ///
+    /// For the side that connected, `client` is its socket's local
+    /// address and `node` its socket's peer address; for the side that
+    /// accepted, the other way round.
     #[must_use]
-    pub fn proof(&self, challenge: &Challenge) -> String {
-        hex::encode(self.proof_bytes(challenge))
+    pub const fn new(client: SocketAddr, node: SocketAddr) -> Self {
+        Self { client, node }
     }
 
-    fn proof_bytes(&self, challenge: &Challenge) -> [u8; 32] {
-        hmac_sha256(self.0.as_bytes(), challenge.as_str().as_bytes())
+    /// The ends as a proof covers them: the client's and then the
+    /// node's, with one space between.
+    fn text(&self) -> String {
+        format!("{} {}", end_text(self.client), end_text(self.node))
+    }
+}
+
+/// One end as a proof covers it: `127.0.0.1:4200`, or `[::1]:4200` for
+/// an address of IP version 6. An address of version 4 that a socket of
+/// version 6 shows in its mapped form is written as the address of
+/// version 4 it is, so that both sides write the same; no scope or flow
+/// is written.
+fn end_text(end: SocketAddr) -> String {
+    match end.ip().to_canonical() {
+        IpAddr::V4(address) => format!("{address}:{}", end.port()),
+        IpAddr::V6(address) => format!("[{address}]:{}", end.port()),
+    }
+}
+
+impl Token {
+    /// What answers `challenge` on the connection with these `ends` for
+    /// whoever knows this token: HMAC-SHA-256, keyed with the token's
+    /// characters, of the challenge's 64 digits as its line has them, a
+    /// space, the client's end, a space and the node's end; 64
+    /// hexadecimal digits. A proof answers its own challenge on its own
+    /// connection and nothing else, and says nothing of the token.
+    #[must_use]
+    pub fn proof(&self, challenge: &Challenge, ends: &Ends) -> String {
+        hex::encode(self.proof_bytes(challenge, ends))
+    }
+
+    fn proof_bytes(&self, challenge: &Challenge, ends: &Ends) -> [u8; 32] {
+        let message = format!("{} {}", challenge.as_str(), ends.text());
+        hmac_sha256(self.0.as_bytes(), message.as_bytes())
     }
 }
 
@@ -233,17 +294,18 @@ impl TokenCheck {
         Self { token }
     }
 
-    /// Whether `presented` is the proof of `challenge` under the token:
-    /// its 64 hexadecimal digits, of either case. The two proofs are
-    /// compared in every byte, so that the time the comparison takes
-    /// does not depend on where they differ.
+    /// Whether `presented` is the proof of `challenge` on the connection
+    /// with these `ends` under the token: its 64 hexadecimal digits, of
+    /// either case. The two proofs are compared in every byte, so that
+    /// the time the comparison takes does not depend on where they
+    /// differ.
     #[must_use]
-    pub fn accepts(&self, challenge: &Challenge, presented: &[u8]) -> bool {
+    pub fn accepts(&self, challenge: &Challenge, ends: &Ends, presented: &[u8]) -> bool {
         let mut theirs = [0u8; 32];
         if hex::decode_to_slice(presented, &mut theirs).is_err() {
             return false;
         }
-        same(&self.token.proof_bytes(challenge), &theirs)
+        same(&self.token.proof_bytes(challenge, ends), &theirs)
     }
 }
 
@@ -595,16 +657,100 @@ mod tests {
         }
     }
 
+    fn end(text: &str) -> SocketAddr {
+        text.parse().expect("an address and a port")
+    }
+
+    fn ends(client: &str, node: &str) -> Ends {
+        Ends::new(end(client), end(node))
+    }
+
+    /// The ends of the connection the tests prove a token on.
+    fn these_ends() -> Ends {
+        ends("127.0.0.1:50000", "127.0.0.1:4200")
+    }
+
     // What a client in another language computes: the token's characters
-    // as the key, the challenge's 64 digits as the message.
+    // as the key; the challenge's 64 digits, the client's end and the
+    // node's end, with a space between them, as the message. The digests
+    // were computed apart from this code.
     #[test]
-    fn a_proof_is_the_keyed_hash_of_the_challenge_under_the_token() {
+    fn a_proof_is_the_keyed_hash_of_the_challenge_and_the_ends_under_the_token() {
         let token = Token::parse(&"0123456789abcdef".repeat(4)).expect("a token");
         let challenge = Challenge::parse(&"ab".repeat(32)).expect("a challenge");
         assert_eq!(
-            token.proof(&challenge),
+            token.proof(&challenge, &these_ends()),
+            "f65dac86af11cf7616e0a833b172f41a0debbc8309eba800a29df50b2eeb6480"
+        );
+        assert_eq!(
+            token.proof(&challenge, &ends("[::1]:50000", "[::1]:4200")),
+            "37373ee73ebba383b34b2e772783a12b516a16c65ec2001bbc48369a7f4cf581"
+        );
+        // The challenge alone is not what is proven.
+        assert_ne!(
+            token.proof(&challenge, &these_ends()),
             "ecfc5a0f9e456d5e45d33f36e263de150f49c4f336ff35b2d909a4a85763ae0f"
         );
+    }
+
+    // Both sides write an end in one way, whatever form their socket
+    // shows it in.
+    #[test]
+    fn an_end_is_written_as_its_address_and_port_in_one_form() {
+        assert_eq!(end_text(end("127.0.0.1:4200")), "127.0.0.1:4200");
+        assert_eq!(end_text(end("127.8.9.10:1")), "127.8.9.10:1");
+        assert_eq!(end_text(end("[::1]:65535")), "[::1]:65535");
+        // An address of version 4 as a socket of version 6 shows it.
+        assert_eq!(end_text(end("[::ffff:127.0.0.1]:4200")), "127.0.0.1:4200");
+        // No scope and no flow.
+        let scoped = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 4200, 7, 9);
+        assert_eq!(end_text(SocketAddr::V6(scoped)), "[::1]:4200");
+        assert_eq!(
+            these_ends().text(),
+            "127.0.0.1:50000 127.0.0.1:4200",
+            "the client's end, then the node's"
+        );
+    }
+
+    // A proof is of one connection: with the same token and the same
+    // challenge, the proof of a connection that differs in anything of
+    // either end is another.
+    #[test]
+    fn the_proof_of_one_connection_is_not_that_of_another() {
+        let token = Token::parse(A_TOKEN).expect("a token");
+        let check = TokenCheck::new(token.clone());
+        let challenge = Challenge::draw().expect("random bytes");
+        let ours = these_ends();
+        let proof = token.proof(&challenge, &ours);
+        assert!(check.accepts(&challenge, &ours, proof.as_bytes()));
+        let others = [
+            // Another port of the client: who stands between a client
+            // and the node comes to the node from a port of its own.
+            ends("127.0.0.1:50001", "127.0.0.1:4200"),
+            ends("127.0.0.2:50000", "127.0.0.1:4200"),
+            ends("[::1]:50000", "127.0.0.1:4200"),
+            // Another port or address of the node.
+            ends("127.0.0.1:50000", "127.0.0.1:4201"),
+            ends("127.0.0.1:50000", "127.0.0.2:4200"),
+            ends("127.0.0.1:50000", "[::1]:4200"),
+            // The two ends the other way round.
+            ends("127.0.0.1:4200", "127.0.0.1:50000"),
+        ];
+        for other in others {
+            assert!(
+                !check.accepts(&challenge, &other, proof.as_bytes()),
+                "the proof of {ours:?} was taken on {other:?}"
+            );
+            assert!(check.accepts(
+                &challenge,
+                &other,
+                token.proof(&challenge, &other).as_bytes()
+            ));
+        }
+        // The same connection in the form a socket of version 6 shows an
+        // address of version 4 in is the same connection.
+        let mapped = ends("[::ffff:127.0.0.1]:50000", "[::ffff:127.0.0.1]:4200");
+        assert!(check.accepts(&challenge, &mapped, proof.as_bytes()));
     }
 
     #[test]
@@ -688,7 +834,7 @@ mod tests {
         assert_eq!(format!("{check:?}"), "TokenCheck(..)");
         // A proof is no secret, and does not hold the token.
         let challenge = Challenge::draw().expect("random bytes");
-        assert!(!token.proof(&challenge).contains(A_TOKEN));
+        assert!(!token.proof(&challenge, &these_ends()).contains(A_TOKEN));
     }
 
     #[test]
@@ -696,44 +842,45 @@ mod tests {
         let token = Token::parse(A_TOKEN).expect("a token");
         let check = TokenCheck::new(token.clone());
         let challenge = Challenge::draw().expect("random bytes");
-        let proof = token.proof(&challenge);
-        assert!(check.accepts(&challenge, proof.as_bytes()));
-        assert!(check.accepts(&challenge, proof.to_uppercase().as_bytes()));
+        let ends = these_ends();
+        let proof = token.proof(&challenge, &ends);
+        assert!(check.accepts(&challenge, &ends, proof.as_bytes()));
+        assert!(check.accepts(&challenge, &ends, proof.to_uppercase().as_bytes()));
 
         // The token itself, nothing, and a proof cut short or drawn out.
-        assert!(!check.accepts(&challenge, A_TOKEN.as_bytes()));
-        assert!(!check.accepts(&challenge, b""));
-        assert!(!check.accepts(&challenge, &proof.as_bytes()[..63]));
-        assert!(!check.accepts(&challenge, format!("{proof}0").as_bytes()));
-        assert!(!check.accepts(&challenge, format!("{proof}\n").as_bytes()));
-        assert!(!check.accepts(&challenge, &[0xff; 64]));
+        assert!(!check.accepts(&challenge, &ends, A_TOKEN.as_bytes()));
+        assert!(!check.accepts(&challenge, &ends, b""));
+        assert!(!check.accepts(&challenge, &ends, &proof.as_bytes()[..63]));
+        assert!(!check.accepts(&challenge, &ends, format!("{proof}0").as_bytes()));
+        assert!(!check.accepts(&challenge, &ends, format!("{proof}\n").as_bytes()));
+        assert!(!check.accepts(&challenge, &ends, &[0xff; 64]));
         // Every single changed digit is told, wherever it is.
         for at in 0..proof.len() {
             let mut other = proof.clone().into_bytes();
             other[at] = if other[at] == b'0' { b'1' } else { b'0' };
             assert!(
-                !check.accepts(&challenge, &other),
+                !check.accepts(&challenge, &ends, &other),
                 "a change at {at} went unnoticed"
             );
         }
         // The proof of another challenge, and the proof under a token
         // that differs in one character.
         let another = Challenge::draw().expect("random bytes");
-        assert!(!check.accepts(&another, proof.as_bytes()));
-        assert!(check.accepts(&another, token.proof(&another).as_bytes()));
+        assert!(!check.accepts(&another, &ends, proof.as_bytes()));
+        assert!(check.accepts(&another, &ends, token.proof(&another, &ends).as_bytes()));
         for at in 0..A_TOKEN.len() {
             let mut other = A_TOKEN.as_bytes().to_vec();
             other[at] ^= 1;
             let other = Token::parse(std::str::from_utf8(&other).expect("text")).expect("a token");
             assert!(
-                !check.accepts(&challenge, other.proof(&challenge).as_bytes()),
+                !check.accepts(&challenge, &ends, other.proof(&challenge, &ends).as_bytes()),
                 "a token changed at {at} was taken"
             );
         }
         // A token longer than a block of the hash is a key like any other.
         let long = Token::parse(&"k".repeat(MAX_TOKEN_LEN)).expect("a token");
         let check = TokenCheck::new(long.clone());
-        assert!(check.accepts(&challenge, long.proof(&challenge).as_bytes()));
-        assert!(!check.accepts(&challenge, proof.as_bytes()));
+        assert!(check.accepts(&challenge, &ends, long.proof(&challenge, &ends).as_bytes()));
+        assert!(!check.accepts(&challenge, &ends, proof.as_bytes()));
     }
 }

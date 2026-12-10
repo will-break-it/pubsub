@@ -22,7 +22,10 @@
 //! missed.
 //!
 //! A TCP connection is asked to prove that it knows the token before it
-//! is given a place among those served ([`token`]). Until it has, it is
+//! is given a place among those served ([`token`]). The proof is of the
+//! node's challenge and of the two ends of the connection as the node's
+//! socket has them, so the answer a client gave on another connection is
+//! none here. Until it has proven itself, a connection is
 //! one of at most [`MAX_UNPROVEN_CONNECTIONS`], of which the oldest is
 //! closed for a new one, and it is closed when [`TOKEN_DEADLINE`] has
 //! passed: connections that are not let in hold no place of those that
@@ -57,7 +60,7 @@ use super::codec::{
     message_to_cbor, payload_of, refusal_of, render, status_view, topic_of, Decoded, Line,
     LineReader,
 };
-use super::token::{self, Challenge, TokenCheck, TokenFileError};
+use super::token::{self, Challenge, Ends, TokenCheck, TokenFileError};
 use super::{
     code, Ack, EquivocationReply, GapsReply, Hello, Hex32, Hex8, HexBytes, MessagesReply,
     Published, Refusal, Request, RequestId, StatusReply, StatusView, StreamEvent, Subscribed,
@@ -263,6 +266,7 @@ impl Shared {
     fn admit_unproven<S>(
         self: &Arc<Self>,
         stream: S,
+        ends: Ends,
         start: impl FnOnce(ConnectionTask) -> AbortHandle,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -282,7 +286,7 @@ impl Shared {
             shared: Arc::clone(self),
             id,
         };
-        let task = serve(stream, Arc::clone(self), Entry::Unproven(waiting));
+        let task = serve(stream, Arc::clone(self), Entry::Unproven(waiting, ends));
         unproven.waiting.push_back((id, start(Box::pin(task))));
     }
 
@@ -339,7 +343,8 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 /// in that time. Nothing is shown inside that time, to a watcher that
 /// just came either. When the time has passed the status is shown as it
 /// then is: what changed meanwhile does not put it off, so a node whose
-/// status never stops changing is still shown, once in each such time.
+/// status never stops changing is still shown, each time that long after
+/// the first change it has not shown yet.
 async fn pump_status(shared: Arc<Shared>) {
     let mut core = shared.node.watch_status();
     let mut core_open = true;
@@ -709,15 +714,12 @@ async fn accept(listener: Listener, shared: Arc<Shared>) {
                     continue;
                 };
                 if shared.token.is_some() {
-                    // It takes its place when it has proven itself.
-                    match stream {
-                        #[cfg(unix)]
-                        Accepted::Unix(stream) => {
-                            shared.admit_unproven(stream, |task| connections.spawn(task));
-                        }
-                        Accepted::Tcp(stream) => {
-                            shared.admit_unproven(stream, |task| connections.spawn(task));
-                        }
+                    // It takes its place when it has proven itself, on
+                    // the two ends it has. A connection whose ends the
+                    // system does not tell is gone already; a token is
+                    // kept for a TCP socket only, so no other comes.
+                    if let Some((stream, ends)) = stream.with_ends() {
+                        shared.admit_unproven(stream, ends, |task| connections.spawn(task));
                     }
                     continue;
                 }
@@ -752,6 +754,21 @@ enum Accepted {
 }
 
 impl Accepted {
+    /// A TCP connection with its two ends as this side's socket has
+    /// them: this side accepted, so its own end is the node's. `None`,
+    /// and the connection is closed, if it is not a TCP connection or
+    /// the system does not tell its ends.
+    fn with_ends(self) -> Option<(tokio::net::TcpStream, Ends)> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+            Self::Tcp(stream) => {
+                let ends = Ends::new(stream.peer_addr().ok()?, stream.local_addr().ok()?);
+                Some((stream, ends))
+            }
+        }
+    }
+
     /// Writes `line` to a connection that is not served, and closes it.
     ///
     /// One attempt that does not wait: the line fits the empty buffer of
@@ -797,10 +814,11 @@ struct ProofLine {
     proof: String,
 }
 
-/// Whether `line` is the proof of `challenge` under the node's token.
-fn proves_the_token(check: &TokenCheck, challenge: &Challenge, line: &[u8]) -> bool {
+/// Whether `line` is the proof of `challenge` on the connection with
+/// these `ends` under the node's token.
+fn proves_the_token(check: &TokenCheck, challenge: &Challenge, ends: &Ends, line: &[u8]) -> bool {
     serde_json::from_slice::<ProofLine>(line)
-        .is_ok_and(|stated| check.accepts(challenge, stated.proof.as_bytes()))
+        .is_ok_and(|stated| check.accepts(challenge, ends, stated.proof.as_bytes()))
 }
 
 /// Writes the lines of one connection.
@@ -822,8 +840,9 @@ impl<W: AsyncWrite + Unpin> LineWriter<W> {
 enum Entry {
     /// It was given one when it was accepted.
     Placed(OwnedSemaphorePermit),
-    /// It is given one when it has proven that it knows the token.
-    Unproven(Waiting),
+    /// It is given one when it has proven that it knows the token, on
+    /// the connection with these ends.
+    Unproven(Waiting, Ends),
 }
 
 /// Serves one connection until it ends. Its place among the connections
@@ -839,8 +858,8 @@ where
     let _: io::Result<()> = async {
         let _place = match entry {
             Entry::Placed(place) => place,
-            Entry::Unproven(waiting) => {
-                match prove(&shared, &mut lines, &mut out, waiting).await? {
+            Entry::Unproven(waiting, ends) => {
+                match prove(&shared, &mut lines, &mut out, waiting, &ends).await? {
                     Some(place) => place,
                     None => return Ok(()),
                 }
@@ -857,14 +876,17 @@ where
 /// `None` once the connection was told why it is not served.
 ///
 /// The node writes a challenge drawn for this connection, and the
-/// connection's first line is the proof of it. The token itself is
-/// never asked for: whoever listens in the node's place would be told
-/// it.
+/// connection's first line is the proof of it and of the connection's
+/// `ends`. The token itself is never asked for: whoever listens in the
+/// node's place would be told it. The ends are those the node's socket
+/// has, and are not asked for either: whoever stands between a client
+/// and the node has the client's proof of other ends than its own.
 async fn prove<R, W>(
     shared: &Shared,
     lines: &mut LineReader<R>,
     out: &mut LineWriter<W>,
     waiting: Waiting,
+    ends: &Ends,
 ) -> io::Result<Option<OwnedSemaphorePermit>>
 where
     R: AsyncRead + Unpin,
@@ -882,7 +904,8 @@ where
             let first = tokio::time::timeout(TOKEN_DEADLINE, asked).await;
             matches!(
                 &first,
-                Ok(Ok(Line::Complete(line))) if proves_the_token(check, challenge, line)
+                Ok(Ok(Line::Complete(line)))
+                    if proves_the_token(check, challenge, ends, line)
             )
         }
         _ => false,
@@ -1291,12 +1314,24 @@ mod tests {
         out: WriteHalf<DuplexStream>,
     }
 
+    /// The two ends the connections of these tests are taken to have.
+    fn ends() -> Ends {
+        ends_of("127.0.0.1:50000", "127.0.0.1:4200")
+    }
+
+    fn ends_of(client: &str, node: &str) -> Ends {
+        Ends::new(
+            client.parse().expect("an end"),
+            node.parse().expect("an end"),
+        )
+    }
+
     /// A connection as the server takes one in: with a place at once, or
     /// among the unproven ones if the server has a token.
     fn connect(shared: &Arc<Shared>) -> Peer {
         let (ours, theirs) = tokio::io::duplex(1 << 20);
         if shared.token.is_some() {
-            shared.admit_unproven(theirs, |task| tokio::spawn(task).abort_handle());
+            shared.admit_unproven(theirs, ends(), |task| tokio::spawn(task).abort_handle());
         } else {
             let place = Arc::clone(&shared.places)
                 .try_acquire_owned()
@@ -1310,10 +1345,17 @@ mod tests {
         }
     }
 
-    /// The line that proves `token` to whoever asked `challenge`.
+    /// The line that proves `token` to whoever asked `challenge` on the
+    /// connection of these tests.
     fn proof_line(token: &str, challenge: &Challenge) -> String {
+        proof_line_on(token, challenge, &ends())
+    }
+
+    /// The line that proves `token` to whoever asked `challenge` on a
+    /// connection with these `ends`.
+    fn proof_line_on(token: &str, challenge: &Challenge, ends: &Ends) -> String {
         let token = Token::parse(token).expect("a token");
-        format!(r#"{{"proof":"{}"}}"#, token.proof(challenge))
+        format!(r#"{{"proof":"{}"}}"#, token.proof(challenge, ends))
     }
 
     impl Peer {
@@ -1415,12 +1457,14 @@ mod tests {
         /// asked.
         type FirstLine = fn(&Challenge) -> String;
         fn proof(challenge: &Challenge) -> String {
-            Token::parse(TOKEN).expect("a token").proof(challenge)
+            Token::parse(TOKEN)
+                .expect("a token")
+                .proof(challenge, &ends())
         }
         let node = idle_node().await;
         let shared = shared(&node, Some(TOKEN));
         let other = TOKEN.replace('0', "1");
-        let first_lines: [FirstLine; 17] = [
+        let first_lines: [FirstLine; 21] = [
             // No proof, the token itself, the token as its own proof.
             |_| r#"{"cmd":"hello"}"#.to_owned(),
             |_| format!(r#"{{"token":"{TOKEN}"}}"#),
@@ -1451,6 +1495,28 @@ mod tests {
                     TOKEN,
                     &Challenge::parse(&"ab".repeat(32)).expect("64 digits"),
                 )
+            },
+            // The proof of this challenge on a connection with other
+            // ends: what a client answers on its own connection to
+            // whoever hands it the challenge the node asked here. From
+            // another port of the client, to another port of the node,
+            // the two the other way round, and over the other version
+            // of the protocol.
+            |challenge| {
+                let other = ends_of("127.0.0.1:50001", "127.0.0.1:4200");
+                proof_line_on(TOKEN, challenge, &other)
+            },
+            |challenge| {
+                let other = ends_of("127.0.0.1:50000", "127.0.0.1:4201");
+                proof_line_on(TOKEN, challenge, &other)
+            },
+            |challenge| {
+                let other = ends_of("127.0.0.1:4200", "127.0.0.1:50000");
+                proof_line_on(TOKEN, challenge, &other)
+            },
+            |challenge| {
+                let other = ends_of("[::1]:50000", "[::1]:4200");
+                proof_line_on(TOKEN, challenge, &other)
             },
             // The proof on a line longer than its line may be.
             |challenge| {

@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::codec::{decode_event, decode_reply, encode_request, DecodeError, Line, LineReader};
-use super::token::{self, Challenge, Token, TokenFileError};
+use super::token::{self, Challenge, Ends, Token, TokenFileError};
 use super::{
     Ack, EquivocationReply, EvidenceView, GapView, GapsReply, Hello, Hex32, HexBytes,
     MessagesReply, Published, Refusal, Request, RequestId, StatusReply, StatusView, StreamEvent,
@@ -143,11 +143,14 @@ impl ControlClient {
     /// `token_file` names the node's token file: the connection waits
     /// for the node's challenge and answers it with the proof that it
     /// knows the token. The token itself is not sent, so that whatever
-    /// listens at the address in the node's place does not learn it.
+    /// listens at the address in the node's place does not learn it, and
+    /// the proof is of this connection, so that it lets nobody in on
+    /// another ([`Ends`]).
     ///
     /// On TCP this waits for as long as what listens writes nothing; set
     /// a deadline around it. Whether the proof was taken is told by the
-    /// answer to the first request.
+    /// answer to the first request. It is not taken if the connection
+    /// reaches the node through something that forwards it.
     pub async fn connect(
         addr: &ControlAddr,
         token_file: Option<&Path>,
@@ -157,16 +160,19 @@ impl ControlClient {
             ControlAddr::Tcp(addr) => {
                 let token = token::load(token_file.ok_or(ClientError::NoTokenFile)?)?;
                 let stream = TcpStream::connect(addr.get()).await?;
+                // The two ends as this side's socket has them: this
+                // side connected, so its own end is the client's.
+                let ends = Ends::new(stream.local_addr()?, stream.peer_addr()?);
                 let mut client = Self::over(stream);
-                client.prove(&token).await?;
+                client.prove(&token, &ends).await?;
                 Ok(client)
             }
         }
     }
 
     /// Reads the node's challenge and answers it with the proof under
-    /// `token`.
-    async fn prove(&mut self, token: &Token) -> Result<(), ClientError> {
+    /// `token` on the connection with these `ends`.
+    async fn prove(&mut self, token: &Token, ends: &Ends) -> Result<(), ClientError> {
         let line = match self.lines.next(MAX_CHALLENGE_LINE).await? {
             Line::Complete(line) => line,
             Line::TooLong => return Err(ClientError::NoChallenge),
@@ -185,7 +191,7 @@ impl ControlClient {
                 _ => ClientError::NoChallenge,
             });
         };
-        let proof = format!("{{\"proof\":\"{}\"}}", token.proof(&challenge));
+        let proof = format!("{{\"proof\":\"{}\"}}", token.proof(&challenge, ends));
         write_line(&mut self.out, proof).await?;
         Ok(())
     }
@@ -629,8 +635,9 @@ mod tests {
     }
 
     // A TCP connection is begun by the node, with a challenge. The
-    // client answers with the proof and never with the token; to
-    // anything else it says nothing.
+    // client answers with the proof, which is of the challenge and of
+    // the connection's two ends, and never with the token; to anything
+    // else it says nothing.
     #[tokio::test]
     async fn a_challenge_is_answered_with_the_proof_and_the_token_is_not_sent() {
         const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -641,19 +648,25 @@ mod tests {
             sent
         }
         let token = Token::parse(TOKEN).expect("a token");
+        let ends = Ends::new(
+            "127.0.0.1:50000".parse().expect("an end"),
+            "127.0.0.1:4200".parse().expect("an end"),
+        );
 
         let (mut client, mut node) = pair();
         let challenge = "c3".repeat(32);
         node.write_all(format!("{{\"challenge\":\"{challenge}\"}}\n").as_bytes())
             .await
             .expect("written");
-        client.prove(&token).await.expect("answered");
+        client.prove(&token, &ends).await.expect("answered");
         drop(client);
         let answered = sent(node).await;
-        // RFC 2104 with SHA-256, keyed with the token, of the 64 digits.
+        // RFC 2104 with SHA-256, keyed with the token, of the 64 digits,
+        // the client's end and the node's end: computed apart from this
+        // code.
         assert_eq!(
             answered,
-            "{\"proof\":\"c4fed8a42a3c35fa75c096768fa58493576bd70a800087aababc06eb35645e4e\"}\n"
+            "{\"proof\":\"e8c3e668bbe85b872eea92ac1664f468c1766eadc26b39962901ef7a712fc008\"}\n"
         );
         assert!(!answered.contains(TOKEN));
 
@@ -673,7 +686,7 @@ mod tests {
             let (mut client, mut node) = pair();
             node.write_all(line).await.expect("written");
             node.write_all(b"\n").await.expect("written");
-            let answer = client.prove(&token).await;
+            let answer = client.prove(&token, &ends).await;
             assert!(
                 matches!(answer, Err(ClientError::NoChallenge)),
                 "{answer:?}"
@@ -691,7 +704,7 @@ mod tests {
             node.write_all(format!("{challenge}\n").as_bytes())
                 .await
                 .expect("written");
-            let answer = client.prove(&token).await;
+            let answer = client.prove(&token, &ends).await;
             assert!(
                 matches!(answer, Err(ClientError::NoChallenge)),
                 "{answer:?}"
@@ -705,12 +718,12 @@ mod tests {
         node.write_all(b"{\"ok\":false,\"code\":\"busy\",\"message\":\"later\"}\n")
             .await
             .expect("written");
-        let answer = client.prove(&token).await.expect_err("refused");
+        let answer = client.prove(&token, &ends).await.expect_err("refused");
         assert_eq!(answer.code(), Some("busy"));
         let (mut client, node) = pair();
         drop(node);
         assert!(matches!(
-            client.prove(&token).await,
+            client.prove(&token, &ends).await,
             Err(ClientError::Closed)
         ));
     }
