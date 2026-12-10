@@ -5169,6 +5169,25 @@ mod tests {
         range.nothing_from(&c, RangeOutcome::Nothing);
     }
 
+    // Only a request in the stead of the peer asked first lengthens its
+    // row. A request that went by the turns because that peer could not
+    // be asked, and came back late, is time the range would have lost
+    // whatever the length of a row.
+    #[test]
+    fn a_late_request_by_the_turns_for_want_of_the_first_peer_leaves_its_row_as_it_was() {
+        let [a, b, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let mut range = Dripped::among(vec![a.clone(), b.clone(), c.clone()]);
+        let limits = range.limits;
+        range.part_from(&a);
+        // The first peer said `Busy` to a request for another range,
+        // and is asked for none for a while.
+        range.requester.ranges_busy(&a, range.now, &limits);
+        range.late_from(&b, RangeOutcome::Nothing);
+        range.requester.busy_until.clear();
+        range.parts_from(&a, 2);
+        range.nothing_from(&c, RangeOutcome::Nothing);
+    }
+
     // A `Busy` that comes late, an answer the allowance does not cover
     // that comes late, and a request that runs out lengthen the row like
     // an answer that comes late and empty: each is time the range lost.
@@ -5488,37 +5507,41 @@ mod tests {
     #[test]
     fn a_look_ends_the_passes_of_thirty_two_streams_and_the_next_look_the_rest() {
         let peers = Picks(vec![peer_of(1)]);
+        // Eight streams more than a look turns to in vain.
+        let streams = u8::try_from(LOOK_SPAN + 8).expect("forty");
         // The one peer may have a request for every stream at once.
         let limits = AskLimits::of(&RecoveryConfig {
             request_timeout_ticks: 2,
             retry_ticks: 3,
             reask_ticks: 5,
-            max_inflight_total: 40,
-            max_inflight_per_peer: 40,
+            max_inflight_total: streams,
+            max_inflight_per_peer: streams,
             ..RecoveryConfig::default()
         });
-        let all: Vec<Sought> = (1..=40).map(|n| sought(stream_of(n), &[(0, 0)])).collect();
+        let all: Vec<Sought> = (1..=streams)
+            .map(|n| sought(stream_of(n), &[(0, 0)]))
+            .collect();
         let mut requester = Requester::default();
         // While the links form no pass ends: each range is asked for,
         // the peer has nothing of any, and all of them wait.
         let sweep = look(&mut requester, &all, 1, &limits, &peers);
-        assert_eq!(sweep.asks.len(), 40);
+        assert_eq!(sweep.asks.len(), usize::from(streams));
         end_each_at(&mut requester, &sweep, RangeOutcome::Nothing, 1);
         let sweep = look(&mut requester, &all, 6, &limits, &peers);
         assert!(sweep.asks.is_empty());
         assert!(sweep.ended.is_empty(), "the links are still forming");
 
         let sweep = look(&mut requester, &all, 7, &limits, &peers);
-        assert_eq!(sweep.ended.len(), LOOK_SPAN);
+        assert_eq!(sweep.ended.len(), 32);
         let rest = look(&mut requester, &all, 7, &limits, &peers);
-        assert_eq!(rest.ended.len(), 40 - LOOK_SPAN);
+        assert_eq!(rest.ended.len(), 8);
         let ended: BTreeSet<&StreamKey> = sweep
             .ended
             .iter()
             .chain(&rest.ended)
             .map(|ended| &ended.stream)
             .collect();
-        assert_eq!(ended.len(), 40, "each stream once");
+        assert_eq!(ended.len(), usize::from(streams), "each stream once");
         let none = look(&mut requester, &all, 7, &limits, &peers);
         assert!(none.ended.is_empty());
     }
