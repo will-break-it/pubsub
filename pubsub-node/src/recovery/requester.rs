@@ -183,7 +183,10 @@
 //! pending at once, and `max_inflight_per_peer` requests at one peer,
 //! those of the catch-up rounds counted with them. The rounds are not
 //! held to the first bound: what the node's numbering waits for is not
-//! kept waiting by ranges.
+//! kept waiting by ranges. One request for a range is not held to the
+//! second: the one that goes to a peer without room where the range
+//! would be asked of another peer a second time (below, the turns of a
+//! range). The first bound holds for it.
 //!
 //! **Whom.** The peer whose delivery revealed the range is asked first.
 //! After an answer that brought a message, the peer that sent it is asked
@@ -212,9 +215,28 @@
 //! whatever else is asked on the topic. A peer that cannot be asked
 //! when the turn of a range comes, because it has as many requests as
 //! one peer may, said `Busy` or did not answer a moment ago, is passed
-//! over, and the turns of the range go round the peers that can be
-//! asked. It is not among the peers asked: once it can be asked, the
-//! turns come to it before they have come to any other peer twice.
+//! over while another can be asked that is not among the peers asked.
+//! It is not among them: once it can be asked, the turns come to it
+//! before they have come to any other peer twice.
+//!
+//! **A peer without room.** A peer that said `Busy` or did not answer
+//! is passed over on its own word, and the turns of the range go round
+//! the others until it can be asked. A peer that has as many requests
+//! as one peer may is another matter: those are requests for other
+//! ranges and of the rounds, and a peer that may publish on a topic can
+//! have the node make such requests when it likes, by gaps in streams
+//! of its own that come through that peer. Were such a peer passed
+//! over like the others, the peer that holds a range could be kept
+//! from it for as long as another hands the range over a message at a
+//! time. So where a request by the turns would go to a peer the range
+//! was asked of already, the turns beginning anew, and where the peer
+//! asked first would be asked beyond its row for want of another, a
+//! peer that the range was not asked of and that lacks nothing but room
+//! is asked in its stead, over the limit of requests at one peer. That
+//! is one request for each such peer in a round of the turns of a
+//! range, and `max_inflight_total` bounds them all. A range that would
+//! wait otherwise, with no peer it could be asked of a second time,
+//! waits for room like any other: it is idle when the room is there.
 //!
 //! **Parts in a row.** Nor is a peer preferred without end for parts
 //! that come at once: a peer that answers every request a tick later
@@ -227,10 +249,9 @@
 //! asked is the first asked on. So a peer that hands a range over a
 //! message at a time, a tick for each, has it for two ticks for each of
 //! the other peers, and for as long as each of them takes to answer,
-//! before the range was asked of all of them that could be asked when
-//! their turn came. A peer that is kept at its limit of requests at
-//! those moments is not reached by this, and the range goes on between
-//! the one peer and the others.
+//! before the range was asked of every other peer that is not struck,
+//! did not say `Busy` and did not fail to answer when its turn came,
+//! whatever room each had.
 //!
 //! **A request after a row that comes back late.** Such a request can
 //! come back late, later than a tick after it was sent, and without a
@@ -1824,9 +1845,10 @@ struct Hunt {
     row: u8,
     /// The peers the range was asked of since its turns last began
     /// anew. A request by the turns goes to a peer that can be asked and
-    /// is not among them; when every peer that can be asked is, the
-    /// turns begin anew with that request. Each is one the node held a
-    /// link with on the topic.
+    /// is not among them, and to one that lacks nothing but room before
+    /// it goes to one of them; when every peer that can be asked or
+    /// lacks only room is among them, the turns begin anew with that
+    /// request. Each is one the node held a link with on the topic.
     turned: BTreeSet<PeerId>,
     /// Whether the request sent last went by the turns in the stead of
     /// the peer asked first, after a row of its parts.
@@ -2075,13 +2097,22 @@ impl Requester {
     /// peer goes: it is not struck, did not fail to answer a moment ago,
     /// did not say `Busy` a moment ago, and has room for a request.
     fn is_free(&self, peer: &PeerId, now: Tick, limits: &AskLimits) -> bool {
+        self.is_open(peer, now) && self.pending_at(peer) < limits.per_peer
+    }
+
+    /// Whether `peer` may be asked for a range at `now` as far as its
+    /// own conduct goes, whatever room it has: it is not struck, did
+    /// not fail to answer a moment ago, and did not say `Busy` a moment
+    /// ago. A peer of which this holds and that is not
+    /// [free](Self::is_free) lacks nothing but room, which is taken by
+    /// what the node asked it for other ranges and for its rounds.
+    fn is_open(&self, peer: &PeerId, now: Tick) -> bool {
         !self.struck.contains(peer)
             && self
                 .excluded
                 .get(peer)
                 .is_none_or(|exclusion| exclusion.until <= now)
             && self.busy_until.get(peer).is_none_or(|until| *until <= now)
-            && self.pending_at(peer) < limits.per_peer
     }
 
     /// Bring the hunts in line with the tracks: `changed` has every
@@ -2453,18 +2484,45 @@ impl Requester {
         // before a second to any, is not theirs to move. A peer that
         // cannot be asked at this tick is passed over and stays one the
         // range was not asked of.
+        //
+        // Nor is it theirs to keep from the range by the room they
+        // take. Where the range would be asked of a peer a second time,
+        // one of its turns begun anew or the peer asked first beyond
+        // its row, and a peer it was not asked of lacks nothing but
+        // room, the request goes to that peer, over the limit of
+        // requests at one peer. A range that would wait is not asked
+        // so: it is idle when the room is there.
         let turn = self.turns.get(topic);
         let in_turn = |skipped: Option<&PeerId>| {
-            let may = |peer: &&PeerId| free(peer) && Some(*peer) != skipped;
+            let other = |peer: &&PeerId| Some(*peer) != skipped;
+            let may = |peer: &&PeerId| free(peer) && other(peer);
             let fresh = |peer: &&PeerId| may(peer) && !hunt.turned.contains(*peer);
+            let owed = |peer: &&PeerId| {
+                other(peer)
+                    && !hunt.turned.contains(*peer)
+                    && !hunt.asked.contains(*peer)
+                    && self.is_open(peer, now)
+            };
             let after = |peer: &&PeerId| turn.is_none_or(|turn| *peer > turn);
-            linked
-                .iter()
-                .filter(fresh)
-                .find(after)
-                .or_else(|| linked.iter().find(fresh))
-                .or_else(|| linked.iter().filter(may).find(after))
-                .or_else(|| linked.iter().find(may))
+            let next = |of: &dyn Fn(&&PeerId) -> bool| {
+                linked
+                    .iter()
+                    .filter(of)
+                    .find(after)
+                    .or_else(|| linked.iter().find(of))
+            };
+            next(&fresh).or_else(|| {
+                let again = next(&may);
+                // Whether the request goes to a peer the range was
+                // asked of if it does not go over a limit: the peer
+                // asked first, which `skipped` is, or the one the turns
+                // would begin anew with.
+                if skipped.is_some() || again.is_some() {
+                    next(&owed).or(again)
+                } else {
+                    None
+                }
+            })
         };
         // The peer asked first comes before the turns, until its
         // answers were parts as often in a row as they may be: then the
@@ -5170,53 +5228,182 @@ mod tests {
         }
     }
 
-    // A peer that has no room for a request when the turn of a range
-    // comes is passed over, and the turns of the range go round the
-    // peers that can be asked. It was not asked: once it has room, the
-    // turns come to it before they have come to any other peer twice.
-    #[test]
-    fn a_peer_without_room_is_passed_over_and_asked_once_it_has_room() {
-        let [a, h, c, d] = [peer_of(1), peer_of(2), peer_of(3), peer_of(4)];
-        let mut range = Dripped::of(20, vec![a.clone(), h.clone(), c.clone(), d.clone()]);
+    /// Two ranges of other streams, which `peer` revealed, are asked of
+    /// it and stay pending: as many requests as one peer may have.
+    fn fill(range: &mut Dripped, peer: &PeerId) {
         let limits = range.limits;
-        // Two ranges of other streams were revealed by the second peer,
-        // and are pending at it: as many as one peer may have.
         let held = [
             sought(stream_of(7), &[(0, 0)]),
             sought(stream_of(8), &[(0, 0)]),
         ];
         for stream in [stream_of(7), stream_of(8)] {
-            range.requester.hint(&stream, 0, &h, &limits);
+            range.requester.hint(&stream, 0, peer, &limits);
         }
         let sweep = look(&mut range.requester, &held, 1, &limits, &range.peers);
         assert_eq!(
             asks_of(&sweep),
-            [(h.clone(), 0, 0), (h.clone(), 0, 0)],
+            [(peer.clone(), 0, 0), (peer.clone(), 0, 0)],
             "both at the peer that revealed them"
         );
+        assert_eq!(range.requester.pending_at(peer), limits.per_peer);
+    }
+
+    // A peer that has no room for a request when the turn of a range
+    // comes is passed over while another peer can be asked that the
+    // range was not asked of. When every such peer was asked, the
+    // request goes to the peer without room all the same, over the
+    // limit of requests at one peer, before any other is asked a second
+    // time: what a range is owed is not for the requests of other ranges
+    // to keep from it, which a peer that may publish can have made when
+    // it likes. Once in each round of the turns, and no more.
+    #[test]
+    fn a_peer_without_room_is_asked_over_its_limit_before_another_is_asked_again() {
+        let [a, h, c, d] = [peer_of(1), peer_of(2), peer_of(3), peer_of(4)];
+        let mut range = Dripped::of(30, vec![a.clone(), h.clone(), c.clone(), d.clone()]);
+        let limits = range.limits;
+        fill(&mut range, &h);
 
         range.parts_from(&a, 2);
         range.nothing_from(&c, RangeOutcome::Nothing);
         range.parts_from(&a, 2);
         range.nothing_from(&d, RangeOutcome::Nothing);
-        // Both peers that can be asked were: the turns begin anew.
+        range.parts_from(&a, 2);
+        // Both peers that have room were asked. The third is asked, and
+        // has a request more than one peer may have.
+        let (asked, sweep) = range.asked();
+        assert_eq!(asked, h);
+        assert_eq!(range.requester.pending_at(&h), limits.per_peer + 1);
+        end_each_at(&mut range.requester, &sweep, RangeOutcome::Nothing, 1);
+
+        // Every peer was asked: the turns begin anew, and go round the
+        // peers with room before they come to the one without again.
         range.parts_from(&a, 2);
         range.nothing_from(&c, RangeOutcome::Nothing);
-
-        // The other ranges are filled by what a link brought, and the
-        // peer has room. Of the two peers the range was not asked of
-        // since its turns began anew, the turns of the topic come to
-        // the other first, and then to this one: before either of the
-        // others is asked again.
-        let filled = [sought(stream_of(7), &[]), sought(stream_of(8), &[])];
-        range.requester.survey(&filled);
-        assert_eq!(range.requester.outstanding(), 0);
         range.parts_from(&a, 2);
         range.nothing_from(&d, RangeOutcome::Nothing);
         range.parts_from(&a, 2);
         range.nothing_from(&h, RangeOutcome::Nothing);
         range.parts_from(&a, 2);
         range.nothing_from(&c, RangeOutcome::Nothing);
+    }
+
+    // The same with two peers: the peer that brings the parts is not
+    // asked on because the only other peer has no room. That peer is
+    // asked over its limit, once; after that the first is asked on,
+    // until the turns can begin anew.
+    #[test]
+    fn a_peer_without_room_is_asked_before_the_peer_that_brings_parts_is_asked_on() {
+        let [a, h] = [peer_of(1), peer_of(2)];
+        let mut range = Dripped::among(vec![a.clone(), h.clone()]);
+        fill(&mut range, &h);
+
+        range.parts_from(&a, 2);
+        range.nothing_from(&h, RangeOutcome::Nothing);
+        // It was asked, and has no room: nobody else can be.
+        range.parts_from(&a, 4);
+    }
+
+    // The request is over the limit only where the range would be asked
+    // of a peer a second time in its stead. A range that was asked of
+    // nobody, or whose other peers all said that they hold nothing,
+    // waits for room like any other: it is idle when the room is there.
+    #[test]
+    fn a_range_that_no_peer_would_be_asked_for_again_waits_for_room() {
+        let [h, c] = [peer_of(1), peer_of(2)];
+        let mut range = Dripped::among(vec![h.clone(), c.clone()]);
+        let limits = range.limits;
+        fill(&mut range, &h);
+
+        range.nothing_from(&c, RangeOutcome::Nothing);
+        let ranges = [sought(stream(), &[(0, 9)])];
+        let sweep = look(&mut range.requester, &ranges, 1, &limits, &range.peers);
+        assert!(sweep.asks.is_empty(), "{:?}", asks_of(&sweep));
+        assert!(sweep.ended.is_empty(), "it waits, and is not rested");
+        assert_eq!(range.requester.pending_at(&h), limits.per_peer);
+
+        // The other ranges are filled by what a link brought: the peer
+        // has room, and is asked.
+        let filled = [sought(stream_of(7), &[]), sought(stream_of(8), &[])];
+        range.requester.survey(&filled);
+        range.nothing_from(&h, RangeOutcome::Nothing);
+    }
+
+    // So it is for a range that has no peer asked first: its turns come
+    // to a peer without room before they begin anew. Here the first
+    // peer brought a part late, and is not asked for the rest ahead of
+    // the others.
+    #[test]
+    fn the_turns_of_a_range_come_to_a_peer_without_room_before_they_begin_anew() {
+        let [a, h, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        let mut range = Dripped::among(vec![a.clone(), h.clone(), c.clone()]);
+        let limits = range.limits;
+        fill(&mut range, &h);
+
+        let (asked, sweep) = range.asked();
+        assert_eq!(asked, a);
+        range.now += 2;
+        let part = RangeOutcome::Progress { whole: false };
+        end_each_at(&mut range.requester, &sweep, part, range.now);
+        range.left -= 1;
+        range.nothing_from(&c, RangeOutcome::Nothing);
+        // The first peer could be asked again. The peer without room
+        // comes before it.
+        let (asked, _) = range.asked();
+        assert_eq!(asked, h);
+        assert_eq!(range.requester.pending_at(&h), limits.per_peer + 1);
+    }
+
+    // A peer that said it holds nothing of a range is not asked for it
+    // again until the range made progress, with room or without. Here
+    // the allowance of the stream covers no answer of the other two, so
+    // the turns go round them; the peer without room is asked once, over
+    // its limit, and not a second time when the turns have begun anew.
+    #[test]
+    fn a_peer_that_holds_nothing_of_a_range_is_not_asked_over_its_limit_again() {
+        let [h, c, d] = [peer_of(1), peer_of(2), peer_of(3)];
+        let mut range = Dripped::among(vec![h.clone(), c.clone(), d.clone()]);
+        fill(&mut range, &h);
+
+        range.nothing_from(&c, RangeOutcome::Later);
+        range.nothing_from(&d, RangeOutcome::Later);
+        range.nothing_from(&h, RangeOutcome::Nothing);
+        // The turns begin anew, and come to the two with room.
+        range.nothing_from(&c, RangeOutcome::Later);
+        range.nothing_from(&d, RangeOutcome::Later);
+        // The third was not asked since they began anew, and lacks
+        // only room; it said that it holds nothing.
+        range.nothing_from(&c, RangeOutcome::Later);
+    }
+
+    // A peer that said `Busy`, or that did not answer a moment ago, is
+    // not asked over anything: that it cannot be asked is its own word,
+    // and not the doing of the requests for other ranges. The turns of
+    // the range go round the others, and come to it once it can be
+    // asked, before they have come to any other twice.
+    #[test]
+    fn a_peer_that_said_busy_or_did_not_answer_is_passed_over_until_it_can_be_asked() {
+        let [a, h, c] = [peer_of(1), peer_of(2), peer_of(3)];
+        for said_busy in [true, false] {
+            let mut range = Dripped::of(20, vec![a.clone(), h.clone(), c.clone()]);
+            let limits = range.limits;
+            if said_busy {
+                range.requester.ranges_busy(&h, 1, &limits);
+            } else {
+                range.requester.exclude(&h, 1, &limits);
+            }
+
+            range.parts_from(&a, 2);
+            range.nothing_from(&c, RangeOutcome::Nothing);
+            range.parts_from(&a, 2);
+            // The only peer that can be asked was: the turns begin anew.
+            range.nothing_from(&c, RangeOutcome::Nothing);
+            range.requester.busy_until.clear();
+            range.requester.excluded.clear();
+            range.parts_from(&a, 2);
+            range.nothing_from(&h, RangeOutcome::Nothing);
+            range.parts_from(&a, 2);
+            range.nothing_from(&c, RangeOutcome::Nothing);
+        }
     }
 
     // The row begins anew when the request after it is sent, whatever

@@ -106,7 +106,11 @@ pub struct RecoveryConfig {
     /// own bound in `catchup_peers_max`.
     pub max_inflight_total: u8,
     /// How many requests to one peer may be unanswered at once, those for
-    /// missing ranges and those of the catch-up rounds together.
+    /// missing ranges and those of the catch-up rounds together. A
+    /// request for a range goes to a peer that has as many where the
+    /// range would otherwise be asked of another peer a second time
+    /// before it was asked of this one: one such request for a range at
+    /// a time, and `max_inflight_total` holds for them.
     pub max_inflight_per_peer: u8,
     /// How far below a stream's head missing positions are asked for, in
     /// sequence numbers.
