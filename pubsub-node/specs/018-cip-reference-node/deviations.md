@@ -9184,3 +9184,127 @@ built in its last clause. W23-5 and W23-11 say it now, F246 names the
 scenario, and the lines of this package in `tasks.md` do too. Nothing
 a node does is changed, no test is changed, and `spec.md` keeps its
 text: which of the two changes is the owner's.
+
+## WP25 — Configuration, command skeleton, key commands
+
+Starting commit `6283c1f`. The package has a decision record, ADR 0060,
+and the corrections to the design are there, under "As built by WP25":
+twelve numbered differences, each with what the design has, what was
+built and why. This section has what the record points here for: where
+each correction is, how the tests were shown to be able to fail, one
+commit message that names a crate wrongly, and what later packages take
+up. `Node::new`, `NodeState::new`, the experiments and the bytes of the
+prototype profile are untouched: the prototype's command is its former
+`main` moved, with the flags it had, and the six pin tests pass with
+their recorded digests. `serde_json` became a dependency of every build
+and `Cargo.lock` did not change. Nothing under `src/network/tcp/` was
+changed.
+
+### W25-1 — the corrections, and where they are
+
+ADR 0060, "Where the design documents differ, and what was built":
+
+1. `Command` has `Key` and `Prototype`; `run`, `devnet` and `ctl` come
+   with the packages that build them. All five exit codes exist.
+2. `NodeConfig.epoch` is the engine's `EpochConfig`, with
+   `max_hold_epochs`.
+3. The keys of `[transport.limits]` follow the transport as this tree
+   has it. A limit of DESIGN 13.4 that it has no field for is checked and
+   kept in `PendingTransportLimits`, and `transport.jitter_seed` in the
+   section, for WP28 to map (`tasks.md`, the note at WP28). The
+   configuration builds no `TcpConfig`.
+4. Bounds the design does not state: the size of the file
+   (`ConfigError::FileTooLarge`, a fifth variant), every time, count,
+   queue and rate, the number of publisher keys, the form of the name of
+   the token's variable, a second indexer that is another one, and a
+   token file only with a TCP address.
+5. `delivery_record` is not a key: a configuration always has
+   `NotificationsOnly`.
+6. The validated types cannot hold an invalid value (`NonZeroUsize`,
+   `PopulationRange`, `Ratio` with private fields, `LoopbackAddr`), and
+   every section derives `PartialEq` and `Eq`.
+7. `IndexerNotBuilt` is decided from a `Build` value, so that a build
+   with every feature can test it.
+8. An indexer's address is held to `chain::koios::check_base_url`, which
+   is stricter than the design's sentence.
+9. `parse(text, base)` takes the directory paths are resolved against.
+10. The tests of the configuration are in `src/config/tests.rs`.
+11. `prototype` starts tracing with `try_init`.
+12. `tokio`'s `process` feature is not added by this package.
+
+### W25-2 — the tests: first where a test could run, and shown to fail everywhere
+
+- **The command line.** The five tests of `prototype` in
+  `tests/cli_commands.rs` were written before `main` was changed and
+  failed against the flat binary. The first run of them did not end: the
+  flat binary took the former flags and started a node that waits for a
+  signal. The helper that starts the binary has had a deadline since,
+  after which it stops the process and fails the test. The nine tests of
+  `key` were written before the command was wired in, and all nine
+  failed against the binary without it.
+- **The configuration.** Its tests were written before `raw.rs` and
+  `validate.rs` existed, with the types of `mod.rs`, and did not compile
+  without them. A test that does not compile has not been seen to fail
+  for its reason. So, with the code finished, 48 single changes were made
+  to `validate.rs`, `raw.rs` and `mod.rs`, one at a time or in batches of
+  changes that no one test covers together, and the tests run after
+  each: a bound moved by one, a relation inverted, a check removed, a
+  part of the digest left out or two parts exchanged, a fraction not
+  reduced, a key that a chain source requires not required, a key of the
+  other chain source not refused, a default changed, a table allowed
+  unknown keys, an empty path accepted, any address taken for a loopback
+  one, the size check and the regular-file check removed. Every change
+  made at least one test fail, and the test that failed was one written
+  for the rule changed. None survived. One check was found to be covered twice and simplified
+  (the length of a hash is what `hex::decode_to_slice` checks).
+- **The key commands.** The unit tests of `src/cli/key.rs` were written
+  with the module. Fifteen single changes, each run by itself: the two
+  files of `generate` allowed to be one; the public file's path not
+  looked at first; the two printed lines exchanged; the key printed only
+  when the public file was written; each of the two exit codes given for
+  the other; the proof made for another operator, and by another key; a
+  refusal to overwrite ignored; the seed printed; an operator hash with
+  more digits accepted; the public file not written; the error not
+  written; the flush of each result removed. Each made its test fail.
+  The last two were found by the list and had no test before it: a
+  result that stays in a buffer was not a failure of the run
+  (`a_result_that_stays_in_a_buffer_is_a_failure_of_the_run`).
+- **The pinned values come from outside the crate.** The four profile
+  digests were computed by a separate program from the formula of DESIGN
+  15.2. The public key of the seed of 32 bytes `0x01`, its Bech32 text
+  and its registration proof for the operator hash of 28 bytes `0xdd`
+  were computed by another Ed25519 implementation over the 90 bytes
+  `LP("pubsub/register/v1") ‖ LP(node id) ‖ LP(operator)`.
+- **Counts.** 66 tests of the configuration, of which seven are
+  properties; 15 of the key commands; the six flag tests of the
+  prototype, moved; 14 process tests. 2,403 tests pass in the library
+  where 2,322 did, and the gates pass at each of the package's commits.
+
+### W25-3 — a commit message that names a crate wrongly
+
+The message of `cdf41fb` (`serde_json` a dependency of every build)
+lists `tracing-serde` among the crates that ask for `serde_json`. It
+does not: `cargo tree --all-features -i serde_json` shows this crate,
+`tracing-subscriber` and `ureq`. The lane does not amend or rebase.
+ADR 0060 has the correct list, and the rest of the message stands: the
+features enabled are `default` and `std`, and the lock file did not
+change.
+
+### W25-4 — what later packages take up
+
+- **WP28**: the eighteen limits in `PendingTransportLimits` and
+  `transport.jitter_seed` are to be mapped onto the transport once
+  WP24's fields are in the same tree; `command_queue` is to be removed
+  from the file format if the transport has no manager task then
+  (W23-7); the two relations between limits are to be checked against
+  the defaults; the sentence in `docs/configuration.md` that the
+  transport does not act on those keys goes with the mapping. The
+  runtime builds the `TcpConfig`, opens the key files and the data
+  directory, and reads the indexer's token from the variable the file
+  names. `tasks.md` has the note.
+- **WP27**: the token file is a path in the configuration. Reading it
+  with a bound, its mode, and comparing a token are the interface's.
+- **WP28, WP29, WP30**: `Run`, `Devnet` and `Ctl` in `cli::Command`.
+- **Not decided here**: whether a file may one day state a key this
+  version does not know and be read all the same (a file shared between
+  versions). Today it is refused, as DESIGN 15.2 has it.

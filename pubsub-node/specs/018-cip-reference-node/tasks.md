@@ -2586,7 +2586,7 @@ zero, and answers the same error. The `indexer` feature enables
 `serde_json` beside `ureq` until this package makes `serde_json`
 unconditional (ADR 0054, difference 38).
 
-- [ ] T091 [US6] Tests first, failing for the right reason before T092: golden
+- [x] T091 [US6] Tests first, failing for the right reason before T092: golden
       files parse to the expected `NodeConfig`; an unknown key anywhere is
       rejected; each validation rule (indexer needs magic and token; plain
       HTTP only to loopback; TCP control needs loopback and a token file;
@@ -2595,8 +2595,15 @@ unconditional (ADR 0054, difference 38).
       the feature); the profile digest vector and its sensitivity to each
       field; the moved prototype flag tests pass; `key generate` refuses to
       overwrite and prints Bech32 then hex; `key show` round trip; the printed
-      registration proof verifies.
-- [ ] T092 [US6] Implement. Scope: DESIGN 15.1, 15.2, 18 (`serde_json`
+      registration proof verifies. Done: 66 tests of the configuration
+      (`src/config/tests.rs`), 15 of the key commands (`src/cli/key.rs`),
+      the six moved flag tests (`src/cli/prototype.rs`) and 14 process
+      tests (`tests/cli_commands.rs`). The process tests failed against the
+      binary before each command existed; the tests of the configuration
+      could not compile before the code and were shown to fail by 48
+      single changes to it, those of the key commands by 15
+      (`deviations.md`, W25-2).
+- [x] T092 [US6] Implement. Scope: DESIGN 15.1, 15.2, 18 (`serde_json`
       unconditional, feature table); App E 2.2, 2.3. The `prototype`
       subcommand is today's `main` moved; `key generate | show |
       registration-proof`. Files: `Cargo.toml`, `src/main.rs`,
@@ -2604,19 +2611,31 @@ unconditional (ADR 0054, difference 38).
       `src/error.rs`, `src/lib.rs`, `tests/fixtures/config/*.toml`,
       `tests/cli_commands.rs`,
       `docs/decisions/0060-node-runtime-commands-configuration-local-interface.md`,
-      `docs/configuration.md`.
-- [ ] T093 [US6] Write ADR 0060 (Node runtime: commands, configuration and the
+      `docs/configuration.md`. Done, with the tests in
+      `src/config/tests.rs`. `Command` has `Key` and `Prototype`; `run`,
+      `devnet` and `ctl` come with WP28, WP29 and WP30. The limits of the
+      transport that this tree's transport has no field for are checked
+      and kept apart for WP28 to map (the note at WP28).
+- [x] T093 [US6] Write ADR 0060 (Node runtime: commands, configuration and the
       local interface) in
       `docs/decisions/0060-node-runtime-commands-configuration-local-interface.md`,
       in the existing ADR format, with the decision summarised in DESIGN 19,
-      and add it to `docs/decisions/README.md`.
-- [ ] T094 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+      and add it to `docs/decisions/README.md`. Done; ADR 0037 says that it
+      is superseded on one point.
+- [x] T094 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: `main.rs` becomes a dispatcher
       and its body moves to `cli/prototype.rs`; the experiments binary is
       separate and untouched. Record any correction to the design in this
       package's ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done: the three gates pass, and `cargo doc` without a warning; 2,403
+      tests in the library where 2,322 were, 14 in `tests/cli_commands.rs`,
+      a new test binary, the other test binaries as they were, the six pin
+      tests with their recorded digests. `Cargo.lock` is unchanged. The
+      corrections are in ADR 0060 ("As built by WP25", twelve differences);
+      `deviations.md`, section WP25, has how the tests were shown to fail
+      and what is left to later packages.
 
 ---
 
@@ -2758,6 +2777,19 @@ appears to the application through the notification sink as any delivery
 does, with the local origin; the answer to the request comes after it in
 the same batch of effects.
 
+**Note (from WP25)**: what the configuration gives the interface (ADR
+0060, "As built by WP25"). `NodeConfig.control` is a `ControlSection`:
+`listen` is a `ControlAddr`, `Unix(path)` or `Tcp(LoopbackAddr)`, and a
+`LoopbackAddr` cannot hold another address than a loopback one, so the
+listener needs no check of its own; `token_file` is `Some` exactly when
+the address is TCP; `notification_buffer` is between 16 and 1,048,576.
+The token file is a path and nothing more: the configuration does not
+open it. Reading it (a bound on its size before it is read, its mode,
+what a token may consist of), comparing a presented token without a
+time that depends on it, and never logging it are this package's.
+`ProfileSection::digest` is the digest `hello` shows. `serde_json` is a
+dependency of every build since this package.
+
 - [ ] T098 [US6] Tests first (one process, in-memory network, memory chain),
       failing for the right reason before T099: golden request and response
       lines; `publish` then a `message` event with `origin: local`; topic
@@ -2848,6 +2880,64 @@ answered, and the answer shows where the node stood, not a state to
 continue from. `Node::shutdown` on a stopped node returns without
 sending a notice, the loop that would send them being gone.
 
+**Note (from WP25)**: what the runtime gets from the configuration and
+what it still has to do with it (ADR 0060, "As built by WP25").
+`config::load(path)` gives a `NodeConfig` or a `ConfigError`, which is
+exit code 2 (`cli::EXIT_USAGE`). The configuration opens no file but its
+own: the key files, the data directory and the token file are paths, and
+that they exist and can be used is found at start.
+
+*The transport settings await mapping.* `NodeConfig.transport` is a
+`TransportSection { listen, allow_private_addresses, jitter_seed, limits,
+pending }`. `limits` is a complete `TransportLimits` as the transport of
+WP22 and WP23 has it. `pending` is a `PendingTransportLimits`: the
+limits of DESIGN 13.4 that this transport had no field for when the
+configuration was built, each an `Option` that is `None` when the file
+does not state the key. They are `max_sessions`, `max_inbound_sessions`,
+`max_pending_per_source`, `accept_rate_per_source`, `ping_after`,
+`dead_after`, `unlinked_grace`, `maintenance_interval`, `stable_after`,
+`violation_cooloff`, `command_queue`, `control_in`, `data_in_frames`,
+`data_in_bytes`, `recovery_request_in`, `recovery_response_in_frames`,
+`recovery_response_in_bytes` and `recovery_out_rate`. **Nothing reads
+them yet**, and `transport.jitter_seed` has no field in `TcpConfig` to
+go to either. Once WP24's fields are in the same tree, each key moves in
+`src/config/validate.rs` from the `pending_*!` list to the `counted!`,
+`timed!` or `queued!` list of the field it now has, `PendingTransportLimits`
+loses the field, and the type goes when it is empty; the every-key
+fixture and its expected value in `src/config/tests.rs` say which keys
+are where. What to look at when doing so:
+- a key whose limit WP24 names otherwise than DESIGN 13.4 follows the
+  field's name, as the built queues do (`control_queue`, `data_queue`
+  and `recovery_queue` are the design's `control_out_frames`, `data_out`
+  and `recovery_out`); the fixtures and `docs/configuration.md` change
+  with it;
+- `command_queue` bounds the manager task of the design, which the
+  transport does not have (`deviations.md`, W23-7). If WP24 does not add
+  one, the key bounds nothing and is to be removed from the file format,
+  with ADR 0060 saying so;
+- the two relations (`max_inbound_sessions` not above `max_sessions`,
+  `dead_after` above `ping_after`) are checked only when the file states
+  both values. Against a default they can be checked once the default is
+  a field of `TransportLimits`;
+- `docs/configuration.md` says of the eighteen keys that the transport
+  does not act on them yet. That sentence goes when they are mapped.
+
+The runtime builds the `TcpConfig` (`listen`, `allow_private_addresses`,
+`limits`, and the jitter seed when there is a field for it).
+
+*The rest.* `NodeConfig.epoch` is the engine's `EpochConfig` as it is.
+`NodeConfig.recovery` is a `RecoveryConfig` that passed its own
+`validate` and always has `DeliveryRecord::NotificationsOnly`: a file
+cannot state otherwise, so the test T101 adds holds for every node
+started from a file. `profile.population` is the `PopulationRange` of
+`NodeParts.population`; `publishers` are the paths of the key files of
+`NodeParts.local_signers`, read with `crypto::keyfile::read_secret`.
+`ChainSection::Koios.token_env` is the name of a variable: the runtime
+reads the variable, and the token is never logged or printed.
+`node.worker_threads` is `None` when the file leaves it to the machine.
+`cli::Command` has `Key` and `Prototype`; `Run` is added here, and all
+five exit codes exist in `cli`.
+
 - [ ] T101 [US6] Tests first, failing for the right reason before T102:
       started on a temporary devnet directory the node reaches phase
       `running`; while the clock anchor is unavailable (a source that fails a
@@ -2911,6 +3001,20 @@ at 0, as `LogClock` holds one, appends nothing when it is read. For ADR
 0061: the devnet verifies no signature and runs no script; a line that is
 not a record is a block with nothing in it; the lock is a file and orders
 only the writers that keep to it.
+
+**Note (from WP25)**: what the commands of this package find (ADR 0060,
+"As built by WP25"). "Every written `node.toml` validates" is
+`config::parse(text, base)`, which reads text without a file and resolves
+relative paths against `base`; `tests/fixtures/config/devnet-node.toml`
+is a file of a devnet node that the tests read into an exact value. A
+devnet file sets `allow_private_addresses`, states no `network_magic`
+(refused on a devnet) and states all ten keys of `[profile]`.
+`DevnetClockKind` derives `clap::ValueEnum`. `cli::Command` has `Key` and
+`Prototype`; `Devnet` and `Ctl` are added here. `cli::EXIT_REFUSED` (3)
+and `cli::EXIT_TIMEOUT` (4) exist and nothing returns them until `ctl`
+does. `cli::key::parse_hash28` reads 56 hexadecimal digits for a command
+line. `tests/cli_commands.rs` has a `run` that stops a command that does
+not end, and one module of tests for each command.
 
 - [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`

@@ -44,7 +44,7 @@ its package.
 | [0034](0034-connection-vocabulary-and-constructed-symmetric-reciprocity.md) | Connection-message vocabulary per handshake kind; constructed reciprocity for symmetric links | Accepted |
 | [0035](0035-deterministic-experiments-driver.md) | Deterministic experiments driver | Accepted |
 | [0036](0036-experiment-output-contract.md) | Experiment output contract & statistics conventions | Accepted |
-| [0037](0037-serde-json-optional-dependency.md) | `serde_json` as an optional feature-tied dependency | Accepted |
+| [0037](0037-serde-json-optional-dependency.md) | `serde_json` as an optional feature-tied dependency | Superseded (in part) by ADR 0060 |
 | [0038](0038-shared-candidate-views.md) | Shared per-topic candidate views — full-membership sets behind a self-excluding read seam | Accepted |
 | [0039](0039-unified-selection-plane.md) | The unified selection plane — one implementation per seam over two fed knobs | Accepted |
 | [0040](0040-selection-randomness-derivation.md) | Selection randomness derivation — the seed chain, per-seam draw domains, and the privacy stand-in | Accepted |
@@ -66,5 +66,6 @@ its package.
 | [0057](0057-session-authentication-and-frame-integrity.md) | Session authentication and frame integrity | Accepted |
 | [0058](0058-message-store-stream-tracking-equivocation-ceiling.md) | Message store, stream tracking and the equivocation ceiling | Accepted |
 | [0059](0059-catch-up-range-recovery-serving-persistence.md) | Catch-up, range recovery, serving budgets and persistence | Accepted |
+| [0060](0060-node-runtime-commands-configuration-local-interface.md) | Node runtime: commands, configuration and the local interface (supersedes ADR 0037 on one point: `serde_json` is a dependency of every build) | Accepted |
 | [0062](0062-cip-profile-construction-and-core-accessors.md) | CIP-profile construction and core accessors | Accepted |
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |

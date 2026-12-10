@@ -1,0 +1,337 @@
+# Configuration of a node
+
+A node of the reference implementation is configured by one TOML file. The
+file is read once, when the node starts. This page lists every key the file
+can have, what each takes, and what is refused.
+
+The same rules hold for every file:
+
+- **A key the node does not know is refused**, in every table. A misspelt
+  key stops the node; it is never ignored.
+- **A value out of its range is refused.** The message names the key as the
+  file writes it (`profile.pick_count`) and says what the key takes. The
+  first setting found wrong is the one reported.
+- **A relative path is resolved against the directory of the file**, not
+  against the directory the node is started in.
+- **The file is at most 262,144 bytes**, is a regular file, and is UTF-8
+  text. A longer file is refused before it is parsed.
+- **No secret is written in the file.** The file names the files that hold
+  secret keys and the control token, and the environment variable that
+  holds the indexer's token. It never holds any of them.
+- A time is stated in milliseconds, in a key that ends in `_ms`, and is
+  between 1 and 86,400,000 (one day).
+
+Three example files are kept with the tests and are read by them, so they
+stay valid: `tests/fixtures/config/devnet-node.toml` (a devnet),
+`tests/fixtures/config/preview-node.toml` (the Cardano preview network) and
+`tests/fixtures/config/every-key.toml` (every key, with values other than
+the defaults).
+
+## A small file
+
+```toml
+[node]
+key_file = "node.sk"
+data_dir = "data"
+
+[deployment]
+parameter_script_hash = "0a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425"
+
+[chain]
+source     = "devnet"
+devnet_dir = "../chain"
+
+[transport]
+listen                  = "127.0.0.1:4100"
+allow_private_addresses = true
+
+[profile]
+pick_count           = 10
+admission_budget     = 24
+adversarial_fraction = "1/5"
+failure_target       = "1/10000"
+honest_downtime      = "0/1"
+adversary_identities = "all"
+confirmation_depth   = 0
+population_min       = 1
+population_max       = 40
+beacon_bias_bits     = 0
+```
+
+The tables `[node]`, `[deployment]`, `[chain]`, `[transport]` and
+`[profile]` are required. `[epoch]`, `[control]`, `[recovery]`, `[log]`,
+`[transport.limits]` and `[[publisher]]` are optional.
+
+## `[node]`
+
+| Key | Required | Takes |
+| --- | --- | --- |
+| `key_file` | yes | The path of the node's secret key file, as `pubsub-node key generate` writes it. |
+| `data_dir` | yes | The path of the directory the node keeps its files in. |
+| `worker_threads` | no | The number of worker threads, 1 to 1,024. Without the key the node uses as many as the machine has processors for it. |
+
+A path is not empty and holds no NUL character. The files themselves are
+opened when the node starts, not when the configuration is read.
+
+## `[deployment]`
+
+| Key | Required | Takes |
+| --- | --- | --- |
+| `parameter_script_hash` | yes | The hash of the deployment's parameter script: 56 hexadecimal digits. |
+| `parameter_token` | with `source = "koios"` | The token that marks the parameter output: the minting policy (56 hexadecimal digits), a dot, and the asset name in hexadecimal digits (32 bytes at most, and it may be empty). Optional on a devnet. |
+| `network_magic` | with `source = "koios"` | The network magic of the Cardano network (1 preprod, 2 preview). Refused on a devnet. |
+
+Everything else about a deployment is read from the chain: the epoch
+length, the registry scripts, the topics and who may publish on them. None
+of it is a key of this file, and a file that states one is refused.
+
+## `[chain]`
+
+| Key | Required | Takes |
+| --- | --- | --- |
+| `source` | yes | `"devnet"` or `"koios"`. |
+| `devnet_dir` | with `"devnet"` | The directory of the devnet's chain. Refused with `"koios"`. |
+| `devnet_clock` | no | `"system"` (default) or `"chain-log"`: where a devnet node takes the time from. Refused with `"koios"`. |
+| `indexer_url` | with `"koios"` | The address of the indexer. Refused with `"devnet"`. |
+| `indexer_url_secondary` | no | The address of a second indexer, asked so that the first is checked. It must be another address than `indexer_url`. Refused with `"devnet"`. |
+| `indexer_token_env` | no | The **name** of the environment variable that holds the indexer's token: letters, digits and underscores, not beginning with a digit, 128 characters at most. Refused with `"devnet"`. |
+| `poll_interval_ms` | no | How long the reader waits between two readings of the chain. Default 200 with a devnet, 5,000 with an indexer. |
+
+An indexer's address is `https://…`, or `http://…` to a loopback address
+written out (`http://127.0.0.1:…`, `http://[::1]:…`). A name is not taken
+over `http://`, not even `localhost`, and an address with user
+information, a query or a fragment is refused over either scheme.
+
+`source = "koios"` needs a build with the `indexer` feature. A build
+without it refuses the file and says so; the default build has no TLS
+stack and reads a devnet only.
+
+## `[epoch]`
+
+| Key | Default | Takes |
+| --- | --- | --- |
+| `degraded_policy` | `"hold"` | What the node does when an epoch ends and the next cannot be read: `"hold"` keeps the links of the ended epoch for a bounded time, `"stop"` stops taking part at once. |
+| `redial_interval_slots` | 30 | How many slots pass between two dial passes of an epoch, once the first retries after its start are done. At least 1. |
+| `max_hold_epochs` | 1 | For how many epoch lengths the links of an ended epoch are kept under `"hold"`. Any whole number. |
+
+**A long hold has a cost.** While a node holds an ended epoch it acts on
+the publication policies of that epoch. As long as the reader can read the
+chain the node is told what the chain revokes, however long the hold is.
+While the reader cannot read the chain, nothing the chain revokes reaches
+the node, and `max_hold_epochs` is the only limit on the time the node
+goes on accepting publications under policies it cannot refresh. A very
+large value is no limit at all. Choose the longest outage of the chain
+source you are willing to ride through with stale policies, and no more.
+
+## `[transport]`
+
+| Key | Required | Takes |
+| --- | --- | --- |
+| `listen` | yes | The IP address and port the node listens on for peers: `127.0.0.1:4100`, `[::1]:4100`. Port 0 lets the system choose. A name is not taken. |
+| `allow_private_addresses` | no | `true` lets the node dial peers at loopback, link-local and private addresses. Default `false`, so that a registry entry cannot point the node's dials at its own machine or the network behind it. A devnet on one machine needs `true`. |
+| `jitter_seed` | no | A whole number that fixes the transport's random waits. For tests only; leave it out otherwise. |
+
+### `[transport.limits]`
+
+Every key is optional. A key that is absent leaves the transport's own
+default in place. A count is 1 at the least.
+
+| Key | Default | Takes |
+| --- | --- | --- |
+| `max_frame_payload` | 1,048,576 | The largest frame, in bytes. At most 1,048,576. |
+| `max_pending_inbound` | 64 | Accepted connections that are in their handshake at once. One accepted beyond that is closed at once. At most 65,536. |
+| `hello_timeout_ms` | 1,000 | The time an accepted connection has to send its first handshake message. |
+| `handshake_timeout_ms` | 5,000 | The time a handshake has in all. |
+| `connect_timeout_ms` | 5,000 | The time opening a connection to one address has. |
+| `dns_timeout_ms` | 5,000 | The time one name lookup has. |
+| `max_name_lookups` | 8 | Name lookups in flight at once. At most 1,024. |
+| `dial_budget_ms` | 15,000 | The time all attempts to reach one peer have together. |
+| `max_endpoints_per_peer` | 4 | Endpoints of a peer one dial looks at. At most 64. |
+| `max_addrs_per_name` | 4 | Addresses of a name one dial looks at. At most 64. |
+| `write_timeout_ms` | 30,000 | The time a connection has to take one frame. A peer whose connection takes nothing for that long loses its session. |
+| `close_drain_ms` | 2,000 | The time a session this node closes has to finish what it was writing and say that it closes. |
+| `inbound_window` | 1,024 | Frames delivered to the node and not yet applied by it. Beyond that the node reads nothing more from its peers. At most 1,048,576. |
+| `control_queue` | `[256, 1048576]` | Link messages that wait to be written on one session, as `[frames, bytes]`. None is dropped: a session whose peer lets this queue fill is closed. |
+| `data_queue` | `[1024, 8388608]` | Publications that wait to be written on one session. When one more does not fit, the oldest are dropped for it. |
+| `recovery_queue` | `[64, 16777216]` | Recovery messages that wait to be written on one session. One offered beyond it is dropped. |
+| `shutdown_flush_ms` | 2,000 | The time the sessions have, when the node stops, to write what waits on them and say that they close. |
+| `dial_queue` | `[256, 1048576]` | What may wait for a dial to one peer to complete. A frame offered beyond it is dropped. |
+| `dial_queue_age_ms` | 30,000 | The longest a frame may wait for a dial. |
+
+A queue is `[frames, bytes]`: 1 to 1,048,576 frames, and bytes between
+`max_frame_payload` and 1,073,741,824, so that a queue always has room for
+one frame of the largest size. An array of any other length than two is
+refused.
+
+The keys below are read and checked in the same way, and the value is kept
+with the configuration. **The transport of this version does not act on
+them yet**: stating one changes nothing until the transport has the
+matching limit.
+
+| Key | Takes |
+| --- | --- |
+| `max_sessions` | Sessions in all. 1 to 65,536. |
+| `max_inbound_sessions` | Sessions a peer opened. 1 to 65,536, and not above `max_sessions` when both are stated. |
+| `max_pending_per_source` | Unfinished inbound handshakes from one address. 1 to 65,536. |
+| `accept_rate_per_source` | Inbound connections from one address, as `[burst, per second]`. |
+| `ping_after_ms` | The silence after which a session is pinged. |
+| `dead_after_ms` | The silence after which a session is given up. Above `ping_after_ms` when both are stated. |
+| `unlinked_grace_ms` | The time a session without a link is kept. |
+| `maintenance_interval_ms` | The time between two passes over the sessions. |
+| `stable_after_ms` | The time after which a session counts as stable. |
+| `violation_cooloff_ms` | The time a peer that broke the protocol is not dialled or accepted. |
+| `command_queue` | Commands waiting for the transport. 1 to 1,048,576. |
+| `control_in` | Link messages taken from one session, as `[burst, per second]`. |
+| `data_in_frames` | Publications taken from one session, in frames. |
+| `data_in_bytes` | Publications taken from one session, in bytes. |
+| `recovery_request_in` | Recovery requests taken from one session. |
+| `recovery_response_in_frames` | Recovery responses taken from one session, in frames. |
+| `recovery_response_in_bytes` | Recovery responses taken from one session, in bytes. |
+| `recovery_out_rate` | Recovery bytes sent to one session, as `[burst, per second]`. |
+
+A rate is `[burst, per second]`, each between 1 and 1,099,511,627,776.
+
+## `[profile]`
+
+The deployment profile: the numbers the deployment was sized with. **All
+ten keys are required and none has a default.** Every node of a deployment
+states the same ten values.
+
+| Key | Takes |
+| --- | --- |
+| `pick_count` | How many peers a node picks on each topic. At least 1. |
+| `admission_budget` | How many peers a node admits on each topic beyond those it picked. |
+| `adversarial_fraction` | The fraction of nodes assumed adversarial, as `"n/d"`. Below 1. |
+| `failure_target` | The probability of failure the deployment accepts, as `"n/d"`. Above 0. |
+| `honest_downtime` | The fraction of honest nodes assumed down, as `"n/d"`. Below 1. |
+| `adversary_identities` | How many identities the adversary is assumed to register: `"all"` or a whole number. |
+| `confirmation_depth` | How many blocks deep a block is before the node reads it. At least 10 with `source = "koios"`, where the chain can replace its last blocks; any value on a devnet. |
+| `population_min` | The smallest number of nodes on a topic the profile was computed for. |
+| `population_max` | The largest. Not below `population_min`. |
+| `beacon_bias_bits` | The bias of the epoch randomness the profile tolerates, in bits. At most 256. |
+
+A fraction is written as two whole numbers with a slash, `"1/5"`, with no
+spaces and no sign. The denominator is not zero and the fraction is at
+most 1. `"2/10"` and `"1/5"` are the same value.
+
+### The profile digest
+
+The ten values have one digest, which a node shows so that operators can
+compare nodes without comparing files: two nodes with the same digest
+state the same profile. It is
+
+```
+SHA-256( LP("pubsub-node/profile/v1")
+         ‖ u64(pick_count) ‖ u64(admission_budget)
+         ‖ u64(adversarial_fraction.n) ‖ u64(adversarial_fraction.d)
+         ‖ u64(failure_target.n)       ‖ u64(failure_target.d)
+         ‖ u64(honest_downtime.n)      ‖ u64(honest_downtime.d)
+         ‖ ( 0x00  for "all"  |  0x01 ‖ u64(count) )
+         ‖ u64(confirmation_depth)
+         ‖ u64(population_min) ‖ u64(population_max)
+         ‖ u64(beacon_bias_bits) )
+```
+
+where `u64` is eight bytes, most significant first, `LP(x)` is the length
+of `x` as such a `u64` followed by `x`, and each fraction is in lowest
+terms. The profile of the small file above has the digest
+`c3f5d9c80fe13127a14a0add821491d04487e44702b937d4dc11d2e0fd67a753`.
+
+## `[control]`
+
+The local interface, through which an application on the same machine
+publishes and is told what arrives.
+
+| Key | Default | Takes |
+| --- | --- | --- |
+| `listen` | `unix:<data_dir>/control.sock` | `unix:<path>` for a Unix socket, or `tcp:<address>:<port>` for TCP on a loopback address (`tcp:127.0.0.1:4200`, `tcp:[::1]:4200`). Any other address is refused. |
+| `token_file` | none | The path of the file that holds the token a TCP connection has to present. Required with `tcp:`. Refused with `unix:`, where the mode of the socket's file is the protection. |
+| `notification_buffer` | 4,096 | How many notifications are kept for an application that reads slowly. 16 to 1,048,576. |
+
+## `[[publisher]]`
+
+A node publishes under its own key. Each `[[publisher]]` table names one
+more secret key file the node may sign publications with.
+
+| Key | Required | Takes |
+| --- | --- | --- |
+| `key_file` | yes | The path of a secret key file. |
+
+At most 256 tables, and no file twice.
+
+## `[recovery]`
+
+Every key is optional. Times are in ticks, sizes in bytes, retention in
+complete epochs.
+
+| Key | Default | Takes |
+| --- | --- | --- |
+| `gap_grace_ticks` | 2 | How long a gap may stay open before the application is told and recovery starts. 0 tells at once. |
+| `request_timeout_ticks` | 10 | How long a peer has to answer a request. At least 1. |
+| `range_peers_per_pass` | 3 | How many peers are asked for a missing range before it rests. 1 to 255. |
+| `retry_ticks` | 60 | How long a range that was not found rests before it is asked for again. At least 1. |
+| `reask_ticks` | 1,800 | The longest a peer or a range is left alone after repeated failures. At least 1. |
+| `catchup_peers` | 3 | How many peers a catch-up round asks. 1 to 255. |
+| `catchup_peers_max` | 6 | How many it asks at most when answers are missing. Not below `catchup_peers`; at most 255. |
+| `catchup_fallback_ticks` | 5 | How long a catch-up round asks only the peers the node picked itself. |
+| `catchup_refresh_ticks` | 600 | How long after a catch-up round the next begins. 0: never. |
+| `catchup_max_pages` | 256 | How many further pages of a catch-up answer are asked of one peer. At most 65,535. |
+| `max_inflight_total` | 8 | Requests for missing ranges unanswered at once. 1 to 255. |
+| `max_inflight_per_peer` | 2 | Requests to one peer unanswered at once. 1 to 255. |
+| `backfill_window` | 1,024 | How far below a stream's head missing positions are asked for. At least 1. |
+| `gap_horizon_extra_epochs` | 1 | How many epochs beyond the retention a position may stay missing before the node stops asking. |
+| `max_gaps_per_stream` | 64 | Missing ranges tracked for one stream. At least 1. |
+| `max_streams_per_topic` | 65,536 | Streams tracked on one topic. At least 1. |
+| `default_retention_epochs` | 2 | The retention of a topic that states none. At least 1. |
+| `max_retention_epochs` | 64 | The longest retention the node honours. At least 1. |
+| `store_max_bytes` | 536,870,912 | The most bytes of messages the node keeps. |
+| `stream_max_bytes` | 16,777,216 | The most it keeps for one publisher on one topic. Room for two messages of the largest size at the least, and not above `store_max_bytes`. |
+| `serve_peer_capacity_bytes` | 4,194,304 | The most one peer can be served at once. Room for one request with the largest response at the least. |
+| `serve_peer_refill_bytes` | 65,536 | What one peer's allowance regains in a tick. |
+| `serve_global_capacity_bytes` | 16,777,216 | The most all peers together can be served at once. Twice the smallest capacity of one peer at the least. |
+| `serve_global_refill_bytes` | 1,048,576 | What the allowance of all peers regains in a tick. |
+| `persistence` | `"off"` | What is written to disk: `"off"`, `"tracker-only"` or `"tracker-and-bodies"`. |
+| `snapshot_interval_ticks` | 30 | How often the sequence tracking is written while it has changed. |
+| `fresh_start` | `false` | `true` is your statement that the keys of this node have never published in this deployment. Without it a node that has no record of its own publications does not publish until its peers have told it where it stood. |
+
+A setting below its minimum, or one of the two relations not held, is
+reported under the key `recovery` with the name of the setting.
+
+Whether a node keeps a list of everything it received is not a setting: a
+node started from a file never keeps one, because nothing would bound it.
+A file that states `delivery_record` is refused like any unknown key.
+
+## `[log]`
+
+| Key | Default | Takes |
+| --- | --- | --- |
+| `level` | `"info"` | `"trace"`, `"debug"`, `"info"`, `"warn"` or `"error"`. |
+| `format` | `"text"` | `"text"` or `"json"`. |
+
+## Keys and tokens
+
+`pubsub-node key generate --out node.sk` makes a key and writes its secret
+key file, readable by its owner only. It refuses a path where anything
+exists, so a key file is never replaced. It prints the public key as two
+lines: the Bech32 form (`pubsub1…`) and 64 hexadecimal digits.
+`--public-out <file>` also writes the public key to a file.
+
+`pubsub-node key show --key node.sk` prints the same two lines for an
+existing key file.
+
+`pubsub-node key registration-proof --key node.sk --operator <56 hex>`
+prints the proof that binds the key to the operator credential whose hash
+is given: 128 hexadecimal digits.
+
+No command prints a secret key. A secret key file that others can read is
+refused.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The command did what it was asked. |
+| 1 | It failed while it ran. |
+| 2 | The command line, the configuration file or a key file cannot be used. |
+| 3 | A running node refused what it was asked. |
+| 4 | A running node did not reach what was waited for in the time given. |
