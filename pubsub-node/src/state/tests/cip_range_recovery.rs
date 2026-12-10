@@ -642,14 +642,16 @@ fn three_peers_without_the_range_give_one_report_and_a_fresh_pass_follows() {
     assert!(range_asks(&effects).is_empty());
     assert!(reports(&effects).is_empty(), "told once");
 
-    // Every peer was asked: the range rests for `reask_ticks`, and is
-    // then asked for among all of them, in their turn.
-    for slot in 7..=25 {
+    // Every peer was asked, at a slot at which the links of the epoch
+    // still have their time to form: the pass ends when that is over, at
+    // the fifteenth slot. The range rests for `reask_ticks` from there,
+    // and is then asked for among all of them, in their turn.
+    for slot in 7..=34 {
         let effects = at(&mut state, slot);
         assert!(range_asks(&effects).is_empty(), "slot {slot}");
         assert!(reports(&effects).is_empty(), "slot {slot}");
     }
-    let (peer, request) = the_ask(&at(&mut state, 26));
+    let (peer, request) = the_ask(&at(&mut state, 35));
     assert_eq!((peer, span(&request)), (order[0], (0, 8)));
 }
 
@@ -752,7 +754,10 @@ fn a_range_is_asked_for_at_the_first_tick_with_a_link_after_an_install() {
     let rest = CIP_EPOCH_SLOTS + 50;
     let mut state = missing_below(paced(10, rest, 3 * rest), &[1], 4);
     let (peer, request) = the_ask(&at(&mut state, 1));
-    let effects = respond(&mut state, peer, empty(&request));
+    respond(&mut state, peer, empty(&request));
+    // The pass ends when the links of the epoch have had their time, and
+    // the range rests from there.
+    let effects = at(&mut state, 15);
     assert_eq!(reports(&effects).len(), 1, "the one peer had nothing");
 
     let next_epoch = (EPOCH + 1) * CIP_EPOCH_SLOTS;
@@ -780,6 +785,107 @@ fn a_range_is_asked_for_at_the_first_tick_with_a_link_after_an_install() {
         (peer, again.epoch.get(), span(&again)),
         (1, EPOCH + 1, (0, 3))
     );
+}
+
+/// The slot clock tells `state` the slot `slot`, and each peer the node
+/// asks for heads there answers at once that it holds none. Returns the
+/// effects of the tick.
+fn tick_among_peers_without_heads(state: &mut NodeState, slot: u64) -> Vec<Effect> {
+    let effects = apply(state, tick(slot));
+    for effect in &effects {
+        if let Effect::Send {
+            to,
+            message: Message::Recovery(RecoveryMessage::CatchUpRequest(request)),
+        } = effect
+        {
+            let nothing =
+                CatchUpResponse::without_messages(request.request_id, ResponseStatus::Empty);
+            apply(
+                state,
+                Event::MessageReceived {
+                    from: to.clone(),
+                    message: Message::Recovery(RecoveryMessage::CatchUpResponse(nothing)),
+                },
+            );
+        }
+    }
+    effects
+}
+
+// The links of an epoch form one after the other. A peer whose link forms
+// after the peers linked before it had nothing is asked at the next tick,
+// and not when the rest of a range that every peer was asked for is
+// over: that rest is longer than the epoch. While the links of the epoch
+// have the time a catch-up round gives them, fifteen slots under the
+// default settings, a pass does not end because every peer linked so far
+// was asked, and nobody is told that no peer had the range. The epoch is
+// installed as a running node installs it, the inputs prepared before
+// the tick of its first slot, and its catch-up round runs beside the
+// requests for the range.
+#[test]
+fn a_link_that_forms_after_the_first_peer_had_nothing_is_asked_at_the_next_tick() {
+    let mut state = missing_below(prompt(), &[], 4);
+    let next_epoch = (EPOCH + 1) * CIP_EPOCH_SLOTS;
+    apply(
+        &mut state,
+        prepared(cip_inputs(EPOCH + 1, snapshot_with([]))),
+    );
+    let effects = apply(&mut state, tick(next_epoch));
+    assert_eq!(state.epoch_status().index, Some(EpochIndex::new(EPOCH + 1)));
+    assert!(range_asks(&effects).is_empty(), "no link yet");
+
+    // The first link forms a slot after the install. Its peer is asked,
+    // and has nothing.
+    link(&mut state, &topic_t(), 1);
+    let effects = tick_among_peers_without_heads(&mut state, next_epoch + 1);
+    let (peer, request) = the_ask(&effects);
+    assert_eq!(peer, 1);
+    let effects = respond(&mut state, peer, empty(&request));
+    assert!(range_asks(&effects).is_empty());
+    assert!(reports(&effects).is_empty(), "the links are still forming");
+    assert_eq!(gaps(&state, 4), vec![gap(0, 3, None)]);
+
+    // The second forms a slot later, and its peer is asked at the tick
+    // after.
+    link(&mut state, &topic_t(), 2);
+    let effects = tick_among_peers_without_heads(&mut state, next_epoch + 2);
+    assert!(reports(&effects).is_empty());
+    let (peer, request) = the_ask(&effects);
+    assert_eq!(
+        (peer, request.epoch.get(), span(&request)),
+        (2, EPOCH + 1, (0, 3)),
+        "the peer that was not linked when the first was asked"
+    );
+
+    // It has nothing either. Nobody is told before the links of the
+    // epoch have had their time.
+    let effects = respond(&mut state, peer, empty(&request));
+    assert!(range_asks(&effects).is_empty());
+    assert!(reports(&effects).is_empty());
+    for slot in 3..15 {
+        let effects = tick_among_peers_without_heads(&mut state, next_epoch + slot);
+        assert!(range_asks(&effects).is_empty(), "slot {slot}");
+        assert!(reports(&effects).is_empty(), "slot {slot}: not yet");
+    }
+    let effects = tick_among_peers_without_heads(&mut state, next_epoch + 15);
+    assert!(range_asks(&effects).is_empty());
+    assert_eq!(
+        reports(&effects),
+        [(4, range(0, 3), UnrecoverableReason::NoPeerHadIt, false)]
+    );
+    assert_eq!(
+        gaps(&state, 4),
+        vec![gap(0, 3, Some(UnrecoverableReason::NoPeerHadIt))]
+    );
+
+    // Every peer was asked and the links have had their time: the range
+    // rests for `reask_ticks`, beyond the epoch, whoever links meanwhile.
+    link(&mut state, &topic_t(), 3);
+    for slot in 16..CIP_EPOCH_SLOTS {
+        let effects = tick_among_peers_without_heads(&mut state, next_epoch + slot);
+        assert!(range_asks(&effects).is_empty(), "slot {slot}");
+        assert!(reports(&effects).is_empty(), "slot {slot}: told once");
+    }
 }
 
 // What the gap report says of a range nobody could be asked for was said
@@ -913,9 +1019,14 @@ fn the_peer_that_revealed_a_gap_is_asked_first_and_once() {
     assert_eq!(peer, order[3]);
     respond(&mut state, peer, empty(&request));
 
-    // Every peer was asked. After the rest the turns go on from the last
-    // peer asked: the first by its key, and not the peer of the hint.
-    let (peer, _) = the_ask(&at(&mut state, 26));
+    // Every peer was asked. The pass ends when the links of the epoch
+    // have had their time, at the fifteenth slot, and the range rests
+    // for `reask_ticks` from there. After that the turns go on from the
+    // last peer asked: the first by its key, and not the peer of the
+    // hint.
+    assert!(range_asks(&at(&mut state, 15)).is_empty());
+    assert!(range_asks(&at(&mut state, 34)).is_empty());
+    let (peer, _) = the_ask(&at(&mut state, 35));
     assert_eq!(peer, order[0]);
 }
 
@@ -1168,20 +1279,27 @@ fn a_timeout_excludes_the_peer_for_a_doubling_period_and_a_valid_answer_clears_i
 
     // The request runs out at slot 3: node 1 is not asked until slot 5.
     let effects = at(&mut state, 3);
-    assert_eq!(
-        reports(&effects),
-        [(2, range(0, 0), UnrecoverableReason::NoPeerHadIt, false)],
-        "the one peer there is was asked"
-    );
+    assert!(reports(&effects).is_empty(), "the links are still forming");
     assert_eq!(pending_and_struck(&state), (0, 0), "no strike for it");
     another_gap(&mut state, 3);
     assert!(range_asks(&at(&mut state, 4)).is_empty(), "excluded");
     let (_, request) = the_ask(&at(&mut state, 5));
     assert_eq!(request.publisher, stream_of(3).publisher);
 
-    // That one runs out at slot 7: four slots this time.
+    // That one runs out at slot 7: four slots this time. The links of
+    // the epoch have had their seven slots there, and the one peer there
+    // is was asked for both ranges: the pass of each ends, in the order
+    // of the streams' turns.
     at(&mut state, 6);
-    at(&mut state, 7);
+    let effects = at(&mut state, 7);
+    assert_eq!(
+        reports(&effects),
+        [
+            (3, range(0, 0), UnrecoverableReason::NoPeerHadIt, false),
+            (2, range(0, 0), UnrecoverableReason::NoPeerHadIt, false)
+        ],
+        "the one peer there is was asked"
+    );
     another_gap(&mut state, 5);
     for slot in 8..=10 {
         assert!(range_asks(&at(&mut state, slot)).is_empty(), "slot {slot}");
@@ -1608,13 +1726,16 @@ fn each_kind_of_structurally_invalid_response_strikes_and_is_reported() {
 
         // The struck peer is asked nothing more: when the other has
         // answered that it has nothing, every peer that may be asked
-        // was, and the range rests.
+        // was. The pass ends when the links of the epoch have had their
+        // time, at the fifteenth slot, and the range rests.
         let (other, again) = the_ask(&effects);
         let effects = respond(&mut state, other, empty(&again));
         assert!(range_asks(&effects).is_empty(), "{what}");
-        assert_eq!(reports(&effects).len(), 1, "{what}");
+        assert!(reports(&effects).is_empty(), "{what}");
         for slot in 2..=40 {
-            assert!(!asked(&at(&mut state, slot)).contains(&peer), "{what}");
+            let effects = at(&mut state, slot);
+            assert!(range_asks(&effects).is_empty(), "{what}: slot {slot}");
+            assert_eq!(reports(&effects).len(), usize::from(slot == 15), "{what}");
         }
     }
 }
@@ -1912,12 +2033,15 @@ fn a_range_of_a_publisher_that_lost_its_standing_is_not_asked_for() {
 
 // An epoch install lets go of what was pending and of how the passes of
 // the epoch before ended: every range is asked for anew among the new
-// epoch's links, and reported anew if nobody has it.
+// epoch's links, and reported anew if nobody has it. In either epoch the
+// pass of the one peer ends when the links of the epoch have had their
+// time, at its fifteenth slot.
 #[test]
 fn an_epoch_install_begins_every_range_anew() {
     let mut state = missing_below(paced(10, 50, 90), &[1], 4);
     let (peer, request) = the_ask(&at(&mut state, 1));
-    let effects = respond(&mut state, peer, empty(&request));
+    respond(&mut state, peer, empty(&request));
+    let effects = at(&mut state, 15);
     assert_eq!(reports(&effects).len(), 1);
     assert_eq!(
         gaps(&state, 4),
@@ -1933,6 +2057,8 @@ fn an_epoch_install_begins_every_range_anew() {
         (1, EPOCH + 1, (0, 3))
     );
     let effects = respond(&mut state, peer, empty(&again));
+    assert!(reports(&effects).is_empty(), "the links are still forming");
+    let effects = apply(&mut state, tick(next_epoch + 15));
     assert_eq!(
         reports(&effects),
         [(4, range(0, 3), UnrecoverableReason::NoPeerHadIt, false)]

@@ -53,7 +53,8 @@ pub struct RecoveryConfig {
     pub retry_ticks: u64,
     /// The longest a peer or a range is left alone after repeated failures,
     /// in ticks: a peer that keeps letting requests run out, and a range
-    /// that every linked peer was asked for.
+    /// that every linked peer was asked for. A range is not left alone so
+    /// while the links of its epoch are forming (`catchup_fallback_ticks`).
     pub reask_ticks: u64,
     /// How many peers a catch-up round asks.
     pub catchup_peers: u8,
@@ -64,7 +65,11 @@ pub struct RecoveryConfig {
     /// How long a catch-up round asks only the peers the node selected
     /// itself before it asks others, in ticks. A round that no peer has
     /// answered does not end before this and `request_timeout_ticks` have
-    /// passed since it began.
+    /// passed since it began. That is the time the links of an epoch are
+    /// given to form: until it has passed since the install, a node
+    /// without a link does not report that it has nobody to ask for a
+    /// missing range, and a range that every linked peer was asked for is
+    /// not left alone but asked for at the first tick with another link.
     pub catchup_fallback_ticks: u64,
     /// How long after a catch-up round that opened the node's numbering
     /// the next begins, which asks one peer, in ticks. Zero: never.
