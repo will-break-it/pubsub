@@ -2032,8 +2032,8 @@ the public interface (W22-11). The owner's question whether another
 transport than TCP could be supported is answered in W22-2, for ADR 0056
 to record.
 
-**Note (after the review)**: fourteen findings, F168 to F181
-(`analysis.md`, addendum 29; `deviations.md`, W22-13). Twelve are fixed:
+**Note (after the review)**: fourteen findings, F225 to F238
+(`analysis.md`, addendum 34; `deviations.md`, W22-13). Twelve are fixed:
 a session's writer runs outside the runtime's count of operations and
 keeps its own; a dropped handle's reason stands; a deadline the clock
 cannot count to is none; the name lookups in flight are bounded
@@ -2045,8 +2045,8 @@ subject line of `46aab56`, which the lead reworded before the push
 with the trailer of `6c3501c`. 106 tests of the package where there were 93; 2,235 pass in
 all.
 
-**Note (after the check of those fixes)**: two findings, F182 and F183
-(`analysis.md`, addendum 30; `deviations.md`, W22-13 and W22-6).
+**Note (after the check of those fixes)**: two findings, F239 and F240
+(`analysis.md`, addendum 35; `deviations.md`, W22-13 and W22-6).
 `dial.failed` is at debug: the node answers a peer's requests, so a peer
 that cannot be dialled had the event said once for each request it sent.
 And the bound on name lookups lowered what it takes to leave names
@@ -2326,11 +2326,11 @@ has to record of it (`deviations.md`, W22-2, W22-5, W22-6, W22-10).
   with the limits of this package they can be at info. `dial.failed`
   is at debug for the same reason: the node answers a peer's requests,
   so a peer that cannot be dialled has it said once for each request
-  (F182). With the backoff it is said once for a backoff period and
+  (F239). With the backoff it is said once for a backoff period and
   can be at info. Until the backoff exists, two or three registry
   entries with names that never resolve can hold all eight places
   (one dial holds up to three), where it took 512 such lookups before
-  the bound (F183, W22-6).
+  the bound (F240, W22-6).
 - The tokio dev feature `test-util` is already in `Cargo.toml`.
 
 - [ ] T087 [US5] Tests first, failing for the right reason before T088: a full

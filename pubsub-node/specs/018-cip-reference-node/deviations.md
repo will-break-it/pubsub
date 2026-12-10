@@ -4770,7 +4770,7 @@ part of it, and the rest is for ADR 0056 to record.
   those from `accept`, whoever opens connections could otherwise keep
   the listener asleep. An error not known to be of one connection is
   taken as the listener's own. Both are counted (`accepts_failed`) and
-  logged, the listener's own at warn (F180, W22-13). Connections are
+  logged, the listener's own at warn (F237, W22-13). Connections are
   accepted from the moment the node registers and not from `bind`:
   until there is a mailbox they wait in the listener's backlog.
 
@@ -4794,8 +4794,8 @@ part of it, and the rest is for ADR 0056 to record.
   table, so that no test resolves a name it does not own, except two
   loopback tests that resolve `localhost`. A host name is never written
   to the log: it is untrusted text (W10-4). Addresses are, at debug.
-- **The lookups in flight are bounded** (`max_name_lookups`, 8; F170,
-  F178, W22-13). `dns_timeout` bounds how long a dial waits for a name,
+- **The lookups in flight are bounded** (`max_name_lookups`, 8; F227,
+  F235, W22-13). `dns_timeout` bounds how long a dial waits for a name,
   not how long the system's resolver works on it: the call cannot be
   interrupted, and its thread stays where it is until the system gives
   up. App C 2.6 has the lookup "under `dns_timeout`" and says nothing
@@ -4811,7 +4811,7 @@ part of it, and the rest is for ADR 0056 to record.
   name then does not resolve in time. A literal address is not
   affected, and the backoff of WP24 has to keep a name that did not
   resolve from being asked again at once.
-- **What the bound costs** (F183, W22-13). Before it, lookups that
+- **What the bound costs** (F240, W22-13). Before it, lookups that
   never return had to take all 512 threads of the pool before a name
   went unresolved, and by then every other blocking call of the
   process waited too. Now eight of them in flight are enough, and only
@@ -4852,7 +4852,7 @@ part of it, and the rest is for ADR 0056 to record.
   lookup outlives the dial that started it. The bound on lookups is
   above.) A refused address is a failed attempt like any other and is
   not resolved again within the dial.
-- **A dial tells the table of its end however it ends** (F181): it
+- **A dial tells the table of its end however it ends** (F238): it
   holds a guard that says "failed" when it is dropped without a
   session, so a dial that ends by a panic in the directory, the
   resolver or the signer does not leave its peer down as being dialled
@@ -4871,7 +4871,7 @@ part of it, and the rest is for ADR 0056 to record.
   is to say and drops the connection. One task means that the end of a
   session is one place in the code and that nothing of a session
   outlives it.
-- **What one task costs, and how it is paid** (F168, W22-13). The
+- **What one task costs, and how it is paid** (F225, W22-13). The
   runtime stops a task after 128 operations without a wait. With two
   tasks each loop has that count to itself. With one, the reader,
   asked first, used all of it whenever its peer kept data ahead of it
@@ -4888,7 +4888,7 @@ part of it, and the rest is for ADR 0056 to record.
   decision is still asked first, and the order of the two loops no
   longer matters. WP23's three queues, control before data and
   `flush_and_close` are built on this loop.
-- **A handle that is dropped** (F169). `install` gives the replaced
+- **A handle that is dropped** (F226). `install` gives the replaced
   session its reason and drops its handle, and with the handle the
   sending end of the session's queue. On a runtime of several threads
   the session's task can be in the middle of a turn and see the queue
@@ -5010,7 +5010,7 @@ part of it, and the rest is for ADR 0056 to record.
   (`Duration::MAX`, the usual way to ask for none) is none: the
   accepting side read it as a deadline of no time and refused every
   connection, and reads it as thirty years now, as the runtime's own
-  timeout does on the dialling side (F172, W22-13).
+  timeout does on the dialling side (F229, W22-13).
 - **Added by the review**: the limit `max_name_lookups` (8, W22-6) and
   the count `accepts_failed` (W22-5).
 - `TcpConfig` has no `jitter_seed` (DESIGN 13.4): nothing draws jitter
@@ -5047,7 +5047,7 @@ part of it, and the rest is for ADR 0056 to record.
     Hello deadline of 300 ms and a handshake deadline beyond its own
     patience, and waits for the connection to be closed with nothing
     said. No test there asserts on how long anything took: that test
-    compared the wall clock with the deadline until the review (F174),
+    compared the wall clock with the deadline until the review (F231),
     which the constitution forbids, and the paused clock inside the
     crate holds the deadline to the millisecond.
   - The units have tests of their own beside them: `peer.rs` (the
@@ -5216,7 +5216,7 @@ in `tasks.md`. In one place:
   at debug until a peer is limited in how often it opens a session;
   with those limits they can be at info (W22-13). `dial.failed` is at
   debug for as long as a failed dial is not remembered; said once for a
-  backoff period it can be at info (F182, W22-13).
+  backoff period it can be at info (F239, W22-13).
 - **Until both are in**, nothing should run a node on `TcpNetwork`
   outside a test: a registered peer is not limited in what it sends,
   two nodes that dial each other at once can keep replacing each
@@ -5225,7 +5225,7 @@ in `tasks.md`. In one place:
 
 ### W22-13 — the review of the package: what it found and what changed
 
-Fourteen findings, F168 to F181 in `analysis.md` (addendum 29), two of
+Fourteen findings, F225 to F238 in `analysis.md` (addendum 34), two of
 them major. Each was checked against the code, the design and tokio's
 source before anything was changed. Twelve are fixed in six commits
 (`6c3501c` to `9817590`); two are one finding about a commit message,
@@ -5233,34 +5233,34 @@ which this lane does not rewrite.
 
 - **The two majors.** A session's writer could be starved by its
   reader for as long as the peer kept sending, and with it the write
-  deadline (F168, W22-7). And a handshake deadline of `Duration::MAX`
-  refused every connection (F172, W22-10). Both have a test that fails
+  deadline (F225, W22-7). And a handshake deadline of `Duration::MAX`
+  refused every connection (F229, W22-10). Both have a test that fails
   on the code as it was.
 - **What a peer or a registry entry could do.** A replaced session
-  could end without its `Close(Duplicate)` (F169, W22-7). Name lookups
+  could end without its `Close(Duplicate)` (F226, W22-7). Name lookups
   that the dial had given up on piled up on the runtime's blocking
-  pool without a bound (F170 and F178, W22-6). A registered peer could
-  fill the log at info with the two events of a session (F179): both
+  pool without a bound (F227 and F235, W22-6). A registered peer could
+  fill the log at info with the two events of a session (F236): both
   are at debug until WP24 limits sessions. Aborted connections could
   keep the listener asleep on systems that report them from `accept`
-  (F180, W22-5). A dial that panicked left its peer out of reach
-  (F181, W22-6).
+  (F237, W22-5). A dial that panicked left its peer out of reach
+  (F238, W22-6).
 - **What was not observable.** A failed dial, the frames dropped with
   it or for want of room, a connection refused for want of a handshake
   place and a failed accept left no event, and the last no count
-  either (F175). Each has an event now, at debug where a peer or
+  either (F232). Each has an event now, at debug where a peer or
   whoever opens connections can cause it at will, at info for the
   frames a new session could not take, at warn for a failure of the
   listener's own. `dial.failed` was at info at first and is at debug
   since the check of the fixes, below. No test reads an event.
 - **The tests.** Four rules had no test that failed when they were
-  broken (F173): a Hello deadline above the handshake's; the entry of
+  broken (F230): a Hello deadline above the handshake's; the entry of
   a peer removed from the table when its session ends and when a dial
   to it fails; a frame of exactly the limit; the listener's pause. Each
   has one, and the fabric of pipes can be told to fail an accept. The
-  wall-clock assertion is gone (F174, W22-11). A property's comment
+  wall-clock assertion is gone (F231, W22-11). A property's comment
   claimed a bound it did not assert; the claim is cut and the two tests
-  that hold the bound are named (F176).
+  that hold the bound are named (F233).
 - **Shown to fail.** The two flood tests, the test of `Duration::MAX`
   and the test of a dial that panics were written and run against the
   code as it was, and failed there. For the rest, ten single changes
@@ -5284,7 +5284,7 @@ which this lane does not rewrite.
   and the twelve of `tests/tcp_transport.rs`, of which two are changed.
   2,235 tests pass in all, 2,018 of them in the library.
 - **Two commit messages, reworded before the branch was pushed**
-  (F171, F177). The commit that adds the transport (`46aab56`) had no
+  (F228, F234). The commit that adds the transport (`46aab56`) had no
   blank line between its subject and its body, so git read the first
   paragraph as the subject. And the first commit of the review's fixes
   (`6c3501c`) had a `Co-Authored-By` trailer that was not in the form
@@ -5293,8 +5293,8 @@ which this lane does not rewrite.
   the push, while the commits were local only: no file changed, the
   eleven commits of the package have new hashes, and the hashes in
   these records are the new ones.
-- **The check of the fixes** (`analysis.md`, addendum 30, F182 and
-  F183). Two findings, both confirmed. `dial.failed` was put at info
+- **The check of the fixes** (`analysis.md`, addendum 35, F239 and
+  F240). Two findings, both confirmed. `dial.failed` was put at info
   on the ground that a dial is started by a message of the node's own.
   That is so, and the node answers what a peer asks of it: `Accepted`
   or `Rejected` to the emitter of a request. A peer registered with no
@@ -5304,7 +5304,7 @@ which this lane does not rewrite.
   each. Before `9817590` that peer had two lines at info for a
   session; after it, one for a request, and nothing limits requests
   until WP24. The event is at debug now, like the two of a session,
-  and the count `dials_failed` is as it was (F182). No test goes with
+  and the count `dials_failed` is as it was (F239). No test goes with
   it: a level is nothing a test may read, and that a peer without an
   endpoint costs one failed dial for each message sent to it is held
   by `a_peer_with_no_endpoint_is_a_peer_that_does_not_answer`.
@@ -5315,4 +5315,4 @@ which this lane does not rewrite.
   neither; `effective()` does not hold the limits to that order, so
   whoever changes them looks at this event again. The second finding
   is the price of bounding the lookups, in W22-6 with its numbers
-  (F183); nothing was changed for it.
+  (F240); nothing was changed for it.
