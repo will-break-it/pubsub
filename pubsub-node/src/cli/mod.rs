@@ -6,14 +6,17 @@
 //!
 //! | Command | What it does |
 //! | --- | --- |
+//! | `key` | writes a new key file, prints the public key of one, prints a registration proof |
 //! | `prototype` | the single-process command of the prototype profile, with the flags it always had |
 //!
 //! The commands that run the reference implementation's node, prepare a
 //! devnet and talk to a running node are added with the parts they are
 //! made of.
 
+pub mod key;
 pub mod prototype;
 
+pub use key::KeyCommand;
 pub use prototype::PrototypeArgs;
 
 /// The command line of `pubsub-node`.
@@ -28,6 +31,9 @@ pub struct Cli {
 /// One command of `pubsub-node`.
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Node and publisher key files.
+    #[command(subcommand)]
+    Key(KeyCommand),
     /// The single-process prototype (in-memory network, mock signing).
     Prototype(Box<PrototypeArgs>),
 }
@@ -48,11 +54,16 @@ pub const EXIT_TIMEOUT: u8 = 4;
 /// Runs one command to its end and returns the process's exit code.
 ///
 /// A command writes what it was asked for to standard output and what went
-/// wrong to standard error. A command that keeps a node running builds its
-/// own asynchronous runtime.
+/// wrong to standard error. The commands that keep a node running build
+/// their own asynchronous runtime; the others need none.
 #[must_use]
 pub fn run(cli: Cli) -> u8 {
     match cli.command {
+        Command::Key(command) => key::run(
+            &command,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        ),
         Command::Prototype(args) => {
             if let Err(code) = prototype::check(&args) {
                 return code;
