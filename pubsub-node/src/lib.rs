@@ -154,12 +154,24 @@
 //!   and the proof that binds a key to an operator credential), and
 //!   `prototype`, the single-process command of the prototype profile
 //!   with the flags it always had.
+//! - [`runtime`] — what the process around a node of the reference
+//!   implementation is assembled from. [`runtime::NotificationHub`] is the
+//!   [`NotificationSink`] of a node with a local interface: a ring of the
+//!   latest notifications, each with a cursor, that the node's loop never
+//!   waits on.
+//! - [`control`] — the local interface, protocol 1: lines of JSON over a
+//!   Unix socket or a loopback TCP socket, by which an application on the
+//!   node's machine publishes, reads the node's notifications and status,
+//!   and asks what the node holds of a stream.
+//!   [`control::ControlServer`] is the node's side, answered through a
+//!   [`NodeHandle`]; [`control::ControlClient`] the application's.
 
 pub mod chain;
 pub mod cip;
 pub mod cli;
 pub mod config;
 mod connection_state;
+pub mod control;
 pub mod crypto;
 pub mod epoch;
 mod error;
