@@ -44,6 +44,7 @@ use crate::message::{
 use crate::network::{Inbound, Network, NetworkHandle, NetworkSender, PeerDirectory};
 use crate::peer::PeerId;
 use crate::profile::{CipProfile, DeploymentId, Profile};
+use crate::recovery::{CatchUpRequest, RecoveryMessage};
 use crate::topic::TopicId;
 use crate::wire::{self, convert, Decoded, LinkControl, WireMessage, MAX_FRAME_PAYLOAD};
 
@@ -69,7 +70,7 @@ fn key(n: u8) -> [u8; 32] {
 }
 
 /// The identity of the numbered node.
-fn identity(n: u8) -> PeerId {
+pub(super) fn identity(n: u8) -> PeerId {
     PeerId::from_ed25519(&key(n)).expect("a valid key")
 }
 
@@ -104,9 +105,30 @@ fn topic() -> TopicId {
 /// A link request of node `from` to node `to`, signed as the CIP profile
 /// signs it.
 pub(super) fn link_message(from: u8, to: u8) -> Message {
+    link_of(from, to, ConnectionAction::Request { topic: topic() })
+}
+
+/// The notice of node `from` to node `to` that their link is over.
+fn terminated(from: u8, to: u8) -> Message {
+    link_of(from, to, ConnectionAction::Terminated { topic: topic() })
+}
+
+/// A request of the recovery exchange, as a node sends one.
+fn catch_up(request_id: u64) -> Message {
+    Message::Recovery(RecoveryMessage::CatchUpRequest(CatchUpRequest {
+        request_id,
+        epoch: EpochIndex::new(3),
+        topic: topic(),
+        after: None,
+    }))
+}
+
+/// A link message of node `from` to node `to`, signed as the CIP profile
+/// signs it.
+fn link_of(from: u8, to: u8, action: ConnectionAction) -> Message {
     let plain = PlainLink {
         emitter: identity(from),
-        action: ConnectionAction::Request { topic: topic() },
+        action,
         epoch: EpochIndex::new(3),
     };
     let preimage = plain
@@ -160,6 +182,15 @@ fn message_of(payload: &[u8]) -> Message {
 pub(super) fn shared_of_no_transport() -> Arc<Shared> {
     let transport = World::new().transport(1, |_| {});
     Arc::clone(&transport.shared)
+}
+
+/// What the tasks of the transport of a node share, and the node's
+/// mailbox: for a test of one piece of a session that delivers. The node
+/// has a window of `window` frames.
+pub(super) fn shared_of_a_node(window: usize) -> (Arc<Shared>, UnboundedReceiver<Inbound>) {
+    let world = World::new();
+    let node = world.start_with(1, |settings| settings.limits.inbound_window = window);
+    (Arc::clone(&node.transport.shared), node.inbox)
 }
 
 /// What `wait` gives. A test that waits for something that never comes
@@ -331,6 +362,15 @@ struct World {
     started: Mutex<BTreeMap<u8, Arc<Shared>>>,
 }
 
+/// What a node finds in its mailbox.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    /// A message, and the peer whose session delivered it.
+    Frame(PeerId, Message),
+    /// The word that the session with this peer ended.
+    Ended(PeerId),
+}
+
 /// A transport with its node's end: the handle and the mailbox.
 struct Node {
     id: PeerId,
@@ -356,6 +396,15 @@ impl World {
         let shared = started.get(&n).expect("started");
         let held = shared.table().len();
         held
+    }
+
+    /// Whether the session the numbered node, which was started, holds
+    /// with node `peer` is one it opened; `None` when it holds none.
+    fn dialled_by(&self, n: u8, peer: u8) -> Option<bool> {
+        let started = self.started.lock().expect("not poisoned");
+        let shared = started.get(&n).expect("started");
+        let dialled = shared.table().dialled(&identity(peer));
+        dialled
     }
 
     /// How many sessions the numbered node has had, if it was started.
@@ -465,9 +514,41 @@ impl Node {
     async fn next_unapplied(&mut self) -> (PeerId, Message) {
         match within(self.inbox.recv()).await {
             Some(Inbound::Frame(frame)) => (frame.from, frame.message),
-            Some(Inbound::PeerDisconnected(_)) => panic!("no session's end is said yet"),
+            Some(Inbound::PeerDisconnected(peer)) => {
+                panic!("the end of the session with {peer} where a frame was expected")
+            }
             None => panic!("the transport is gone"),
         }
+    }
+
+    /// The next thing in the mailbox, which is the word that a session
+    /// ended: the peer it was with.
+    async fn next_ended(&mut self) -> PeerId {
+        match within(self.inbox.recv()).await {
+            Some(Inbound::PeerDisconnected(peer)) => peer,
+            Some(Inbound::Frame(frame)) => {
+                panic!(
+                    "a frame of {} where a session's end was expected",
+                    frame.from
+                )
+            }
+            None => panic!("the transport is gone"),
+        }
+    }
+
+    /// Everything in the mailbox now, in order, each frame applied.
+    fn seen(&mut self) -> Vec<Seen> {
+        let mut seen = Vec::new();
+        while let Ok(inbound) = self.inbox.try_recv() {
+            seen.push(match inbound {
+                Inbound::Frame(frame) => {
+                    self.window().release_one();
+                    Seen::Frame(frame.from, frame.message)
+                }
+                Inbound::PeerDisconnected(peer) => Seen::Ended(peer),
+            });
+        }
+        seen
     }
 
     fn nothing_delivered(&mut self) -> bool {
@@ -1732,7 +1813,7 @@ async fn a_bad_tag_closes_without_a_word_and_is_not_held_against_the_peer() {
         a.stats().sessions_closed == 1
     })
     .await;
-    assert!(a.nothing_delivered());
+    assert_eq!(a.seen(), [Seen::Ended(identity(2))], "and no frame");
     assert!(a.connected().is_empty());
     let stats = a.stats();
     assert_eq!((stats.tag_failures, stats.violations), (1, 0));
@@ -1761,7 +1842,7 @@ async fn a_repeated_frame_fails_its_tag() {
     assert_eq!(a.next().await, (identity(2), message));
     assert_eq!(raw.rest().await, Vec::<u8>::new());
     until("counted", || a.stats().tag_failures == 1).await;
-    assert!(a.nothing_delivered());
+    assert_eq!(a.seen(), [Seen::Ended(identity(2))], "not the frame again");
 }
 
 // A length of zero, or above the frame limit, closes the connection when
@@ -1857,7 +1938,7 @@ async fn a_malformed_protocol_body_closes_with_close_violation() {
         })
         .await;
         assert_eq!(a.stats().violations, closed, "{what}");
-        assert!(a.nothing_delivered(), "{what}");
+        assert_eq!(a.seen(), [Seen::Ended(identity(2))], "{what}: no frame");
         assert!(a.connected().is_empty(), "{what}");
     }
     assert_eq!(a.stats().tag_failures, 0);
@@ -1894,11 +1975,13 @@ async fn an_unknown_kind_a_ping_and_a_pong_are_read_and_the_session_goes_on() {
 }
 
 // The peer's Close ends the session: the node holds none with it, writes
-// nothing back, and counts no violation.
+// nothing back, counts no violation, and is told that the session ended.
+// So for a peer that says it shuts down, `Close(Shutdown)`, as for any
+// other reason it gives.
 #[tokio::test(start_paused = true)]
 async fn the_peers_close_ends_the_session() {
     let world = World::new();
-    let a = world.start(1);
+    let mut a = world.start(1);
     world.registry.set(2, Vec::new());
     for (n, reason) in [
         CloseReason::Shutdown,
@@ -1917,6 +2000,12 @@ async fn the_peers_close_ends_the_session() {
         until("closed", || a.stats().sessions_closed == closed).await;
         assert!(a.connected().is_empty());
         assert_eq!(world.held_by(1), 0, "nothing is kept of a peer once met");
+        assert_eq!(
+            a.seen(),
+            [Seen::Ended(identity(2))],
+            "{reason:?}: told once"
+        );
+        assert_eq!(a.stats().disconnects_reported, closed);
     }
     assert_eq!(a.stats().violations, 0);
 }
@@ -1979,21 +2068,28 @@ async fn a_peer_that_does_not_close_in_turn_is_left_after_two_seconds() {
     .await;
     assert!(about(started.elapsed(), Duration::from_secs(2)));
     assert_eq!(raw.next().await, None);
-    assert!(a.nothing_delivered());
+    assert_eq!(a.seen(), [Seen::Ended(identity(2))], "and no frame");
     assert_eq!(a.stats().frames_in, 0);
 }
 
-// The node holds one session with a peer. A second one that the same
-// identity authenticates takes the first one's place: the first is closed
-// as a duplicate, and what the node sends goes over the second.
+// The node holds one session with a peer. A second one that the peer
+// opens as it opened the first takes the first one's place: the peer
+// would not open another had it not given the first up. The first is
+// closed as a duplicate, the node is told that a session with the peer
+// ended, once and ahead of every frame of the second, and what the node
+// sends goes over the second.
 #[tokio::test(start_paused = true)]
-async fn a_new_session_takes_the_place_of_the_one_held() {
+async fn a_reconnect_in_the_same_direction_replaces_the_old_session() {
     let world = World::new();
     let mut a = world.start(1);
     world.registry.set(2, Vec::new());
     let mut first = world.session_as(2, 1).await;
-    let mut second = world.session_as(2, 1).await;
+    let over_the_first = published(2, 0, b"over the first");
+    first.send_message(&over_the_first).await;
+    assert_eq!(a.next().await, (identity(2), over_the_first));
 
+    let mut second = world.session_as(2, 1).await;
+    assert_eq!(world.dialled_by(1, 2), Some(false));
     assert_eq!(
         first.next().await,
         Some(close_payload(CloseReason::Duplicate).to_vec())
@@ -2007,10 +2103,22 @@ async fn a_new_session_takes_the_place_of_the_one_held() {
     let out = published(1, 0, b"over the second");
     a.send(&identity(2), &out).await;
     assert_eq!(second.next_message().await, out);
-    let back = published(2, 0, b"and back");
+    let back = published(2, 1, b"and back");
     second.send_message(&back).await;
-    assert_eq!(a.next().await, (identity(2), back));
-    assert_eq!(a.stats().sessions_established, 2);
+    until("delivered", || a.stats().frames_in == 2).await;
+    assert_eq!(
+        a.seen(),
+        [Seen::Ended(identity(2)), Seen::Frame(identity(2), back)],
+        "the word once, and before the second session's frame"
+    );
+    let stats = a.stats();
+    assert_eq!(stats.sessions_established, 2);
+    assert_eq!(
+        (stats.sessions_replaced, stats.sessions_refused),
+        (1, 0),
+        "the new one stayed"
+    );
+    assert_eq!(stats.disconnects_reported, 1);
     assert!(
         world.net.connects().iter().all(|to| *to == addr(1)),
         "no dial"
@@ -2044,15 +2152,18 @@ async fn a_reader_waits_for_a_place_in_the_window() {
     assert_eq!(a.stats().frames_in, 3);
 
     // The session ends while its reader waits for a place: the frame it
-    // held is given up, and the place that comes free later is not taken.
+    // held is given up, the node is told that the session ended, and the
+    // places that come free later are not taken.
     drop(raw);
     a.sender().report_violation(&identity(2));
     until("the session is closed", || a.stats().sessions_closed == 1).await;
+    assert_eq!(a.next_ended().await, identity(2));
     a.window().release_one();
     a.window().release_one();
     settle().await;
     assert!(a.nothing_delivered(), "no frame of a session that is over");
     assert_eq!(a.window().outstanding(), 0);
+    assert_eq!(a.stats().frames_in, 3);
 }
 
 // A frame that the peer does not read is given thirty seconds, and then
@@ -2061,7 +2172,7 @@ async fn a_reader_waits_for_a_place_in_the_window() {
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_reads_nothing_loses_its_session_at_the_write_deadline() {
     let world = World::new();
-    let a = world.start_with(1, |settings| settings.limits.session_queue.frames = 4);
+    let a = world.start_with(1, |settings| settings.limits.data_queue.frames = 4);
     world.registry.set(2, Vec::new());
     let raw = world.session_as(2, 1).await;
 
@@ -2149,7 +2260,7 @@ async fn a_sessions_queue_is_bounded_in_bytes() {
     let world = World::new();
     let a = world.start_with(1, |settings| {
         settings.limits.max_frame_payload = 50_000;
-        settings.limits.session_queue.bytes = 100_000;
+        settings.limits.data_queue.bytes = 100_000;
     });
     world.registry.set(2, Vec::new());
     let _raw = world.session_as(2, 1).await;
@@ -2239,6 +2350,914 @@ async fn a_frame_for_a_node_that_is_gone_ends_the_session() {
     let window = handle.inbound_window().expect("a window");
     assert_eq!(window.outstanding(), 0);
     assert_eq!(transport.stats().frames_in, 0);
+}
+
+// --- Two sessions with one peer -----------------------------------------
+
+/// The numbers of two nodes: one whose key is below node 1's, byte by
+/// byte, and one whose key is above it.
+fn below_and_above() -> (u8, u8) {
+    let below = (2..=u8::MAX).find(|n| key(*n) < key(1));
+    let above = (2..=u8::MAX).find(|n| key(*n) > key(1));
+    (below.expect("some key is"), above.expect("some key is"))
+}
+
+/// The two sessions node 1 and a node the test drives opened to each
+/// other.
+struct Crossed {
+    /// The one node 1 opened.
+    dialled: Raw,
+    /// The one the other node opened.
+    accepted: Raw,
+}
+
+/// Has node 1 and node `p`, which the test drives, each open a session to
+/// the other. `own_first` says which of the two node 1 holds first: the
+/// one it dialled, or the one `p` opened while that dial was under way.
+///
+/// The dial is started by a link message of node 1, which is read off the
+/// session that carried it: the first one held.
+async fn cross(world: &World, a: &Node, p: u8, own_first: bool) -> Crossed {
+    world.registry.set(p, vec![endpoint(addr(p))]);
+    let listener = world.net.listen(addr(p));
+    let starts_the_dial = link_message(1, p);
+    a.send(&identity(p), &starts_the_dial).await;
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+    if own_first {
+        let mut dialled = answer(stream, hello, p).await;
+        assert_eq!(dialled.next_message().await, starts_the_dial);
+        let accepted = world.session_as(p, 1).await;
+        Crossed { dialled, accepted }
+    } else {
+        let mut accepted = world.session_as(p, 1).await;
+        assert_eq!(accepted.next_message().await, starts_the_dial);
+        let dialled = answer(stream, hello, p).await;
+        until("both are authenticated", || {
+            a.stats().sessions_established == 2
+        })
+        .await;
+        Crossed { dialled, accepted }
+    }
+}
+
+// Of two sessions two nodes opened to each other, the one the smaller key
+// opened stays, at whichever end and whichever of the two that end held
+// first. Here at one end, with the other driven by hand, for a peer whose
+// key is below the node's and one whose key is above it, and for both
+// orders.
+//
+// The session that goes is told `Close(Duplicate)` and nothing written on
+// it afterwards reaches the node. The node is told that a session ended
+// when the one that goes is one it held, and is told nothing when the one
+// that goes was never its session.
+#[tokio::test(start_paused = true)]
+async fn of_two_sessions_opened_from_opposite_sides_the_one_the_smaller_key_opened_stays() {
+    let (below, above) = below_and_above();
+    for p in [below, above] {
+        for own_first in [true, false] {
+            let own_stays = p == above;
+            let case = format!("the node's own stays: {own_stays}, and came first: {own_first}");
+            let world = World::new();
+            let mut a = world.start(1);
+            let Crossed { dialled, accepted } = cross(&world, &a, p, own_first).await;
+            let (mut kept, mut goes) = if own_stays {
+                (dialled, accepted)
+            } else {
+                (accepted, dialled)
+            };
+            // Whether the session that goes is the one the node held.
+            let held_goes = own_first != own_stays;
+
+            assert_eq!(world.dialled_by(1, p), Some(own_stays), "{case}");
+            assert_eq!(a.connected(), [identity(p)], "{case}");
+            goes.send_message(&published(p, 0, b"on the session that goes"))
+                .await;
+            assert_eq!(
+                goes.next().await,
+                Some(close_payload(CloseReason::Duplicate).to_vec()),
+                "{case}"
+            );
+            assert_eq!(goes.next().await, None, "{case}");
+            drop(goes);
+            until("the one that goes is closed", || {
+                a.stats().sessions_closed == 1
+            })
+            .await;
+
+            let back = published(p, 1, b"on the session that stays");
+            kept.send_message(&back).await;
+            let out = published(1, 0, b"from the node");
+            a.send(&identity(p), &out).await;
+            assert_eq!(kept.next_message().await, out, "{case}");
+            until("delivered", || a.stats().frames_in == 1).await;
+            let mut expected = Vec::new();
+            if held_goes {
+                expected.push(Seen::Ended(identity(p)));
+            }
+            expected.push(Seen::Frame(identity(p), back));
+            assert_eq!(a.seen(), expected, "{case}");
+
+            let stats = a.stats();
+            let (replaced, refused) = if held_goes { (1, 0) } else { (0, 1) };
+            assert_eq!(
+                (stats.sessions_replaced, stats.sessions_refused),
+                (replaced, refused),
+                "{case}"
+            );
+            assert_eq!(stats.disconnects_reported, replaced, "{case}");
+            assert_eq!(stats.dropped_outbound_session_ended, 0, "{case}");
+            assert_eq!(stats.violations, 0, "{case}");
+            assert_eq!(world.dialled_by(1, p), Some(own_stays), "{case}");
+        }
+    }
+}
+
+// A simultaneous open: two nodes each send the other messages while
+// neither holds a session, and each dials. It ends with exactly one
+// session, the same one at both ends: the one the smaller key opened. A
+// message sent once it is over goes over that session.
+//
+// What becomes of the messages that waited for the two dials is held
+// here exactly, for the order of this test on its paused clock, in which
+// each node's own dial completes at its own end before the other's does
+// there. Those of the smaller key's node arrive, each once and in order,
+// behind the word that a session ended. Those of the larger key's node
+// are lost, all of them: it wrote them on the session it had dialled as
+// soon as it held it, and the other node, which held its own by then,
+// refused that session and read nothing from it. No queue dropped them
+// and no count of dropped frames moves; the node that wrote them is the
+// one that is told a session ended.
+#[tokio::test(start_paused = true)]
+async fn a_simultaneous_open_ends_with_the_one_session_the_smaller_key_opened() {
+    let world = World::new();
+    let mut a = world.start(1);
+    let mut b = world.start(2);
+    let a_is_smaller = key(1) < key(2);
+
+    let from_a: Vec<Message> = (0..3).map(|n| published(1, n, b"a's")).collect();
+    let from_b: Vec<Message> = (0..3).map(|n| published(2, n, b"b's")).collect();
+    for (ours, theirs) in from_a.iter().zip(&from_b) {
+        a.send(&b.id, ours).await;
+        b.send(&a.id, theirs).await;
+    }
+    until("each has had two sessions and closed one", || {
+        let (a, b) = (a.stats(), b.stats());
+        (a.sessions_established, a.sessions_closed) == (2, 1)
+            && (b.sessions_established, b.sessions_closed) == (2, 1)
+    })
+    .await;
+
+    assert_eq!(a.connected(), [b.id.clone()]);
+    assert_eq!(b.connected(), [a.id.clone()]);
+    assert_eq!((world.held_by(1), world.held_by(2)), (1, 1));
+    assert_eq!(world.dialled_by(1, 2), Some(a_is_smaller));
+    assert_eq!(world.dialled_by(2, 1), Some(!a_is_smaller));
+    let mut dials = world.net.connects();
+    dials.sort();
+    assert_eq!(dials, [addr(1), addr(2)], "one dial each");
+
+    for node in [&a, &b] {
+        let stats = node.stats();
+        assert_eq!(
+            (
+                stats.dropped_outbound_session_ended,
+                stats.dropped_outbound_queue_full,
+                stats.dropped_outbound_dial_failed,
+                stats.dropped_outbound_expired,
+            ),
+            (0, 0, 0, 0),
+            "no queue dropped a frame, and no count shows the three lost"
+        );
+        assert_eq!(stats.frames_out, 3, "each wrote what waited for its dial");
+    }
+
+    let (smaller, larger, from_smaller) = if a_is_smaller {
+        (&mut a, &mut b, &from_a)
+    } else {
+        (&mut b, &mut a, &from_b)
+    };
+    // The smaller key's node kept the session it dialled and refused the
+    // other unread: it is told nothing, and has nothing of what its peer
+    // wrote there.
+    let stats = smaller.stats();
+    assert_eq!((stats.sessions_replaced, stats.sessions_refused), (0, 1));
+    assert_eq!((stats.disconnects_reported, stats.frames_in), (0, 0));
+    assert_eq!(smaller.seen(), [], "the three sent to it are lost");
+    // The larger key's node gave up the session it dialled for the one
+    // its peer opened: it is told so, and then has what its peer sent.
+    let stats = larger.stats();
+    assert_eq!((stats.sessions_replaced, stats.sessions_refused), (1, 0));
+    assert_eq!((stats.disconnects_reported, stats.frames_in), (1, 3));
+    let peer = smaller.id.clone();
+    let mut expected = vec![Seen::Ended(peer.clone())];
+    for message in from_smaller {
+        expected.push(Seen::Frame(peer.clone(), message.clone()));
+    }
+    assert_eq!(larger.seen(), expected);
+
+    let (ours, theirs) = (published(1, 9, b"after"), published(2, 9, b"after"));
+    a.send(&b.id, &ours).await;
+    b.send(&a.id, &theirs).await;
+    assert_eq!(b.next().await, (a.id.clone(), ours));
+    assert_eq!(a.next().await, (b.id.clone(), theirs));
+    assert_eq!(a.stats().sessions_established, 2, "over the session held");
+    assert_eq!(b.stats().sessions_established, 2);
+}
+
+/// A connection to node 1 on which a Hello that names node `victim` as
+/// its sender was written and the node's Reply read: as far as anyone gets
+/// without the victim's key.
+async fn forged_hello(world: &World, victim: u8) -> DuplexStream {
+    let mut forged = world.open_to(1).await;
+    let (_no_key_to_finish_with, hello) = hello(victim, 1);
+    forged.write_all(&hello).await.expect("written");
+    let mut reply = [0; REPLY_LEN];
+    within(forged.read_exact(&mut reply))
+        .await
+        .expect("the node replies to a registered identity");
+    forged
+}
+
+// A Hello that names a peer proves nothing, and nothing the node holds for
+// that peer changes by it. One that names a peer the node is dialling, or
+// is about to dial, and is left unfinished, neither cancels the dial nor
+// delays it nor takes the frames that wait for it.
+//
+// The peer named is one whose key is below the node's: had the node
+// decided between the two connections by the keys when the Hello arrived,
+// the forged one would have been the one to keep.
+#[tokio::test(start_paused = true)]
+async fn a_forged_hello_left_unfinished_neither_cancels_nor_delays_the_dial_to_the_peer_it_names() {
+    let (victim, _) = below_and_above();
+    for forged_first in [true, false] {
+        let world = World::new();
+        let mut a = world.start(1);
+        world.registry.set(victim, vec![endpoint(addr(victim))]);
+        let listener = world.net.listen(addr(victim));
+        let waiting = [
+            link_message(1, victim),
+            published(1, 0, b"waits for the dial"),
+        ];
+        let started = Instant::now();
+
+        let mut forged = None;
+        if forged_first {
+            forged = Some(forged_hello(&world, victim).await);
+        }
+        for message in &waiting {
+            a.send(&identity(victim), message).await;
+        }
+        let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+        let hello = read_hello(&mut stream).await;
+        if !forged_first {
+            forged = Some(forged_hello(&world, victim).await);
+        }
+        settle().await;
+        assert!(a.connected().is_empty(), "a Hello is no session");
+
+        let mut raw = answer(stream, hello, victim).await;
+        for message in &waiting {
+            assert_eq!(&raw.next_message().await, message);
+        }
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "the dial was not delayed"
+        );
+        assert_eq!(world.dialled_by(1, victim), Some(true));
+        let dials = world.net.connects();
+        let to_the_victim = dials.iter().filter(|to| **to == addr(victim));
+        assert_eq!(
+            to_the_victim.count(),
+            1,
+            "one dial, and it was not started again"
+        );
+
+        // The forged connection is closed at the deadline of a handshake,
+        // having had the Reply and nothing else, and the session is as it
+        // was.
+        let mut forged = forged.expect("made before or after");
+        assert_eq!(rest_of(&mut forged).await, Vec::<u8>::new());
+        let stats = a.stats();
+        assert_eq!(stats.handshakes_failed_inbound, 1);
+        assert_eq!((stats.sessions_established, stats.sessions_closed), (1, 0));
+        assert_eq!(a.connected(), [identity(victim)]);
+        assert!(a.nothing_delivered(), "and the node was told nothing");
+        let still = published(1, 1, b"still over the session it dialled");
+        a.send(&identity(victim), &still).await;
+        assert_eq!(raw.next_message().await, still);
+    }
+}
+
+// The frames that still waited to be written on a session when another
+// took its place are written on that one: none is dropped, they keep
+// their order, and they go ahead of what is sent later. The frame the
+// node was writing is finished on the old session, before its Close.
+#[tokio::test(start_paused = true)]
+async fn the_frames_that_waited_on_a_replaced_session_are_written_on_the_one_that_stays() {
+    let world = World::new();
+    let mut a = world.start(1);
+    world.registry.set(2, Vec::new());
+    let mut first = world.session_as(2, 1).await;
+
+    // Each of these is larger than half of what a pipe holds, and the test
+    // reads nothing: the first is written, the node is left inside the
+    // second, and two wait.
+    let data: Vec<Message> = (0..4)
+        .map(|n| published(1, n, &vec![0x55; 40_000]))
+        .collect();
+    for message in &data {
+        a.send(&identity(2), message).await;
+        settle().await;
+    }
+    let (asked, link) = (catch_up(7), link_message(1, 2));
+    a.send(&identity(2), &asked).await;
+    a.send(&identity(2), &link).await;
+    assert_eq!(a.stats().frames_out, 1);
+
+    let mut second = world.session_as(2, 1).await;
+    let later = published(1, 9, b"sent after");
+    a.send(&identity(2), &later).await;
+
+    assert_eq!(first.next_message().await, data[0]);
+    assert_eq!(first.next_message().await, data[1]);
+    assert_eq!(
+        first.next().await,
+        Some(close_payload(CloseReason::Duplicate).to_vec())
+    );
+    assert_eq!(first.next().await, None);
+    drop(first);
+
+    // The link message first, then the data in the order it was sent, and
+    // the request of the recovery exchange when no data waits.
+    for expected in [&link, &data[2], &data[3], &later, &asked] {
+        assert_eq!(&second.next_message().await, expected);
+    }
+    until("the first is closed", || a.stats().sessions_closed == 1).await;
+    let stats = a.stats();
+    assert_eq!(stats.dropped_outbound_session_ended, 0);
+    assert_eq!(stats.dropped_outbound_queue_full, 0);
+    assert_eq!(stats.sessions_replaced, 1);
+    assert_eq!(a.seen(), [Seen::Ended(identity(2))]);
+}
+
+// The node is told that a session it held ended once for each, whatever
+// ended it, and after the last frame the session delivered. Asking for
+// the session of a peer the node holds none with to be closed says
+// nothing.
+#[tokio::test(start_paused = true)]
+async fn the_node_is_told_once_of_each_session_it_held_and_after_its_last_frame() {
+    let world = World::new();
+    let mut a = world.start(1);
+    world.registry.set(2, Vec::new());
+
+    // The connection is lost.
+    let mut raw = world.session_as(2, 1).await;
+    let last = published(2, 0, b"the last frame");
+    raw.send_message(&last).await;
+    drop(raw);
+    until("closed", || a.stats().sessions_closed == 1).await;
+    assert_eq!(
+        a.seen(),
+        [Seen::Frame(identity(2), last), Seen::Ended(identity(2)),]
+    );
+
+    // The node closes it, and is asked to twice.
+    let raw = world.session_as(2, 1).await;
+    a.sender().report_violation(&identity(2));
+    a.sender().report_violation(&identity(2));
+    drop(raw);
+    until("closed", || a.stats().sessions_closed == 2).await;
+    assert_eq!(a.seen(), [Seen::Ended(identity(2))]);
+
+    a.sender().report_violation(&identity(2));
+    settle().await;
+    assert!(a.nothing_delivered());
+    assert_eq!(a.stats().disconnects_reported, 2);
+}
+
+// A reader holds a frame and waits for a place in the node's window when
+// another session takes its session's place. The node's mailbox then has
+// what the session delivered, the word that it ended, and the frames of
+// the session that follows: the frame the reader held is given up, and
+// the place that comes free goes to the session the node holds.
+#[tokio::test(start_paused = true)]
+async fn a_frame_whose_reader_waited_for_a_place_when_its_session_ended_is_not_delivered() {
+    let world = World::new();
+    let mut a = world.start_with(1, |settings| settings.limits.inbound_window = 1);
+    world.registry.set(2, Vec::new());
+    let mut first = world.session_as(2, 1).await;
+    let sent = [
+        published(2, 0, b"delivered"),
+        published(2, 1, b"held by the reader"),
+    ];
+    for message in &sent {
+        first.send_message(message).await;
+    }
+    assert_eq!(a.next_unapplied().await.1, sent[0]);
+    settle().await;
+    assert!(a.nothing_delivered(), "the one place is taken");
+
+    let mut second = world.session_as(2, 1).await;
+    let over_the_second = published(2, 2, b"over the second");
+    second.send_message(&over_the_second).await;
+    settle().await;
+    a.window().release_one();
+    until("delivered", || a.stats().frames_in == 2).await;
+    settle().await;
+    assert_eq!(
+        a.seen(),
+        [
+            Seen::Ended(identity(2)),
+            Seen::Frame(identity(2), over_the_second),
+        ]
+    );
+    assert_eq!(a.window().outstanding(), 0);
+    assert_eq!(a.stats().frames_in, 2);
+}
+
+// --- A session's queues -------------------------------------------------
+
+// A link message is written before the published messages that wait, and
+// a published message before a message of the recovery exchange. When
+// one more published message does not fit in its queue, the oldest that
+// wait are dropped for it; no link message is.
+#[tokio::test(start_paused = true)]
+async fn link_messages_overtake_the_data_that_waits_and_a_full_data_queue_drops_its_oldest() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.data_queue.frames = 2);
+    world.registry.set(2, Vec::new());
+    let mut raw = world.session_as(2, 1).await;
+
+    // Each larger than half of what a pipe holds, and the test reads
+    // nothing yet: the first is written, the node is left inside the
+    // second, and the next two fill the queue.
+    let data: Vec<Message> = (0..6)
+        .map(|n| published(1, n, &vec![0x55; 40_000]))
+        .collect();
+    for message in &data[..4] {
+        a.send(&identity(2), message).await;
+        settle().await;
+    }
+    let asked = catch_up(1);
+    let links = [link_message(1, 2), terminated(1, 2)];
+    a.send(&identity(2), &asked).await;
+    for link in &links {
+        a.send(&identity(2), link).await;
+    }
+    assert_eq!(a.stats().dropped_outbound_queue_full, 0);
+    for message in &data[4..] {
+        a.send(&identity(2), message).await;
+    }
+    assert_eq!(a.stats().dropped_outbound_queue_full, 2);
+
+    let written = [
+        &data[0], &data[1], &links[0], &links[1], &data[4], &data[5], &asked,
+    ];
+    for expected in written {
+        assert_eq!(&raw.next_message().await, expected);
+    }
+    assert_eq!(a.connected(), [identity(2)]);
+    assert_eq!(a.stats().dropped_outbound_session_ended, 0);
+}
+
+// No link message is dropped to make room for another. A peer that lets
+// as many of them wait as their queue holds is not reading: the session
+// is closed, the peer is told `Close(Timeout)`, and the node is told that
+// the session ended. It is not held against the peer as a violation.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_lets_the_link_messages_pile_up_is_closed_as_not_reading() {
+    let world = World::new();
+    let mut a = world.start_with(1, |settings| settings.limits.control_queue.frames = 2);
+    world.registry.set(2, Vec::new());
+    let mut raw = world.session_as(2, 1).await;
+
+    let data: Vec<Message> = (0..2)
+        .map(|n| published(1, n, &vec![0x55; 40_000]))
+        .collect();
+    for message in &data {
+        a.send(&identity(2), message).await;
+        settle().await;
+    }
+    let link = link_message(1, 2);
+    a.send(&identity(2), &link).await;
+    a.send(&identity(2), &link).await;
+    settle().await;
+    assert_eq!(a.connected(), [identity(2)], "the queue holds two");
+    assert!(a.nothing_delivered());
+
+    a.send(&identity(2), &link).await;
+    assert_eq!(a.next_ended().await, identity(2));
+    assert!(a.connected().is_empty());
+    assert_eq!(raw.next_message().await, data[0]);
+    assert_eq!(raw.next_message().await, data[1]);
+    assert_eq!(
+        raw.next().await,
+        Some(close_payload(CloseReason::Timeout).to_vec())
+    );
+    assert_eq!(raw.next().await, None);
+    let stats = a.stats();
+    assert_eq!(stats.dropped_outbound_queue_full, 1, "the one too many");
+    assert_eq!(
+        stats.dropped_outbound_session_ended, 2,
+        "the two that waited"
+    );
+    assert_eq!(stats.violations, 0);
+}
+
+// The requests and the answers of the recovery exchange wait in a queue
+// with a bound of its own, which is not the bound of the published
+// messages: one that finds it full is dropped and counted, what waited
+// there stays, and a published message still finds room in its queue.
+#[tokio::test(start_paused = true)]
+async fn a_full_recovery_queue_drops_the_request_offered_and_keeps_what_waited() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.recovery_queue.frames = 1);
+    world.registry.set(2, Vec::new());
+    let mut raw = world.session_as(2, 1).await;
+
+    // Each larger than half of what a pipe holds, and the test reads
+    // nothing yet: the first is written and the node is left inside the
+    // second, so that what is sent now waits.
+    let data: Vec<Message> = (0..2)
+        .map(|n| published(1, n, &vec![0x55; 40_000]))
+        .collect();
+    for message in &data {
+        a.send(&identity(2), message).await;
+        settle().await;
+    }
+    let (first, second) = (catch_up(1), catch_up(2));
+    a.send(&identity(2), &first).await;
+    assert_eq!(a.stats().dropped_outbound_queue_full, 0);
+    a.send(&identity(2), &second).await;
+    assert_eq!(a.stats().dropped_outbound_queue_full, 1, "the second");
+    let more = published(1, 2, b"the data queue has room");
+    a.send(&identity(2), &more).await;
+    assert_eq!(a.stats().dropped_outbound_queue_full, 1);
+
+    for expected in [&data[0], &data[1], &more, &first] {
+        assert_eq!(&raw.next_message().await, expected);
+    }
+    // The queue is empty again and takes the next request.
+    let third = catch_up(3);
+    a.send(&identity(2), &third).await;
+    assert_eq!(raw.next_message().await, third);
+    assert_eq!(a.connected(), [identity(2)]);
+    let stats = a.stats();
+    assert_eq!(stats.dropped_outbound_queue_full, 1);
+    assert_eq!(stats.dropped_outbound_session_ended, 0);
+}
+
+// A frame that waits for a dial waits for the queue of its class. When
+// the session is there, a link message is written ahead of the published
+// messages and the request of the recovery exchange that were sent
+// before it, and the published messages ahead of the request: whether
+// the session is the one the dial gave or one the peer opened meanwhile.
+#[tokio::test(start_paused = true)]
+async fn what_waited_for_a_dial_is_written_in_the_order_of_the_queues() {
+    for peer_opens in [false, true] {
+        let world = World::new();
+        let a = world.start(1);
+        world.registry.set(9, vec![endpoint(addr(9))]);
+        let listener = world.net.listen(addr(9));
+
+        let asked = catch_up(1);
+        let data = [published(1, 0, b"first"), published(1, 1, b"second")];
+        let link = link_message(1, 9);
+        for message in [&asked, &data[0], &data[1], &link] {
+            a.send(&identity(9), message).await;
+        }
+        let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+        let hello = read_hello(&mut stream).await;
+        let mut raw = if peer_opens {
+            world.session_as(9, 1).await
+        } else {
+            answer(stream, hello, 9).await
+        };
+        for expected in [&link, &data[0], &data[1], &asked] {
+            assert_eq!(
+                &raw.next_message().await,
+                expected,
+                "the peer opened the session: {peer_opens}"
+            );
+        }
+        let stats = a.stats();
+        assert_eq!(stats.dropped_outbound_queue_full, 0);
+        assert_eq!(stats.dropped_outbound_expired, 0);
+    }
+}
+
+// --- Shutting down ------------------------------------------------------
+
+/// Has the node's network write what waits and close, on a task of its
+/// own.
+fn flush(a: &Node) -> tokio::task::JoinHandle<()> {
+    let sender = a.sender();
+    tokio::spawn(async move { sender.flush_and_close().await })
+}
+
+// A network that is shut down writes the link messages and the published
+// messages that wait on each session, the link messages first, then says
+// `Close(Shutdown)` and ends the session. From the call on it takes
+// nothing to send. It is done when the last session is, and no later.
+//
+// What waits of the recovery exchange is not written: nobody will be
+// there for the answer.
+#[tokio::test(start_paused = true)]
+async fn flush_and_close_delivers_queued_frames_and_then_close_shutdown() {
+    let world = World::new();
+    let mut a = world.start(1);
+    world.registry.set(2, Vec::new());
+    world.registry.set(3, Vec::new());
+    let mut slow = world.session_as(2, 1).await;
+    let mut idle = world.session_as(3, 1).await;
+
+    // For the first peer, which reads nothing yet: one frame written, the
+    // node inside the second, and three that wait.
+    let data: Vec<Message> = (0..3)
+        .map(|n| published(1, n, &vec![0x55; 40_000]))
+        .collect();
+    for message in &data {
+        a.send(&identity(2), message).await;
+        settle().await;
+    }
+    let (asked, notice) = (catch_up(1), terminated(1, 2));
+    a.send(&identity(2), &asked).await;
+    a.send(&identity(2), &notice).await;
+
+    let started = Instant::now();
+    let flushing = flush(&a);
+    settle().await;
+    let too_late = published(1, 9, b"too late");
+    for peer in [2, 3, 4] {
+        let refused = a.handle.send(&identity(peer), too_late.clone()).await;
+        assert!(matches!(refused, Err(NetworkError::Closed)), "to {peer}");
+    }
+    assert!(!flushing.is_finished(), "frames still wait");
+
+    assert_eq!(
+        idle.next().await,
+        Some(close_payload(CloseReason::Shutdown).to_vec())
+    );
+    assert_eq!(idle.next().await, None);
+    drop(idle);
+    settle().await;
+    assert!(!flushing.is_finished(), "one session is not done");
+
+    for expected in [&data[0], &data[1], &notice, &data[2]] {
+        assert_eq!(&slow.next_message().await, expected);
+    }
+    assert_eq!(
+        slow.next().await,
+        Some(close_payload(CloseReason::Shutdown).to_vec())
+    );
+    assert_eq!(slow.next().await, None);
+    drop(slow);
+    within(flushing).await.expect("ran to its end");
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "as long as the peers took"
+    );
+
+    assert!(a.connected().is_empty());
+    assert_eq!(world.held_by(1), 0);
+    let stats = a.stats();
+    assert_eq!(stats.sessions_closed, 2);
+    assert_eq!(
+        stats.dropped_outbound_session_ended, 1,
+        "the recovery request"
+    );
+    let mut told = a.seen();
+    told.sort_by_key(|seen| *seen != Seen::Ended(identity(2)));
+    assert_eq!(told, [Seen::Ended(identity(2)), Seen::Ended(identity(3))]);
+    assert_eq!(world.net.connects().len(), 2, "no dial was started");
+}
+
+// A network that shuts down takes no session a peer opens, also one whose
+// handshake was under way: the peer is told `Close(Shutdown)`, the session
+// delivers nothing and the node is told nothing of it. A connection that
+// is made afterwards is not answered.
+#[tokio::test(start_paused = true)]
+async fn a_network_that_shuts_down_takes_no_session_and_answers_no_connection() {
+    let world = World::new();
+    let mut a = world.start(1);
+    world.registry.set(2, Vec::new());
+
+    let mut stream = world.open_to(1).await;
+    let (initiator, first_hello) = hello(2, 1);
+    stream.write_all(&first_hello).await.expect("written");
+    let mut reply = [0; REPLY_LEN];
+    within(stream.read_exact(&mut reply))
+        .await
+        .expect("the node replies");
+    let (finish, keys) = initiator
+        .on_reply(&reply, signer(2).as_ref(), &Ed25519Verifier)
+        .expect("the node's reply verifies");
+
+    // The node holds no session: there is nothing to wait for.
+    let started = Instant::now();
+    a.sender().flush_and_close().await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    stream.write_all(&finish).await.expect("written");
+    let mut raw = Raw::new(stream, &keys);
+    raw.send_message(&published(2, 0, b"for a node that shuts down"))
+        .await;
+    assert_eq!(
+        raw.next().await,
+        Some(close_payload(CloseReason::Shutdown).to_vec())
+    );
+    assert_eq!(raw.next().await, None);
+    drop(raw);
+    until("closed", || a.stats().sessions_closed == 1).await;
+    assert!(a.seen().is_empty(), "it was never the node's session");
+    assert!(a.connected().is_empty());
+    assert_eq!(a.stats().sessions_refused, 1);
+    assert_eq!(a.stats().frames_in, 0);
+
+    let mut late = world.open_to(1).await;
+    late.write_all(&hello(2, 1).1).await.expect("written");
+    let mut byte = [0; 1];
+    let answered = timeout(Duration::from_secs(60), late.read(&mut byte)).await;
+    assert!(answered.is_err(), "nothing in a minute");
+}
+
+// A shutdown has a bounded time. A peer that does not read what waits for
+// it, and a peer that cannot be reached, are left when it has passed:
+// their frames are dropped and counted, and the call returns then.
+#[tokio::test(start_paused = true)]
+async fn flush_and_close_leaves_a_peer_that_does_not_read_when_its_time_has_passed() {
+    let time = Duration::from_millis(500);
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.shutdown_flush = time);
+    world.registry.set(2, Vec::new());
+    let raw = world.session_as(2, 1).await;
+    world.registry.set(9, vec![endpoint(addr(9))]);
+    world.net.make_silent(addr(9));
+
+    let large = published(1, 0, &vec![0x55; 40_000]);
+    for _ in 0..3 {
+        a.send(&identity(2), &large).await;
+        settle().await;
+    }
+    a.send(
+        &identity(9),
+        &published(1, 1, b"for a peer that is not there"),
+    )
+    .await;
+    until("the dial is under way", || {
+        world.net.connects().contains(&addr(9))
+    })
+    .await;
+
+    let started = Instant::now();
+    a.sender().flush_and_close().await;
+    assert_eq!(started.elapsed(), time);
+    until("the session and the dial are given up", || {
+        a.connected().is_empty() && a.stats().dials_failed == 1
+    })
+    .await;
+    assert_eq!(started.elapsed(), time, "at that moment, not later");
+    let stats = a.stats();
+    assert_eq!(stats.frames_out, 1);
+    assert_eq!(
+        stats.dropped_outbound_session_ended, 1,
+        "the one that waited"
+    );
+    assert_eq!(stats.dropped_outbound_dial_failed, 1);
+    assert_eq!(world.held_by(1), 0);
+    drop(raw);
+}
+
+// A dial that is under way when the node shuts down may still complete:
+// the session it gives writes the frames that waited for it, says
+// `Close(Shutdown)` and ends, and the shutdown waits for it.
+#[tokio::test(start_paused = true)]
+async fn a_dial_under_way_at_shutdown_may_complete_and_write_what_waited_for_it() {
+    let world = World::new();
+    let a = world.start(1);
+    world.registry.set(9, vec![endpoint(addr(9))]);
+    let listener = world.net.listen(addr(9));
+    let waiting = [terminated(1, 9), published(1, 0, b"waits for the dial")];
+    for message in &waiting {
+        a.send(&identity(9), message).await;
+    }
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+
+    let started = Instant::now();
+    let flushing = flush(&a);
+    settle().await;
+    assert!(!flushing.is_finished(), "the dial is under way");
+
+    let mut raw = answer(stream, hello, 9).await;
+    for message in &waiting {
+        assert_eq!(&raw.next_message().await, message);
+    }
+    assert_eq!(
+        raw.next().await,
+        Some(close_payload(CloseReason::Shutdown).to_vec())
+    );
+    assert_eq!(raw.next().await, None);
+    drop(raw);
+    within(flushing).await.expect("ran to its end");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    let stats = a.stats();
+    assert_eq!(stats.frames_out, 2);
+    assert_eq!(stats.dropped_outbound_session_ended, 0);
+    assert_eq!(stats.dropped_outbound_dial_failed, 0);
+}
+
+// The first call decides until when a shutdown lasts. A second call,
+// made later, waits for that same moment and gives nothing more time: a
+// session that a dial under way gives after both calls, to a peer that
+// reads nothing, is left at the first call's deadline, and both calls
+// return then.
+#[tokio::test(start_paused = true)]
+async fn a_second_flush_and_close_waits_for_the_first_ones_deadline() {
+    let time = Duration::from_millis(500);
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.shutdown_flush = time);
+    world.registry.set(9, vec![endpoint(addr(9))]);
+    let listener = world.net.listen(addr(9));
+    // More than a pipe holds, for a peer that will read none of it.
+    let large = published(1, 0, &vec![0x55; 40_000]);
+    for _ in 0..3 {
+        a.send(&identity(9), &large).await;
+    }
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+
+    let started = Instant::now();
+    let first = flush(&a);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = flush(&a);
+    settle().await;
+    assert!(!first.is_finished(), "the dial is under way");
+    assert!(!second.is_finished(), "the dial is under way");
+
+    let raw = answer(stream, hello, 9).await;
+    within(first).await.expect("ran to its end");
+    assert_eq!(started.elapsed(), time);
+    within(second).await.expect("ran to its end");
+    assert_eq!(started.elapsed(), time, "the first call's, not its own");
+    until("the session is given up", || a.stats().sessions_closed == 1).await;
+    assert_eq!(started.elapsed(), time, "and so is the session's");
+    assert_eq!(a.stats().frames_out, 1, "what the pipe took");
+    drop(raw);
+}
+
+// A dial is one of the things a shutdown waits for from the moment it is
+// asked for, and not from when its task first runs. A notice for a peer
+// the node holds no session with, and the shutdown straight after it with
+// no wait between the two, on a task of their own as a node's shutdown
+// has them: the call returns when the notice is written and its session
+// over, and not before the peer was dialled.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_straight_after_a_send_waits_for_the_dial_the_send_started() {
+    let world = World::new();
+    let a = world.start(1);
+    world.registry.set(9, vec![endpoint(addr(9))]);
+    let listener = world.net.listen(addr(9));
+    let notice = terminated(1, 9);
+
+    let (sender, last) = (a.sender(), notice.clone());
+    let shared = Arc::clone(&a.transport.shared);
+    let started = Instant::now();
+    let shutting_down = tokio::spawn(async move {
+        let sent = sender.send(&identity(1), &identity(9), last).await;
+        sent.expect("a message with a wire encoding");
+        sender.flush_and_close().await;
+        // What was done when the call returned.
+        let stats = shared.stats.snapshot();
+        (stats.frames_out, stats.sessions_closed)
+    });
+
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+    let mut raw = answer(stream, hello, 9).await;
+    assert_eq!(raw.next_message().await, notice);
+    assert_eq!(
+        raw.next().await,
+        Some(close_payload(CloseReason::Shutdown).to_vec())
+    );
+    assert_eq!(raw.next().await, None);
+    drop(raw);
+    let done_at_its_return = within(shutting_down).await.expect("ran to its end");
+    assert_eq!(
+        done_at_its_return,
+        (1, 1),
+        "the notice written and its session over"
+    );
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "as long as the peer took"
+    );
+    assert_eq!(a.stats().dropped_outbound_dial_failed, 0);
+    assert_eq!(world.held_by(1), 0);
 }
 
 // --- Sockets ------------------------------------------------------------

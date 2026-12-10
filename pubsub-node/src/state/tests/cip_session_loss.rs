@@ -1,7 +1,9 @@
 //! The end of a peer's session, in the CIP profile, through `apply`.
 //!
-//! A network that holds sessions tells the node when the session with a
-//! peer ended and was not replaced (`Event::PeerDisconnected`). Whether a
+//! A network that holds sessions tells the node when a session it held
+//! with a peer ended, whether or not another session took its place
+//! (`Event::PeerDisconnected`); what two nodes come to hold when both are
+//! told is in [`super::cip_session_pairs`]. Whether a
 //! session ends is the peer's to decide, and anyone on the path between
 //! the two can end it as well, so the event is one a stranger can cause,
 //! as often as it likes. What it may make the node drop is the links with

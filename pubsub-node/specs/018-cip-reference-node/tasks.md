@@ -2233,7 +2233,7 @@ it sees its reason (`Stopped::HandleGone`, `end_of_writing`): moving the
 queued frames has to work in that order. And `Raw::flood` and
 `DuplexNet::fail_accept` are there for the tests of this package.
 
-- [ ] T084 [US5] Tests first, failing for the right reason before T085: a
+- [X] T084 [US5] Tests first, failing for the right reason before T085: a
       simultaneous open from both sides ends with exactly one session, the one
       initiated by the smaller key, and no queued message is lost; **a forged
       hello naming a victim identity, left unfinished, neither cancels nor
@@ -2244,16 +2244,91 @@ queued frames has to work in that order. And `Raw::flood` and
       a control frame; `flush_and_close` delivers queued frames and then
       `Close(Shutdown)`; the peer's `Close(Shutdown)` yields
       `PeerDisconnected`.
-- [ ] T085 [US5] Implement. Scope: DESIGN 13.2 (collision and replacement
+      **Ticked for the tests being there, each shown able to fail; they
+      were not written first**, which departs from Principle II and is
+      put to the owner (`deviations.md`, W23-10, W23-11; F252). Two
+      clauses are not held as worded: "no queued message is lost" does
+      not hold in a simultaneous open and the test asserts what is lost
+      (W23-5, F246), and `PeerDisconnected` is said on a replacement
+      too (W23-2). The first is also the last clause of acceptance
+      scenario 3 of User Story 5 in `spec.md`, which is not met as
+      built (F255).
+- [X] T085 [US5] Implement. Scope: DESIGN 13.2 (collision and replacement
       rule), 13.5 (`PeerDisconnected` emission, `flush_and_close`); App C
       2.7.1 to 2.7.3. Files: `src/network/tcp/{manager,peer,mod}.rs`,
       `tests/tcp_transport.rs`.
-- [ ] T086 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [X] T086 [US5] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: transport only. Record any
       correction to the design in this package's ADR, or in `deviations.md` if
       it has none; `git status` clean.
+
+**As built** (`deviations.md`, W23-1 to W23-12; `analysis.md`, addendum
+36). The tests were not written first; each was shown to fail
+afterwards (W23-10). Four things are not as the tasks word them.
+
+- `PeerDisconnected` is said for every session the network held, a
+  replaced one and the duplicate of a collision among them, and never
+  for one it refused at once: the first of the two repairs the note
+  from WP21 names, decided here and put to the owner (W23-2, W23-11).
+  `src/state/tests/cip_session_pairs.rs` shows both ends coming to the
+  same links under it, and the design's rule failing.
+- "No queued message is lost" does not hold. In a simultaneous open
+  the larger key's node writes what waited for its dial on the session
+  it dialled, the other node refuses that session unread, and those
+  frames are lost: 3 of 6 in the test of it, which asserts exactly
+  that. What holds is that the frames that still waited on a session
+  another one replaces are moved to that one (W23-5, F246). The
+  clause is also the last of acceptance scenario 3 of User Story 5 in
+  `spec.md`, so a scenario of the spec is not met as built, not only
+  a test of the plan; put to the owner with the rest (W23-11, F255).
+- Files beyond the list: `limits.rs`, `dial.rs`, `session.rs` and
+  `tests.rs` under `src/network/tcp/`, `src/network/{mod,probe}.rs`,
+  `src/node.rs`, the texts in `src/event.rs` and `src/state/link.rs`,
+  and the tests of the state (W23-1).
+- `flush_and_close` takes no time of its own: the transport's
+  `shutdown_flush` (W23-8). The pace of the recovery exchange and the
+  Ping of an idle writer, which App C 2.7.3 has beside the queues, are
+  WP24's (W23-6).
+
+Gates: formatting clean; clippy clean with all targets and all
+features; `cargo test --all-targets --all-features --locked` passes,
+2,279 tests in the library and 13 in `tests/tcp_transport.rs`, with the
+six of the pin and their recorded digests. No dependency changed.
+
+**After the review** (`analysis.md`, addendum 37, F246 to F254;
+`deviations.md`, W23-13). Nine findings, two of them major. One is a
+fault in the code and is fixed with a test that failed first: a dial
+was counted among what a shutdown waits for only when its task first
+ran, so a shutdown straight after the send that asked for it returned
+at once (F247). The other major is that the test of a simultaneous
+open asserted nothing about the queued messages while half of them
+were lost (F246): the test now asserts what each mailbox holds, the
+record says what is lost and when, and the two ways to keep the plan's
+promise are put to the owner, neither built. Three behaviours that no
+test held have one each (F251), and the socket test of a simultaneous
+open asserts what holds in every order (F250). Recorded and not
+changed in the code: the node's own dial that runs on beside a session
+the peer opened and can replace it (F249), and the sessions that are
+closing and hold a socket outside the table (F253), both in the note
+at WP24. The records said that `write_timeout` bounds a dead session;
+it does not (F248). The pace of the recovery exchange is in T087 and
+T088 now (F254).
+
+Gates after the review: formatting clean; clippy clean with all
+targets and all features; `cargo test --all-targets --all-features
+--locked` passes, 2,283 tests in the library and 13 in
+`tests/tcp_transport.rs`, with the six of the pin and their recorded
+digests. No dependency changed.
+
+**After the check of the fixes** (`analysis.md`, addendum 38, F255;
+`deviations.md`, W23-14). One finding, of the record only: "no queued
+message is lost" is also the last clause of acceptance scenario 3 of
+User Story 5 in `spec.md`, and no entry of this package named it. The
+entries name it now, and what is put to the owner says that a scenario
+of the spec is not met as built if the loss stands. No code and no
+test changed; the gates pass with the same counts.
 
 ---
 
@@ -2333,6 +2408,98 @@ has to record of it (`deviations.md`, W22-2, W22-5, W22-6, W22-10).
   the bound (F240, W22-6).
 - The tokio dev feature `test-util` is already in `Cargo.toml`.
 
+**Note (from WP23)**: what this package finds built, and what ADR 0056
+has to record of it (`deviations.md`, W23-2 to W23-9).
+
+- *For the ADR.* The rule for `PeerDisconnected` (W23-2): the node is
+  told of the end of every session its network held, also one that
+  another session replaced; never of one refused at once. It departs
+  from DESIGN 6.2 and App C 2.7.2, and the owner has it to confirm
+  (W23-11). With it: only the session held delivers, and nothing once
+  its end is decided (W23-3); the data queue drops its oldest (W23-6);
+  no manager task (W23-7); `flush_and_close` takes no time of its own
+  (W23-8).
+- *The table* is `manager::Table` under `Shared::table`, changed by
+  `offer`, `install`, `dial_failed`, `session_ended`, `close_session`
+  and `begin_flush`, each a method of `Shared` in `manager.rs`. An
+  entry is a session, a dial with its queue, or both; it has no state
+  for a backoff or a cool-off yet. `install` is where a session
+  becomes the one held or is refused (`Installed`), and where a
+  session admission policy and the count of sessions belong:
+  `Installed::Refused` takes a reason, and `Close(Busy)` is one.
+- *A session delivers through its gate* (`peer::Gate`), and the word
+  that it ended is said by the table under the gate's lock. Whatever
+  this package makes a session do when it ends one (an eviction, an
+  unlinked session, a dead one), `SessionHandle::close` with the
+  reason is the way: the task says the reason to the peer, and
+  `session_ended` tells the node. Nothing else may put
+  `Inbound::PeerDisconnected` in the mailbox.
+- *A dead session that wins a collision* (W23-4). A session this node
+  opened, dead at the peer's end and not yet seen to be, is kept
+  against the peer's new dial for as long as nothing shows this node
+  that it is dead. Before this package's keep-alive that is until the
+  peer's machine answers a write with a reset, or, when nothing
+  answers, until the operating system gives up sending again, which
+  takes minutes; when the node writes nothing, never. `write_timeout`
+  does not bound it: a socket takes a small frame into its send buffer
+  at once, whoever is there (F248). `dead_after` bounds it. A Ping
+  written on the held session at the moment an inbound one is refused
+  for it bounds it sooner only when the Pong has a deadline of its own
+  (or `dead_after` counts from that Ping); writing it is not enough.
+  Worth a line of the ADR either way.
+- *The node's own dial runs on beside a session the peer opened*
+  (W23-2, F249). When it then gives a session and the node's key is
+  the smaller, that session replaces the working one and both ends
+  drop the links formed over it until the next dial pass; a dial
+  slowed by an endpoint that does not answer is enough. Giving up a
+  dial that has not written its Finish once the node holds an
+  authenticated session with the peer avoids it and gives a Hello no
+  weight; it changes a sentence of DESIGN 13.2 and what W22-4
+  recorded, and is the owner's to decide with the rule of W23-2. If
+  it is built, the backoff must not count such a dial as failed.
+- *What a simultaneous open loses* (W23-5, F246): everything the
+  larger key's node had waiting for its dial, in the usual order. The
+  two ways to keep "no queued message is lost", which the plan's
+  test and acceptance scenario 3 of User Story 5 in `spec.md` both
+  have, are in W23-5, neither built; the ADR records which stands,
+  and if the loss stands the scenario's text changes with it (F255).
+- *Sessions that are closing* (F253). A session that was replaced or
+  refused says its `Close` and then reads and discards for up to
+  `close_drain` (2 s). It is not in the table any more and its place
+  among the pending handshakes was given back, so no count sees it,
+  and each replacement also puts one `Inbound::PeerDisconnected` in
+  the mailbox without a place in the window. One registered identity
+  that reconnects as fast as it can holds a socket and a task for each
+  of those two seconds (299 at once after 300 handshakes on the
+  paused clock). So: the cap on sessions has to count a session until
+  its task ends, not until it leaves the table; and the rate of
+  authenticated sessions has to be bounded for an identity, not only
+  for a source address, which bounds both the sockets and the words in
+  the mailbox.
+- *The queues* (`peer::Outbound`): a Pong belongs in the control queue
+  (App C 2.7.3), and a Ping wherever the writer's idle timer puts it;
+  `Outbound::take` is where the recovery queue's pace would be asked,
+  and `Writing::Out` leaves that queue alone in a shutdown. A full
+  control queue closes the session with `Close(Timeout)` today; the
+  inbound limits of this package decide whether a peer can fill it.
+- *Shutdown*: `Shared::begin_flush` sets the moment for the table, the
+  listener and the dials; a task this package adds that runs for the
+  life of the network (a maintenance tick, a backoff timer) has to end
+  at `flush_begun` or be left out of the count `Running` keeps, or the
+  call waits its whole time. A dial is counted by the table from the
+  send that asks for it until `install` or `dial_failed` takes its
+  entry (`manager::Dialling`, F247): a state this package adds between
+  the two (a backoff that holds frames, a dial that is given up) has
+  to keep or release that count on purpose.
+- *The pace of the recovery exchange* (App C 2.7.3, `recovery_out_rate`)
+  was in WP23's scope and is this package's now, in T087 and T088
+  (F254). Until it is built, strict priority holds within one session
+  only: a peer that asks for recovery has the answers written as fast
+  as its link takes them, beside every other session's forwarding.
+- *Counters*: `sessions_replaced`, `sessions_refused`,
+  `disconnects_reported` exist; a session refused for want of room
+  wants a count of its own beside `sessions_refused`.
+
 - [ ] T087 [US5] Tests first, failing for the right reason before T088: a full
       pending table evicts the oldest and the newest proceeds; a third pending
       hello for one claimed identity evicts the oldest of the three; a
@@ -2343,11 +2510,15 @@ has to record of it (`deviations.md`, W22-2, W22-5, W22-6, W22-10).
       `jitter_seed` and keyed by identity and address; a ping timeout closes
       with `Close(Timeout)`; two outstanding recovery requests per peer;
       `session_admissible` truth table through the core (pending dial;
-      candidate passing the gate; member of a prepared epoch; none).
+      candidate passing the gate; member of a prepared epoch; none);
+      **recovery frames are paced node-wide (`recovery_out_rate`) and never
+      delay a data frame on another session** (deferred from WP23: W23-6,
+      F254).
 - [ ] T088 [US5] Implement. Scope: DESIGN 13.2 (pending-handshake table), 13.3
       (`Close(Busy)` rule), 13.4 (`SessionPolicy`, `session_admissible`,
       `linked_peers`, eviction, backoff, `jitter_seed`); App C 2.7.4, 2.7.5,
-      2.8. Adds the tokio dev feature `test-util`. Files:
+      2.8, and of 2.7.3 the node-wide pace of the recovery exchange, which
+      WP23 left (F254). Adds the tokio dev feature `test-util`. Files:
       `src/network/tcp/{limits,manager,dial}.rs`, `src/network/directory.rs`,
       `src/state.rs`, `src/node.rs`, `tests/tcp_transport.rs`,
       `docs/decisions/0056-connection-manager-admission-policy-network-seam.md`.

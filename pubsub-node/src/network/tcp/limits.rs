@@ -9,8 +9,9 @@
 //! in place of the log.
 //!
 //! The limits here are those of the code that exists. The limits on what a
-//! session may send in a given time, on how many sessions there are, and
-//! the keep-alive come with the code that applies them.
+//! session may send in a given time, on how many sessions there are, the
+//! pace of the recovery exchange and the keep-alive come with the code
+//! that applies them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -66,8 +67,10 @@ pub struct TransportLimits {
     /// How many of the addresses a host name resolves to a dial looks at,
     /// in the order the resolver gave them.
     pub max_addrs_per_name: usize,
-    /// How long writing one frame is given. A peer that reads nothing for
-    /// that long loses its session.
+    /// How long the connection is given to take one frame. A peer whose
+    /// connection takes nothing for that long loses its session. It is no
+    /// bound on a peer that has gone silent: a connection takes a small
+    /// frame into its buffer at once, whoever is at the other end.
     pub write_timeout: Duration,
     /// How long a session that this node closes is given to write what it
     /// was writing and its Close, and to see the peer close in turn.
@@ -75,9 +78,22 @@ pub struct TransportLimits {
     /// How many frames may be delivered to the node and not yet applied by
     /// it. Readers wait beyond that, reading nothing off their sockets.
     pub inbound_window: usize,
-    /// What may wait to be written on one session. A frame offered beyond
-    /// it is dropped.
-    pub session_queue: QueueBound,
+    /// How many link messages may wait to be written on one session. They
+    /// are written before everything else, and none is ever dropped to
+    /// make room: a session whose peer lets this queue fill is closed, the
+    /// peer not reading.
+    pub control_queue: QueueBound,
+    /// What published messages may wait to be written on one session,
+    /// behind the link messages. When one more does not fit, the oldest
+    /// that wait are dropped for it.
+    pub data_queue: QueueBound,
+    /// What messages of the recovery exchange may wait to be written on
+    /// one session, behind everything else. One offered beyond it is
+    /// dropped.
+    pub recovery_queue: QueueBound,
+    /// How long a network that is shut down gives its sessions to write
+    /// what waits on them and say that they close.
+    pub shutdown_flush: Duration,
     /// What may wait for a dial to one peer to complete. A frame offered
     /// beyond it is dropped.
     pub dial_queue: QueueBound,
@@ -102,10 +118,19 @@ impl Default for TransportLimits {
             write_timeout: Duration::from_secs(30),
             close_drain: Duration::from_secs(2),
             inbound_window: 1_024,
-            session_queue: QueueBound {
+            control_queue: QueueBound {
+                frames: 256,
+                bytes: 1_048_576,
+            },
+            data_queue: QueueBound {
                 frames: 1_024,
                 bytes: 8 * 1_048_576,
             },
+            recovery_queue: QueueBound {
+                frames: 64,
+                bytes: 16 * 1_048_576,
+            },
+            shutdown_flush: Duration::from_secs(2),
             dial_queue: QueueBound {
                 frames: 256,
                 bytes: 1_048_576,
@@ -119,9 +144,9 @@ impl TransportLimits {
     /// The limits the transport runs with for these.
     ///
     /// - The frame size is at least 1 and at most [`MAX_FRAME_PAYLOAD`].
-    /// - The connections in their handshake, the name lookups in flight
-    ///   and the frames of the session queue are at most what a semaphore
-    ///   counts, and the session queue holds one frame at least.
+    /// - The connections in their handshake and the name lookups in flight
+    ///   are at most what a semaphore counts.
+    /// - Each of a session's three queues holds one frame at least.
     /// - Each queue has room, in bytes, for one frame of the largest size.
     ///
     /// Every other value is taken as it is. A deadline of no time refuses
@@ -133,8 +158,14 @@ impl TransportLimits {
         self.max_frame_payload = self.max_frame_payload.clamp(1, MAX_FRAME_PAYLOAD);
         self.max_pending_inbound = self.max_pending_inbound.min(Semaphore::MAX_PERMITS);
         self.max_name_lookups = self.max_name_lookups.min(Semaphore::MAX_PERMITS);
-        self.session_queue.frames = self.session_queue.frames.clamp(1, Semaphore::MAX_PERMITS);
-        self.session_queue.bytes = self.session_queue.bytes.max(self.max_frame_payload);
+        for queue in [
+            &mut self.control_queue,
+            &mut self.data_queue,
+            &mut self.recovery_queue,
+        ] {
+            queue.frames = queue.frames.max(1);
+            queue.bytes = queue.bytes.max(self.max_frame_payload);
+        }
         self.dial_queue.bytes = self.dial_queue.bytes.max(self.max_frame_payload);
         self
     }
@@ -150,6 +181,16 @@ pub struct TransportStats {
     pub sessions_established: u64,
     /// Sessions that ended, for whatever reason.
     pub sessions_closed: u64,
+    /// Sessions the node held that another session with the same peer
+    /// took the place of: one opened from the same side, or the one the
+    /// smaller key opened.
+    pub sessions_replaced: u64,
+    /// Authenticated sessions the node did not take: it kept the session
+    /// it held with the peer, or was shutting down.
+    pub sessions_refused: u64,
+    /// Times the node was told that the session it held with a peer
+    /// ended.
+    pub disconnects_reported: u64,
     /// Times the listener failed to accept a connection: for a reason of
     /// its own (no file descriptor left), after which it pauses, or
     /// because one connection was gone before it could be handed over.
@@ -179,7 +220,8 @@ pub struct TransportStats {
     /// its own signature: a malformed frame, or a link message the node
     /// reported.
     pub violations: u64,
-    /// Frames dropped because the queue they were offered to was full.
+    /// Frames dropped because a queue was full: the frame offered, or, of
+    /// published messages, the oldest that waited.
     pub dropped_outbound_queue_full: u64,
     /// Frames dropped because the dial they waited for ended without a
     /// session.
@@ -187,7 +229,8 @@ pub struct TransportStats {
     /// Frames dropped because they had waited for a dial longer than a
     /// frame may.
     pub dropped_outbound_expired: u64,
-    /// Frames that still waited to be written on a session when it ended.
+    /// Frames that still waited to be written on a session when it ended
+    /// and no other session with the peer took them over.
     pub dropped_outbound_session_ended: u64,
     /// Frames the node addressed to itself, dropped.
     pub dropped_self: u64,
@@ -199,6 +242,9 @@ pub struct TransportStats {
 pub(crate) struct Counters {
     pub(crate) sessions_established: Count,
     pub(crate) sessions_closed: Count,
+    pub(crate) sessions_replaced: Count,
+    pub(crate) sessions_refused: Count,
+    pub(crate) disconnects_reported: Count,
     pub(crate) accepts_failed: Count,
     pub(crate) handshakes_failed_inbound: Count,
     pub(crate) handshakes_refused_inbound: Count,
@@ -222,6 +268,9 @@ impl Counters {
         TransportStats {
             sessions_established: self.sessions_established.get(),
             sessions_closed: self.sessions_closed.get(),
+            sessions_replaced: self.sessions_replaced.get(),
+            sessions_refused: self.sessions_refused.get(),
+            disconnects_reported: self.disconnects_reported.get(),
             accepts_failed: self.accepts_failed.get(),
             handshakes_failed_inbound: self.handshakes_failed_inbound.get(),
             handshakes_refused_inbound: self.handshakes_refused_inbound.get(),
@@ -291,12 +340,27 @@ mod tests {
         assert_eq!(limits.close_drain, Duration::from_secs(2));
         assert_eq!(limits.inbound_window, 1_024);
         assert_eq!(
-            limits.session_queue,
+            limits.control_queue,
+            QueueBound {
+                frames: 256,
+                bytes: 1_048_576
+            }
+        );
+        assert_eq!(
+            limits.data_queue,
             QueueBound {
                 frames: 1_024,
                 bytes: 8_388_608
             }
         );
+        assert_eq!(
+            limits.recovery_queue,
+            QueueBound {
+                frames: 64,
+                bytes: 16_777_216
+            }
+        );
+        assert_eq!(limits.shutdown_flush, Duration::from_secs(2));
         assert_eq!(
             limits.dial_queue,
             QueueBound {
@@ -309,36 +373,39 @@ mod tests {
     }
 
     // A frame size of zero would refuse every frame and one above the
-    // protocol's would accept what no peer may send; a queue of no frame
-    // or of more than a semaphore counts would panic where it is made; a
-    // queue with less room than one frame would never take that frame.
+    // protocol's would accept what no peer may send; a count of more than
+    // a semaphore counts would panic where the semaphore is made; a queue
+    // of a session that holds no frame, or has less room than one frame,
+    // would never take that frame.
     #[test]
     fn values_the_code_cannot_run_with_are_read_as_the_nearest_it_can() {
+        let nothing = QueueBound {
+            frames: 0,
+            bytes: 0,
+        };
         let none = TransportLimits {
             max_frame_payload: 0,
             max_pending_inbound: 0,
             max_name_lookups: 0,
-            session_queue: QueueBound {
-                frames: 0,
-                bytes: 0,
-            },
-            dial_queue: QueueBound {
-                frames: 0,
-                bytes: 0,
-            },
+            control_queue: nothing,
+            data_queue: nothing,
+            recovery_queue: nothing,
+            dial_queue: nothing,
             ..TransportLimits::default()
         }
         .effective();
         assert_eq!(none.max_frame_payload, 1);
         assert_eq!(none.max_pending_inbound, 0, "none is a setting");
         assert_eq!(none.max_name_lookups, 0, "and here");
-        assert_eq!(
-            none.session_queue,
-            QueueBound {
-                frames: 1,
-                bytes: 1
-            }
-        );
+        for queue in [none.control_queue, none.data_queue, none.recovery_queue] {
+            assert_eq!(
+                queue,
+                QueueBound {
+                    frames: 1,
+                    bytes: 1
+                }
+            );
+        }
         assert_eq!(
             none.dial_queue,
             QueueBound {
@@ -347,28 +414,36 @@ mod tests {
             }
         );
 
+        let many = QueueBound {
+            frames: usize::MAX,
+            bytes: 5,
+        };
         let all = TransportLimits {
             max_frame_payload: usize::MAX,
             max_pending_inbound: usize::MAX,
             max_name_lookups: usize::MAX,
-            session_queue: QueueBound {
-                frames: usize::MAX,
-                bytes: 5,
-            },
-            dial_queue: QueueBound {
-                frames: usize::MAX,
-                bytes: 5,
-            },
+            control_queue: many,
+            data_queue: many,
+            recovery_queue: many,
+            dial_queue: many,
             ..TransportLimits::default()
         }
         .effective();
         assert_eq!(all.max_frame_payload, MAX_FRAME_PAYLOAD);
         assert_eq!(all.max_pending_inbound, Semaphore::MAX_PERMITS);
         assert_eq!(all.max_name_lookups, Semaphore::MAX_PERMITS);
-        assert_eq!(all.session_queue.frames, Semaphore::MAX_PERMITS);
-        assert_eq!(all.session_queue.bytes, MAX_FRAME_PAYLOAD);
-        assert_eq!(all.dial_queue.frames, usize::MAX);
-        assert_eq!(all.dial_queue.bytes, MAX_FRAME_PAYLOAD);
+        let widened = QueueBound {
+            frames: usize::MAX,
+            bytes: MAX_FRAME_PAYLOAD,
+        };
+        for queue in [
+            all.control_queue,
+            all.data_queue,
+            all.recovery_queue,
+            all.dial_queue,
+        ] {
+            assert_eq!(queue, widened);
+        }
     }
 
     // Each count is read back in the field of its name.
@@ -394,11 +469,17 @@ mod tests {
         counters.dropped_self.add_many(16);
         counters.dropped_self.add();
         counters.accepts_failed.add_many(18);
+        counters.sessions_replaced.add_many(19);
+        counters.sessions_refused.add_many(20);
+        counters.disconnects_reported.add_many(21);
         assert_eq!(
             counters.snapshot(),
             TransportStats {
                 sessions_established: 1,
                 sessions_closed: 2,
+                sessions_replaced: 19,
+                sessions_refused: 20,
+                disconnects_reported: 21,
                 accepts_failed: 18,
                 handshakes_failed_inbound: 3,
                 handshakes_refused_inbound: 4,

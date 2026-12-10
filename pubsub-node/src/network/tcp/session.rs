@@ -569,13 +569,6 @@ impl Responder {
 }
 
 /// Which of two authenticated sessions with one peer is kept.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "applied by the table of sessions once it keeps two sessions with a peer apart by who opened each"
-    )
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Collision {
     /// The session this node initiated.
@@ -592,13 +585,6 @@ pub(crate) enum Collision {
 /// is the smaller, byte by byte from the first, keeps the session it
 /// opened. The two keys are never equal: a Hello that claims the node's own
 /// identity is refused before a session exists.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "applied by the table of sessions once it keeps two sessions with a peer apart by who opened each"
-    )
-)]
 pub(crate) fn resolve_collision(
     self_id: &[u8; PUBLIC_KEY_LEN],
     peer_id: &[u8; PUBLIC_KEY_LEN],

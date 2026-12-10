@@ -31,7 +31,7 @@ mod directory;
 mod in_memory;
 #[cfg(test)]
 pub(crate) mod probe;
-mod tcp;
+pub(crate) mod tcp;
 
 pub use directory::PeerDirectory;
 pub use in_memory::InMemoryNetwork;
@@ -57,19 +57,16 @@ pub(crate) struct RoutingFrame {
 pub(crate) enum Inbound {
     /// A message, with the identity of the peer that delivered it.
     Frame(RoutingFrame),
-    /// The session with this peer ended and no other session with it took
-    /// its place. Said by a network that holds sessions; the in-memory
-    /// network has none and never says it.
+    /// The session the network held with this peer ended. Said by a
+    /// network that holds sessions, once for each session it held: when
+    /// the connection failed or was closed by either side, and also when
+    /// another session with the same peer took its place. Every frame of
+    /// the session that ended is ahead of it in the mailbox and every
+    /// frame of a session that follows is behind it. The in-memory
+    /// network has no sessions and never says it.
     ///
     /// It is the network's own word, never something a message carries: a
     /// peer can end its own session and no other peer's.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the TCP network holds sessions and does not say yet that one ended"
-        )
-    )]
     PeerDisconnected(PeerId),
 }
 
@@ -100,7 +97,8 @@ pub trait Network: Send + Sync + 'static {
 ///
 /// Beside sending, it is how the node tells its network what the network
 /// cannot know by itself: that a peer broke the rules of the link
-/// handshake ([`report_violation`](Self::report_violation)).
+/// handshake ([`report_violation`](Self::report_violation)), and that the
+/// node is shutting down ([`flush_and_close`](Self::flush_and_close)).
 #[derive(Clone)]
 pub(crate) enum NetworkSender {
     /// The in-process network.
@@ -148,6 +146,22 @@ impl NetworkSender {
             Self::Tcp(sender) => sender.report_violation(peer),
             #[cfg(test)]
             Self::Probe(sender) => sender.reported(peer),
+        }
+    }
+
+    /// The node is shutting down and has sent its last message. A network
+    /// that holds sessions writes what still waits on them, for a bounded
+    /// time, tells each peer that it closes, and takes nothing more to
+    /// send. Returns when that is done.
+    ///
+    /// The in-memory network has delivered every message by the time the
+    /// send returned, and has nothing to do.
+    pub(crate) async fn flush_and_close(&self) {
+        match self {
+            Self::InMemory(_) => {}
+            Self::Tcp(sender) => sender.flush_and_close().await,
+            #[cfg(test)]
+            Self::Probe(sender) => sender.flushed(),
         }
     }
 }

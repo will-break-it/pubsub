@@ -112,12 +112,19 @@ pub enum Event {
     /// snapshot of the epoch it is in turns out to have changed; a node of
     /// the prototype profile ignores the event.
     ChainStatus(ChainStatus),
-    /// The network's session with `peer` ended, and no other session with
-    /// that peer took its place. Pushed by the node's network producer for
-    /// a network that holds sessions; the in-memory network holds none and
-    /// gives no cause for it.
+    /// A session the network held with `peer` ended: its connection
+    /// failed, one of the two sides closed it, or another session with the
+    /// same peer took its place. Pushed by the node's network producer for
+    /// a network that holds sessions, once for each session the network
+    /// held, after every message that session delivered and before any
+    /// message of a session that follows it; the in-memory network holds
+    /// none and gives no cause for it.
     ///
-    /// The peer may have restarted and know nothing of the links it held.
+    /// The peer may have restarted and know nothing of the links it held,
+    /// and where one session took the place of another the peer may have
+    /// seen the first one end long before: it was told the same of it, and
+    /// dropped its links then. So the event is said of every session that
+    /// ends, also when the node can go on talking to the peer over another.
     /// A node of the CIP profile drops every link it holds with the peer,
     /// on every topic and in both directions, and tells nobody. It keeps
     /// what the epoch fixed about the peer: the admission it granted it,

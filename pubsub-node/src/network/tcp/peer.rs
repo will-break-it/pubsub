@@ -13,8 +13,10 @@
 //! checked against the frame limit before anything else is read, then as
 //! many bytes as they announce and no more, then the tag. Only a frame
 //! whose tag verified is interpreted. The writer takes frames from the
-//! session's queue, which is bounded in frames and in bytes, seals each
-//! when it writes it, and gives a frame a bounded time to be written.
+//! session's three queues ([`Outbound`]), each bounded in frames and in
+//! bytes: the link messages before the published messages, and those
+//! before the messages of the recovery exchange. It seals each frame when
+//! it writes it, and gives a frame a bounded time to be written.
 //!
 //! Neither loop waits for the other. The runtime stops a task that has
 //! done so many operations without a wait, and a reader whose peer sends
@@ -22,6 +24,13 @@
 //! held to the same count it would never write, and its deadline would
 //! never pass. So the writer runs outside that count and keeps one of its
 //! own: after so many frames it gives the task's turn back.
+//!
+//! A session delivers to the node only while it is the session the node
+//! holds with its peer ([`Gate`]). The table of sessions
+//! ([`manager`](super::manager)) decides that when the handshake has
+//! completed, and again when another session with the same peer is
+//! authenticated. From the moment a session's end is decided it delivers
+//! nothing: what its reader had read and not delivered is given up.
 //!
 //! What ends a session, and what is said to the peer when it does:
 //!
@@ -34,8 +43,11 @@
 //!   decode or has no value in the node's state): the peer wrote it. The
 //!   session is closed with `Close(Violation)`.
 //! - The node closes the session itself: another session with the same
-//!   peer took its place (`Close(Duplicate)`), or the node's state
-//!   reported the peer (`Close(Violation)`).
+//!   peer stays in its place (`Close(Duplicate)`), the node's state
+//!   reported the peer (`Close(Violation)`), the peer let as many link
+//!   messages wait as their queue holds (`Close(Timeout)`), or the node
+//!   shuts down (`Close(Shutdown)`, after the link messages and the
+//!   published messages that waited).
 //! - The peer says `Close`: the session ends.
 //!
 //! A session that this node closes with a reason finishes the frame it
@@ -43,14 +55,13 @@
 //! peer closes or a short time has passed, so that the Close is not lost
 //! to a connection reset.
 
+use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{watch, Notify};
 use tokio::task::unconstrained;
 use tokio::time::{timeout, timeout_at, Instant};
 
@@ -59,12 +70,13 @@ use super::frame::{
     close_payload, parse_payload, CloseReason, FrameError, FramePayload, Opener, Sealer, LEN_LEN,
 };
 use super::limits::QueueBound;
+use super::manager::Installed;
 use super::session::{Hello, Responder, SessionKeys, FINISH_LEN, HELLO_LEN};
 use super::Shared;
 use crate::message::Message;
 use crate::network::{Inbound, RoutingFrame};
 use crate::peer::PeerId;
-use crate::wire::{self, convert, Decoded};
+use crate::wire::{self, convert, Decoded, FrameClass};
 
 /// How much of the buffer a frame was read into is kept for the next one.
 /// A larger frame is read into a larger buffer, which is given back.
@@ -77,118 +89,322 @@ const KEPT_BODY_BYTES: usize = 64 * 1024;
 /// not keep the task, and the thread it runs on, from everything else.
 const FRAMES_PER_TURN: u32 = 32;
 
-/// What became of a payload offered to a session's queue.
-#[derive(Debug, PartialEq, Eq)]
+/// Which of a session's three queues a frame waits in. The writer takes
+/// from them in this order: every control frame before any data frame, and
+/// every data frame before any frame of the recovery exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Link handshake messages. Few, small, and what a link depends on.
+    Control,
+    /// Published messages.
+    Data,
+    /// The requests and the answers of the recovery exchange.
+    Recovery,
+}
+
+impl Lane {
+    /// The queue a message of `class` waits in.
+    pub(super) fn of(class: FrameClass) -> Self {
+        match class {
+            FrameClass::Control => Self::Control,
+            FrameClass::Data => Self::Data,
+            FrameClass::RecoveryRequest | FrameClass::RecoveryResponse => Self::Recovery,
+        }
+    }
+}
+
+/// What became of a payload offered to a session's queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Offered {
-    /// It waits to be written.
-    Queued,
-    /// The queue has no room for it; it is dropped.
-    Full,
-    /// The session is over. The payload is given back.
-    Closed(Vec<u8>),
+    /// It waits to be written. To make room for it, the `evicted` oldest
+    /// frames of its queue were dropped: only the data queue does that.
+    Queued {
+        /// How many frames were dropped for it.
+        evicted: usize,
+    },
+    /// Its queue has no room and keeps what it holds: the payload is
+    /// dropped. The recovery queue does that.
+    Refused,
+    /// The control queue has no room: the peer is not reading. The payload
+    /// is dropped, and the session is one to close.
+    NotReading,
 }
 
-/// The sending end of a session's queue: frame payloads that wait to be
-/// written, at most so many and of at most so many bytes in all.
-pub(super) struct OutboundQueue {
-    frames: mpsc::Sender<Vec<u8>>,
-    /// The bytes of the payloads that wait. The writer takes a payload's
-    /// length off when it takes the payload.
-    bytes: Arc<AtomicUsize>,
-    max_bytes: usize,
+/// One queue of payloads, oldest first.
+#[derive(Default)]
+struct Queue {
+    frames: VecDeque<Vec<u8>>,
+    /// The bytes of the payloads that wait.
+    bytes: usize,
 }
 
-impl OutboundQueue {
-    /// A queue within `bound`, and the end the writer takes from.
-    fn new(bound: QueueBound) -> (Self, Waiting) {
-        // A channel of no place cannot be made, and one of more places
-        // than a semaphore counts neither.
-        let places = bound.frames.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
-        let (frames, taken) = mpsc::channel(places);
-        let bytes = Arc::new(AtomicUsize::new(0));
-        let queue = Self {
-            frames,
-            bytes: Arc::clone(&bytes),
-            max_bytes: bound.bytes,
-        };
-        (queue, Waiting { taken, bytes })
+impl Queue {
+    /// Whether `len` more bytes in one more frame are within `bound`.
+    fn has_room(&self, len: usize, bound: QueueBound) -> bool {
+        self.frames.len() < bound.frames
+            && self
+                .bytes
+                .checked_add(len)
+                .is_some_and(|bytes| bytes <= bound.bytes)
     }
 
-    /// Offers `payload` to the queue. Never waits.
-    pub(super) fn offer(&self, payload: Vec<u8>) -> Offered {
-        let len = payload.len();
-        let reserved = self
-            .bytes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
-                held.checked_add(len)
-                    .filter(|total| *total <= self.max_bytes)
-            })
-            .is_ok();
-        if !reserved {
-            return Offered::Full;
+    fn push(&mut self, payload: Vec<u8>) {
+        self.bytes = self.bytes.saturating_add(payload.len());
+        self.frames.push_back(payload);
+    }
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let payload = self.frames.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(payload.len());
+        Some(payload)
+    }
+}
+
+/// The three queues, in the order the writer takes from them.
+#[derive(Default)]
+struct Lanes {
+    control: Queue,
+    data: Queue,
+    recovery: Queue,
+}
+
+impl Lanes {
+    fn of(&mut self, lane: Lane) -> &mut Queue {
+        match lane {
+            Lane::Control => &mut self.control,
+            Lane::Data => &mut self.data,
+            Lane::Recovery => &mut self.recovery,
         }
-        match self.frames.try_send(payload) {
-            Ok(()) => Offered::Queued,
-            Err(refused) => {
-                self.bytes.fetch_sub(len, Ordering::SeqCst);
-                match refused {
-                    TrySendError::Full(_) => Offered::Full,
-                    TrySendError::Closed(payload) => Offered::Closed(payload),
+    }
+}
+
+/// The frames that wait to be written on one session: three queues, each
+/// bounded in frames and in bytes, and each with its own answer to a frame
+/// it has no room for.
+///
+/// - **Control**: the session is closed. A link handshake that is dropped
+///   leaves a link one end holds and the other does not, so no control
+///   frame is ever dropped to make room, for another control frame or for
+///   anything else; a peer that lets so many of them wait is not reading.
+/// - **Data**: the oldest frame is dropped. A published message that
+///   arrives tells its receiver which messages of the stream came before
+///   it, and the receiver asks for those it lacks; a message that never
+///   arrives tells nothing. So the queue keeps the newest.
+/// - **Recovery**: the frame offered is dropped. An answer is to a request
+///   the peer still waits on, oldest first.
+///
+/// The table of sessions offers to the queues and the session's writer
+/// takes from them; neither waits on the other while it holds the queues.
+pub(super) struct Outbound {
+    lanes: Mutex<Lanes>,
+    /// Wakes the writer when a payload was queued.
+    queued: Notify,
+}
+
+impl Outbound {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            lanes: Mutex::new(Lanes::default()),
+            queued: Notify::new(),
+        })
+    }
+
+    fn lanes(&self) -> MutexGuard<'_, Lanes> {
+        // Nothing panics while it holds the queues.
+        self.lanes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Offers `payload` to the queue of `lane`, which holds no more than
+    /// `bound`. Never waits.
+    pub(super) fn offer(&self, lane: Lane, payload: Vec<u8>, bound: QueueBound) -> Offered {
+        let mut lanes = self.lanes();
+        let queue = lanes.of(lane);
+        let mut evicted = 0usize;
+        if !queue.has_room(payload.len(), bound) {
+            match lane {
+                Lane::Control => return Offered::NotReading,
+                Lane::Recovery => return Offered::Refused,
+                Lane::Data => {
+                    while !queue.has_room(payload.len(), bound) && queue.pop().is_some() {
+                        evicted = evicted.saturating_add(1);
+                    }
                 }
             }
         }
-    }
-}
-
-/// The writer's end of a session's queue.
-struct Waiting {
-    taken: mpsc::Receiver<Vec<u8>>,
-    bytes: Arc<AtomicUsize>,
-}
-
-impl Waiting {
-    /// The next payload, when there is one. `None` once the sending end is
-    /// gone and nothing waits. A caller that stops waiting has taken
-    /// nothing.
-    async fn next(&mut self) -> Option<Vec<u8>> {
-        let payload = self.taken.recv().await?;
-        self.bytes.fetch_sub(payload.len(), Ordering::SeqCst);
-        Some(payload)
+        // An empty data queue takes the payload whatever the bound says: the
+        // bound has room for one frame of the largest size.
+        queue.push(payload);
+        drop(lanes);
+        self.queued.notify_one();
+        Offered::Queued { evicted }
     }
 
-    /// Ends the queue: nothing more is taken into it, and what waited is
-    /// dropped. Returns how many payloads that was.
-    fn end(&mut self) -> usize {
-        self.taken.close();
-        let mut unwritten = 0usize;
-        while let Ok(payload) = self.taken.try_recv() {
-            self.bytes.fetch_sub(payload.len(), Ordering::SeqCst);
-            unwritten = unwritten.saturating_add(1);
+    /// The next payload to write, if one waits: a control frame before a
+    /// data frame, a data frame before one of the recovery exchange.
+    /// `recovery` says whether that last queue is looked at.
+    fn take(&self, recovery: bool) -> Option<Vec<u8>> {
+        let mut lanes = self.lanes();
+        if let Some(payload) = lanes.control.pop() {
+            return Some(payload);
         }
-        unwritten
+        if let Some(payload) = lanes.data.pop() {
+            return Some(payload);
+        }
+        if recovery {
+            return lanes.recovery.pop();
+        }
+        None
+    }
+
+    /// The next payload to write, when there is one. A caller that stops
+    /// waiting has taken nothing.
+    async fn next(&self) -> Vec<u8> {
+        loop {
+            if let Some(payload) = self.take(true) {
+                return payload;
+            }
+            // A payload queued between the look and this wait left its
+            // permit: the wait returns at once.
+            self.queued.notified().await;
+        }
+    }
+
+    /// Takes every payload out, each with its queue: the control frames
+    /// first, then the data frames, then those of the recovery exchange,
+    /// each queue oldest first.
+    pub(super) fn drain(&self) -> Vec<(Lane, Vec<u8>)> {
+        let mut lanes = self.lanes();
+        let mut all = Vec::new();
+        for lane in [Lane::Control, Lane::Data, Lane::Recovery] {
+            let queue = lanes.of(lane);
+            queue.bytes = 0;
+            all.extend(queue.frames.drain(..).map(|payload| (lane, payload)));
+        }
+        all
+    }
+
+    /// How many payloads wait in the queue of `lane`, and their bytes.
+    #[cfg(test)]
+    pub(super) fn waiting(&self, lane: Lane) -> (usize, usize) {
+        let mut lanes = self.lanes();
+        let queue = lanes.of(lane);
+        (queue.frames.len(), queue.bytes)
+    }
+}
+
+/// What this node has decided about a session it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Decision {
+    /// Nothing: the session goes on.
+    Open,
+    /// The session is closed, with this reason said to the peer.
+    Close(CloseReason),
+    /// The node is shutting down: the session writes the control and the
+    /// data frames that wait, until this moment at the latest, says
+    /// `Close(Shutdown)` and ends. It delivers nothing more.
+    Flush(Instant),
+}
+
+/// Whether a session is the one the node holds with its peer, as the
+/// session's reader and the table of sessions both see it.
+///
+/// A frame goes into the node's mailbox only through here, and only while
+/// the session is held; the word that the session ended goes in through
+/// here too, at the moment the session stops being held. Both under one
+/// lock, so the mailbox has every frame of a session before the word that
+/// it ended and none after it.
+#[derive(Default)]
+pub(super) struct Gate {
+    held: Mutex<bool>,
+}
+
+/// What became of a frame a reader had for the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delivered {
+    /// It is in the node's mailbox.
+    Yes,
+    /// The session is not the one the node holds with the peer, or not any
+    /// more: the frame is given up.
+    NotHeld,
+    /// The node is gone.
+    NodeGone,
+}
+
+impl Gate {
+    fn held(&self) -> MutexGuard<'_, bool> {
+        // Nothing panics while it holds the gate.
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session is the one the node holds with its peer from now on.
+    pub(super) fn open(&self) {
+        *self.held() = true;
+    }
+
+    /// The session is not held any more. If it was, `say` runs before any
+    /// reader can look at the gate again: the table puts the word that the
+    /// session ended in the mailbox there. `false` when it was not held.
+    pub(super) fn close(&self, say: impl FnOnce()) -> bool {
+        let mut held = self.held();
+        let was_held = std::mem::replace(&mut *held, false);
+        if was_held {
+            say();
+        }
+        was_held
+    }
+
+    /// Puts `frame` in the node's mailbox if the session is held.
+    fn deliver(&self, shared: &Shared, frame: RoutingFrame) -> Delivered {
+        let held = self.held();
+        if !*held {
+            return Delivered::NotHeld;
+        }
+        if shared.deliver(Inbound::Frame(frame)) {
+            Delivered::Yes
+        } else {
+            Delivered::NodeGone
+        }
     }
 }
 
 /// What the table of sessions holds of one session: where to offer frames
-/// for it, and how to have it closed.
+/// for it, how to have it closed, and the gate its frames are delivered
+/// through.
 pub(super) struct SessionHandle {
     /// The session's number, unique within the transport.
     pub(super) number: u64,
+    /// Whether this node opened the session's connection.
+    pub(super) dialled: bool,
     /// The frames that wait to be written on it.
-    pub(super) queue: OutboundQueue,
-    /// The reason this node closes the session for, once it has one.
-    closing: watch::Sender<Option<CloseReason>>,
+    pub(super) outbound: Arc<Outbound>,
+    /// Whether it is the session the node holds with its peer.
+    pub(super) gate: Arc<Gate>,
+    /// What this node has decided about the session.
+    decision: watch::Sender<Decision>,
 }
 
 impl SessionHandle {
     /// Has the session closed, with `reason` said to the peer. The first
-    /// reason given stands.
+    /// reason given stands; a session that was flushing is closed.
     pub(super) fn close(&self, reason: CloseReason) {
-        self.closing.send_if_modified(|decided| {
-            if decided.is_some() {
+        self.decision.send_if_modified(|decided| {
+            if matches!(decided, Decision::Close(_)) {
                 return false;
             }
-            *decided = Some(reason);
+            *decided = Decision::Close(reason);
+            true
+        });
+    }
+
+    /// Has the session write what waits, until `until` at the latest, and
+    /// close with `Close(Shutdown)`. A session that is being closed for a
+    /// reason of its own is left to it.
+    pub(super) fn flush(&self, until: Instant) {
+        self.decision.send_if_modified(|decided| {
+            if *decided != Decision::Open {
+                return false;
+            }
+            *decided = Decision::Flush(until);
             true
         });
     }
@@ -209,6 +425,11 @@ enum End {
     ClosedByPeer,
     /// This node closes the session, for the reason given.
     Closing(CloseReason),
+    /// The node is shutting down, and the session wrote what waited.
+    Flushed,
+    /// The session is not the one the node holds with the peer any more:
+    /// the table of sessions gave it up, and says why.
+    NotHeld,
     /// The node the frames are delivered to is gone.
     NodeGone,
 }
@@ -381,10 +602,15 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
 /// window, and while it waits for one it reads nothing: the peer's sends
 /// back up behind it. A reader that is dropped while it waits has taken no
 /// place and delivers nothing.
+///
+/// A message goes to the node through the session's gate: a reader whose
+/// session stopped being the one the node holds while it waited for a
+/// place gives the place back, and the message up.
 async fn read_frames<R: AsyncRead + Unpin>(
     reader: &mut FrameReader<R>,
     shared: &Shared,
     peer: &PeerId,
+    gate: &Gate,
 ) -> End {
     loop {
         let message = match reader.next().await.map(interpret) {
@@ -399,16 +625,21 @@ async fn read_frames<R: AsyncRead + Unpin>(
             Ok(Read::Deliver(message)) => message,
         };
         shared.window.admit().await;
-        let frame = Inbound::Frame(RoutingFrame {
+        let frame = RoutingFrame {
             from: peer.clone(),
             message,
-        });
-        if !shared.deliver(frame) {
-            // Nobody will apply the frame and give its place back.
-            shared.window.release_one();
-            return End::NodeGone;
-        }
-        shared.stats.frames_in.add();
+        };
+        let end = match gate.deliver(shared, frame) {
+            Delivered::Yes => {
+                shared.stats.frames_in.add();
+                continue;
+            }
+            Delivered::NotHeld => End::NotHeld,
+            Delivered::NodeGone => End::NodeGone,
+        };
+        // Nobody will apply the frame and give its place back.
+        shared.window.release_one();
+        return end;
     }
 }
 
@@ -418,22 +649,34 @@ enum Stopped {
     /// A frame was not written: the connection failed, the frame was not
     /// taken within the time a frame is given, or it could not be sealed.
     NotWritten,
-    /// The session's handle is gone, and with it the end of the queue
-    /// that frames are offered to. Whoever dropped the handle may have
-    /// given the session a reason to close first.
-    HandleGone,
+    /// Asked to write what waits and no more, it has: no control frame
+    /// and no data frame waits.
+    Flushed,
 }
 
-/// The writer's loop: payloads off the session's queue, each sealed when
-/// its turn comes and written within the time a frame is given.
+/// What the writer does when no frame waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writing {
+    /// It waits for the next one.
+    On,
+    /// It stops: the node is shutting down. The frames of the recovery
+    /// exchange are left where they are, since nobody will be there for
+    /// what they ask or answer.
+    Out,
+}
+
+/// The writer's loop: payloads off the session's queues, the control
+/// frames first, each sealed when its turn comes and written within the
+/// time a frame is given.
 ///
 /// Meant to run outside the runtime's count of operations (the module's
 /// text says why): after [`FRAMES_PER_TURN`] frames it gives the turn
 /// back.
 async fn write_frames<W: AsyncWrite + Unpin>(
     writer: &mut FrameWriter<W>,
-    waiting: &mut Waiting,
+    outbound: &Outbound,
     shared: &Shared,
+    writing: Writing,
 ) -> Stopped {
     let mut this_turn = 0u32;
     loop {
@@ -449,8 +692,12 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                 tokio::task::yield_now().await;
             }
         }
-        let Some(payload) = waiting.next().await else {
-            return Stopped::HandleGone;
+        let payload = match writing {
+            Writing::On => outbound.next().await,
+            Writing::Out => match outbound.take(false) {
+                Some(payload) => payload,
+                None => return Stopped::Flushed,
+            },
         };
         if writer.stage(&payload).is_err() {
             // A payload the peer's reader would refuse, or the end of the
@@ -460,32 +707,58 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     }
 }
 
-/// Waits until this node has decided to close the session, and returns the
-/// reason. `None` when the session's handle is gone without one.
-async fn decided(closing: &mut watch::Receiver<Option<CloseReason>>) -> Option<CloseReason> {
-    let decided = closing.wait_for(Option::is_some).await.ok()?;
-    *decided
+/// Waits until this node has decided about the session, and returns what.
+/// `None` when the session's handle is gone without a decision.
+async fn decided(decision: &mut watch::Receiver<Decision>) -> Option<Decision> {
+    let decided = decision
+        .wait_for(|decided| *decided != Decision::Open)
+        .await
+        .ok()?;
+    Some(*decided)
 }
 
-/// How a session ends whose writer stopped.
+/// One more thing of the transport that a shutdown waits for: a dial, or
+/// a session. Counted from when it is made to when it is dropped, however
+/// the task that holds it ends.
 ///
-/// A handle that is dropped takes the queue's sending end with it, and the
-/// writer can see that before the session's task has looked again at the
-/// reason the handle was given a moment earlier: on another thread of the
-/// runtime, in the middle of a turn. The reason stands all the same, and
-/// the peer is told it.
-fn end_of_writing(stopped: Stopped, decided: Option<CloseReason>) -> End {
-    match (stopped, decided) {
-        (Stopped::HandleGone, Some(reason)) => End::Closing(reason),
-        (Stopped::HandleGone, None) | (Stopped::NotWritten, _) => End::Lost,
+/// A session's is made by its task. A dial's is made where the dial is
+/// asked for and kept by the table of sessions, since the task of a dial
+/// first runs some time after that: a shutdown that began in between
+/// would find nothing to wait for, with a frame waiting for that dial.
+///
+/// It holds the count and not the transport, so the table can keep one.
+pub(super) struct Running(Arc<watch::Sender<usize>>);
+
+impl Running {
+    pub(super) fn new(shared: &Shared) -> Self {
+        shared.running.send_modify(|running| {
+            *running = running.saturating_add(1);
+        });
+        Self(Arc::clone(&shared.running))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.send_modify(|running| {
+            *running = running.saturating_sub(1);
+        });
     }
 }
 
 /// Runs the session that a completed handshake gave, until it ends.
 ///
-/// `dialled` says whether this node opened the connection. The session
-/// takes the place of whatever session the node held with `peer`, and the
-/// frames that waited for a dial to `peer` are the first it writes.
+/// `dialled` says whether this node opened the connection. The table of
+/// sessions decides whether the node holds it
+/// ([`Shared::install`](super::Shared)): beside a session it already holds
+/// with `peer`, one of the two goes. A session the node does not take is
+/// told so, `Close(Duplicate)`, and delivers nothing; one that it takes
+/// writes first the frames that waited for it, on the session it replaced
+/// or for a dial.
+///
+/// When it ends, a session the node held stops being held, and the node is
+/// told that the session with `peer` ended, after every frame the session
+/// delivered and before any frame of a session that follows it.
 pub(super) async fn run_session<S>(
     shared: Arc<Shared>,
     peer: PeerId,
@@ -495,6 +768,7 @@ pub(super) async fn run_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let _running = Running::new(&shared);
     let limit = shared.limits.max_frame_payload;
     let (read_half, write_half): (ReadHalf<S>, WriteHalf<S>) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read_half, Opener::new(keys.recv, limit));
@@ -504,16 +778,18 @@ pub(super) async fn run_session<S>(
     // is overwritten here.
     drop(keys);
 
-    let (queue, mut waiting) = OutboundQueue::new(shared.limits.session_queue);
-    let (closing, mut closed) = watch::channel(None);
+    let outbound = Outbound::new();
+    let gate = Arc::new(Gate::default());
+    let (decision, mut decision_made) = watch::channel(Decision::Open);
     let number = shared.next_session_number();
-    shared.install(
+    let installed = shared.install(
         &peer,
-        dialled,
         SessionHandle {
             number,
-            queue,
-            closing,
+            dialled,
+            outbound: Arc::clone(&outbound),
+            gate: Arc::clone(&gate),
+            decision,
         },
     );
     shared.stats.sessions_established.add();
@@ -525,34 +801,64 @@ pub(super) async fn run_session<S>(
         peer = %peer,
         session,
         dialled,
+        held = installed == Installed::Held,
         "session.established",
     );
 
-    // The writer outside the runtime's count of operations: the reader,
-    // which is asked first, may have used all of it.
-    let outbound = unconstrained(write_frames(&mut writer, &mut waiting, &shared));
-    let (end, stopped) = tokio::select! {
-        biased;
-        reason = decided(&mut closed) => (reason.map_or(End::Lost, End::Closing), None),
-        end = read_frames(&mut reader, &shared, &peer) => (end, None),
-        stopped = outbound => (End::Lost, Some(stopped)),
+    let mut end = match installed {
+        // Not the node's session with the peer: nothing is read from it
+        // and nothing is written on it but the reason.
+        Installed::Refused(reason) => End::Closing(reason),
+        Installed::Held => {
+            // The writer outside the runtime's count of operations: the
+            // reader, which is asked first, may have used all of it.
+            let writing = write_frames(&mut writer, &outbound, &shared, Writing::On);
+            tokio::select! {
+                biased;
+                decided = decided(&mut decision_made) => match decided {
+                    Some(Decision::Close(reason)) => End::Closing(reason),
+                    Some(Decision::Flush(_)) => End::Flushed,
+                    Some(Decision::Open) | None => End::Lost,
+                },
+                end = read_frames(&mut reader, &shared, &peer, &gate) => end,
+                _ = unconstrained(writing) => End::Lost,
+            }
+        }
     };
-    let end = stopped.map_or(end, |stopped| end_of_writing(stopped, *closed.borrow()));
+    // The reader is dropped: from here on the session delivers nothing.
+    let decided = *decision_made.borrow();
+    if end == End::NotHeld {
+        // The table gave the session up, and has said why by now.
+        end = match decided {
+            Decision::Close(reason) => End::Closing(reason),
+            Decision::Open | Decision::Flush(_) => End::Lost,
+        };
+    }
+    // What a session that closes itself has to say, and until when it may
+    // take to say it. A peer that reads nothing, or never closes in turn,
+    // is left at that moment.
+    let mut say_by = deadline(Instant::now(), shared.limits.close_drain);
+    if let (End::Flushed, Decision::Flush(until)) = (end, decided) {
+        // The node is shutting down: what waits is written first, all of
+        // it within the time the shutdown has.
+        say_by = until;
+        let flushing = write_frames(&mut writer, &outbound, &shared, Writing::Out);
+        if timeout_at(until, unconstrained(flushing)).await != Ok(Stopped::Flushed) {
+            end = End::Lost;
+        }
+    }
 
     // From here on a message for the peer starts a dial and does not wait
-    // behind a session that is over. What waited behind it is lost with
-    // it: the table no longer offers to this queue, so what is counted
-    // here is all there was.
-    shared.session_ended(&peer, number);
-    let unwritten = waiting.end();
-    shared
-        .stats
-        .dropped_outbound_session_ended
-        .add_many(unwritten);
+    // behind a session that is over, and the node is told that the session
+    // ended, if it was still the one the node held. What waited behind it
+    // is lost with it, unless another session took its place and its
+    // frames with it.
+    let unwritten = shared.session_ended(&peer, number);
     let said = match end {
         End::Violation => Some(CloseReason::Violation),
         End::Closing(reason) => Some(reason),
-        End::Lost | End::BadTag | End::ClosedByPeer | End::NodeGone => None,
+        End::Flushed => Some(CloseReason::Shutdown),
+        End::Lost | End::BadTag | End::ClosedByPeer | End::NotHeld | End::NodeGone => None,
     };
     if end == End::BadTag {
         shared.stats.tag_failures.add();
@@ -566,8 +872,7 @@ pub(super) async fn run_session<S>(
                 reader.discard_until_end().await;
             }
         };
-        // Bounded: a peer that reads nothing, or never closes, is left.
-        let _ = timeout(shared.limits.close_drain, parting).await;
+        let _ = timeout_at(say_by, parting).await;
     }
     shared.stats.sessions_closed.add();
     tracing::debug!(
@@ -589,7 +894,7 @@ const NO_DEADLINE: Duration = Duration::from_secs(30 * 365 * 86_400);
 /// A time too long to be a moment of the clock is no deadline, and is
 /// read as [`NO_DEADLINE`]: the largest duration there is asks for none,
 /// here as where the runtime's own timeout takes a duration.
-fn deadline(from: Instant, after: Duration) -> Instant {
+pub(super) fn deadline(from: Instant, after: Duration) -> Instant {
     from.checked_add(after)
         .or_else(|| from.checked_add(NO_DEADLINE))
         // A clock that cannot count thirty years on: no time is given.
@@ -691,7 +996,9 @@ mod tests {
     use tokio::io::{duplex, AsyncWriteExt};
 
     use super::super::frame::{ping_payload, pong_payload, protocol_payload, TAG_LEN};
-    use super::super::tests::{link_message, payload_of, published, shared_of_no_transport};
+    use super::super::tests::{
+        identity, link_message, payload_of, published, shared_of_a_node, shared_of_no_transport,
+    };
     use super::*;
 
     const KEY: [u8; 32] = [0x4b; 32];
@@ -734,157 +1041,354 @@ mod tests {
             .block_on(future)
     }
 
-    // The queue holds no more frames than its bound, and says so of the
-    // one that does not fit; a frame the writer took makes room.
-    #[tokio::test]
-    async fn a_queue_is_bounded_in_frames() {
-        let (queue, mut waiting) = OutboundQueue::new(bound(2, 1_000));
-        assert_eq!(queue.offer(vec![1]), Offered::Queued);
-        assert_eq!(queue.offer(vec![2]), Offered::Queued);
-        assert_eq!(queue.offer(vec![3]), Offered::Full);
-        assert_eq!(waiting.next().await, Some(vec![1]));
-        assert_eq!(queue.offer(vec![4]), Offered::Queued);
-        assert_eq!(queue.offer(vec![5]), Offered::Full);
-        assert_eq!(waiting.next().await, Some(vec![2]));
-        assert_eq!(waiting.next().await, Some(vec![4]));
+    const QUEUED: Offered = Offered::Queued { evicted: 0 };
+
+    /// The payloads of `outbound`, in the order its writer would take
+    /// them.
+    fn taken(outbound: &Outbound) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| outbound.take(true)).collect()
     }
 
-    // The queue holds no more bytes than its bound: the count is of what
-    // waits, a frame refused adds nothing to it, and a frame taken gives
-    // its bytes back.
-    #[tokio::test]
-    async fn a_queue_is_bounded_in_bytes() {
-        let (queue, mut waiting) = OutboundQueue::new(bound(100, 10));
-        assert_eq!(queue.offer(vec![0; 6]), Offered::Queued);
-        assert_eq!(queue.offer(vec![0; 5]), Offered::Full);
-        assert_eq!(queue.offer(vec![0; 4]), Offered::Queued);
-        assert_eq!(queue.offer(vec![0; 1]), Offered::Full);
-        assert_eq!(queue.bytes.load(Ordering::SeqCst), 10);
-        assert_eq!(waiting.next().await, Some(vec![0; 6]));
-        assert_eq!(queue.bytes.load(Ordering::SeqCst), 4);
-        assert_eq!(queue.offer(vec![0; 6]), Offered::Queued);
-        assert_eq!(queue.offer(Vec::new()), Offered::Queued);
-        assert_eq!(queue.offer(vec![0; 11]), Offered::Full);
-    }
-
-    // A frame refused because the queue has no place for it leaves the
-    // count of bytes as it was.
-    #[tokio::test]
-    async fn a_frame_refused_for_want_of_a_place_holds_no_bytes() {
-        let (queue, _waiting) = OutboundQueue::new(bound(1, 100));
-        assert_eq!(queue.offer(vec![0; 10]), Offered::Queued);
-        assert_eq!(queue.offer(vec![0; 10]), Offered::Full);
-        assert_eq!(queue.bytes.load(Ordering::SeqCst), 10);
-    }
-
-    // A queue whose writer is gone gives the frame back, and a writer
-    // whose queue is gone is told so after what waited.
-    #[tokio::test]
-    async fn a_queue_without_its_other_end() {
-        let (queue, waiting) = OutboundQueue::new(bound(4, 100));
-        drop(waiting);
-        assert_eq!(queue.offer(vec![7, 8]), Offered::Closed(vec![7, 8]));
-        assert_eq!(queue.bytes.load(Ordering::SeqCst), 0);
-
-        let (queue, mut waiting) = OutboundQueue::new(bound(4, 100));
-        assert_eq!(queue.offer(vec![9]), Offered::Queued);
-        drop(queue);
-        assert_eq!(waiting.next().await, Some(vec![9]));
-        assert_eq!(waiting.next().await, None);
-    }
-
-    // A queue that is ended says how many frames waited, holds none of
-    // them, and takes no more.
-    #[tokio::test]
-    async fn a_queue_that_is_ended_counts_what_waited() {
-        let (queue, mut waiting) = OutboundQueue::new(bound(8, 100));
-        for len in [3, 4, 5] {
-            assert_eq!(queue.offer(vec![0; len]), Offered::Queued);
+    // Each queue holds no more frames than its bound, and each answers a
+    // frame it has no room for in its own way: the control queue says the
+    // peer is not reading and keeps what it holds, the recovery queue
+    // drops the frame offered, and the data queue drops its oldest.
+    #[test]
+    fn each_queue_is_bounded_in_frames_and_answers_a_frame_too_many_in_its_own_way() {
+        let two = bound(2, 1_000);
+        let outbound = Outbound::new();
+        for lane in [Lane::Control, Lane::Data, Lane::Recovery] {
+            assert_eq!(outbound.offer(lane, vec![1], two), QUEUED);
+            assert_eq!(outbound.offer(lane, vec![2], two), QUEUED);
         }
-        assert_eq!(waiting.next().await, Some(vec![0; 3]));
-        assert_eq!(waiting.end(), 2);
-        assert_eq!(queue.bytes.load(Ordering::SeqCst), 0);
-        assert_eq!(queue.offer(vec![1]), Offered::Closed(vec![1]));
-        assert_eq!(waiting.end(), 0);
-        assert_eq!(waiting.next().await, None);
-    }
-
-    // A bound of no frame is a bound of one: a channel of none cannot be.
-    #[tokio::test]
-    async fn a_queue_of_no_place_has_one() {
-        let (queue, _waiting) = OutboundQueue::new(bound(0, 100));
-        assert_eq!(queue.offer(vec![1]), Offered::Queued);
-        assert_eq!(queue.offer(vec![1]), Offered::Full);
-    }
-
-    // The first reason a session is closed for stands, and a session
-    // whose handle is gone without one is told that.
-    #[tokio::test]
-    async fn the_first_reason_to_close_stands() {
-        let (queue, _waiting) = OutboundQueue::new(bound(1, 1));
-        let (closing, mut closed) = watch::channel(None);
-        let handle = SessionHandle {
-            number: 0,
-            queue,
-            closing,
-        };
-        handle.close(CloseReason::Duplicate);
-        handle.close(CloseReason::Violation);
-        assert_eq!(decided(&mut closed).await, Some(CloseReason::Duplicate));
-        drop(handle);
-        assert_eq!(decided(&mut closed).await, Some(CloseReason::Duplicate));
-
-        let (closing, mut closed) = watch::channel(None);
-        drop(closing);
-        assert_eq!(decided(&mut closed).await, None);
-    }
-
-    // A writer whose queue lost its sending end says so, after what
-    // waited, and the session then ends for the reason its handle was
-    // given before it was dropped: the peer is told `Close(Duplicate)`
-    // when a newer session took this one's place, whichever of the two
-    // the session's task sees first. Without a reason the session is
-    // lost, and so it is when a frame could not be written, whatever
-    // reason there is.
-    #[tokio::test]
-    async fn a_session_whose_handle_is_dropped_ends_for_the_reason_it_was_given() {
-        let shared = shared_of_no_transport();
-        let (queue, mut waiting) = OutboundQueue::new(bound(4, 100));
-        let (closing, closed) = watch::channel(None);
-        let handle = SessionHandle {
-            number: 0,
-            queue,
-            closing,
-        };
-        let (near, mut far) = duplex(1024);
-        let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
-
-        assert_eq!(handle.queue.offer(b"the last".to_vec()), Offered::Queued);
-        handle.close(CloseReason::Duplicate);
-        drop(handle);
-        let stopped = write_frames(&mut writer, &mut waiting, &shared).await;
-        assert_eq!(stopped, Stopped::HandleGone);
-        assert_eq!(shared.stats.snapshot().frames_out, 1);
         assert_eq!(
-            end_of_writing(stopped, *closed.borrow()),
-            End::Closing(CloseReason::Duplicate)
+            outbound.offer(Lane::Control, vec![3], two),
+            Offered::NotReading
         );
-        // The Close then comes after the frame, as from a session that
-        // saw the reason first.
-        writer
-            .say_close(CloseReason::Duplicate)
-            .await
-            .expect("room");
-        let mut bytes = Vec::new();
-        far.read_to_end(&mut bytes).await.expect("until it closes");
-        let (payloads, _) = read_all(&bytes, SMALL).await;
-        let close = close_payload(CloseReason::Duplicate).to_vec();
-        assert_eq!(payloads, [b"the last".to_vec(), close]);
-
-        assert_eq!(end_of_writing(Stopped::HandleGone, None), End::Lost);
-        for decided in [None, Some(CloseReason::Duplicate)] {
-            assert_eq!(end_of_writing(Stopped::NotWritten, decided), End::Lost);
+        assert_eq!(
+            outbound.offer(Lane::Recovery, vec![3], two),
+            Offered::Refused
+        );
+        assert_eq!(
+            outbound.offer(Lane::Data, vec![3], two),
+            Offered::Queued { evicted: 1 }
+        );
+        for lane in [Lane::Control, Lane::Data, Lane::Recovery] {
+            assert_eq!(outbound.waiting(lane), (2, 2), "{lane:?}");
         }
+        // Control as it was, the two newest of the data, recovery as it
+        // was.
+        assert_eq!(
+            taken(&outbound),
+            [vec![1], vec![2], vec![2], vec![3], vec![1], vec![2]]
+        );
+        // A frame taken makes room.
+        assert_eq!(outbound.offer(Lane::Control, vec![4], two), QUEUED);
+        assert_eq!(outbound.offer(Lane::Recovery, vec![4], two), QUEUED);
+    }
+
+    // Each queue holds no more bytes than its bound: the count is of what
+    // waits, a frame refused adds nothing to it, a frame taken gives its
+    // bytes back, and the data queue drops as many of its oldest frames as
+    // the frame offered needs.
+    #[test]
+    fn each_queue_is_bounded_in_bytes() {
+        let ten = bound(100, 10);
+        let outbound = Outbound::new();
+        for lane in [Lane::Control, Lane::Recovery] {
+            let refused = outbound.offer(lane, vec![0; 11], ten);
+            assert_ne!(refused, QUEUED, "{lane:?}: more than the queue holds");
+            assert_eq!(outbound.offer(lane, vec![0; 6], ten), QUEUED);
+            assert_ne!(outbound.offer(lane, vec![0; 5], ten), QUEUED);
+            assert_eq!(outbound.offer(lane, vec![0; 4], ten), QUEUED);
+            assert_ne!(outbound.offer(lane, vec![0; 1], ten), QUEUED);
+            assert_eq!(outbound.offer(lane, Vec::new(), ten), QUEUED);
+            assert_eq!(outbound.waiting(lane), (3, 10), "{lane:?}");
+        }
+        assert_eq!(outbound.take(true).map(|taken| taken.len()), Some(6));
+        assert_eq!(outbound.waiting(Lane::Control), (2, 4));
+        assert_eq!(outbound.offer(Lane::Control, vec![0; 6], ten), QUEUED);
+
+        for len in [3, 3, 2] {
+            assert_eq!(outbound.offer(Lane::Data, vec![0; len], ten), QUEUED);
+        }
+        // Seven bytes need the two oldest gone, not one and not all three.
+        assert_eq!(
+            outbound.offer(Lane::Data, vec![0; 7], ten),
+            Offered::Queued { evicted: 2 }
+        );
+        assert_eq!(outbound.waiting(Lane::Data), (2, 9));
+        assert_eq!(
+            outbound.offer(Lane::Data, vec![7; 10], ten),
+            Offered::Queued { evicted: 2 }
+        );
+        assert_eq!(outbound.waiting(Lane::Data), (1, 10));
+    }
+
+    // A full data queue drops the oldest data and never a control frame,
+    // whatever is offered to it and however full the control queue is.
+    #[test]
+    fn a_full_data_queue_drops_the_oldest_data_and_never_a_control_frame() {
+        let control = bound(3, 1_000);
+        let data = bound(3, 1_000);
+        let outbound = Outbound::new();
+        for n in 0..3 {
+            assert_eq!(
+                outbound.offer(Lane::Control, vec![0xc0, n], control),
+                QUEUED
+            );
+            assert_eq!(outbound.offer(Lane::Data, vec![0xda, n], data), QUEUED);
+        }
+        for n in 3..10 {
+            assert_eq!(
+                outbound.offer(Lane::Data, vec![0xda, n], data),
+                Offered::Queued { evicted: 1 }
+            );
+        }
+        assert_eq!(outbound.waiting(Lane::Control), (3, 6));
+        assert_eq!(
+            taken(&outbound),
+            [
+                vec![0xc0, 0],
+                vec![0xc0, 1],
+                vec![0xc0, 2],
+                vec![0xda, 7],
+                vec![0xda, 8],
+                vec![0xda, 9],
+            ]
+        );
+    }
+
+    // An empty data queue takes a frame whatever its bound says: nothing
+    // is left to drop for it, and the bounds a transport runs with have
+    // room for one frame of the largest size.
+    #[test]
+    fn an_empty_data_queue_takes_a_frame() {
+        let outbound = Outbound::new();
+        assert_eq!(
+            outbound.offer(Lane::Data, vec![0; 20], bound(0, 10)),
+            QUEUED
+        );
+        assert_eq!(
+            outbound.offer(Lane::Data, vec![1; 20], bound(0, 10)),
+            Offered::Queued { evicted: 1 }
+        );
+        assert_eq!(taken(&outbound), [vec![1; 20]]);
+    }
+
+    // The writer takes every control frame before any data frame, and
+    // every data frame before any frame of the recovery exchange, each
+    // queue oldest first; a control frame queued later overtakes the data
+    // that waited. A writer that is flushing leaves the recovery queue.
+    #[test]
+    fn control_frames_overtake_queued_data_and_data_overtakes_recovery() {
+        let wide = bound(100, 1_000);
+        let outbound = Outbound::new();
+        for (lane, payload) in [
+            (Lane::Recovery, b"r1"),
+            (Lane::Data, b"d1"),
+            (Lane::Data, b"d2"),
+            (Lane::Control, b"c1"),
+            (Lane::Recovery, b"r2"),
+        ] {
+            assert_eq!(outbound.offer(lane, payload.to_vec(), wide), QUEUED);
+        }
+        assert_eq!(outbound.take(true), Some(b"c1".to_vec()));
+        assert_eq!(outbound.take(true), Some(b"d1".to_vec()));
+        assert_eq!(outbound.offer(Lane::Control, b"c2".to_vec(), wide), QUEUED);
+        assert_eq!(outbound.take(true), Some(b"c2".to_vec()));
+        assert_eq!(outbound.take(false), Some(b"d2".to_vec()));
+        assert_eq!(outbound.take(false), None, "recovery is left");
+        assert_eq!(outbound.take(true), Some(b"r1".to_vec()));
+        assert_eq!(outbound.take(true), Some(b"r2".to_vec()));
+        assert_eq!(outbound.take(true), None);
+    }
+
+    // Draining takes everything, in the order it would have been written
+    // and each frame with its queue, and leaves the queues empty and
+    // usable.
+    #[test]
+    fn draining_takes_every_frame_with_its_queue() {
+        let wide = bound(100, 1_000);
+        let outbound = Outbound::new();
+        for (lane, payload) in [
+            (Lane::Data, b"d1"),
+            (Lane::Recovery, b"r1"),
+            (Lane::Control, b"c1"),
+            (Lane::Data, b"d2"),
+        ] {
+            assert_eq!(outbound.offer(lane, payload.to_vec(), wide), QUEUED);
+        }
+        assert_eq!(
+            outbound.drain(),
+            [
+                (Lane::Control, b"c1".to_vec()),
+                (Lane::Data, b"d1".to_vec()),
+                (Lane::Data, b"d2".to_vec()),
+                (Lane::Recovery, b"r1".to_vec()),
+            ]
+        );
+        for lane in [Lane::Control, Lane::Data, Lane::Recovery] {
+            assert_eq!(outbound.waiting(lane), (0, 0));
+        }
+        assert!(outbound.drain().is_empty());
+        assert_eq!(outbound.offer(Lane::Data, vec![1], bound(1, 1)), QUEUED);
+    }
+
+    // A writer that waits for a frame is woken by one, also by one that
+    // was queued before it began to wait; and a writer that stops waiting
+    // has taken nothing.
+    #[tokio::test]
+    async fn a_waiting_writer_is_woken_by_a_frame_and_takes_none_when_it_leaves() {
+        let wide = bound(100, 1_000);
+        let outbound = Outbound::new();
+        {
+            let mut waiting = pin!(outbound.next());
+            let first = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+            assert_eq!(first, Poll::Pending);
+            assert_eq!(outbound.offer(Lane::Data, vec![1], wide), QUEUED);
+            assert_eq!(waiting.await, vec![1]);
+        }
+        assert_eq!(outbound.offer(Lane::Data, vec![2], wide), QUEUED);
+        assert_eq!(outbound.next().await, vec![2]);
+        {
+            let mut left = pin!(outbound.next());
+            let polled = poll_fn(|cx| Poll::Ready(left.as_mut().poll(cx))).await;
+            assert_eq!(polled, Poll::Pending);
+        }
+        assert_eq!(outbound.offer(Lane::Control, vec![3], wide), QUEUED);
+        assert_eq!(outbound.waiting(Lane::Control), (1, 1));
+        assert_eq!(outbound.next().await, vec![3]);
+    }
+
+    // The class of a message says which queue its frame waits in.
+    #[test]
+    fn the_class_of_a_message_is_its_queue() {
+        assert_eq!(Lane::of(FrameClass::Control), Lane::Control);
+        assert_eq!(Lane::of(FrameClass::Data), Lane::Data);
+        assert_eq!(Lane::of(FrameClass::RecoveryRequest), Lane::Recovery);
+        assert_eq!(Lane::of(FrameClass::RecoveryResponse), Lane::Recovery);
+    }
+
+    /// A handle of a session nothing runs, and the end its task would
+    /// watch.
+    fn handle() -> (SessionHandle, watch::Receiver<Decision>) {
+        let (decision, decision_made) = watch::channel(Decision::Open);
+        let handle = SessionHandle {
+            number: 0,
+            dialled: false,
+            outbound: Outbound::new(),
+            gate: Arc::new(Gate::default()),
+            decision,
+        };
+        (handle, decision_made)
+    }
+
+    // The first reason a session is closed for stands; a session that is
+    // flushing can still be closed, and one that is being closed is not
+    // made to flush; a session whose handle is gone without a decision is
+    // told that.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_reason_to_close_stands() {
+        let (session, mut decision) = handle();
+        session.close(CloseReason::Duplicate);
+        session.close(CloseReason::Violation);
+        session.flush(Instant::now());
+        let duplicate = Some(Decision::Close(CloseReason::Duplicate));
+        assert_eq!(decided(&mut decision).await, duplicate);
+        drop(session);
+        assert_eq!(decided(&mut decision).await, duplicate);
+
+        let (session, mut decision) = handle();
+        let until = Instant::now() + Duration::from_secs(2);
+        session.flush(until);
+        session.flush(until + Duration::from_secs(60));
+        assert_eq!(decided(&mut decision).await, Some(Decision::Flush(until)));
+        session.close(CloseReason::Violation);
+        assert_eq!(
+            decided(&mut decision).await,
+            Some(Decision::Close(CloseReason::Violation))
+        );
+
+        let (session, mut decision) = handle();
+        drop(session);
+        assert_eq!(decided(&mut decision).await, None);
+    }
+
+    // A gate that was never opened lets nothing through and has nothing to
+    // say when it is closed; one that is open says so once, when it is
+    // closed, and a second close says nothing.
+    #[test]
+    fn a_gate_says_that_it_closed_once_and_only_if_it_was_open() {
+        let gate = Gate::default();
+        let mut said = 0;
+        assert!(!gate.close(|| said += 1));
+        gate.open();
+        assert!(gate.close(|| said += 1));
+        assert!(!gate.close(|| said += 1));
+        assert_eq!(said, 1);
+    }
+
+    // A reader that holds a frame and waits for a place in the node's
+    // window while its session stops being the one the node holds gives
+    // the frame up when the place comes, and the place back: the mailbox
+    // has what the session delivered, the word that it ended, and nothing
+    // after it.
+    #[tokio::test]
+    async fn a_reader_that_waited_for_a_place_while_its_session_ended_delivers_nothing() {
+        let (shared, mut mailbox) = shared_of_a_node(1);
+        let peer = identity(2);
+        let (first, second) = (published(2, 0, b"first"), published(2, 1, b"second"));
+        let max = shared.limits.max_frame_payload;
+        let bytes = sealed(&[&payload_of(&first), &payload_of(&second)], max);
+        let mut reader = FrameReader::new(&bytes[..], Opener::new(KEY, max));
+        let gate = Gate::default();
+        gate.open();
+        {
+            let mut reading = pin!(read_frames(&mut reader, &shared, &peer, &gate));
+            let waits = poll_fn(|cx| Poll::Ready(reading.as_mut().poll(cx))).await;
+            assert_eq!(waits, Poll::Pending, "the one place is taken");
+            assert_eq!(shared.window.outstanding(), 1);
+
+            assert!(gate.close(|| shared.say_disconnected(&peer)));
+            // The node applies the first frame: its place is free.
+            shared.window.release_one();
+            assert_eq!(reading.await, End::NotHeld);
+        }
+        assert_eq!(shared.window.outstanding(), 0, "the place was given back");
+        assert_eq!(shared.stats.snapshot().frames_in, 1);
+        match mailbox.try_recv() {
+            Ok(Inbound::Frame(frame)) => assert_eq!((frame.from, frame.message), (peer, first)),
+            _ => panic!("the frame the session delivered"),
+        }
+        assert!(matches!(
+            mailbox.try_recv(),
+            Ok(Inbound::PeerDisconnected(ended)) if ended == identity(2)
+        ));
+        assert!(mailbox.try_recv().is_err(), "and nothing after it");
+    }
+
+    // A session that is not the one the node holds delivers nothing, and
+    // one that is delivers under the identity its session authenticated.
+    #[tokio::test]
+    async fn only_the_session_the_node_holds_delivers() {
+        let (shared, mut mailbox) = shared_of_a_node(4);
+        let frame = || RoutingFrame {
+            from: identity(2),
+            message: published(2, 0, b"a frame"),
+        };
+        let gate = Gate::default();
+        assert_eq!(gate.deliver(&shared, frame()), Delivered::NotHeld);
+        assert!(mailbox.try_recv().is_err());
+        gate.open();
+        assert_eq!(gate.deliver(&shared, frame()), Delivered::Yes);
+        assert!(matches!(mailbox.try_recv(), Ok(Inbound::Frame(_))));
+        assert!(gate.close(|| ()));
+        assert_eq!(gate.deliver(&shared, frame()), Delivered::NotHeld);
+        assert!(mailbox.try_recv().is_err());
+        gate.open();
+        drop(mailbox);
+        assert_eq!(gate.deliver(&shared, frame()), Delivered::NodeGone);
     }
 
     // A frame that cannot be written stops the writer as that: the
@@ -892,20 +1396,54 @@ mod tests {
     #[tokio::test]
     async fn a_writer_that_cannot_write_says_so() {
         let shared = shared_of_no_transport();
-        let (queue, mut waiting) = OutboundQueue::new(bound(4, 1_000));
+        let wide = bound(4, 1_000);
+        let outbound = Outbound::new();
         let (near, far) = duplex(1024);
         drop(far);
         let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
-        assert_eq!(queue.offer(vec![1]), Offered::Queued);
-        let stopped = write_frames(&mut writer, &mut waiting, &shared).await;
+        assert_eq!(outbound.offer(Lane::Data, vec![1], wide), QUEUED);
+        let stopped = write_frames(&mut writer, &outbound, &shared, Writing::On).await;
         assert_eq!(stopped, Stopped::NotWritten);
 
         let (near, _far) = duplex(1024);
         let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
-        assert_eq!(queue.offer(vec![0; SMALL + 1]), Offered::Queued);
-        let stopped = write_frames(&mut writer, &mut waiting, &shared).await;
+        assert_eq!(outbound.offer(Lane::Data, vec![0; SMALL + 1], wide), QUEUED);
+        let stopped = write_frames(&mut writer, &outbound, &shared, Writing::On).await;
         assert_eq!(stopped, Stopped::NotWritten);
         assert_eq!(shared.stats.snapshot().frames_out, 0);
+    }
+
+    // A writer asked to write what waits and stop writes the control
+    // frames and then the data, in that order, leaves the frames of the
+    // recovery exchange, and says that it is done. With nothing waiting it
+    // is done at once.
+    #[tokio::test]
+    async fn a_writer_that_flushes_writes_control_and_data_and_stops() {
+        let shared = shared_of_no_transport();
+        let wide = bound(8, 1_000);
+        let outbound = Outbound::new();
+        for (lane, payload) in [
+            (Lane::Recovery, b"r1"),
+            (Lane::Data, b"d1"),
+            (Lane::Control, b"c1"),
+            (Lane::Data, b"d2"),
+        ] {
+            assert_eq!(outbound.offer(lane, payload.to_vec(), wide), QUEUED);
+        }
+        let (near, mut far) = duplex(1024);
+        let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
+        let stopped = write_frames(&mut writer, &outbound, &shared, Writing::Out).await;
+        assert_eq!(stopped, Stopped::Flushed);
+        assert_eq!(shared.stats.snapshot().frames_out, 3);
+        assert_eq!(outbound.waiting(Lane::Recovery), (1, 2));
+        let again = write_frames(&mut writer, &outbound, &shared, Writing::Out).await;
+        assert_eq!(again, Stopped::Flushed);
+
+        drop(writer);
+        let mut bytes = Vec::new();
+        far.read_to_end(&mut bytes).await.expect("until it closes");
+        let (payloads, _) = read_all(&bytes, SMALL).await;
+        assert_eq!(payloads, [b"c1".to_vec(), b"d1".to_vec(), b"d2".to_vec()]);
     }
 
     // The writer keeps a count of its own: with more frames waiting than
@@ -914,21 +1452,23 @@ mod tests {
     #[tokio::test]
     async fn the_writer_gives_its_turn_back_after_so_many_frames() {
         let shared = shared_of_no_transport();
-        let (queue, mut waiting) = OutboundQueue::new(bound(100, 1_000));
+        let outbound = Outbound::new();
         for _ in 0..80 {
-            assert_eq!(queue.offer(vec![7]), Offered::Queued);
+            let offered = outbound.offer(Lane::Data, vec![7], bound(100, 1_000));
+            assert_eq!(offered, QUEUED);
         }
         let (near, _far) = duplex(64 * 1024);
         let mut writer = FrameWriter::new(near, Sealer::new(KEY, SMALL));
-        let mut outbound = pin!(unconstrained(write_frames(
+        let mut writing = pin!(unconstrained(write_frames(
             &mut writer,
-            &mut waiting,
-            &shared
+            &outbound,
+            &shared,
+            Writing::On
         )));
         let written = || shared.stats.snapshot().frames_out;
 
         for after in [32, 64, 80, 80] {
-            let turn = poll_fn(|cx| Poll::Ready(outbound.as_mut().poll(cx))).await;
+            let turn = poll_fn(|cx| Poll::Ready(writing.as_mut().poll(cx))).await;
             assert_eq!(turn, Poll::Pending);
             assert_eq!(written(), after);
         }
@@ -1177,6 +1717,73 @@ mod tests {
     }
 
     proptest! {
+        // Whatever is offered and taken, in whatever order: no queue ever
+        // holds more than its bound; every control frame that was queued
+        // is written, and every frame of the recovery exchange that was,
+        // each queue in the order offered; the data written is in the
+        // order offered, a data frame goes only for a newer one, and the
+        // newest is never the one to go; and a frame is taken from a queue
+        // only while the queues before it are empty.
+        #[test]
+        fn the_queues_keep_their_bounds_and_what_they_promise(
+            steps in proptest::collection::vec((0u8..5, 2usize..12), 0..200),
+            frames in 1usize..6,
+            bytes in 12usize..40,
+        ) {
+            const LANES: [Lane; 3] = [Lane::Control, Lane::Data, Lane::Recovery];
+            let limit = bound(frames, bytes);
+            let outbound = Outbound::new();
+            let place = |lane: Lane| LANES.iter().position(|l| *l == lane).expect("one of three");
+            let mut queued: [Vec<Vec<u8>>; 3] = Default::default();
+            let mut written: [Vec<Vec<u8>>; 3] = Default::default();
+            let mut evicted = 0usize;
+            let lane_of = |payload: &[u8]| LANES[usize::from(payload[1])];
+            for (n, (step, len)) in steps.into_iter().enumerate() {
+                if let Some(lane) = LANES.get(usize::from(step)).copied() {
+                    // A payload that says which offer it was, and to which
+                    // queue.
+                    let mut payload = vec![0; len];
+                    payload[0] = u8::try_from(n).expect("fewer than 256 steps");
+                    payload[1] = u8::try_from(place(lane)).expect("one of three");
+                    match (lane, outbound.offer(lane, payload.clone(), limit)) {
+                        (_, Offered::Queued { evicted: 0 }) => {}
+                        (Lane::Data, Offered::Queued { evicted: gone }) => evicted += gone,
+                        (Lane::Control, Offered::NotReading)
+                        | (Lane::Recovery, Offered::Refused) => continue,
+                        (lane, other) => prop_assert!(false, "{lane:?}: {other:?}"),
+                    }
+                    queued[place(lane)].push(payload);
+                } else {
+                    let before = LANES.map(|lane| outbound.waiting(lane).0);
+                    if let Some(payload) = outbound.take(true) {
+                        let from = place(lane_of(&payload));
+                        prop_assert!(before[..from].iter().all(|waiting| *waiting == 0));
+                        written[from].push(payload);
+                    } else {
+                        prop_assert_eq!(before, [0, 0, 0]);
+                    }
+                }
+                for lane in LANES {
+                    let (held, held_bytes) = outbound.waiting(lane);
+                    prop_assert!(held <= frames && held_bytes <= bytes, "{lane:?}");
+                }
+            }
+            for (lane, payload) in outbound.drain() {
+                prop_assert_eq!(lane, lane_of(&payload));
+                written[place(lane)].push(payload);
+            }
+            prop_assert_eq!(&written[0], &queued[0], "control");
+            prop_assert_eq!(&written[2], &queued[2], "recovery");
+            // The data: what was queued, less what was dropped, in order.
+            let (data, offered) = (&written[1], &queued[1]);
+            prop_assert_eq!(data.len() + evicted, offered.len());
+            let mut rest = offered.iter();
+            for payload in data {
+                prop_assert!(rest.any(|was| was == payload), "out of order");
+            }
+            prop_assert_eq!(data.last(), offered.last(), "the newest is kept");
+        }
+
         // No payload makes the reading of it panic, and only a payload
         // that is the encoding of a message is delivered as one.
         #[test]

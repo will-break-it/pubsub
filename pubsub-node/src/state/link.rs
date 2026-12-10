@@ -34,9 +34,10 @@
 //! what an admission is ([`request`]). A node that is in no epoch, as
 //! before its first install, has dropped the request at check 2.
 //!
-//! A link also ends without a message: when the network's session with the
-//! peer ends, the node drops the links it holds with that peer and keeps
-//! what the epoch fixed about it ([`handle_peer_disconnected`]).
+//! A link also ends without a message: when a session the network held
+//! with the peer ends, whether or not another one took its place, the node
+//! drops the links it holds with that peer and keeps what the epoch fixed
+//! about it ([`handle_peer_disconnected`]).
 
 use std::sync::Arc;
 
@@ -242,8 +243,20 @@ fn rejected(state: &mut NodeState, emitter: PeerId, topic: TopicId) -> Vec<Effec
     Vec::new()
 }
 
-/// Transition for the end of the network's session with `peer`: the
-/// session ended and no other session with the peer took its place.
+/// Transition for the end of a session the network held with `peer`: its
+/// connection failed, one of the two sides closed it, or another session
+/// with the peer took its place.
+///
+/// The network says it of every session it held, and the peer's network
+/// says the same of the same session at its end. That is what makes the
+/// rule below safe to apply at one end: the other end applies it too, and
+/// the two are left holding the same links with each other, none, until
+/// the handshake forms them again. A session that another one replaced is
+/// no exception. The peer may have seen it end long before, having lost
+/// the connection or restarted, and dropped its links then; a node that
+/// kept its own because it can still reach the peer would hold links the
+/// peer does not, and nothing would repair them before the epoch ends
+/// (the tests of `cip_session_pairs` run both cases).
 ///
 /// The peer may have restarted and know nothing of the links it held, and
 /// would drop what the node went on sending over them. The node drops

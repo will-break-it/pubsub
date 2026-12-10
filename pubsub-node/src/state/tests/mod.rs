@@ -17,6 +17,7 @@ mod cip_range_recovery;
 mod cip_recovery;
 mod cip_serving;
 mod cip_session_loss;
+mod cip_session_pairs;
 mod cip_status;
 mod connection;
 mod drop_causes;
