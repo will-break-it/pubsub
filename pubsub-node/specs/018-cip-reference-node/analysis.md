@@ -3722,3 +3722,70 @@ Gates after the change: formatting clean; clippy clean with all targets
 and all features; 2,235 tests pass, 2,018 of them in the library and
 the twelve of `tests/tcp_transport.rs` among the rest, as before, and
 the six of the pin with their recorded digests.
+
+## Addendum 36 — 2026-12-10 (WP23: what the build found in the design, F241–F245)
+
+Numbered in the lane that built WP23. These are findings of the build
+itself, not of a review: places where the design's documents could not
+be built as written, or disagree with one another. Each is recorded
+with what was built in `deviations.md` (W23-2 to W23-8), and the first
+is a decision the owner has to confirm.
+
+- **F241 (MAJOR; the design's rule for `PeerDisconnected` leaves a link
+  one end holds and the other does not)** — DESIGN 6.2, App C 2.7.2 and
+  T084 say the event when a session ends "without replacement". WP21
+  reasoned two cases in which that is not enough (W21-4): a session
+  replaced by one opened from the same side after the peer had seen the
+  first one end, and a session closed as the duplicate of a collision
+  after the peer had. Checked: confirmed by test. With two states of
+  the CIP profile and a model of the network between them
+  (`src/state/tests/cip_session_pairs.rs`), each case under the
+  design's rule ends the epoch with the link `Active` in both
+  directions at one node and absent at the other
+  (`a_node_not_told_of_a_replaced_session_keeps_a_link_its_peer_dropped`),
+  and the property over random schedules finds such a case by itself
+  when it is run under that rule. **Resolution**: the node is told of
+  the end of every session its network held (W23-2). Under it the same
+  two cases, the six orders of a simultaneous open and 2,000 random
+  schedules end with the same links at both nodes. The other repair,
+  in the core's dial pass, is left to the owner.
+- **F242 (MINOR; the plan and App C disagree on what a full data queue
+  drops)** — T084 and PLAN have "a full data queue drops the oldest
+  data"; App C 2.7.3 and its D10 have "drop the newest frame".
+  **Resolution**: the oldest, with the reason in W23-6.
+- **F243 (MINOR; App C 2.7.2 has a closed session go on delivering)** —
+  "its reader keeps delivering until end of stream or `close_drain`",
+  for a session that is replaced or closed. A frame delivered after
+  the word that its session ended is what W21-4 forbids, and one
+  delivered before it from a session already given up is undone by the
+  word. The same paragraph has the replaced session's writer drain its
+  control queue on the old session, where the peer may no longer read.
+  **Resolution**: a session delivers nothing once its end is decided
+  (W23-3, as W22-7 had it), and the frames that waited are moved to
+  the session that stays (W23-5).
+- **F244 (MAJOR until WP24; a dead session a node opened keeps the
+  peer out)** — DESIGN 13.2 decides between two authenticated sessions
+  by the keys alone. A session the smaller key opened, dead at the
+  other end and not seen to be at this one, wins against every dial
+  of the peer for as long as this node writes nothing on it; no
+  keep-alive exists before WP24. Checked: by reading `install` and
+  `keeps_new`; the model of F241 has the case among its schedules and
+  comes to rest only because it lets every end see a dead connection
+  in the end. **Not changed, and recorded** (W23-4): the rule is the
+  design's and is right for a simultaneous open; `dead_after` is
+  WP24's, and the note there says what would bound it sooner.
+- **F245 (MINOR; "no queued message is lost" cannot be had as
+  worded)** — T084 asks it of a simultaneous open. A frame written on
+  the session that goes, and not read before the peer gave that
+  session up, is lost, and nothing in session version 1 tells the
+  writer. **Resolution**: the frames that still waited are moved, and
+  the test is of that (W23-5).
+
+DESIGN 13.5 gives `flush_and_close` a `deadline` argument; the time is
+the transport's `shutdown_flush` (W23-8). No finding: WP21 had already
+noted it.
+
+Gates after the package: formatting clean; clippy clean with all
+targets and all features; 2,279 tests pass in the library (2,253
+before), 13 in `tests/tcp_transport.rs` (12 before), and the six of the
+pin with their recorded digests.

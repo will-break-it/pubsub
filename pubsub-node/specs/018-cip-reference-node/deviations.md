@@ -7440,3 +7440,442 @@ which this lane does not rewrite.
   whoever changes them looks at this event again. The second finding
   is the price of bounding the lookups, in W22-6 with its numbers
   (F240); nothing was changed for it.
+
+## WP23 — TCP network II: peer table, collision, queues, disconnect, shutdown
+
+Starting commit `f6961c7`. The package has no decision record of its own
+(ADR 0056 is written in WP24); what it decides is recorded here, and
+W23-2 is the part ADR 0056 has to carry and the owner has to confirm
+(W23-11). The TCP network now keeps one session with a peer by a rule
+both ends reach the same answer from, tells the node when a session it
+held ended, writes the link messages ahead of the published messages
+and those ahead of the recovery exchange, and writes what waits before
+a node that shuts down closes. Nothing builds a node on it yet:
+`Node::new`, `NodeState::new`, the in-memory network and the
+experiments are as they were, the integration tests under `tests/` are
+unedited but for `tests/tcp_transport.rs`, and the six pin tests pass
+with their recorded digests. No dependency changed and the lock file is
+as it was.
+
+### W23-1 — files beyond the plan's list
+
+The plan lists `src/network/tcp/{manager,peer,mod}.rs` and
+`tests/tcp_transport.rs`. Also changed or new:
+
+- `src/network/tcp/limits.rs`: `session_queue` is three bounds,
+  `control_queue`, `data_queue` and `recovery_queue`; `shutdown_flush`
+  is new; `TransportStats` gains `sessions_replaced`, `sessions_refused`
+  and `disconnects_reported` (W23-9).
+- `src/network/tcp/dial.rs`: a frame that waits for a dial keeps the
+  queue it belongs to; a dial is counted among what a shutdown waits
+  for, and is given up when the time of a shutdown has passed (W23-8).
+- `src/network/tcp/session.rs`: the two attributes that expected dead
+  code on `Collision` and `resolve_collision` are gone; no other line
+  changed.
+- `src/network/tcp/tests.rs`: the in-crate tests of the package, and
+  the tests of WP22 that end a session, which now find the word that
+  it ended in the mailbox (W23-10).
+- `src/network/mod.rs`: the attribute on `Inbound::PeerDisconnected` is
+  gone and its text follows W23-2; `NetworkSender::flush_and_close`;
+  `mod tcp` is visible in the crate, so that the tests of the node's
+  state can call the transport's own rule for two sessions.
+- `src/network/probe.rs`: the probe keeps when it was asked to write
+  what waits and close.
+- `src/node.rs`: `Node::shutdown` has the network write what waits
+  after its loop has ended, and one test of that; the text of the
+  mailbox producer.
+- `src/event.rs`, `src/state/link.rs`: the texts of
+  `Event::PeerDisconnected`, of the module and of
+  `handle_peer_disconnected` follow W23-2. No line of code of the
+  node's state changed.
+- `src/state/tests/cip_session_pairs.rs`, new, with its line in
+  `src/state/tests/mod.rs`: two nodes and a model of the network
+  between them (W23-2). `cip_link.rs` gives it the verifier that
+  remembers (`shared_verifier`), and the head of `cip_session_loss.rs`
+  says what the event is said of now.
+- `src/lib.rs`: the paragraph on `TcpNetwork`.
+- `specs/018-cip-reference-node/tasks.md`, `analysis.md` and this file.
+
+### W23-2 — the node is told of the end of every session its network held
+
+**The decision.** `Inbound::PeerDisconnected(P)` goes into the mailbox
+whenever a session the network held with P stops being held: when its
+connection failed or the peer closed it, when the node closed it, when
+another session opened from the same side took its place, and when it
+was closed as the duplicate of a collision. A session the network never
+held, one it refused at the moment it was authenticated because it kept
+the one it had, delivers nothing and nothing is said of it. The word is
+behind every frame the session delivered and ahead of every frame of a
+session that follows.
+
+**What it departs from.** DESIGN 6.2 has the event for a session that
+"ended and was not replaced", App C 2.7.2 delivers it when a "session
+ends without replacement", and the plan's test for this package has it
+"delivered once when the last session ends and not on replacement".
+The note from WP21 (W21-4, and `tasks.md` at this package) gave two
+cases in which that rule leaves a link one end holds and the other does
+not, and left the choice between two repairs to this package and the
+owner. This is the first of the two. The second, a dial pass that asks
+again every so many passes for the links it holds and selected, would
+leave the design's rule as it is and change DESIGN 7.1; it was not
+taken because it repairs a wrong state some slots later where this one
+does not let it arise, and because it costs a signed request for every
+held link at every such pass, for ever, where this one costs a
+handshake when a session ends. It stays open to the owner (W23-11).
+
+**Why it is safe.** The core's rule for the event (W21-3) drops every
+link with the peer and keeps what the epoch fixed; everything dropped
+comes back by the handshake, free. It is safe at one end when the other
+end applies it to the same session, and it does: a session held at both
+ends is seen to end at both, and each network says so. The one
+asymmetry is a session held at one end and never at the other, the
+loser of a collision at the end that refused it at once. Nothing was
+delivered from it at either end, since the end that held it had no
+frame from an end that never wrote on it, so the end that is told drops
+only what it did alone: dials still pending, which its peer never
+answered.
+
+**How it is shown.** `src/state/tests/cip_session_pairs.rs` has two
+real states of the CIP profile, on two topics, and a model of the
+network between them that follows the transport's rules and calls the
+transport's own `keeps_new` and `resolve_collision`: one session held
+at an end, a dial for a message with none, a handshake that completes
+at the dialler and then at the other end, the collision rule where a
+second one is authenticated, the frames that waited moved to the
+session that stays, what was written and not read lost, and the word
+in its place in the mailbox.
+
+- `two_nodes_come_to_hold_the_same_links_whatever_becomes_of_their_sessions`,
+  a property over 2,000 schedules of up to 60 steps: ticks of either
+  clock, frames written, read and applied one at a time, handshakes
+  completing at one end or both, connections that die, an end that
+  notices and one that does not, a selection added in the middle. When
+  the network has come to rest and the epoch's dial passes are made,
+  the two hold a link on a topic, each in both directions, exactly when
+  one selected the other there, and they hold the same session or none.
+- `a_simultaneous_open_leaves_both_ends_with_the_same_links_in_every_order`:
+  the six orders in which two crossing handshakes can complete at the
+  two ends, each with the frames moving at once or only afterwards,
+  with either end ahead, for six ways the nodes select each other: 144
+  runs, each ending with the session the smaller key opened at both
+  ends and the links as selected.
+- `a_node_told_of_every_session_it_held_ends_with_the_links_its_peer_holds`
+  and `a_node_not_told_of_a_replaced_session_keeps_a_link_its_peer_dropped`:
+  the two cases of W21-4, scripted, under this rule and under the
+  design's (the model takes either). Under the design's rule the node
+  that was not told holds the link to the end of the epoch and its peer
+  holds nothing; under this one both hold it again after a dial pass.
+  The property, run under the design's rule, finds such a case by
+  itself (W23-10).
+
+**What the model is not.** Two nodes, no admission budget (every
+request is granted), one epoch, link messages only, and a network that
+loses what was written and not read but does not reorder within a
+session. A third node changes nothing a pair of nodes holds with each
+other. A budget adds `Rejected` and the refusal that stays, which is
+the same at both ends by W21-3. It is a model of the rules and not the
+transport: that the transport follows them is what `tests.rs` holds
+(W23-10).
+
+**What it costs.** A session that is replaced costs the two nodes
+their links with each other until the next dial pass of whichever
+selected them: one slot later at the start of an epoch, up to
+`redial_interval_slots` (30) in its course, as for any lost session
+(W21-3). A registered peer can bring that about by opening a second
+session; it can bring the same about by closing the first.
+
+The texts of `Inbound::PeerDisconnected`, `Event::PeerDisconnected`,
+the module text of `src/state/link.rs` and `handle_peer_disconnected`
+say this now.
+
+### W23-3 — only the session held delivers, and nothing after its end is decided
+
+App C 2.7.2 has a session that is replaced or closed go on delivering
+"until end of stream or `close_drain`". As built, a frame reaches the
+mailbox only through the gate of its session (`peer::Gate`), which is
+open while the session is the one the table holds, and the word that
+the session ended is put in the mailbox under the same lock that closes
+the gate, inside the table's lock, before the gate of a session that
+takes its place is opened. So the mailbox has, for one peer, the frames
+of a session, the word that it ended, the frames of the next, in every
+interleaving of tasks. A reader that waited in `admit` for a place when
+its session stopped being held finds the gate closed when the place
+comes, gives the place back and the frame up (the test WP21 asked for,
+W23-10). This keeps W22-7. What it gives up: frames the peer wrote on
+a session before the peer learned that the session had gone are lost.
+They would have been delivered ahead of the word that drops the links,
+so a link message among them would have been undone by it; a published
+message among them is one the recovery exchange brings.
+
+Delivering the frames of a session the network refused at once, under
+the gate of the one it keeps, was looked at and not built: the two
+sessions' frames have no order between them, and the limits WP24 puts
+on what a session may send would not see them.
+
+### W23-4 — which of two sessions stays, and the case it handles badly
+
+`manager::keeps_new` is DESIGN 13.2: opened from the same side, the new
+one takes the place of the one held; opened from opposite sides, the
+one the smaller key opened stays, whichever came first. Nothing before
+authentication counts: an inbound Hello touches nothing (W22-4), and
+the frames that wait for a dial are taken by an inbound session only
+when it is authenticated. The session that goes is told
+`Close(Duplicate)`.
+
+**The case.** A node holds a session it opened, the smaller key being
+its own, and the session is dead at the peer's end without this node
+having noticed. The peer, which holds nothing, dials. This node now has
+two authenticated sessions opened from opposite sides and keeps its
+own, the dead one, by the rule; the peer's dial ends with
+`Close(Duplicate)`, and so does every later one. It lasts until this
+node sees its session fail: at once when the peer's machine answers
+the next write with a reset, after `write_timeout` (30 s) when nothing
+answers and something is written, and for as long as nothing is
+written otherwise, since no keep-alive exists yet. Meanwhile the two
+hold different links, as after any session loss one end has not seen.
+The rule cannot tell this from a simultaneous open, where the session
+held is alive and must stay. WP24's `dead_after` bounds it; a Ping
+written on the held session at the moment an inbound one is refused
+for it would bound it sooner, and is noted at WP24. Not built here:
+the keep-alive is that package's.
+
+### W23-5 — "no queued message is lost", and what holds of it
+
+The plan's test has a simultaneous open end with no queued message
+lost. What holds: the frames that still waited to be written on a
+session another one takes the place of are moved to that one, in their
+order and ahead of what is sent later, each in its own queue; so are
+the frames that waited for a dial when the peer's session is taken
+first (W22-4). App C 2.7.2 has the writer of the replaced session
+drain its control queue there; moved, they are read by a peer that
+still reads the session they are written on. What does not hold, and
+cannot without acknowledgements the session layer does not have:
+
+- a frame that was written on the session that goes, and not read
+  before the peer gave that session up, is lost (W23-3);
+- the frame the writer was inside is finished on the old session,
+  ahead of its `Close`, and is not written again on the new one;
+- a session that ends with no other in its place drops what waited on
+  it, counted in `dropped_outbound_session_ended`, as before. In a
+  simultaneous open this happens when the larger key's node reads the
+  `Close(Duplicate)` of its own session before the peer's session is
+  authenticated at its end.
+
+In a simultaneous open, then, the session the larger key opened goes.
+What either node wrote on it is lost, or was delivered ahead of the
+word that undoes it; each node that held it is told, its pending dials
+go, and its next dial pass, one slot later at the start of an epoch,
+asks again. A node that refused it at once is told nothing and loses
+nothing.
+
+### W23-6 — three queues
+
+`peer::Outbound`: a control, a data and a recovery queue for each
+session, written in that order without exception, each bounded in
+frames and in bytes.
+
+- **Data: the oldest is dropped**, as the plan's test says. App C 2.7.3
+  and its D10 say the newest. The two documents disagree (F242); the
+  plan's is taken because a published message that arrives tells its
+  receiver which messages came before it, and the receiver asks for
+  those it lacks, where a message that never arrives tells nothing.
+- **Control: no frame is dropped.** A link message that finds the
+  queue full closes the session with `Close(Timeout)` and is itself
+  dropped and counted; the node is told that the session ended. App C
+  bounds the queue at 256 frames; it is also bounded at 1 MiB, like
+  every queue here.
+- **Recovery: the frame offered is dropped**, as designed. The node-wide
+  pace of the recovery exchange (`recovery_out_rate`) and the Ping of
+  an idle writer are not built: the first needs the token bucket and
+  the second the keep-alive, both WP24's.
+- **A frame that waits for a dial keeps its queue** (`dial::DialQueue`),
+  so that a link message sent before the session exists is still
+  written ahead of the data sent before it.
+- `Close` and, later, `Pong` do not go through the control queue: a
+  `Close` is written by the session's task when its end is decided.
+
+### W23-7 — still no manager task
+
+DESIGN 3.1 and App C 2.7.1 have a manager task that owns the table.
+`src/network/tcp/manager.rs` exists now and holds the table, the rules
+and nothing that runs: its functions are methods of `Shared` called
+under the table's lock by the send path and by each connection's task,
+as W22-3 decided and for its reasons. The order W23-3 needs is kept by
+two locks taken in one order, the table's and then a session's gate,
+neither held across a wait.
+
+### W23-8 — `flush_and_close`
+
+- **No argument.** DESIGN 13.5 has `flush_and_close(&self, deadline:
+  Duration)`. The time is a limit of the transport, `shutdown_flush`
+  (2 s), as the note from WP21 had it; `Node::shutdown` has no
+  configuration to take another from.
+- **What it does.** From the call on: a send is refused with
+  `NetworkError::Closed`; the listener's loop ends; a session a peer
+  opens, also one whose handshake was under way, is told
+  `Close(Shutdown)` and never held. Each session held stops reading,
+  writes the link messages and the published messages that wait, says
+  `Close(Shutdown)` and ends. What waits of the recovery exchange is
+  left: nobody will be there for the answer. A dial under way may
+  complete, and its session writes the frames that waited for it and
+  closes. The call returns when no dial and no session is left, or
+  when the time has passed, whichever is first; a session or a dial
+  still under way then ends at that moment with nothing more said.
+- **The listening socket** stays bound until the network is dropped;
+  a connection made meanwhile is not answered.
+- **Not shown on sockets through a node.** `Node::shutdown` calling it
+  after the last notice is held by a test over the probe network, and
+  what the transport does with it by the tests over pipes; no test
+  runs a node of the CIP profile over `TcpNetwork` yet, there being
+  no such node before WP25.
+
+### W23-9 — the limits and the counters
+
+`control_queue` 256 frames and 1 MiB, `data_queue` 1,024 frames and
+8 MiB, `recovery_queue` 64 frames and 16 MiB, `shutdown_flush` 2 s.
+`effective()` reads each queue as holding one frame at least and one
+frame of the largest size. `sessions_established` counts every
+authenticated session, a refused one among them; `sessions_replaced`
+those held and given up for another, `sessions_refused` those never
+held, `disconnects_reported` the times the node was told. A frame the
+data queue drops to make room is counted with those refused for want
+of room, in `dropped_outbound_queue_full`.
+
+### W23-10 — the tests: the plan's list, not written first, shown to fail
+
+**The plan's list, and the test for each** (in
+`src/network/tcp/tests.rs` unless a file is named):
+
+- a simultaneous open ends with one session, the smaller key's:
+  `a_simultaneous_open_ends_with_the_one_session_the_smaller_key_opened`
+  (two transports), on sockets
+  `a_simultaneous_open_over_sockets_ends_with_one_session`
+  (`tests/tcp_transport.rs`), and at one end with the other driven by
+  hand, for a peer whose key is below and one whose key is above, in
+  both orders,
+  `of_two_sessions_opened_from_opposite_sides_the_one_the_smaller_key_opened_stays`;
+  the rule itself, `which_of_two_sessions_stays` and
+  `both_ends_of_a_collision_keep_the_same_session` (`manager.rs`).
+  "No queued message is lost" is
+  `the_frames_that_waited_on_a_replaced_session_are_written_on_the_one_that_stays`,
+  within W23-5.
+- the forged Hello:
+  `a_forged_hello_left_unfinished_neither_cancels_nor_delays_the_dial_to_the_peer_it_names`,
+  before the dial and during it, naming a peer whose key is below the
+  node's (F60).
+- a reconnect in the same direction:
+  `a_reconnect_in_the_same_direction_replaces_the_old_session`.
+- `PeerDisconnected`: as decided in W23-2 and not as the plan words it.
+  `the_node_is_told_once_of_each_session_it_held_and_after_its_last_frame`,
+  the two tests above for a replacement and a collision, and the tests
+  of WP22 that end a session, each of which now reads the word; the
+  reader that waits for a place,
+  `a_frame_whose_reader_waited_for_a_place_when_its_session_ended_is_not_delivered`
+  and, on the reader alone,
+  `a_reader_that_waited_for_a_place_while_its_session_ended_delivers_nothing`
+  and `only_the_session_the_node_holds_delivers` (`peer.rs`); both
+  ends, `cip_session_pairs.rs` (W23-2).
+- control overtakes data, and a full data queue drops its oldest and
+  no control frame:
+  `link_messages_overtake_the_data_that_waits_and_a_full_data_queue_drops_its_oldest`
+  on a session, and on the queues
+  `control_frames_overtake_queued_data_and_data_overtakes_recovery`,
+  `a_full_data_queue_drops_the_oldest_data_and_never_a_control_frame`
+  and the property
+  `the_queues_keep_their_bounds_and_what_they_promise` (`peer.rs`);
+  `a_peer_that_lets_the_link_messages_pile_up_is_closed_as_not_reading`.
+- `flush_and_close`:
+  `flush_and_close_delivers_queued_frames_and_then_close_shutdown`,
+  `a_network_that_shuts_down_takes_no_session_and_answers_no_connection`,
+  `flush_and_close_leaves_a_peer_that_does_not_read_when_its_time_has_passed`,
+  `a_dial_under_way_at_shutdown_may_complete_and_write_what_waited_for_it`,
+  and in `src/node.rs`
+  `a_shutdown_has_the_network_write_what_waits_after_the_last_notice`.
+- the peer's `Close(Shutdown)`: `the_peers_close_ends_the_session`,
+  for that reason and two others.
+
+**Not written first.** The queues, the gate and the table were written
+before their tests, and the tests of the whole transport after the
+code compiled; the property of `cip_session_pairs.rs` was written
+after the rule it tests was built, and was the check of the decision.
+So each was shown able to fail afterwards, by a change made in the
+checkout, the tests run against it, and the file put back.
+
+**Shown to fail.** Twenty-three changes, one at a time; each fails the
+tests named and was put back.
+
+- the new session always takes the place of the one held: the two
+  tests of `keeps_new`, the two tests of a collision in `tests.rs` and
+  the simultaneous open of `cip_session_pairs.rs`;
+- nothing said when a session is replaced: the reconnect, the
+  collision, the moved frames and the reader that waited;
+- nothing said when a held session ends: the four tests that end one;
+- the word said of a session that was never held: both collision
+  tests;
+- the gate lets every frame through: the two tests of the reader in
+  `peer.rs`;
+- the frames of a replaced session dropped: the test of the moved
+  frames;
+- data taken before control: the order on the queues, their property,
+  the order on a session and the order of a flush;
+- a full data queue refuses the frame offered: the three tests of the
+  queues' bounds, their property and the test on a session;
+- a full control queue closes nothing: the test of a peer that is not
+  reading;
+- the first reason to close replaced by a later one:
+  `the_first_reason_to_close_stands`;
+- a session that flushed says no `Close`, a flush that writes nothing,
+  a flush that writes the recovery queue too, a call that does not
+  wait, a session not counted out when it ends: the flush tests, each
+  at the assertion it was written for;
+- a session a peer opens taken during a shutdown, a send taken during
+  one, a listener that goes on: the tests of a network that shuts
+  down;
+- a dial not given up when the time of a shutdown has passed:
+  `flush_and_close_leaves_a_peer_that_does_not_read_when_its_time_has_passed`;
+- `Node::shutdown` without the call: the test in `src/node.rs`;
+- an inbound Hello that drops what waits for the dial to the identity
+  it names: the forged Hello;
+- a queue of no frame taken as given: the test of `effective()`;
+- the property of `cip_session_pairs.rs` under the design's rule: it
+  fails with a link held at one end and nothing at the other. With the
+  generator it first had, single steps only and four times fewer
+  cases, it passed under that rule too; the steps that bring the two
+  nodes to rest, end a connection at one end and complete a handshake
+  at both were added for that, and the cases raised to 2,000.
+
+**The tests of WP22 that changed.** Those that end a session read the
+word that it ended where they asserted an empty mailbox (a bad tag, a
+repeated frame, a malformed body, a peer that does not close in turn,
+the peer's `Close`, the reader that waits for a place).
+`a_new_session_takes_the_place_of_the_one_held` is
+`a_reconnect_in_the_same_direction_replaces_the_old_session`, and
+asserts the word and its place. The two tests of the session's one
+queue set `data_queue`. In `peer.rs` the seven tests of the one queue
+are replaced by those of the three.
+
+**Counts.** 2,279 tests in the library where there were 2,253: 26 more,
+of which 12 in `tests.rs`, 6 in `peer.rs`, 4 in `cip_session_pairs.rs`,
+2 in `manager.rs`, 1 in `dial.rs` and 1 in `node.rs`. 13 in
+`tests/tcp_transport.rs` where there were 12.
+
+### W23-11 — what is put to the owner
+
+- **The rule of W23-2**, which departs from DESIGN 6.2, App C 2.7.2
+  and the plan's test. The other repair is named there. ADR 0056
+  should carry whichever stands.
+- **The case of W23-4**: until WP24 a dead session a node opened can
+  keep the peer out, and whether a Ping at the refusal is wanted
+  beside `dead_after`.
+- **Data: the oldest dropped** (W23-6), against App C 2.7.3.
+- **What "no queued message is lost" means** (W23-5).
+- **`flush_and_close` takes no time** (W23-8).
+
+### W23-12 — what is left to WP24
+
+The limits on how many sessions there are and on what a session may
+send, the pending-handshake table, the cool-off and the backoff, the
+keep-alive (`ping_after`, `dead_after`, Ping and Pong, whose payload
+functions still expect dead code in `frame.rs`), the pace of the
+recovery exchange, `Close(Busy)` and `Close(Unlinked)`, and ADR 0056.
+The notes at WP24 in `tasks.md` say what that package finds.
