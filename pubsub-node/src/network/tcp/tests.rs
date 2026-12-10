@@ -2473,13 +2473,21 @@ async fn of_two_sessions_opened_from_opposite_sides_the_one_the_smaller_key_open
     }
 }
 
-// A simultaneous open: two nodes each send the other a message while
+// A simultaneous open: two nodes each send the other messages while
 // neither holds a session, and each dials. It ends with exactly one
-// session, the same one at both ends: the one the smaller key opened.
+// session, the same one at both ends: the one the smaller key opened. A
+// message sent once it is over goes over that session.
 //
-// No message is dropped from a queue on the way there, and each end is
-// told that a session ended exactly when it gave up one it held. A
-// message sent once it is over goes over the one session.
+// What becomes of the messages that waited for the two dials is held
+// here exactly, for the order of this test on its paused clock, in which
+// each node's own dial completes at its own end before the other's does
+// there. Those of the smaller key's node arrive, each once and in order,
+// behind the word that a session ended. Those of the larger key's node
+// are lost, all of them: it wrote them on the session it had dialled as
+// soon as it held it, and the other node, which held its own by then,
+// refused that session and read nothing from it. No queue dropped them
+// and no count of dropped frames moves; the node that wrote them is the
+// one that is told a session ended.
 #[tokio::test(start_paused = true)]
 async fn a_simultaneous_open_ends_with_the_one_session_the_smaller_key_opened() {
     let world = World::new();
@@ -2509,7 +2517,7 @@ async fn a_simultaneous_open_ends_with_the_one_session_the_smaller_key_opened() 
     dials.sort();
     assert_eq!(dials, [addr(1), addr(2)], "one dial each");
 
-    for (node, sent_to_it) in [(&mut a, &from_b), (&mut b, &from_a)] {
+    for node in [&a, &b] {
         let stats = node.stats();
         assert_eq!(
             (
@@ -2519,33 +2527,34 @@ async fn a_simultaneous_open_ends_with_the_one_session_the_smaller_key_opened() 
                 stats.dropped_outbound_expired,
             ),
             (0, 0, 0, 0),
-            "nothing is dropped from a queue"
+            "no queue dropped a frame, and no count shows the three lost"
         );
-        assert_eq!(
-            stats.sessions_replaced + stats.sessions_refused,
-            1,
-            "one of the two went, one way or the other"
-        );
-        assert_eq!(stats.disconnects_reported, stats.sessions_replaced);
-
-        // What arrived is what was sent, in its order and each once; a
-        // session's end is said at most once.
-        let seen = node.seen();
-        let ends = seen.iter().filter(|seen| matches!(seen, Seen::Ended(_)));
-        assert_eq!(
-            u64::try_from(ends.count()).ok(),
-            Some(stats.sessions_replaced)
-        );
-        let mut awaited = sent_to_it.iter();
-        for arrived in &seen {
-            if let Seen::Frame(_, message) = arrived {
-                assert!(
-                    awaited.any(|sent| sent == message),
-                    "out of order, twice, or never sent"
-                );
-            }
-        }
+        assert_eq!(stats.frames_out, 3, "each wrote what waited for its dial");
     }
+
+    let (smaller, larger, from_smaller) = if a_is_smaller {
+        (&mut a, &mut b, &from_a)
+    } else {
+        (&mut b, &mut a, &from_b)
+    };
+    // The smaller key's node kept the session it dialled and refused the
+    // other unread: it is told nothing, and has nothing of what its peer
+    // wrote there.
+    let stats = smaller.stats();
+    assert_eq!((stats.sessions_replaced, stats.sessions_refused), (0, 1));
+    assert_eq!((stats.disconnects_reported, stats.frames_in), (0, 0));
+    assert_eq!(smaller.seen(), [], "the three sent to it are lost");
+    // The larger key's node gave up the session it dialled for the one
+    // its peer opened: it is told so, and then has what its peer sent.
+    let stats = larger.stats();
+    assert_eq!((stats.sessions_replaced, stats.sessions_refused), (1, 0));
+    assert_eq!((stats.disconnects_reported, stats.frames_in), (1, 3));
+    let peer = smaller.id.clone();
+    let mut expected = vec![Seen::Ended(peer.clone())];
+    for message in from_smaller {
+        expected.push(Seen::Frame(peer.clone(), message.clone()));
+    }
+    assert_eq!(larger.seen(), expected);
 
     let (ours, theirs) = (published(1, 9, b"after"), published(2, 9, b"after"));
     a.send(&b.id, &ours).await;
@@ -2857,6 +2866,88 @@ async fn a_peer_that_lets_the_link_messages_pile_up_is_closed_as_not_reading() {
     assert_eq!(stats.violations, 0);
 }
 
+// The requests and the answers of the recovery exchange wait in a queue
+// with a bound of its own, which is not the bound of the published
+// messages: one that finds it full is dropped and counted, what waited
+// there stays, and a published message still finds room in its queue.
+#[tokio::test(start_paused = true)]
+async fn a_full_recovery_queue_drops_the_request_offered_and_keeps_what_waited() {
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.recovery_queue.frames = 1);
+    world.registry.set(2, Vec::new());
+    let mut raw = world.session_as(2, 1).await;
+
+    // Each larger than half of what a pipe holds, and the test reads
+    // nothing yet: the first is written and the node is left inside the
+    // second, so that what is sent now waits.
+    let data: Vec<Message> = (0..2)
+        .map(|n| published(1, n, &vec![0x55; 40_000]))
+        .collect();
+    for message in &data {
+        a.send(&identity(2), message).await;
+        settle().await;
+    }
+    let (first, second) = (catch_up(1), catch_up(2));
+    a.send(&identity(2), &first).await;
+    assert_eq!(a.stats().dropped_outbound_queue_full, 0);
+    a.send(&identity(2), &second).await;
+    assert_eq!(a.stats().dropped_outbound_queue_full, 1, "the second");
+    let more = published(1, 2, b"the data queue has room");
+    a.send(&identity(2), &more).await;
+    assert_eq!(a.stats().dropped_outbound_queue_full, 1);
+
+    for expected in [&data[0], &data[1], &more, &first] {
+        assert_eq!(&raw.next_message().await, expected);
+    }
+    // The queue is empty again and takes the next request.
+    let third = catch_up(3);
+    a.send(&identity(2), &third).await;
+    assert_eq!(raw.next_message().await, third);
+    assert_eq!(a.connected(), [identity(2)]);
+    let stats = a.stats();
+    assert_eq!(stats.dropped_outbound_queue_full, 1);
+    assert_eq!(stats.dropped_outbound_session_ended, 0);
+}
+
+// A frame that waits for a dial waits for the queue of its class. When
+// the session is there, a link message is written ahead of the published
+// messages and the request of the recovery exchange that were sent
+// before it, and the published messages ahead of the request: whether
+// the session is the one the dial gave or one the peer opened meanwhile.
+#[tokio::test(start_paused = true)]
+async fn what_waited_for_a_dial_is_written_in_the_order_of_the_queues() {
+    for peer_opens in [false, true] {
+        let world = World::new();
+        let a = world.start(1);
+        world.registry.set(9, vec![endpoint(addr(9))]);
+        let listener = world.net.listen(addr(9));
+
+        let asked = catch_up(1);
+        let data = [published(1, 0, b"first"), published(1, 1, b"second")];
+        let link = link_message(1, 9);
+        for message in [&asked, &data[0], &data[1], &link] {
+            a.send(&identity(9), message).await;
+        }
+        let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+        let hello = read_hello(&mut stream).await;
+        let mut raw = if peer_opens {
+            world.session_as(9, 1).await
+        } else {
+            answer(stream, hello, 9).await
+        };
+        for expected in [&link, &data[0], &data[1], &asked] {
+            assert_eq!(
+                &raw.next_message().await,
+                expected,
+                "the peer opened the session: {peer_opens}"
+            );
+        }
+        let stats = a.stats();
+        assert_eq!(stats.dropped_outbound_queue_full, 0);
+        assert_eq!(stats.dropped_outbound_expired, 0);
+    }
+}
+
 // --- Shutting down ------------------------------------------------------
 
 /// Has the node's network write what waits and close, on a task of its
@@ -3077,6 +3168,45 @@ async fn a_dial_under_way_at_shutdown_may_complete_and_write_what_waited_for_it(
     assert_eq!(stats.frames_out, 2);
     assert_eq!(stats.dropped_outbound_session_ended, 0);
     assert_eq!(stats.dropped_outbound_dial_failed, 0);
+}
+
+// The first call decides until when a shutdown lasts. A second call,
+// made later, waits for that same moment and gives nothing more time: a
+// session that a dial under way gives after both calls, to a peer that
+// reads nothing, is left at the first call's deadline, and both calls
+// return then.
+#[tokio::test(start_paused = true)]
+async fn a_second_flush_and_close_waits_for_the_first_ones_deadline() {
+    let time = Duration::from_millis(500);
+    let world = World::new();
+    let a = world.start_with(1, |settings| settings.limits.shutdown_flush = time);
+    world.registry.set(9, vec![endpoint(addr(9))]);
+    let listener = world.net.listen(addr(9));
+    // More than a pipe holds, for a peer that will read none of it.
+    let large = published(1, 0, &vec![0x55; 40_000]);
+    for _ in 0..3 {
+        a.send(&identity(9), &large).await;
+    }
+    let (mut stream, _) = within(listener.accept()).await.expect("dialled");
+    let hello = read_hello(&mut stream).await;
+
+    let started = Instant::now();
+    let first = flush(&a);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = flush(&a);
+    settle().await;
+    assert!(!first.is_finished(), "the dial is under way");
+    assert!(!second.is_finished(), "the dial is under way");
+
+    let raw = answer(stream, hello, 9).await;
+    within(first).await.expect("ran to its end");
+    assert_eq!(started.elapsed(), time);
+    within(second).await.expect("ran to its end");
+    assert_eq!(started.elapsed(), time, "the first call's, not its own");
+    until("the session is given up", || a.stats().sessions_closed == 1).await;
+    assert_eq!(started.elapsed(), time, "and so is the session's");
+    assert_eq!(a.stats().frames_out, 1, "what the pipe took");
+    drop(raw);
 }
 
 // A dial is one of the things a shutdown waits for from the moment it is

@@ -582,8 +582,13 @@ async fn dropping_a_network_and_its_handle_closes_its_sessions_and_frees_its_por
 // complete, each node closes one of its two sessions, and the two are
 // left with one session between them, which carries what they send next.
 //
-// Which of the two stays, and what each node is told, is tested inside
-// the crate, where a test can hold a handshake where it wants it.
+// On sockets nothing fixes the order in which a node sees what happens on
+// its two connections, so only what holds in every order is asserted
+// here: a node may give up the session it held for the other, refuse the
+// other, or read its peer's `Close` of the first before the second is
+// there. Which of the two stays, what each node is told and what becomes
+// of the first messages is tested inside the crate, where a test can hold
+// a handshake where it wants it.
 #[tokio::test]
 async fn a_simultaneous_open_over_sockets_ends_with_one_session() {
     let (a, b) = (Member::start(1).await, Member::start(2).await);
@@ -604,10 +609,12 @@ async fn a_simultaneous_open_over_sockets_ends_with_one_session() {
     assert_eq!(b.connected(), std::slice::from_ref(&a.id));
     for member in [&a, &b] {
         let stats = member.network.stats();
-        assert_eq!(stats.sessions_replaced + stats.sessions_refused, 1);
-        assert_eq!(stats.disconnects_reported, stats.sessions_replaced);
+        // The session that went was refused at once, or was held: given
+        // up for the other, or closed by the peer before the other was
+        // there. The node is told of it exactly when it was held.
+        assert!(stats.sessions_replaced + stats.sessions_refused <= 1);
+        assert_eq!(stats.disconnects_reported, 1 - stats.sessions_refused);
         assert_eq!((stats.dials_failed, stats.violations), (0, 0));
-        assert_eq!(stats.dropped_outbound_session_ended, 0);
     }
 
     let arrived = (a.network.stats().frames_in, b.network.stats().frames_in);

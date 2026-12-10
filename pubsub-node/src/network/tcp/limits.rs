@@ -67,8 +67,10 @@ pub struct TransportLimits {
     /// How many of the addresses a host name resolves to a dial looks at,
     /// in the order the resolver gave them.
     pub max_addrs_per_name: usize,
-    /// How long writing one frame is given. A peer that reads nothing for
-    /// that long loses its session.
+    /// How long the connection is given to take one frame. A peer whose
+    /// connection takes nothing for that long loses its session. It is no
+    /// bound on a peer that has gone silent: a connection takes a small
+    /// frame into its buffer at once, whoever is at the other end.
     pub write_timeout: Duration,
     /// How long a session that this node closes is given to write what it
     /// was writing and its Close, and to see the peer close in turn.

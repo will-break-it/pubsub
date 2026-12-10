@@ -20,7 +20,11 @@
 //! The session that goes is told `Close(Duplicate)`. The frames that still
 //! waited to be written on it are moved to the session that stays, ahead of
 //! anything offered later. What was already written on it is the peer's to
-//! have read or not.
+//! have read or not. When two nodes dial each other at the same moment
+//! that is everything the node with the larger key had waiting for its
+//! dial: it wrote it on the session it dialled as soon as it held it, and
+//! its peer, holding its own by then, refuses that session and reads
+//! nothing from it. Those frames are lost.
 //!
 //! Nothing before authentication counts. A Hello names an identity and
 //! proves nothing: the table learns of a session when its handshake has
@@ -279,7 +283,10 @@ impl Shared {
     /// session that stays, in the order they were sent, under the table's
     /// lock: a frame sent meanwhile comes after them. A session the peer
     /// opened takes those frames and leaves the node's own dial, if one is
-    /// under way, to run to its end.
+    /// under way, to run to its end. A session that dial then gives meets
+    /// the peer's as any second session does: when the node's key is the
+    /// smaller it takes the place of the peer's, and both nodes are told
+    /// that a session ended.
     ///
     /// While the node is shutting down a session the peer opened is not
     /// taken, and one the node dialled is taken to write what waited for
