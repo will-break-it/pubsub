@@ -960,7 +960,7 @@ fn take_or_drop(shared: &Shared, peer: &PeerId, session: SessionHandle) -> Insta
     if session.dialled {
         // The dial this session came of is over, and what waited for it
         // is not written to a peer that is left alone.
-        shared.dial_failed(peer, "cooling_off");
+        shared.dial_failed(peer, "cooling_off", None);
     }
     Installed::Dropped
 }

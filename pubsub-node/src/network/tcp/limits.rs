@@ -11,7 +11,8 @@
 //! A limit on what may happen in a given time is a [`Rate`], applied by a
 //! [`TokenBucket`]: so much at once, and so much more as time passes. A
 //! bucket does no I/O and reads no clock; whoever asks it says what time
-//! it is.
+//! it is. How long the node waits before it dials again what it did not
+//! reach is [`backoff_delay`], as pure.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -144,6 +145,30 @@ impl TokenBucket {
     }
 }
 
+/// How long to wait before dialling again what was not reached, after
+/// `failures` failures in a row before this one: `permille` thousandths
+/// of `base` doubled for each of them, and of `max` once that is less.
+///
+/// `permille` is the part drawn at random, between a half (500) and the
+/// whole (1,000); more than the whole is read as the whole. In whole
+/// milliseconds, rounded down. No count of failures and no duration
+/// makes it overflow.
+#[must_use]
+pub(crate) fn backoff_delay(
+    failures: u32,
+    permille: u64,
+    base: Duration,
+    max: Duration,
+) -> Duration {
+    let doubled = 2u128.saturating_pow(failures);
+    let whole = base
+        .as_millis()
+        .saturating_mul(doubled)
+        .min(max.as_millis());
+    let part = whole.saturating_mul(u128::from(permille.min(1_000))) / 1_000;
+    Duration::from_millis(u64::try_from(part).unwrap_or(u64::MAX))
+}
+
 /// The bounds of the transport.
 ///
 /// [`Default`] gives the values the reference implementation runs with.
@@ -178,8 +203,9 @@ pub struct TransportLimits {
     /// where its connection came, and nothing is sent to it.
     pub violation_cooloff: Duration,
     /// How many sources and identities the transport remembers for each
-    /// of its counts of them. What a count does when it is full is said
-    /// where the count is.
+    /// of its counts of them, and how many peers, addresses and names
+    /// that a dial did not reach. What a count does when it is full is
+    /// said where the count is.
     pub max_remembered: usize,
     /// How many sessions the node holds at once. See
     /// [`session_headroom`](Self::session_headroom) for the sessions it
@@ -226,6 +252,20 @@ pub struct TransportLimits {
     pub max_name_lookups: usize,
     /// How long one dial is given over all the endpoints of a peer.
     pub dial_budget: Duration,
+    /// How long the node waits before it dials again a peer, an address
+    /// or a name it did not reach, the first time: between a half of it
+    /// and the whole, drawn at random. Twice as long after each failure
+    /// in a row that follows, up to [`backoff_max`](Self::backoff_max).
+    /// What the node sends a peer it waits to dial is dropped. No time
+    /// is no waiting.
+    pub backoff_base: Duration,
+    /// The longest of those waits, before its random part.
+    pub backoff_max: Duration,
+    /// How long a session has to last for it not to count against its
+    /// peer: one that ends sooner, whoever ended it, is a failure of the
+    /// peer like a dial that did not reach it, and one that lasted has
+    /// the peer's failures forgotten.
+    pub stable_after: Duration,
     /// How many of a peer's endpoints a dial looks at, from the first.
     pub max_endpoints_per_peer: usize,
     /// How many of the addresses a host name resolves to a dial looks at,
@@ -340,6 +380,9 @@ impl Default for TransportLimits {
             dns_timeout: Duration::from_secs(5),
             max_name_lookups: 8,
             dial_budget: Duration::from_secs(15),
+            backoff_base: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(60),
+            stable_after: Duration::from_secs(30),
             max_endpoints_per_peer: 4,
             max_addrs_per_name: 4,
             write_timeout: Duration::from_secs(30),
@@ -525,6 +568,9 @@ pub struct TransportStats {
     pub cooloffs_started: u64,
     /// Frames for a peer that is left alone, dropped.
     pub dropped_outbound_cooloff: u64,
+    /// Frames for a peer the node waits to dial again after it did not
+    /// reach it, dropped.
+    pub dropped_outbound_backoff: u64,
     /// Sessions not taken because the node held as many as it may and
     /// none could give way: told `Close(Busy)`, or closed without a word
     /// when the peer is one the node holds a link with or dialled.
@@ -568,6 +614,7 @@ pub(crate) struct Counters {
     pub(crate) sessions_refused_rate: Count,
     pub(crate) cooloffs_started: Count,
     pub(crate) dropped_outbound_cooloff: Count,
+    pub(crate) dropped_outbound_backoff: Count,
     pub(crate) sessions_refused_capacity: Count,
     pub(crate) sessions_evicted: Count,
     pub(crate) sessions_unlinked: Count,
@@ -605,6 +652,7 @@ impl Counters {
             sessions_refused_rate: self.sessions_refused_rate.get(),
             cooloffs_started: self.cooloffs_started.get(),
             dropped_outbound_cooloff: self.dropped_outbound_cooloff.get(),
+            dropped_outbound_backoff: self.dropped_outbound_backoff.get(),
             sessions_refused_capacity: self.sessions_refused_capacity.get(),
             sessions_evicted: self.sessions_evicted.get(),
             sessions_unlinked: self.sessions_unlinked.get(),
@@ -641,7 +689,9 @@ mod tests {
     use proptest::prelude::*;
     use tokio::sync::Semaphore;
 
-    use super::{Counters, QueueBound, Rate, TokenBucket, TransportLimits, TransportStats};
+    use super::{
+        backoff_delay, Counters, QueueBound, Rate, TokenBucket, TransportLimits, TransportStats,
+    };
     use crate::wire::MAX_FRAME_PAYLOAD;
 
     // The defaults are the values the reference implementation runs with,
@@ -668,6 +718,9 @@ mod tests {
         assert_eq!(limits.dns_timeout, Duration::from_secs(5));
         assert_eq!(limits.max_name_lookups, 8);
         assert_eq!(limits.dial_budget, Duration::from_secs(15));
+        assert_eq!(limits.backoff_base, Duration::from_secs(1));
+        assert_eq!(limits.backoff_max, Duration::from_secs(60));
+        assert_eq!(limits.stable_after, Duration::from_secs(30));
         assert_eq!(limits.max_endpoints_per_peer, 4);
         assert_eq!(limits.max_addrs_per_name, 4);
         assert_eq!(limits.write_timeout, Duration::from_secs(30));
@@ -722,6 +775,36 @@ mod tests {
         assert_eq!(limits.accept_rate_per_source, rate(16, 2, second));
         assert_eq!(limits.session_rate_per_identity, rate(8, 1, 5 * second));
         assert_eq!(limits.clone().effective(), limits);
+    }
+
+    // The waits of the default limits, with the whole of each and with a
+    // half: one second doubled for every failure before, and a minute
+    // from the seventh on, however many failures there were.
+    #[test]
+    fn the_wait_doubles_with_every_failure_up_to_the_most() {
+        let (base, max) = (Duration::from_secs(1), Duration::from_secs(60));
+        let wholes = [1, 2, 4, 8, 16, 32, 60, 60];
+        for (failures, whole) in (0..).zip(wholes) {
+            let whole = Duration::from_secs(whole);
+            assert_eq!(backoff_delay(failures, 1_000, base, max), whole);
+            assert_eq!(backoff_delay(failures, 500, base, max), whole / 2);
+        }
+        assert_eq!(backoff_delay(u32::MAX, 1_000, base, max), max);
+        assert_eq!(
+            backoff_delay(u32::MAX, 1_000, base, Duration::MAX).as_millis(),
+            u128::from(u64::MAX)
+        );
+        // A part between the two, to the millisecond below.
+        assert_eq!(backoff_delay(0, 777, base, max), Duration::from_millis(777));
+        assert_eq!(
+            backoff_delay(0, 999, Duration::from_millis(3), max),
+            Duration::from_millis(2)
+        );
+        // More than the whole is the whole; no base is no wait; and a most
+        // below the base is the most.
+        assert_eq!(backoff_delay(3, 5_000, base, max), Duration::from_secs(8));
+        assert_eq!(backoff_delay(3, 1_000, Duration::ZERO, max), Duration::ZERO);
+        assert_eq!(backoff_delay(0, 1_000, max, base), base);
     }
 
     // A rate of nothing would hold what it bounds for ever, and one over
@@ -870,6 +953,28 @@ mod tests {
     }
 
     proptest! {
+        // Whatever the failures, the base and the most: a wait is between
+        // a half and the whole of the base doubled so many times, never
+        // above the most, and for the same random part it does not get
+        // shorter as the failures add up.
+        #[test]
+        fn a_wait_is_within_its_bounds_and_never_shrinks_with_failures(
+            failures in 0..200u32,
+            permille in 500..=1_000u64,
+            base_ms in 0..100_000u64,
+            max_ms in 0..10_000_000u64,
+        ) {
+            let (base, max) = (Duration::from_millis(base_ms), Duration::from_millis(max_ms));
+            let whole = u128::from(base_ms)
+                .saturating_mul(2u128.saturating_pow(failures))
+                .min(u128::from(max_ms));
+            let wait = backoff_delay(failures, permille, base, max);
+            prop_assert!(wait.as_millis() <= whole);
+            prop_assert!(wait.as_millis() >= whole / 2);
+            prop_assert!(wait <= max);
+            prop_assert!(backoff_delay(failures + 1, permille, base, max) >= wait);
+        }
+
         // Whatever is asked of a bucket and whenever, it never gives more
         // than its burst and what the time since it was made brought.
         #[test]
@@ -1051,6 +1156,7 @@ mod tests {
         counters.sessions_refused_capacity.add_many(30);
         counters.sessions_evicted.add_many(31);
         counters.sessions_unlinked.add_many(32);
+        counters.dropped_outbound_backoff.add_many(33);
         assert_eq!(
             counters.snapshot(),
             TransportStats {
@@ -1085,6 +1191,7 @@ mod tests {
                 sessions_refused_capacity: 30,
                 sessions_evicted: 31,
                 sessions_unlinked: 32,
+                dropped_outbound_backoff: 33,
             }
         );
     }

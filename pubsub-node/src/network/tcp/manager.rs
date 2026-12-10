@@ -81,10 +81,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::MutexGuard;
+use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::admission::Source;
+use super::admission::{Source, Unreached};
 use super::dial::DialQueue;
 use super::frame::CloseReason;
 use super::peer::{Lane, Offered, Outbound, Running, SessionHandle};
@@ -243,7 +244,8 @@ impl Shared {
     /// The send path: `payload` goes to the queue of `lane` of the session
     /// with `to`; with no session it waits for the dial to `to`, which is
     /// started if none is under way. A payload for a peer that is left
-    /// alone after a violation is dropped, and starts no dial.
+    /// alone after a violation is dropped, and starts no dial; so is one
+    /// that would start a dial to a peer the node waits to dial again.
     ///
     /// A control frame that finds its queue full closes the session: the
     /// peer has not read for as long as it took to fill it.
@@ -281,6 +283,14 @@ impl Shared {
             let room = dial.waiting.push(Instant::now(), lane, payload, bound);
             drop(table);
             self.dropped_for_want_of_room(to, "dial", usize::from(!room));
+            return Ok(());
+        }
+        if self.left_alone(&Unreached::Peer(to.clone())).is_some() {
+            // The entry is the one made above: a peer the node holds
+            // nothing for has none.
+            table.peers.remove(to);
+            drop(table);
+            self.stats.dropped_outbound_backoff.add();
             return Ok(());
         }
         let mut waiting = DialQueue::default();
@@ -475,6 +485,11 @@ impl Shared {
                 drop(table);
                 let dropped = waited.map_or(0, |dial| dial.waiting.len());
                 self.stats.dropped_outbound_dial_failed.add_many(dropped);
+                if session.dialled {
+                    // The peer was reached and the node has no room for
+                    // it: it does not dial it again at once.
+                    self.peer_failed(peer);
+                }
                 return not_taken;
             }
         }
@@ -556,8 +571,9 @@ impl Shared {
     }
 
     /// The dial to `peer` ended without a session, because of `why`: the
-    /// frames that waited for it are dropped.
-    pub(super) fn dial_failed(&self, peer: &PeerId, why: &'static str) {
+    /// frames that waited for it are dropped. `wait` is how long the peer
+    /// is not dialled again, if it is known here.
+    pub(super) fn dial_failed(&self, peer: &PeerId, why: &'static str, wait: Option<Duration>) {
         self.stats.dials_failed.add();
         let mut table = self.table();
         let mut dropped = 0usize;
@@ -571,16 +587,16 @@ impl Shared {
         }
         drop(table);
         self.stats.dropped_outbound_dial_failed.add_many(dropped);
-        // At debug: a dial is started by a message of the node's own, and
-        // the node answers what a peer asks of it. A registered peer that
-        // cannot be dialled, and that closes its session before the
-        // answer, has this said once for each request it sends. Counted
-        // in `dials_failed` whatever the level.
-        tracing::debug!(
+        // At info: a peer that is not reached is not dialled again for a
+        // while, longer each time, so one peer has this said a few times
+        // a minute at first and once a minute in the end.
+        let wait_ms = wait.map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        tracing::info!(
             target: "pubsub_node::network::tcp",
             peer = %peer,
             why,
             dropped,
+            wait_ms,
             "dial.failed",
         );
     }
@@ -588,7 +604,9 @@ impl Shared {
     /// The session numbered `number` with `peer` is over. If it is the one
     /// the node holds with `peer`, the node holds none from now on and is
     /// told that the session ended; the frames that still waited on it are
-    /// dropped and counted. Returns how many that was.
+    /// dropped and counted. Returns how many that was. A session that did
+    /// not last is held against the peer
+    /// ([`session_lasted`](Self::session_lasted)).
     ///
     /// A session another one took the place of was given up when that
     /// happened, and one the node never held was never the node's: of
@@ -599,6 +617,7 @@ impl Shared {
             return 0;
         };
         let mut unwritten = 0usize;
+        let mut lasted = None;
         if entry
             .session
             .as_ref()
@@ -607,12 +626,18 @@ impl Shared {
             if let Some(ended) = entry.session.take() {
                 unwritten = ended.outbound.drain().len();
                 ended.gate.close(|| self.say_disconnected(peer));
+                lasted = Some(Instant::now().saturating_duration_since(ended.established));
             }
         }
         if entry.session.is_none() && entry.dial.is_none() {
             table.peers.remove(peer);
         }
+        // A node that is shutting down ends its sessions itself.
+        let lasted = lasted.filter(|_| table.closing.is_none());
         drop(table);
+        if let Some(lasted) = lasted {
+            self.session_lasted(peer, lasted);
+        }
         self.stats
             .dropped_outbound_session_ended
             .add_many(unwritten);

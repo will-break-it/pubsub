@@ -6,6 +6,7 @@
 //! the test itself, which speaks the handshake and the frames by hand and
 //! can therefore say what no node would.
 
+mod backoff;
 mod limits;
 mod room;
 
@@ -245,6 +246,16 @@ async fn settle() {
     }
 }
 
+/// Lets the time pass that a peer is left alone for, at the most, after
+/// it was not reached `failures` times in a row: for a test of something
+/// other than that wait, which then finds the peer free to be dialled.
+async fn wait_out(failures: u32) {
+    let limits = TransportLimits::default();
+    let (base, max) = (limits.backoff_base, limits.backoff_max);
+    let longest = super::limits::backoff_delay(failures.saturating_sub(1), 1_000, base, max);
+    tokio::time::sleep(longest).await;
+}
+
 /// The registry of a test: who is registered, and where each says it is.
 #[derive(Default)]
 struct Registry {
@@ -423,6 +434,9 @@ struct Settings {
     deployment: [u8; 28],
     allow_private: bool,
     limits: TransportLimits,
+    /// What the random parts of the node's waits are drawn from; from
+    /// the operating system when there is none.
+    jitter_seed: Option<u64>,
 }
 
 /// The pipes, the registry and the names the transports of a test share.
@@ -504,12 +518,14 @@ impl World {
             deployment: DEPLOYMENT,
             allow_private: true,
             limits: TransportLimits::default(),
+            jitter_seed: None,
         };
         tweak(&mut settings);
         let config = TcpConfig {
             listen: addr(n),
             allow_private_addresses: settings.allow_private,
             limits: settings.limits,
+            jitter_seed: settings.jitter_seed,
         };
         Transport::new(
             self.net.listen(addr(n)),
@@ -978,9 +994,11 @@ async fn a_session_the_peer_opens_takes_the_frames_that_wait_for_the_dial() {
     assert_eq!((stats.sessions_established, stats.sessions_closed), (1, 0));
 
     // Nothing of the dial that failed is left: once the peer's session is
-    // over, the next message starts a dial of its own.
+    // over, and the peer has waited for a dial that failed and a session
+    // that did not last, the next message starts a dial of its own.
     drop(raw);
     until("the session is over", || a.stats().sessions_closed == 1).await;
+    wait_out(2).await;
     a.send(&identity(9), &published(1, 2, b"dials again")).await;
     // (Between the two, the test's own connection to the node.)
     until("a second dial is under way", || {
@@ -1097,6 +1115,7 @@ async fn a_signer_that_is_no_ed25519_key_makes_no_transport() {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         allow_private_addresses: true,
         limits: TransportLimits::default(),
+        jitter_seed: None,
     };
     let over_pipes = Transport::new(
         world.net.listen(addr(1)),
@@ -1260,6 +1279,7 @@ async fn an_unregistered_initiator_is_refused() {
     assert_eq!(b.stats().sessions_established, 0);
 
     world.registry.set(1, vec![endpoint(addr(1))]);
+    wait_out(1).await;
     let request = link_message(1, 2);
     a.send(&b.id, &request).await;
     assert_eq!(b.next().await, (a.id.clone(), request));
@@ -1678,6 +1698,7 @@ async fn the_name_lookups_in_flight_are_bounded() {
     assert!(b.nothing_delivered());
 
     world.names.unstick();
+    wait_out(1).await;
     let request = link_message(1, 2);
     a.send(&b.id, &request).await;
     assert_eq!(b.next().await, (a.id.clone(), request));
@@ -1709,7 +1730,8 @@ async fn a_lookup_that_ended_holds_no_place() {
 
 // A peer the registry gives no endpoint for is a peer that does not
 // answer: the dial fails at once, the frame that waited is dropped, and
-// nothing remains of the attempt. The next message starts another dial.
+// nothing remains of the attempt. The next message after the peer's wait
+// starts another dial.
 #[tokio::test(start_paused = true)]
 async fn a_peer_with_no_endpoint_is_a_peer_that_does_not_answer() {
     let world = World::new();
@@ -1722,6 +1744,11 @@ async fn a_peer_with_no_endpoint_is_a_peer_that_does_not_answer() {
         until("the dial has failed", || a.stats().dials_failed == sent).await;
         assert_eq!(a.stats().dropped_outbound_dial_failed, sent);
         assert_eq!(world.held_by(1), 0, "nothing remains");
+        // Not at once: it is a peer that was not reached.
+        a.send(&identity(2), &link_message(1, 2)).await;
+        assert_eq!(a.stats().dropped_outbound_backoff, sent);
+        assert_eq!(a.stats().dials_failed, sent);
+        wait_out(u32::try_from(sent).expect("small")).await;
     }
     assert!(a.connected().is_empty());
     assert!(world.net.connects().is_empty());
@@ -1740,8 +1767,8 @@ async fn a_peer_with_no_endpoint_is_a_peer_that_does_not_answer() {
 // A dial that ends by a panic, in something the transport was handed (the
 // directory, here), is a dial that failed: the frames that waited are
 // dropped and counted, nothing is left of it, and the next message for the
-// peer starts a dial. It does not leave the peer one that is being
-// dialled for ever.
+// peer after its wait starts a dial. It does not leave the peer one that
+// is being dialled for ever.
 #[tokio::test(start_paused = true)]
 async fn a_dial_that_panics_is_a_dial_that_failed() {
     let world = World::new();
@@ -1755,6 +1782,7 @@ async fn a_dial_that_panics_is_a_dial_that_failed() {
     assert_eq!(world.held_by(1), 0);
     assert!(world.net.connects().is_empty());
 
+    wait_out(1).await;
     let request = link_message(1, 2);
     a.send(&b.id, &request).await;
     assert_eq!(b.next().await, (a.id.clone(), request));
@@ -3373,6 +3401,7 @@ async fn two_networks_exchange_messages_over_loopback_sockets() {
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             allow_private_addresses: true,
             limits: TransportLimits::default(),
+            jitter_seed: None,
         };
         let network = TcpNetwork::bind(
             config,

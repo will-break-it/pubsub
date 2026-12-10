@@ -34,7 +34,10 @@ pub(crate) trait Fabric: Send + Sync + 'static {
     fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 
     /// The next connection opened to this fabric's own address, with the
-    /// address it comes from.
+    /// address it comes from: one the other side has answered from, and
+    /// not one it only claimed. Over TCP that is any address a connection
+    /// completes from. What the transport allows a source, and what it
+    /// holds against one, rests on this.
     fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
 
     /// The address this fabric accepts connections on.

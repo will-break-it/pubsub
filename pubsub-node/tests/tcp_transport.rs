@@ -204,6 +204,7 @@ async fn bind(n: u8, change: impl FnOnce(&mut Settings)) -> (Arc<TcpNetwork>, Ar
         listen: loopback(0),
         allow_private_addresses: settings.allow_private,
         limits: settings.limits,
+        jitter_seed: None,
     };
     let network = TcpNetwork::bind(
         config,
@@ -291,7 +292,13 @@ async fn a_different_deployment_yields_no_session() {
 // whatever it can sign.
 #[tokio::test]
 async fn an_unregistered_initiator_is_refused() {
-    let (a, b) = (Member::start(1).await, Member::start(2).await);
+    // The dialler does not wait before it dials again a peer it did not
+    // reach: that wait is not what is tested here.
+    let a = Member::start_with(1, |settings| {
+        settings.limits.backoff_base = Duration::ZERO;
+    })
+    .await;
+    let b = Member::start(2).await;
     a.knows(2, &b);
 
     a.send(&b.id, link_message(1, 2)).await;
@@ -520,6 +527,7 @@ async fn an_address_in_use_cannot_be_bound() {
         listen: taken,
         allow_private_addresses: true,
         limits: TransportLimits::default(),
+        jitter_seed: None,
     };
     let second = TcpNetwork::bind(
         config,
@@ -667,4 +675,52 @@ async fn a_node_with_no_room_does_not_take_one_more_session() {
     assert_eq!(a.connected(), std::slice::from_ref(&b.id));
     assert!(c.connected().is_empty());
     assert_eq!(b.network.stats().sessions_closed, 0);
+}
+
+// A node that did not reach a peer does not dial it again at once: what
+// it sends the peer meanwhile is dropped and counted, and no connection
+// is opened, though the peer is there by now. A session the peer opens
+// is taken all the same. How long the wait is, and what ends it, is
+// tested inside the crate.
+#[tokio::test]
+async fn a_peer_that_was_not_reached_is_not_dialled_again_at_once() {
+    let a = Member::start_with(1, |settings| {
+        // However long this run takes, the wait is not over.
+        settings.limits.backoff_base = Duration::from_secs(7_200);
+        settings.limits.backoff_max = Duration::from_secs(7_200);
+    })
+    .await;
+    a.registry.set(2, vec![endpoint(dead_port().await)]);
+    a.send(&identity(2), link_message(1, 2)).await;
+    until("the dial has failed", || {
+        a.network.stats().dials_failed == 1
+    })
+    .await;
+
+    // The peer is there now, and the node knows where.
+    let b = Member::start(2).await;
+    a.knows(2, &b);
+    b.knows(1, &a);
+    a.send(&b.id, link_message(1, 2)).await;
+    until("the send was dropped", || {
+        a.network.stats().dropped_outbound_backoff == 1
+    })
+    .await;
+    let stats = a.network.stats();
+    assert_eq!((stats.dials_failed, stats.sessions_established), (1, 0));
+    assert_eq!(b.network.stats().sessions_established, 0);
+
+    b.send(&a.id, link_message(2, 1)).await;
+    until("the peer's request arrived", || {
+        a.network.stats().frames_in == 1
+    })
+    .await;
+    a.send(&b.id, link_message(1, 2)).await;
+    until("and the node's own went on that session", || {
+        b.network.stats().frames_in == 1
+    })
+    .await;
+    let stats = a.network.stats();
+    assert_eq!((stats.dials_failed, stats.dropped_outbound_backoff), (1, 1));
+    assert_eq!(a.connected(), std::slice::from_ref(&b.id));
 }

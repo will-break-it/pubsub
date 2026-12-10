@@ -1,7 +1,8 @@
 //! What the transport remembers of those it has not let in, or will not
 //! for a while: the connections whose handshake is under way, how often a
-//! source opens connections and an identity opens sessions, and who is
-//! left alone after a violation.
+//! source opens connections and an identity opens sessions, who is left
+//! alone after a violation, and how long the node waits before it dials
+//! again what it did not reach.
 //!
 //! Nothing here does I/O or reads a clock. Time is a count of
 //! milliseconds the caller gives. Each structure is bounded in what it
@@ -18,9 +19,13 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha20Rng;
 use tokio::sync::oneshot;
 
-use super::limits::{Rate, TokenBucket};
+use super::limits::{backoff_delay, Rate, TokenBucket};
 use crate::peer::PeerId;
 
 /// Where a connection comes from, as the limits count it.
@@ -232,7 +237,6 @@ impl<K: Ord + Clone> Rates<K> {
 }
 
 /// What the transport remembers of those it holds no session with.
-#[derive(Default)]
 pub(super) struct Book {
     /// The connections whose handshake is under way, each with what
     /// tells its task that it lost its place.
@@ -243,6 +247,22 @@ pub(super) struct Book {
     pub(super) sessions: Rates<PeerId>,
     /// Who is left alone after a violation.
     pub(super) cooling: CoolOffs,
+    /// What was not reached, and until when it is not dialled again.
+    pub(super) backoff: Backoff,
+}
+
+impl Book {
+    /// An empty book. `jitter_seed` is the seed of the random part of
+    /// the waits between dials ([`Backoff::new`]).
+    pub(super) fn new(jitter_seed: Option<u64>) -> Self {
+        Self {
+            pending: Pending::default(),
+            accepts: Rates::default(),
+            sessions: Rates::default(),
+            cooling: CoolOffs::default(),
+            backoff: Backoff::new(jitter_seed),
+        }
+    }
 }
 
 /// Whom the node leaves alone for a while.
@@ -304,14 +324,155 @@ impl CoolOffs {
     }
 }
 
+/// What a dial did not reach.
+///
+/// An address and a name are kept under the peer they were dialled for:
+/// an entry of the registry is written by its operator, and can name an
+/// address where another peer listens. Were the address alone remembered,
+/// one registered peer could keep the node from dialling another.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Unreached {
+    /// The peer: by none of its endpoints, or by a session that did not
+    /// last.
+    Peer(PeerId),
+    /// One socket address of the peer: nothing answered there, or what
+    /// answered did not prove to be the peer.
+    Address(PeerId, SocketAddr),
+    /// One host name among the peer's endpoints, with its port, that did
+    /// not resolve.
+    Name(PeerId, String, u16),
+}
+
+/// How often something was not reached in a row, and until when it is
+/// left alone.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    failures: u32,
+    until: u64,
+}
+
+/// How long the node waits before it dials again what it did not reach:
+/// twice as long after each failure in a row, up to a most, and of that
+/// a part drawn at random between a half and the whole, so that the
+/// nodes that lost one peer do not all come back to it at one moment.
+///
+/// It remembers `at_most` entries. A failure is forgotten when the thing
+/// is reached, and some time after the wait it caused is over
+/// ([`prune`](Self::prune)). When the book is full, the entry whose wait
+/// ends soonest makes room.
+pub(super) struct Backoff {
+    jitter: ChaCha20Rng,
+    waits: BTreeMap<Unreached, Wait>,
+}
+
+impl Backoff {
+    /// A book whose random parts come from `seed`, or from the operating
+    /// system when there is none. The same seed and the same failures in
+    /// the same order give the same waits.
+    pub(super) fn new(seed: Option<u64>) -> Self {
+        let jitter = match seed {
+            Some(seed) => ChaCha20Rng::seed_from_u64(seed),
+            None => ChaCha20Rng::from_entropy(),
+        };
+        Self {
+            jitter,
+            waits: BTreeMap::new(),
+        }
+    }
+
+    /// The next random part: so many thousandths of a wait, between a
+    /// half and the whole. The failures of one dial share one.
+    pub(super) fn jitter(&mut self) -> u64 {
+        self.jitter.gen_range(500..=1_000)
+    }
+
+    fn make_room(&mut self, at_most: usize) {
+        while self.waits.len() >= at_most {
+            let soonest = self.waits.iter().min_by_key(|(_, wait)| wait.until);
+            let Some(soonest) = soonest.map(|(what, _)| what.clone()) else {
+                break;
+            };
+            self.waits.remove(&soonest);
+        }
+    }
+
+    /// `what` was not reached at `now_ms`. Returns until when it is left
+    /// alone: `permille` thousandths of `base` the first time, of twice
+    /// that the next, and so on up to `max`
+    /// ([`backoff_delay`]).
+    pub(super) fn failed(
+        &mut self,
+        what: Unreached,
+        permille: u64,
+        now_ms: u64,
+        (base, max): (Duration, Duration),
+        at_most: usize,
+    ) -> u64 {
+        let before = self.waits.get(&what).map_or(0, |wait| wait.failures);
+        let delay = backoff_delay(before, permille, base, max);
+        let delay = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        let wait = Wait {
+            failures: before.saturating_add(1),
+            until: now_ms.saturating_add(delay),
+        };
+        if at_most > 0 {
+            if !self.waits.contains_key(&what) {
+                self.make_room(at_most);
+            }
+            self.waits.insert(what, wait);
+        }
+        wait.until
+    }
+
+    /// `what` is left alone until `until_ms` at least, and that is no
+    /// failure of it.
+    pub(super) fn hold(&mut self, what: Unreached, until_ms: u64, at_most: usize) {
+        if let Some(wait) = self.waits.get_mut(&what) {
+            wait.until = wait.until.max(until_ms);
+        } else if at_most > 0 {
+            self.make_room(at_most);
+            let wait = Wait {
+                failures: 0,
+                until: until_ms,
+            };
+            self.waits.insert(what, wait);
+        }
+    }
+
+    /// `what` was reached: its failures are forgotten.
+    pub(super) fn reached(&mut self, what: &Unreached) {
+        self.waits.remove(what);
+    }
+
+    /// Until when `what` is left alone, if it is at `now_ms`.
+    pub(super) fn waits_until(&self, what: &Unreached, now_ms: u64) -> Option<u64> {
+        let wait = self.waits.get(what)?;
+        (now_ms < wait.until).then_some(wait.until)
+    }
+
+    /// Forgets what was left alone until `keep` ago or longer.
+    pub(super) fn prune(&mut self, now_ms: u64, keep: Duration) {
+        let keep = u64::try_from(keep.as_millis()).unwrap_or(u64::MAX);
+        self.waits
+            .retain(|_, wait| now_ms < wait.until.saturating_add(keep));
+    }
+
+    /// How many entries are remembered.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.waits.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::time::Duration;
 
     use proptest::prelude::*;
 
     use super::super::tests::identity;
-    use super::{CoolOffs, Cooled, Entered, Pending, Rates, Source};
+    use super::{Backoff, CoolOffs, Cooled, Entered, Pending, Rates, Source, Unreached};
     use crate::network::tcp::limits::Rate;
 
     fn source(n: u8) -> Source {
@@ -525,7 +686,194 @@ mod tests {
         assert_eq!(cooling.len(), 1, "a book of none remembers none");
     }
 
+    const SPAN: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+
+    /// The waits a book seeded with `seed` gives a peer that is not
+    /// reached `times` in a row, each failure at the end of the wait
+    /// before it, in milliseconds.
+    fn waits(seed: u64, times: usize) -> Vec<u64> {
+        let mut backoff = Backoff::new(Some(seed));
+        let peer = Unreached::Peer(identity(2));
+        let mut now = 0;
+        let mut all = Vec::new();
+        for _ in 0..times {
+            let jitter = backoff.jitter();
+            let until = backoff.failed(peer.clone(), jitter, now, SPAN, 8);
+            assert_eq!(backoff.waits_until(&peer, now), Some(until));
+            assert_eq!(backoff.waits_until(&peer, until - 1), Some(until));
+            assert_eq!(backoff.waits_until(&peer, until), None, "over at its end");
+            all.push(until - now);
+            now = until;
+        }
+        all
+    }
+
+    // The same seed gives the same waits, another seed others; each wait
+    // is between a half and the whole of one second doubled for every
+    // failure before it, and of a minute from the seventh on.
+    #[test]
+    fn the_waits_are_repeatable_under_a_seed_and_double_up_to_the_most() {
+        let first = waits(7, 10);
+        assert_eq!(first, waits(7, 10));
+        assert_ne!(first, waits(8, 10));
+        let whole = [
+            1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000, 60_000,
+        ];
+        for (wait, whole) in first.iter().zip(whole) {
+            assert!((whole / 2..=whole).contains(wait), "{wait} of {whole}");
+        }
+        // Not all at an edge: the random part is there.
+        assert!(first.iter().zip(whole).any(|(wait, whole)| *wait != whole));
+        assert!(first
+            .iter()
+            .zip(whole)
+            .any(|(wait, whole)| *wait != whole / 2));
+    }
+
+    // With no seed the random parts come from the operating system: two
+    // books do not give the same twenty.
+    #[test]
+    fn without_a_seed_two_books_differ() {
+        let draws = |backoff: &mut Backoff| (0..20).map(|_| backoff.jitter()).collect::<Vec<_>>();
+        let (mut one, mut other) = (Backoff::new(None), Backoff::new(None));
+        let (one, other) = (draws(&mut one), draws(&mut other));
+        assert_ne!(one, other);
+        assert!(one.iter().chain(&other).all(|j| (500..=1_000).contains(j)));
+    }
+
+    // A peer, each of its addresses and each of its names wait apart, and
+    // the same address under another peer is another entry.
+    #[test]
+    fn a_wait_is_keyed_by_identity_and_by_address() {
+        let mut backoff = Backoff::new(Some(1));
+        let addr: SocketAddr = "192.0.2.1:3001".parse().expect("an address");
+        let other: SocketAddr = "192.0.2.2:3001".parse().expect("an address");
+        let (a, b) = (identity(2), identity(3));
+        let at = Unreached::Address(a.clone(), addr);
+        backoff.failed(at.clone(), 1_000, 0, SPAN, 8);
+        assert_eq!(backoff.waits_until(&at, 999), Some(1_000));
+        for free in [
+            Unreached::Peer(a.clone()),
+            Unreached::Address(a.clone(), other),
+            Unreached::Address(b, addr),
+            Unreached::Name(a.clone(), "a.example".into(), 3001),
+        ] {
+            assert_eq!(backoff.waits_until(&free, 1), None, "{free:?}");
+        }
+        let name = Unreached::Name(a.clone(), "a.example".into(), 3001);
+        backoff.failed(name.clone(), 1_000, 0, SPAN, 8);
+        assert_eq!(backoff.waits_until(&name, 999), Some(1_000));
+        let elsewhere = Unreached::Name(a.clone(), "a.example".into(), 3002);
+        assert_eq!(backoff.waits_until(&elsewhere, 1), None);
+        // Each counts its own failures: the address a second time, the
+        // name still once.
+        assert_eq!(backoff.failed(at, 1_000, 1_000, SPAN, 8), 3_000);
+        assert_eq!(backoff.waits_until(&name, 1_000), None);
+        let peer = Unreached::Peer(a);
+        assert_eq!(backoff.failed(peer, 500, 1_000, SPAN, 8), 1_500);
+    }
+
+    // What is reached starts again from the first wait; what is held is
+    // left alone until then and has not failed.
+    #[test]
+    fn reaching_forgets_and_holding_is_no_failure() {
+        let mut backoff = Backoff::new(Some(3));
+        let peer = Unreached::Peer(identity(2));
+        for _ in 0..5 {
+            backoff.failed(peer.clone(), 1_000, 0, SPAN, 8);
+        }
+        assert_eq!(backoff.waits_until(&peer, 0), Some(16_000));
+        backoff.reached(&peer);
+        assert_eq!(backoff.waits_until(&peer, 0), None);
+        assert_eq!(backoff.failed(peer.clone(), 1_000, 0, SPAN, 8), 1_000);
+
+        backoff.hold(peer.clone(), 5_000, 8);
+        assert_eq!(backoff.waits_until(&peer, 4_999), Some(5_000));
+        backoff.hold(peer.clone(), 3_000, 8);
+        assert_eq!(backoff.waits_until(&peer, 4_999), Some(5_000), "not sooner");
+        // One failure before the hold, and still one: the next wait is
+        // the second.
+        assert_eq!(backoff.failed(peer, 1_000, 5_000, SPAN, 8), 7_000);
+
+        let fresh = Unreached::Peer(identity(4));
+        backoff.hold(fresh.clone(), 2_000, 8);
+        assert_eq!(backoff.waits_until(&fresh, 1_999), Some(2_000));
+        assert_eq!(
+            backoff.failed(fresh, 1_000, 2_000, SPAN, 8),
+            3_000,
+            "a hold is no failure"
+        );
+    }
+
+    // A failure is forgotten when the time given has passed since its
+    // wait ended, and not before; and the book holds so many, the entry
+    // whose wait ends soonest making room.
+    #[test]
+    fn failures_are_forgotten_with_time_and_the_book_is_bounded() {
+        let keep = Duration::from_secs(120);
+        let mut backoff = Backoff::new(Some(5));
+        let of = |n: u8| Unreached::Peer(identity(n));
+        let until = backoff.failed(of(1), 1_000, 0, SPAN, 2);
+        backoff.prune(until + 119_999, keep);
+        assert_eq!(backoff.len(), 1);
+        assert_eq!(
+            backoff.failed(of(1), 1_000, until + 119_999, SPAN, 2),
+            until + 119_999 + 2_000,
+            "remembered: the second wait"
+        );
+        backoff.reached(&of(1));
+        let until = backoff.failed(of(1), 1_000, 0, SPAN, 2);
+        backoff.prune(until + 120_000, keep);
+        assert_eq!(backoff.len(), 0);
+
+        let first = backoff.failed(of(1), 1_000, 0, SPAN, 2);
+        backoff.failed(of(2), 1_000, 10_000, SPAN, 2);
+        backoff.failed(of(3), 1_000, 20_000, SPAN, 2);
+        assert_eq!(backoff.len(), 2);
+        assert_eq!(backoff.waits_until(&of(1), first - 1), None, "made room");
+        assert!(backoff.waits_until(&of(2), 10_000).is_some());
+        assert!(backoff.waits_until(&of(3), 20_000).is_some());
+        // One that is remembered fails again: nobody makes room for it.
+        backoff.failed(of(3), 1_000, 20_000, SPAN, 2);
+        assert!(backoff.waits_until(&of(2), 10_000).is_some());
+        // A book of none remembers none, and still says how long.
+        let mut none = Backoff::new(Some(5));
+        assert_eq!(none.failed(of(1), 1_000, 0, SPAN, 0), 1_000);
+        none.hold(of(2), 9, 0);
+        assert_eq!(none.len(), 0);
+    }
+
     proptest! {
+        // Whatever the seed and however often something fails, each wait
+        // is at least a half of the base and at most the most.
+        #[test]
+        fn every_wait_is_within_its_bounds(seed in any::<u64>(), times in 1..40usize) {
+            for wait in waits(seed, times) {
+                prop_assert!((500..=60_000).contains(&wait));
+            }
+        }
+
+        // However failures, holds and successes come, the book holds no
+        // more than it may.
+        #[test]
+        fn the_book_of_waits_stays_within_its_bound(
+            steps in proptest::collection::vec((0..12u8, 0..3u8, 0..100_000u64), 0..200),
+        ) {
+            let mut backoff = Backoff::new(Some(1));
+            for (n, what, now) in steps {
+                let whom = Unreached::Peer(identity(n));
+                match what {
+                    0 => {
+                        let jitter = backoff.jitter();
+                        backoff.failed(whom, jitter, now, SPAN, 4);
+                    }
+                    1 => backoff.hold(whom, now, 4),
+                    _ => backoff.reached(&whom),
+                }
+                prop_assert!(backoff.len() <= 4);
+            }
+        }
+
         // However connections come and go, the table holds no more than
         // it may, no source more than a source may, and no identity is
         // claimed by more than two of the connections in it.

@@ -14,13 +14,15 @@
 //!   one fabric; the types of a TCP socket are named in that file only.
 //! - [`dial`] — which addresses may be dialled, and the dial: a peer's
 //!   endpoints from the registry in order, each address held to the address
-//!   policy, the dialling side of the handshake.
+//!   policy, the dialling side of the handshake, and the wait before what
+//!   was not reached is dialled again.
 //! - [`peer`] — the accepting side of the handshake, and the session that
 //!   follows a handshake of either side: a reader and a writer over the two
 //!   halves of a connection.
 //! - [`admission`] — what is remembered of those the node holds no
 //!   session with: the handshakes under way, how often a source and an
-//!   identity come, and who is left alone after a violation. No I/O.
+//!   identity come, who is left alone after a violation, and what a dial
+//!   did not reach. No I/O.
 //! - [`manager`] — the table that says which session, if any, the node
 //!   holds with each peer: which of two sessions with one peer stays, how
 //!   many sessions there are and which gives way to one more, and the
@@ -46,7 +48,9 @@
 //! alone for a while. The sessions a node holds are bounded in number:
 //! one more takes the place of the one longest idle, never that of a
 //! peer the node holds a link with, and a session that carries no link
-//! for a while is closed. The waiting between dials is not built yet.
+//! for a while is closed. A peer, an address or a name that a dial did
+//! not reach is left alone for a time that doubles with each failure in
+//! a row.
 
 pub(crate) mod admission;
 pub(crate) mod dial;
@@ -130,6 +134,11 @@ pub struct TcpConfig {
     pub allow_private_addresses: bool,
     /// The bounds of the transport.
     pub limits: TransportLimits,
+    /// The seed of the random part of the waits between dials. For
+    /// tests, which need the same waits every time; a node that runs
+    /// leaves it out, and the random parts come from the operating
+    /// system.
+    pub jitter_seed: Option<u64>,
 }
 
 /// Why a [`TcpNetwork`] could not be made.
@@ -274,7 +283,7 @@ impl<F: Fabric> Transport<F> {
             recovery_pace: Mutex::new(TokenBucket::new(limits.recovery_out_rate, 0)),
             stats: Counters::default(),
             window: Arc::new(InboundWindow::new(limits.inbound_window)),
-            book: Mutex::new(Book::default()),
+            book: Mutex::new(Book::new(config.jitter_seed)),
             partings: Semaphore::new(limits.max_closing_sessions),
             lookups: Arc::new(Semaphore::new(limits.max_name_lookups)),
             limits,
@@ -789,6 +798,10 @@ async fn maintain(shared: Arc<Shared>) {
         book.accepts.prune(now);
         book.sessions.prune(now);
         book.cooling.prune(now);
+        // A failure is remembered for as long again as the longest wait
+        // lasts, twice: what fails again within that waits longer.
+        let keep = shared.limits.backoff_max.saturating_mul(2);
+        book.backoff.prune(now, keep);
     }
 }
 

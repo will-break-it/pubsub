@@ -92,8 +92,10 @@
 //!   messages ahead of everything else, and writes what waits before a
 //!   node that shuts down closes. What a peer may send in a given time
 //!   is bounded, and a peer of which nothing is heard loses its session.
-//!   The limits on how many sessions there are are not built yet, and no
-//!   node is run on it yet.
+//!   The sessions it holds are bounded in number, and one more takes the
+//!   place of one that carries no link; a registered peer the node has no
+//!   use for is not answered; and what a dial did not reach is left alone
+//!   for a time that doubles. No node is run on it yet.
 //! - [`EpochContext`], [`EpochIndex`], [`EpochRandomness`] — the dissemination
 //!   epoch a node is in: its index and the randomness the gate and the pick
 //!   draw hash. A prototype-profile node's `u64` epoch nonce is the randomness

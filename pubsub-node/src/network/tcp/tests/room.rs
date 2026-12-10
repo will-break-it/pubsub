@@ -248,7 +248,8 @@ async fn a_linked_peer_is_taken_over_the_bound_and_never_told_busy() {
 
 // A session the node dialled is one its state asked for: it is taken
 // over the bound like that of a linked peer, and beyond the headroom it
-// is closed without a word and what waited for it is dropped.
+// is closed without a word, what waited for it is dropped, and the peer
+// waits like one that was not reached.
 #[tokio::test(start_paused = true)]
 async fn a_session_the_node_dialled_is_taken_over_the_bound() {
     let world = World::new();
@@ -276,6 +277,14 @@ async fn a_session_the_node_dialled_is_taken_over_the_bound() {
     assert_eq!(stats.sessions_refused_capacity, 1);
     assert_eq!(stats.dropped_outbound_dial_failed, 1);
     assert_eq!(world.held_by(1), 2, "nothing of the dial is left");
+
+    // And the node does not dial that peer again at once: it has no
+    // more room for it now than it had.
+    let connects = world.net.connects().len();
+    a.send(&identity(4), &link_message(1, 4)).await;
+    settle().await;
+    assert_eq!(a.stats().dropped_outbound_backoff, 1);
+    assert_eq!(world.net.connects().len(), connects);
 }
 
 // Of the sessions a node holds, so many may be ones a peer opened. One
