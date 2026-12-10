@@ -4810,3 +4810,47 @@ before), the other test binaries as they were, and the six of the pin
 with their recorded digests. The whole suite was run three times for
 these commits and F333 did not fail in them. `cargo doc` gives no
 warning. `Cargo.lock` is unchanged.
+
+## Addendum 55 — 2026-12-10 (found while WP27 was built: F337, F338)
+
+Numbered in the lane that built WP27. Two things about records and
+about the design of a later package, neither of them in the code of
+this one. What WP27 itself corrected while it was built is in
+`deviations.md`, section WP27 (W27-8, W27-11 and W27-16), and is not
+repeated here.
+
+- **F337 (MINOR; two records name different packages for `ctl`)** —
+  `design/PLAN.md` and `tasks.md` have `src/cli/ctl.rs` and "`ctl` exit
+  codes against an in-process node" in WP29 (T104, T105). ADR 0060
+  names WP30: in its head ("the devnet commands by WP29 and `ctl` by
+  WP30"), in its table of commands and in difference 1, and
+  `deviations.md` W25-4 follows it. Checked: by reading the four
+  places. Nothing is built from the ADR's line, and the plan is what a
+  package is built from. **Not resolved**: the lines are WP25's and
+  were left as they are; whichever package builds `ctl` amends the
+  ADR with what it built, and can correct the head then.
+
+- **F338 (not graded here; three errors of the runtime's design print
+  values of the configuration)** — appendix E 2.5 gives `RuntimeError`
+  the variants `Control { addr, source }` ("local interface {addr}:
+  …"), `AlreadyRunning(String)` ("a node is already running on {0}")
+  and `DataDir { path, source }`. The address, the socket's path and
+  the data directory are values of the node's configuration, and ADR
+  0060 has, since F320, "no refusal repeats a value of the file", for
+  the reason that a secret may have been written where a name belongs.
+  F334 held a path of the file to that rule. Checked: by reading the
+  appendix against the ADR; the appendix is older than the rule.
+  WP27's own errors were made to hold it (`deviations.md`, W27-8), so
+  `ControlError` gives the runtime no path to print. **Not resolved**:
+  the three variants are WP28's to build. Either they name the setting
+  and not its value, as `ControlError` and `TokenFileError` do, or the
+  owner decides that a path which the node has opened with success is
+  no longer the kind of value the rule is about. The note at WP28 in
+  `tasks.md` says so.
+
+Gates after the package: formatting clean; clippy clean with all
+targets and all features; 2,494 tests pass in the library (2,418
+before), 23 in `tests/control_interface.rs`, the other test binaries as
+they were, and the six of the pin with their recorded digests.
+`Cargo.lock` is unchanged. F333 did not fail in the runs made for these
+commits.
