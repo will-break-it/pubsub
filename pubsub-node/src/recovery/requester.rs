@@ -4917,6 +4917,45 @@ mod tests {
         assert_eq!(asks_of(&sweep), [(c, 0, 9)], "the turns go on");
     }
 
+    // As many linked peers as make a pass, all of them asked, do not end
+    // one either while the links of the epoch form: every linked peer
+    // was asked, and whoever linked so far is not every peer. When
+    // another links, three peers were asked without a message of the
+    // range and one is left: the pass ends as a pass of three does, and
+    // the pass after its rest asks the peer that was not asked.
+    #[test]
+    fn three_linked_peers_all_asked_do_not_end_a_pass_while_the_links_form() {
+        let [a, b, c, d] = [peer_of(1), peer_of(2), peer_of(3), peer_of(4)];
+        let three = Picks(vec![a.clone(), b.clone(), c.clone()]);
+        let four = Picks(vec![a.clone(), b.clone(), c.clone(), d.clone()]);
+        // The links have seven ticks, and a pass of three rests three.
+        let limits = short();
+        let ranges = [sought(stream(), &[(0, 9)])];
+        let mut requester = Requester::default();
+        for peer in [&a, &b, &c] {
+            let sweep = look(&mut requester, &ranges, 1, &limits, &three);
+            assert_eq!(asks_of(&sweep), [(peer.clone(), 0, 9)]);
+            assert!(sweep.ended.is_empty());
+            end_each_at(&mut requester, &sweep, RangeOutcome::Nothing, 1);
+        }
+        for now in 1..3 {
+            let sweep = look(&mut requester, &ranges, now, &limits, &three);
+            assert!(sweep.asks.is_empty(), "tick {now}");
+            assert!(sweep.ended.is_empty(), "tick {now}: the links form");
+        }
+
+        let sweep = look(&mut requester, &ranges, 3, &limits, &four);
+        assert!(sweep.asks.is_empty(), "three peers make a pass");
+        let ended: Vec<bool> = sweep.ended.iter().map(|ended| ended.first).collect();
+        assert_eq!(ended, [true]);
+        for now in 4..6 {
+            let sweep = look(&mut requester, &ranges, now, &limits, &four);
+            assert!(sweep.asks.is_empty(), "tick {now}: the range rests");
+        }
+        let sweep = look(&mut requester, &ranges, 6, &limits, &four);
+        assert_eq!(asks_of(&sweep), [(d, 0, 9)]);
+    }
+
     // A range whose pass ended without it is from then on the youngest of
     // its stream: when it is asked for again, the ranges nobody was asked
     // for yet come before it.
