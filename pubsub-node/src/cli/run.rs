@@ -113,7 +113,7 @@ pub async fn serve(config: NodeConfig, exit_on_stdin_eof: bool, out: &mut impl W
         "the node runs; it takes part once the chain's clock is read"
     );
     let reason = node.wait(exit_on_stdin_eof).await;
-    if let Some(refusal) = node.refusal() {
+    if let (StopReason::DeploymentRefused, Some(refusal)) = (reason, node.refusal()) {
         eprintln!("pubsub-node: the deployment is refused: {refusal}");
     }
     match reason {

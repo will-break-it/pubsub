@@ -188,6 +188,10 @@ pub enum ChainSection {
         /// The name of the environment variable that holds the indexer's
         /// bearer token. The token itself is never in the file.
         token_env: Option<String>,
+        /// The name of the environment variable that holds the second
+        /// indexer's bearer token. The first indexer's token is never sent
+        /// to the second, which another party may run.
+        secondary_token_env: Option<String>,
         /// How long the reader waits between two readings, a millisecond
         /// at the least.
         poll_interval: Duration,

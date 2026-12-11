@@ -158,6 +158,7 @@ fn preview_node() -> NodeConfig {
             url: "https://preview.koios.rest/api/v1".to_owned(),
             secondary_url: None,
             token_env: Some("KOIOS_TOKEN".to_owned()),
+            secondary_token_env: None,
             poll_interval: ms(5_000),
         },
         epoch: EpochConfig::default(),
@@ -455,7 +456,12 @@ fn the_every_key_file_states_every_key_but_those_of_a_cardano_network() {
         stated(&["chain"]),
         known(
             RawChain::KEYS,
-            &["indexer_url", "indexer_url_secondary", "indexer_token_env"]
+            &[
+                "indexer_url",
+                "indexer_url_secondary",
+                "indexer_token_env",
+                "indexer_token_env_secondary"
+            ]
         )
     );
     assert_eq!(stated(&["epoch"]), known(RawEpoch::KEYS, &[]));
@@ -660,6 +666,7 @@ fn a_devnet_needs_its_directory_and_takes_no_indexer_key() {
         ("indexer_url", "https://indexer.example"),
         ("indexer_url_secondary", "https://other.example"),
         ("indexer_token_env", "KOIOS_TOKEN"),
+        ("indexer_token_env_secondary", "OTHER_TOKEN"),
     ] {
         let error = refused(&with(DEVNET, &["chain", key], value));
         assert!(
@@ -742,6 +749,7 @@ fn an_indexer_over_plain_http_is_reached_at_a_loopback_address_only() {
             url: "http://127.0.0.1:8080".to_owned(),
             secondary_url: Some("http://[::1]:8081/api/v1".to_owned()),
             token_env: Some("KOIOS_TOKEN".to_owned()),
+            secondary_token_env: None,
             poll_interval: ms(5_000),
         }
     );
@@ -841,6 +849,55 @@ fn the_token_is_named_by_a_variable_and_never_stated() {
     // The key that would hold the token itself does not exist.
     let text = with(PREVIEW, &["chain", "indexer_token"], "secret");
     assert!(is_parse_error(&refused(&text)));
+}
+
+// The second indexer may be run by another party: it is sent a token of its
+// own, named apart, and never the first's. A token for a second indexer the
+// file does not name is a mistake.
+#[cfg(feature = "indexer")]
+#[test]
+fn a_second_indexer_has_its_own_token() {
+    let second = with(
+        PREVIEW,
+        &["chain", "indexer_url_secondary"],
+        "https://other.example",
+    );
+    let config = accepted(&with(
+        &second,
+        &["chain", "indexer_token_env_secondary"],
+        "OTHER_TOKEN",
+    ));
+    assert!(
+        matches!(&config.chain, ChainSection::Koios {
+            token_env: Some(first),
+            secondary_token_env: Some(other),
+            ..
+        } if first == "KOIOS_TOKEN" && other == "OTHER_TOKEN"),
+        "{:?}",
+        config.chain
+    );
+    // Without one, the second indexer is asked without a token.
+    assert!(matches!(
+        &accepted(&second).chain,
+        ChainSection::Koios {
+            secondary_token_env: None,
+            ..
+        }
+    ));
+    let lone = with(
+        PREVIEW,
+        &["chain", "indexer_token_env_secondary"],
+        "OTHER_TOKEN",
+    );
+    assert_eq!(invalid(&lone), "chain.indexer_token_env_secondary");
+    for name in ["", "1TOKEN", "OTHER-TOKEN"] {
+        let text = with(&second, &["chain", "indexer_token_env_secondary"], name);
+        assert_eq!(
+            invalid(&text),
+            "chain.indexer_token_env_secondary",
+            "{name:?}"
+        );
+    }
 }
 
 // A file that names the indexer is refused by a build that cannot read
@@ -2834,25 +2891,31 @@ fn arb_koios() -> impl Strategy<Value = Network> {
         address(),
         proptest::option::of(address()),
         proptest::option::of("[A-Z_][A-Z0-9_]{0,20}"),
+        proptest::option::of("[A-Z_][A-Z0-9_]{0,20}"),
         arb_millis(),
         any::<u32>(),
         arb_token(),
     )
-        .prop_map(|(url, secondary, token_env, poll_interval, magic, token)| {
-            (
-                ChainSection::Koios {
-                    url: url.to_owned(),
-                    secondary_url: secondary
-                        .filter(|secondary| *secondary != url)
-                        .map(str::to_owned),
-                    token_env,
-                    poll_interval,
-                },
-                Some(magic),
-                Some(token),
-                super::MIN_CARDANO_CONFIRMATION_DEPTH,
-            )
-        })
+        .prop_map(
+            |(url, secondary, token_env, secondary_token_env, poll_interval, magic, token)| {
+                let secondary_url = secondary
+                    .filter(|secondary| *secondary != url)
+                    .map(str::to_owned);
+                (
+                    ChainSection::Koios {
+                        url: url.to_owned(),
+                        secondary_token_env: secondary_token_env
+                            .filter(|_| secondary_url.is_some()),
+                        secondary_url,
+                        token_env,
+                        poll_interval,
+                    },
+                    Some(magic),
+                    Some(token),
+                    super::MIN_CARDANO_CONFIRMATION_DEPTH,
+                )
+            },
+        )
 }
 
 #[cfg(feature = "indexer")]
@@ -3038,6 +3101,7 @@ fn render(config: &NodeConfig) -> toml::Table {
             url,
             secondary_url,
             token_env,
+            secondary_token_env,
             poll_interval,
         } => {
             put(&["chain", "source"], "koios".into());
@@ -3050,6 +3114,12 @@ fn render(config: &NodeConfig) -> toml::Table {
             }
             if let Some(name) = token_env {
                 put(&["chain", "indexer_token_env"], name.clone().into());
+            }
+            if let Some(name) = secondary_token_env {
+                put(
+                    &["chain", "indexer_token_env_secondary"],
+                    name.clone().into(),
+                );
             }
             put(&["chain", "poll_interval_ms"], millis(*poll_interval));
         }

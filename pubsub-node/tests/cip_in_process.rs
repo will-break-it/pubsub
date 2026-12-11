@@ -729,8 +729,14 @@ async fn a_deep_rollback_that_changes_no_snapshot_changes_nothing() {
     let mut world = meshed(ChainKind::Memory, DatumPolicy::Open).await;
     world.advance_to(start_of(0) + 4).await;
     let height = world.chain_height();
+    let reads = world.reads_from_the_first_block();
     world.roll_back_to(height - 4);
     world.advance_to(start_of(0) + 8).await;
+    // Every reader noticed, and read the chain again from the start.
+    assert!(
+        world.reads_from_the_first_block() >= reads + world.members.len() as u64,
+        "every reader reads the chain again"
+    );
     for member in &world.members {
         assert_eq!(member.epoch(), Some(0));
         assert_eq!(member.node.epoch_status().phase, EpochPhase::Running);

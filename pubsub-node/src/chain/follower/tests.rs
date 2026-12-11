@@ -313,6 +313,9 @@ struct Script {
     /// What the source finds a beacon's descriptor to differ in from its
     /// network.
     mismatch: Option<String>,
+    /// Once this many ranges of transactions are answered, the source says
+    /// that its history changed from the height given.
+    rolled_back_after: Option<(usize, u64)>,
 }
 
 const AWAY: &str = "the source is away";
@@ -421,6 +424,15 @@ impl ChainSource for Source {
             upto,
         };
         self.ask(asked, Question::Transactions)?;
+        let rolled_back = {
+            let script = self.script();
+            script
+                .rolled_back_after
+                .filter(|(answers, _)| script.answers >= *answers)
+        };
+        if let Some((_, height)) = rolled_back {
+            return Err(ChainError::DeepRollback { height });
+        }
         let txs = self.chain().transactions(watched, after, upto)?;
         let mut script = self.script();
         if script.most_txs.is_some_and(|most| txs.len() > most) {
@@ -858,8 +870,9 @@ fn ranges(source: &Source) -> Vec<(u64, u64)> {
 // A source that answers no range with more than two transactions has the
 // whole history read in windows that halve at each refusal, from height
 // 0: what the follower makes of it is what it makes of the same chain
-// read at once. On the next poll no window is wider than the one last
-// answered, so no range is asked for again that the source refused.
+// read at once. On the next poll the windows go on from the width the
+// reader came to, and widen only after a run of answers, so the source
+// refuses at most one window in that many.
 #[test]
 fn a_range_the_source_refuses_as_too_large_is_read_in_halved_windows() {
     let mut reference = dense_world();
@@ -870,7 +883,7 @@ fn a_range_the_source_refuses_as_too_large_is_read_in_halved_windows() {
 
     assert_eq!(world.poll_told(1_000), whole);
     let asked = ranges(&world.source);
-    let refused = std::mem::take(&mut world.source.script().too_large);
+    let refused = world.source.script().too_large.clone();
     assert_eq!(
         refused.first(),
         Some(&(0, 9)),
@@ -898,10 +911,7 @@ fn a_range_the_source_refuses_as_too_large_is_read_in_halved_windows() {
         addresses_of(reference.core.registries())
     );
 
-    // The next blocks are read in windows no wider than half the last
-    // refused.
-    let (after, upto) = *refused.last().expect("a refusal");
-    let width = (upto - after) / 2;
+    // The next blocks are read in the windows the reader has come to.
     for n in 10..14_u8 {
         world.block(
             900 + 10 * u64::from(n),
@@ -911,10 +921,68 @@ fn a_range_the_source_refuses_as_too_large_is_read_in_halved_windows() {
         );
     }
     world.poll_told(1_100);
-    assert!(world.source.script().too_large.is_empty());
-    assert!(ranges(&world.source)
+    let asked = [asked, ranges(&world.source)].concat();
+    assert_widened_only_after_a_run(&asked, &world.source.script().too_large);
+}
+
+/// Of the ranges `asked` in turn, those the source `refused` come at the
+/// first read, before any was answered, or right after another refused,
+/// as the window halves, or after a run of answered windows: the reader
+/// widens only then.
+fn assert_widened_only_after_a_run(asked: &[(u64, u64)], refused: &[(u64, u64)]) {
+    let mut answered = None::<u32>;
+    for range in asked {
+        if refused.contains(range) {
+            if let Some(run) = answered.filter(|run| *run > 0) {
+                assert!(run >= 4, "widened after {run} answers: {asked:?}");
+            }
+            answered = Some(0);
+        } else {
+            answered = answered.map(|run| run + 1);
+        }
+    }
+}
+
+// A deep rollback met after some windows were read throws the whole read
+// away: the addresses it took in are not handed on.
+#[test]
+fn a_rollback_met_between_windows_hands_on_nothing_of_the_read() {
+    let mut world = dense_world();
+    world.source.script().most_txs = Some(2);
+    // The first window is answered twice, as the parameters name the
+    // registries; the second once, and the third meets the rollback.
+    world.source.script().rolled_back_after = Some((4, 5));
+    let seen = world.poll_at(1_000);
+    assert!(world.source.script().answers >= 4, "windows were answered");
+    assert_eq!(seen, vec![rolled_back(5)]);
+}
+
+// After a stretch dense with registrations has narrowed the windows, a
+// sparse stretch is read in windows that widen again.
+#[test]
+fn after_a_dense_stretch_the_windows_widen_again() {
+    let mut world = dense_world();
+    world.source.script().most_txs = Some(2);
+    world.poll_at(1_000);
+    let refused = std::mem::take(&mut world.source.script().too_large);
+    let (after, upto) = *refused.last().expect("a refusal");
+    let narrowest = (upto - after) / 2;
+    world.source.asked();
+    for n in 0..64_u64 {
+        world.block(1_000 + n, Vec::new());
+    }
+
+    world.poll_at(1_100);
+    let asked = ranges(&world.source);
+    let widest = asked
         .iter()
-        .all(|(after, upto)| upto - after <= width));
+        .map(|(after, upto)| upto - after)
+        .max()
+        .expect("ranges asked");
+    assert!(widest >= 8 * narrowest, "{asked:?}");
+    assert!(world.source.script().too_large.is_empty());
+    // Far fewer requests than blocks.
+    assert!(asked.len() < 32, "{asked:?}");
 }
 
 // After a deep rollback the chain is read again from height 0, in the
@@ -927,15 +995,14 @@ fn after_a_deep_rollback_the_history_is_read_again_in_windows() {
     let read = addresses_of(world.core.registries());
     world.source.chain().rollback_to(8);
     let b9 = world.block(995, Vec::new());
-    world.source.asked();
-    world.source.script().too_large.clear();
+    let before = ranges(&world.source);
 
     let seen = world.poll();
     assert_eq!(seen.first(), Some(&rolled_back(9)));
     assert!(seen.contains(&healthy(b9)));
     let asked = ranges(&world.source);
     assert_eq!(asked.first().map(|(after, _)| *after), Some(0));
-    assert!(world.source.script().too_large.is_empty());
+    assert_widened_only_after_a_run(&[before, asked].concat(), &world.source.script().too_large);
     let mut without_nine = read;
     without_nine.remove(&key(9));
     assert_eq!(addresses_of(world.core.registries()), without_nine);

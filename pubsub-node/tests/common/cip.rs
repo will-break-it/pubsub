@@ -36,6 +36,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -204,13 +205,17 @@ pub enum ChainKind {
     Memory,
 }
 
-/// A chain in memory that several readers share.
+/// A chain in memory that several readers share, and how many times its
+/// readers have asked for the transactions from its first block.
 #[derive(Clone)]
-struct SharedMemory(Arc<Mutex<MemoryChain>>);
+struct SharedMemory {
+    chain: Arc<Mutex<MemoryChain>>,
+    from_the_first: Arc<AtomicU64>,
+}
 
 impl SharedMemory {
     fn with<R>(&self, ask: impl FnOnce(&mut MemoryChain) -> R) -> R {
-        ask(&mut self.0.lock().expect("no test panics with the chain"))
+        ask(&mut self.chain.lock().expect("no test panics with the chain"))
     }
 }
 
@@ -243,6 +248,9 @@ impl ChainSource for SharedMemory {
         after: u64,
         upto: u64,
     ) -> Result<Vec<ChainTx>, ChainError> {
+        if after == 0 {
+            self.from_the_first.fetch_add(1, Ordering::SeqCst);
+        }
         self.with(|chain| chain.transactions(watched, after, upto))
     }
 
@@ -288,9 +296,10 @@ impl Chain {
                     unix_ms: SYSTEM_START_MS,
                     slot_length_ms: SLOT_MS,
                 };
-                Self::Memory(SharedMemory(Arc::new(Mutex::new(MemoryChain::new(
-                    anchor, network,
-                )))))
+                Self::Memory(SharedMemory {
+                    chain: Arc::new(Mutex::new(MemoryChain::new(anchor, network))),
+                    from_the_first: Arc::new(AtomicU64::new(0)),
+                })
             }
         }
     }
@@ -567,6 +576,16 @@ impl World {
             panic!("a devnet is not rolled back by the tests");
         };
         shared.with(|chain| chain.tip().expect("a tip").height)
+    }
+
+    /// How many times the world's readers have asked a chain in memory for
+    /// the transactions from its first block: once each when it begins to
+    /// read, and again each time it reads the chain again from the start.
+    pub fn reads_from_the_first_block(&self) -> u64 {
+        let Chain::Memory(shared) = &self.chain else {
+            panic!("a devnet is not counted by the tests");
+        };
+        shared.from_the_first.load(Ordering::SeqCst)
     }
 
     /// A chain in memory loses its blocks above `height`; the blocks of

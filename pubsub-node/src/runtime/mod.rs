@@ -570,9 +570,12 @@ fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
             url,
             secondary_url,
             token_env,
+            secondary_token_env,
             ..
         } => {
-            let client = |url: &String| {
+            // Each indexer is sent its own token, if any: the first's is
+            // never sent to the second, which another party may run.
+            let client = |url: &String, token_env: &Option<String>| {
                 let mut koios = crate::chain::KoiosConfig::new(
                     url.clone(),
                     config.deployment.network_magic.unwrap_or_default(),
@@ -583,13 +586,13 @@ fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
                 }
                 Ok::<_, RuntimeError>(crate::chain::KoiosClient::new(koios)?)
             };
-            let first = client(url)?;
+            let first = client(url, token_env)?;
             // A clone shares the genesis it read: one answers for the
             // chain, the other for the nonces.
             let (source, nonces): (Box<dyn ChainSource>, Box<dyn LedgerNonceSource>) =
                 match secondary_url {
                     Some(secondary) => {
-                        let second = client(secondary)?;
+                        let second = client(secondary, secondary_token_env)?;
                         (
                             Box::new(CrossChecked::new(first.clone(), second.clone())),
                             Box::new(CrossChecked::new(first, second)),

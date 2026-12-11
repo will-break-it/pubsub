@@ -81,6 +81,7 @@ table! {
         indexer_url: Option<String>,
         indexer_url_secondary: Option<String>,
         indexer_token_env: Option<String>,
+        indexer_token_env_secondary: Option<String>,
         poll_interval_ms: Option<u64>,
     }
 }

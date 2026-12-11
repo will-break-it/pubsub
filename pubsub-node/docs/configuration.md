@@ -101,7 +101,8 @@ of it is a key of this file, and a file that states one is refused.
 | `devnet_clock` | no | `"system"` (default) or `"chain-log"`: where a devnet node takes the time from. Refused with `"koios"`. |
 | `indexer_url` | with `"koios"` | The address of the indexer. Refused with `"devnet"`. |
 | `indexer_url_secondary` | no | The address of a second indexer, asked so that the first is checked. It must be another address than `indexer_url`: see below. Refused with `"devnet"`. |
-| `indexer_token_env` | no | The **name** of the environment variable that holds the indexer's token: letters, digits and underscores, not beginning with a digit, 128 characters at most. Refused with `"devnet"`. |
+| `indexer_token_env` | no | The **name** of the environment variable that holds the indexer's token: letters, digits and underscores, not beginning with a digit, 128 characters at most. Sent to `indexer_url` only. Refused with `"devnet"`. |
+| `indexer_token_env_secondary` | no | The **name** of the environment variable that holds the second indexer's token, written as `indexer_token_env` is. Without it the second indexer is asked without a token: the first indexer's is never sent to it. Refused without `indexer_url_secondary`, and with `"devnet"`. |
 | `poll_interval_ms` | no | How long the reader waits between two readings of the chain. Default 200 with a devnet, 5,000 with an indexer. |
 
 An indexer's address is `https://…`, or `http://…` to a loopback address
@@ -119,7 +120,7 @@ choosing two indexers run by two parties is the operator's part.
 
 With a second indexer the node takes from the chain only what both
 indexers say alike: the blocks, the transactions at the registries, the
-clock and the ledger's epoch nonces. Where they differ the node holds, as
+ledger's epoch nonces, and the clock when the node first reads it. Where they differ the node holds, as
 when an indexer does not answer, and its status says that the sources
 disagree; it goes on once they agree again. It reads as far as the lower
 of the two tips.

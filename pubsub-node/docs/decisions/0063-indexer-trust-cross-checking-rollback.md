@@ -47,9 +47,12 @@ schedule land after the cutoff of an epoch it changes.
    `chain.indexer_url_secondary` the node reads both through
    `CrossChecked<A, B>` (`src/chain/cross_check.rs`), which takes an answer
    only where both give it: the block at a height (height, slot and hash),
-   the full result of a range of transactions, the clock (both anchors
-   place every slot at the same time), whether a beacon's descriptor is the
-   network's, and the nonce of a ledger epoch. Where they differ the answer
+   the full result of a range of transactions, the clock when the node
+   first reads it (both anchors place every slot at the same time), whether
+   a beacon's descriptor is the network's, and the nonce of a ledger epoch.
+   Each indexer is sent its own bearer token, named by its own key
+   (`chain.indexer_token_env_secondary` for the second): the second may be
+   another party's, and is never sent the first's. Where they differ the answer
    is `ChainError::Unavailable("sources disagree on …")`, on which the node
    holds as on any source that does not answer. The tip is the lower of
    the two. A nonce one has and the other not yet is not had.
@@ -89,8 +92,11 @@ schedule land after the cutoff of an epoch it changes.
 
 7. **A source may bound the transactions it answers at once.** The chain
    reader asks for its ranges in windows of heights, which it halves when
-   the source answers `RangeTooLarge`, down to one block; it keeps the
-   width it last used, so a range the source refused is not asked again.
+   the source answers `RangeTooLarge`, down to one block, and doubles
+   after four windows answered in a row. A stretch of the chain dense with
+   registrations does not keep the reader at narrow windows for good, and
+   a source that refuses a width is asked for it again at most once in
+   four answers.
 
 ## As built by WP38
 
@@ -100,14 +106,24 @@ design documents; in short:
 - The rules of item 5 are checked by the chain reader, not by the runtime
   before the node starts: the parameter output is first known to the
   reader, after the start (ADR 0060, W28-1, reads the clock anchor after
-  the local interface is bound). The node is told nothing it would act on
-  before the refusal, which comes at the first poll that reads the
-  parameters.
-- A deployment the node does not take part in was, before WP38, a
-  deployment whose epochs were `ParameterUnreadable`, on which the node
-  held. It is now refused and the node stops.
+  the local interface is bound). The refusal comes in the poll that first
+  reads the parameters, before any epoch is given to the node; the
+  addresses of the registrations read in that poll are handed on before
+  it, so the node may admit a session from a registered peer in the
+  moment before it stops.
+- A deployment that breaks a rule of item 5 was, before WP38, a deployment
+  whose epochs were `ParameterUnreadable`, on which the node held; the
+  test beacon off a devnet was one. It is now refused and the node stops.
+  Parameters whose schedule cannot be read, and the ledger's beacon on a
+  devnet, which has no ledger nonces, still leave the epochs unreadable,
+  and the node holds.
 - `ChainSource::beacon_mismatch` is the source's answer to the descriptor
   check, `None` for a devnet and a chain in memory.
+- The indexer's endpoints are still those of its published interface,
+  not confirmed against an instance (ADR 0054; `tasks.md`, T133a, open).
+  The wiring of this ADR is built and tested against the recorded answers
+  under `tests/fixtures/koios/`, and is not for use on a public network
+  before that check.
 
 ## Consequences
 
@@ -116,7 +132,9 @@ design documents; in short:
   disagree holds until they agree, and an operator who sees
   `sources disagree` in the status has to find out which one lies.
 - A node reads a long history in many requests where an indexer bounds its
-  answers; it does so once, and once again after a deep rollback.
+  answers: at the first poll, and again after a deep rollback. The windows
+  widen again over sparse stretches, at the cost of a refused request now
+  and then.
 - A deployment set up with parameters that break a rule cannot be joined
   by any node of this version: it has to be deployed again. The rules are
   the ones under which the randomness and the schedule are safe; a node

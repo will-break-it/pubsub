@@ -312,6 +312,11 @@ fn chain_section(raw: RawChain, base: &Path, build: Build) -> Result<ChainSectio
                 raw.indexer_token_env.is_some(),
                 source,
             )?;
+            forbid(
+                "chain.indexer_token_env_secondary",
+                raw.indexer_token_env_secondary.is_some(),
+                source,
+            )?;
             let dir = raw
                 .devnet_dir
                 .ok_or_else(|| missing("chain.devnet_dir", source))?;
@@ -353,10 +358,20 @@ fn chain_section(raw: RawChain, base: &Path, build: Build) -> Result<ChainSectio
             if let Some(name) = &raw.indexer_token_env {
                 check_env_name("chain.indexer_token_env", name)?;
             }
+            if let Some(name) = &raw.indexer_token_env_secondary {
+                if secondary_url.is_none() {
+                    return Err(invalid(
+                        "chain.indexer_token_env_secondary",
+                        "names the token of a second indexer, and chain.indexer_url_secondary names none",
+                    ));
+                }
+                check_env_name("chain.indexer_token_env_secondary", name)?;
+            }
             Ok(ChainSection::Koios {
                 url,
                 secondary_url,
                 token_env: raw.indexer_token_env,
+                secondary_token_env: raw.indexer_token_env_secondary,
                 poll_interval: poll_interval.unwrap_or(KOIOS_POLL_INTERVAL),
             })
         }

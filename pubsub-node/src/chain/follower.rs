@@ -245,6 +245,10 @@ pub enum FollowerOutput {
 type BuildSnapshot =
     fn(&RegistryView, DeploymentId, Slot) -> Result<RegistrySnapshot, SnapshotError>;
 
+/// How many windows of one width the source answers in a row before the
+/// reader asks for windows twice as wide.
+const WIDEN_AFTER: u32 = 4;
+
 /// Reads one deployment from a chain source, poll by poll. See the
 /// [module documentation](self).
 pub struct FollowerCore {
@@ -263,12 +267,15 @@ pub struct FollowerCore {
     /// The last confirmed block read. `None` before the first poll and
     /// while the chain is read again from its start.
     horizon: Option<BlockRef>,
-    /// How many blocks one range of transactions spans at most: `None`
-    /// until the source refused a range as too large, and from then the
-    /// width it last answered, halved at each refusal. Kept for good, also
-    /// across a deep rollback: the source that refused a width refuses it
-    /// again.
-    window: Option<u64>,
+    /// How many blocks one range of transactions spans at most, and how
+    /// many windows of that width the source has answered in a row: `None`
+    /// until the source refused a range as too large. The width halves at
+    /// each refusal and doubles after [`WIDEN_AFTER`] answers in a row, so
+    /// that a stretch of the chain dense with registrations does not keep
+    /// the reader at narrow windows over the sparse stretches after it,
+    /// while a source that refuses a width is asked for it again at most
+    /// once in that many answers.
+    window: Option<(u64, u32)>,
     /// The beacon, the cutoff margin and the least notice of the
     /// parameters last found to keep the rules of the beacon.
     checked: Option<(BeaconSource, u64, u64)>,
@@ -650,12 +657,15 @@ impl FollowerCore {
         };
         // The range is read in windows of heights: as one, until the
         // source refuses a range as too large, and from then in windows
-        // that halve at each refusal down to one block. The horizon moves
+        // that halve at each refusal down to one block, and widen again
+        // after a run of answers. The horizon moves
         // with each window read, so what was read stays read whatever the
         // next window meets.
         let mut took_in = false;
         let read = self.ingest_windows(source, (after, floor), target, &mut took_in);
-        if took_in {
+        // A read that met a deep rollback is thrown away whole: what it
+        // took in is not handed on.
+        if took_in && !matches!(read, Err(Interrupted::RolledBack(_))) {
             self.take_view(out);
         }
         read
@@ -676,7 +686,7 @@ impl FollowerCore {
         loop {
             let width = self
                 .window
-                .map_or(target - from, |window| window.min(target - from));
+                .map_or(target - from, |(window, _)| window.min(target - from));
             let upto = from + width;
             let block = confirmed_block(source, upto, from, floor)?;
             if upto > from {
@@ -688,11 +698,25 @@ impl FollowerCore {
                     }
                     Ok(None) => {}
                     Err(Interrupted::TooLarge(_)) if width > 1 => {
-                        self.window = Some(width / 2);
+                        self.window = Some((width / 2, 0));
                         continue;
                     }
                     Err(error) => return Err(error),
                 }
+                self.window = self.window.map(|(window, answered)| {
+                    // A window cut short by the target says nothing of
+                    // whether a wider one would be answered.
+                    let answered = if width == window {
+                        answered + 1
+                    } else {
+                        answered
+                    };
+                    if answered >= WIDEN_AFTER {
+                        (window.saturating_mul(2), 0)
+                    } else {
+                        (window, answered)
+                    }
+                });
             }
             self.horizon = Some(block);
             if upto == target {
