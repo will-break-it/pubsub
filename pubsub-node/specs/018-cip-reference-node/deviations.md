@@ -11242,3 +11242,144 @@ points; changed in `5dba7fd`, F408 kept.
 
 **Counts.** 2,983 tests where 2,957 were after WP35; the six of the pin
 pass with their recorded digests.
+
+## WP29 — Devnet tooling
+
+Starting commit `b190f10`. ADR 0061 is the package's decision record,
+with a section "As built by WP29". It builds the devnet
+(`src/devnet/{mod,tx,ledger,log_clock,writer}.rs`), the commands `devnet
+init | tx | tick | show` and `ctl` (`src/cli/{devnet,ctl,mod}.rs`), and
+lifts the runtime's refusal of the chain-log clock (`src/runtime/mod.rs`).
+Beyond the plan's file list it changed `src/chain/devnet.rs` and
+`src/chain/mod.rs` (`DevnetChain::hold`, `Held`; W29-7), made two
+describing functions of `src/runtime/mod.rs` crate-visible (the chain's
+and a key file's refusal without a path), and added
+`tests/devnet_tools.rs` (a node on the chain-log clock, in process). No
+dependency changed and `Cargo.lock` is as it was; the six pin tests pass
+with their recorded digests.
+
+### W29-1 — the shapes of the library
+
+Appendix E 2.8 gives the builders `&Manifest` and `DevnetLedger::scan` a
+`ChainError`. Built:
+- the builders take `&tx::Registries` (the three script hashes and the
+  operator), which a test makes without a manifest;
+  `Manifest::registries()` gives it;
+- `update_node` takes the epoch it is made in (`now: EpochIndex`), to
+  check that the topics it lists are live then;
+- `DevnetLedger::scan` and `init` answer `DevnetError`, whose variants are
+  the devnet's own (`Exists`, `Spec`, `Manifest`, `Chain`, `Config`,
+  `Key`, `Tx`, `Unrecorded`), each without a path; a chain's refusal is
+  described as `run` describes it (ADR 0060);
+- `init` takes the clock it writes the genesis at (`&Arc<dyn WallClock>`);
+- `TxError` has, beside the rules of DESIGN 16.2, `NoParameters`,
+  `AlreadyRegistered`, `NotOperator`, `NotWithdrawing`, `ClaimTooEarly`
+  and `NotEnding`: what a validator refuses for a reason of its own;
+- the operator's transactions are made by `devnet::transact` (W29-7), the
+  devnet is read by `devnet::read`.
+
+### W29-2 — the commands
+
+Appendix E 2.2 is followed, with these differences:
+- `devnet up` is WP30's, with the harness it serves;
+- `devnet tx claim-node --node` is added: the builder exists, and a
+  withdrawn node's entry has to be closable;
+- `devnet tick --slots` takes 1 or more, and `register-node --topics` is
+  required: a tick of none and a registration on no topic are refused
+  anyway;
+- `ctl --token-file` names a TCP interface's token file beside
+  `--socket`; with `--config` it is read from `[control]`;
+- `ctl publish` prints the node's answer whole, `duplicate` included;
+- `ctl wait` waits for a node that does not listen yet, trying again every
+  50 ms within its deadline (on TCP the token file has to exist, which a
+  node writes at its first start); every connection has a deadline of
+  10 s; `publish --retry-ms` tries again at every change of the node's
+  status and gives up, with the refusal, when the node closes the
+  connection;
+- exit code 2 also for a token file (`ctl`) and a key file (`devnet tx
+  register-node`), as for every file the operator fixes (ADR 0060).
+
+### W29-3 — the claim's epoch
+
+DESIGN 16.2 has `retire_node` set `claimable_from = current epoch +
+withdrawal_delay`. That lets a deposit be claimed during an epoch whose
+snapshot holds the node active (F412). Built as the CIP and the contract's
+requirement (N4; appendix E, C-N6) have it: `max(e_wait + delay, e_last +
+1)`, where `e_wait` is the first epoch that starts at or after the
+retirement and `e_last` the last epoch whose start is less than
+`min_notice` slots after it (`tx::claimable_from`).
+
+### W29-4 — the genesis
+
+DESIGN 16.1 and appendix E 2.8 append the genesis "at the slot the clock
+reads when `init` runs". Read at every record, a clock that moves while
+the genesis is written put the last entries of a large or fast devnet
+after the first epoch's cutoff (F413). Built: the chain of the genesis is
+opened with a clock held at its start, so every record is at slot 0
+(`s0 = 0`, the slot of `system_start_unix_ms`). The first epoch starts at
+slot 4 and its cutoff is slot 1, as DESIGN 16.1 has it; appendix E 2.8
+says the cutoff is at `s0`, which the formula of the cutoff (start − lead
+− margin) does not give.
+
+### W29-5 — derivations and the manifest
+
+- With `--seed`, the devnet's identifier is the first 16 bytes of the key
+  seed of role `"devnet"`, index 0; appendix E 2.8 gives no derivation of
+  it.
+- Each `--publisher alias=i` is one fresh key, held by node `i`; an alias
+  is 1 to 32 letters, digits, `-` and `_`, and not 64 hexadecimal digits.
+- The manifest's `clock` is `ManifestClock` (`system`, `chain-log`).
+- With `--seed`, the keys, the identifier and the chain's records are the
+  same at every run; `genesis.toml` holds the start time, which is not.
+
+### W29-6 — what `node.toml` states
+
+- `node.worker_threads = 2`; `chain.poll_interval_ms` 200 on the system's
+  clock, 20 on the log's, so a tick is read soon.
+- `[transport.limits]`: `max_pending_per_source = 4(n + 1)` and
+  `accept_rate_per_source = [16n, 2n]` for `n` nodes, since every node of
+  the devnet is one source to every other (the note of WP28).
+- `profile.population_max = max(40, nodes + ghosts)`.
+- The tick-counted keys of `[recovery]` are scaled to the slot,
+  `ceil(default · 1000 / slot_ms)`, when a slot is not a second.
+- `recovery.fresh_start = true` for a devnet of one node (DESIGN 16.1); a
+  lone node publishes once its first catch-up round has run its course,
+  `catchup_fallback_ticks + request_timeout_ticks` slots into its first
+  epoch.
+
+### W29-7 — the operator's lock
+
+Appendix E has the commands open the chain, read and append. Two
+operators at once lost manifest entries and spent one fuel input twice
+(F414), and a transaction was checked against one slot and written at a
+later one (F415). Built: `DevnetChain::hold` takes the chain's lock and
+gives a `Held`, which reads and appends (`Held::submit_at`) without taking
+it again; `devnet::transact` reads the manifest, the registries, the slot
+and the fuel, builds, appends at that slot and writes the manifest, all
+while the lock is held. The manifest is written to a per-process
+temporary file, flushed and renamed into place. A transaction written
+whose manifest is not is `DevnetError::Unrecorded`, which names what the
+manifest misses (F430). `Held::chain()` gives the chain itself, through
+which an append would wait for the lock the `Held` has (F435).
+
+### W29-8 — the tests
+
+T104 asks for "`ctl` exit codes against an in-process node". The exit
+codes are of the binary, so the tests run `pubsub-node run` and `ctl` as
+processes (`tests/cli_commands.rs`, module `ctl`); `tests/devnet_tools.rs`
+runs a node on the chain-log clock in process. `ctl publish --retry-ms`
+giving up when the node goes away has no test: the test cannot know that
+the first refusal came before the shutdown (F431).
+
+### W29-9 — the chain-log clock
+
+The refusal of `chain.devnet_clock = "chain-log"` (W28-2) is lifted: the
+runtime opens the devnet with `LogClock`, and ADR 0060 says so in a note
+"Since WP29".
+
+### W29-10 — the review
+
+The review found three major points (the claim's epoch, the genesis's
+slots, two operators at once) and the check of the fixes none; what each
+point was and what changed is in `analysis.md`, addenda 64 (F412 to F428)
+and 65 (F429 to F435).

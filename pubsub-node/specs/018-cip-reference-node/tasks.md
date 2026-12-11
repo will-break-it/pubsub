@@ -3351,7 +3351,15 @@ devnet. `chain::follower::deployment_refusal(parameters, network)` says whether 
 datum would be refused, and a test of the tooling can hold every
 deployment it writes to it.
 
-- [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
+**As built** (`deviations.md`, WP29; ADR 0061, "As built by WP29"): the
+builders take `tx::Registries` (W29-1); `retire_node` sets the CIP's
+`claimable_from`, not DESIGN 16.2's (W29-3); the genesis is written at
+slot 0 whatever the clock does (W29-4); every `devnet tx` reads, builds
+and writes under the chain's lock (`devnet::transact`, W29-7); `devnet up`
+is WP30's; `claim-node` and `ctl --token-file` are added (W29-2). The
+`ctl` exit codes are tested against a node run as a process (W29-8).
+
+- [x] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`
       validates; every genesis entry is in the epoch 0 snapshot (cutoff `s0 +
       1`); each builder's refusals, including a claim before `claimable_from`
@@ -3359,17 +3367,17 @@ deployment it writes to it.
       of builder transactions the ledger scan equals the registry index's
       view; `LogClock` never goes back and `tick` appends exactly one record;
       `ctl` exit codes against an in-process node.
-- [ ] T105 [US6] Implement. Scope: DESIGN 16.1, 16.2, 16.3; App E 2.8. `devnet
+- [x] T105 [US6] Implement. Scope: DESIGN 16.1, 16.2, 16.3; App E 2.8. `devnet
       init | tx | tick | show` and `ctl`. Files:
       `src/devnet/{mod,tx,ledger,log_clock}.rs`, `src/cli/{devnet,ctl}.rs`,
       `src/lib.rs`, `tests/cli_commands.rs`,
       `docs/decisions/0061-local-devnet-and-process-tests.md`,
       `docs/running-a-devnet.md`.
-- [ ] T106 [US6] Write ADR 0061 (Local devnet and process tests) in
+- [x] T106 [US6] Write ADR 0061 (Local devnet and process tests) in
       `docs/decisions/0061-local-devnet-and-process-tests.md`, in the existing
       ADR format, with the decision summarised in DESIGN 19, and add it to
       `docs/decisions/README.md`.
-- [ ] T107 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T107 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: not touched. Record any
@@ -3386,6 +3394,30 @@ deployment it writes to it.
 **Note**: the 40 s bound is measured at the end of the package and recorded in
 `analysis.md`; it is not a test assertion, because no assertion may depend on
 wall-clock time (`analysis.md`, C1).
+
+**Note (from WP29)**: what the harness finds (`deviations.md`, W29-1 to
+W29-8; ADR 0061; `docs/running-a-devnet.md`). `devnet::init(dir, &spec,
+&wall)` writes a devnet and returns its `Manifest`: `nodes[i].config` is
+node `i`'s `node.toml` relative to the directory, `nodes[i].control` its
+socket (`unix:node-<i>/data/control.sock`, relative), `topics[k].id` the
+topic's hex. With `base_port: 0` every node binds a port of the
+system's choosing and registers no endpoint: `devnet up` (or the harness)
+registers it with `devnet tx update-node --endpoint` once the start-up
+line gives the port, and the change reaches the nodes at the first epoch
+whose cutoff is after it. On a chain-log devnet nothing happens without a
+tick: `devnet::tick(&chain_dir, n)` appends one, and `devnet::transact`
+writes at the slot of the last record, so a transaction moves no time.
+The genesis is at slot 0, the first epoch starts at slot 4 (cutoff 1).
+A lone node publishes about `catchup_fallback_ticks +
+request_timeout_ticks` (15) slots into its first epoch; a node of a
+larger devnet, once a catch-up round with its peers has sufficed. `ctl
+wait` waits for a node that does not listen yet; `ctl publish --retry-ms`
+tries again at each status change, so a test that ticks never polls.
+Every write to the chain takes its lock, `chain.lock`, for as long as a
+command reads, builds and writes; a harness that appends ticks from
+several threads is ordered by it. `src/cli/devnet.rs` has a
+`DevnetCommand` without `Up`; `run_at` takes the wall clock `init` writes
+at.
 
 **Note (from WP16)**: for `degraded_hold`. While `chain.log` is renamed
 away every question to the chain is `ChainError::Io` of kind `NotFound`, and
@@ -4506,6 +4538,16 @@ chain in its status, the disagreement in the log only (`analysis.md`,
 F408): the review of the operator's view decides whether the anchor's
 fault goes into the status. T133a, the check of the indexer reader against
 an instance, is still open and comes before any use on a public network.
+
+**Note (from WP29)**: two corrections of the design wait for this
+package's pass over the documents (`deviations.md`, W29-3, W29-4): DESIGN
+16.2's `claimable_from = current epoch + withdrawal_delay` is the CIP's
+`max(e_wait + delay, e_last + 1)` as built, and appendix E 2.8's first
+cutoff "at `s0`" is `s0 + 1`. `docs/running-a-devnet.md` is the
+operator's guide to a devnet, and `docs/local-interface.md` does not yet
+mention `ctl`. Two limits that stay (`analysis.md`, F433,
+F435): `wait` on a TCP interface ends at once before the node's first
+start, and `Held::chain` can be appended through.
 
 **Note (with App F)**: WP40 to WP43 were added after this package was
 numbered and are built before it. `docs/cip-feedback.md` also carries what

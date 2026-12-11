@@ -5806,3 +5806,87 @@ changed is in `deviations.md`, W38-8, and the commit `5dba7fd`.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 2,983 tests pass, the six of the pin with their
 recorded digests.
+
+## Addendum 64 — 2026-12-11 (the review of WP29: F412–F428)
+
+The review read the package's diff (`9b80c69`, `55fe1df`) against the
+tasks, DESIGN 16, appendix E and the contract's requirements, ran the
+commands and made mutation experiments. The fixes are `b6983d3`.
+
+- **F412 (MAJOR; the claim's epoch)** — `retire_node` set `claimable_from`
+  to the current epoch plus the delay, so a node retired after a cutoff
+  could claim its deposit in an epoch whose snapshot holds it. Resolved:
+  `max(e_wait + delay, e_last + 1)` (W29-3), with a table of cases.
+- **F413 (MAJOR; the genesis on a moving clock)** — the records took the
+  clock's slot at each write; `--nodes 64 --ghosts 1024 --slot-ms 1` put
+  the tip at slot 625, past the first cutoff. Resolved: the genesis is
+  written at one slot (W29-4), with a test on a clock that moves at every
+  reading.
+- **F414 (MAJOR; two operators at once)** — 12 parallel `create-topic`:
+  5 succeeded, the chain held 6 topics and the manifest 2; the rest spent
+  one fuel input twice. Resolved: the lock (W29-7), with a test of 8 at
+  once.
+- **F415 (MINOR; the notice checked at an earlier slot)** — Resolved: the
+  record is written at the slot the builder checked (W29-7), and the
+  command prints it.
+- **F416 (MINOR; a token file was exit 1)** — Resolved: 2.
+- **F417 (MINOR; `register-node --key` was exit 1)** — Resolved: 2,
+  without the path.
+- **F418 (MINOR; `ctl wait` before the node listens)** — Resolved: it
+  waits (W29-2).
+- **F419 (MINOR; no deadline on a connection)** — Resolved: 10 s.
+- **F420 (MINOR; a retry past the node's end)** — Resolved: the retry
+  gives up when the node closes the connection. The phase `stopped`, which
+  the review proposed, is lifted by an epoch, and is waited through.
+- **F421 (MINOR; `ctl --config` printed the path)** — Resolved.
+- **F422 (MINOR; the departures unrecorded)** — Resolved: W29-1 to W29-10.
+- **F423 (MINOR; mutations that survived)** — an update that resets a
+  withdrawal, the notice's last slot, a command's slot held at the anchor.
+  Resolved: a test of each, each shown to fail with the mutation.
+- **F424 (MINOR; promises untested)** — the deadline of `--retry-ms`
+  (exit 4), concurrency, a claim after a cutoff. Resolved: tests. The
+  retry test may find the tick already made; it passes either way and
+  the deadline test covers the waiting.
+- **F425 (MINOR; the guide)** — `ctl` takes no alias, the example order,
+  "every node is in it", "the same at every run". Resolved.
+- **F426 (NIT; `show` on the system's clock)** — the slot of the last
+  record, which can be long past. Resolved: the guide says so.
+- **F427 (NIT; "W29-n" in ADR 0061)** — Resolved.
+- **F428 (NIT; the cutoff of the first epoch)** — DESIGN 16.1 says `s0 +
+  1`, appendix E 2.8 `s0`. Recorded (W29-4): the formula gives `s0 + 1`.
+
+Gates after the fixes: formatting clean; clippy clean with all targets
+and all features; 3,017 tests pass, the six of the pin with their
+recorded digests.
+
+## Addendum 65 — 2026-12-11 (the check of the fixes of the WP29 review: F429–F435)
+
+The fixes (`b6983d3`) were checked; each of their tests was run with its
+fix reverted, in a copy. F412 to F415, F418, F421 and F423 hold as fixed;
+what changed after the check is in `966e266`.
+
+- **F429 (MINOR; the `e_last` term untested)** — with a delay of 1 it
+  never decided a case of the table, and an off-by-one survived; two
+  comments were wrong. Resolved: two cases where it decides, comments
+  corrected.
+- **F430 (MINOR; a manifest not written)** — the topic was on the chain,
+  its identifier said nowhere, and a temporary file left. Resolved:
+  `DevnetError::Unrecorded` names it, the file is removed, with a test.
+- **F431 (MINOR; the retry's end untested)** — Kept: the end is now the
+  node closing the connection (F420), and a test cannot order the first
+  refusal before the shutdown without a signal the node does not give.
+- **F432 (MINOR; the new exit codes untested)** — Resolved: a missing
+  token file, none on TCP, a missing key file, each exit 2 without the
+  path.
+- **F433 (MINOR; `wait` on TCP before the first start)** — the token file
+  does not exist yet and `wait` ends at once. Kept, and said in `ctl`'s
+  documentation: a devnet's nodes listen on Unix sockets.
+- **F434 (NIT; the system's slot never before the chain's)** — Resolved: a
+  test.
+- **F435 (NIT; `Held::chain` can append)** — an append through it waits
+  for the held lock, and fails after 5 s. Kept, and documented; a hold of
+  more than 10 s is taken for a lock left behind, as for `append`.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 3,019 tests pass, the six of the pin with their
+recorded digests.

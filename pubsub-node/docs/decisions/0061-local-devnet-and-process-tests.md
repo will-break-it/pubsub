@@ -80,21 +80,29 @@ is slow: what it asserts is a race.
 
 ## As built by WP29
 
-`deviations.md`, W29-1 to W29-n, records where the build differs from the
-design documents; in short:
+`deviations.md`, W29-1 to W29-10, records where the build differs from
+the design documents; in short:
 
 - `devnet up` is WP30's, with the process harness it serves.
-- `devnet tx claim-node` is added: the builder exists and a withdrawn
-  node's entry has to be closable from the command line.
-- `ctl` takes `--token-file` beside `--socket`, for a TCP interface
-  named without its configuration file.
+- A retirement makes the deposit claimable from `max(e_wait + delay,
+  e_last + 1)`: after the next epoch to start plus the delay, and after
+  every epoch whose snapshot may already hold the node active, as the CIP
+  has it (W29-3). DESIGN 16.2's "current epoch plus the delay" let a
+  deposit go during an epoch the node still served.
+- The genesis is written at slot 0, the slot of its start, however long
+  it takes to write (W29-4).
+- Every `devnet tx` reads the manifest and the registries, builds, and
+  writes the transaction and the manifest while it holds the chain's lock
+  (`DevnetChain::hold`, `devnet::transact`), so operators that run at once
+  are written one after the other, and a transaction is written at the
+  slot its rules were checked at (W29-7).
+- `devnet tx claim-node` is added; `ctl` takes `--token-file` beside
+  `--socket`; `ctl wait` waits for a node that does not listen yet; a key
+  file and a token file are exit code 2 (W29-2).
 - A publisher key is one per `--publisher alias=<node>`; an alias is 1 to
-  32 letters, digits, `-` and `_`.
-- The manifest is written to a temporary file and renamed into place, so
-  that `create-topic`, which adds the topic to it, leaves the old manifest
-  or the new one.
+  32 letters, digits, `-` and `_` (W29-5).
 - The chain-log clock, refused by `run` until this package (ADR 0060,
-  W28-2), is built.
+  W28-2), is built (W29-9).
 
 ## Consequences
 
