@@ -5728,3 +5728,81 @@ the commit `dc7d398`.
 Gates after the change: formatting clean; clippy clean with all
 targets and all features; 2,957 tests pass, the six of the pin with
 their recorded digests.
+
+## Addendum 62 — 2026-12-11 (the review of WP38: F393–F401)
+
+The review read `2d17fbe` and `48fc639` (the ledger-nonce wiring, the
+cross-check, the deployment's rules, the windowed reads, ADR 0063)
+against DESIGN 10.3, 11.7 to 11.9, 15.3 and 19, appendix B (2.8, R-B2,
+R-B3) and the notes at WP38. It confirmed F395 by turning the rollback
+check off in a copy. What was changed is in `deviations.md`, W38-8, and
+the commit `e6a8ae2`.
+
+- **F393 (MAJOR; the first indexer's token went to the second)** — the
+  one token variable was read for both clients, and the guide asks for
+  two indexers run by two parties. Resolved: a key of its own for the
+  second (W38-2), and a test that each indexer sees only its token.
+- **F394 (MINOR; the runtime's wiring untested)** — no test started a
+  node over an indexer, so the lifted refusal, `CrossChecked` in
+  `chain_parts` and the nonce source were not run. Resolved:
+  `tests/runtime_indexers.rs` over two stubs. The refusals of the margin,
+  the descriptor and the test beacon stay tested below the runtime
+  (W38-7).
+- **F395 (MINOR; a rollback test that could not fail)** — the rollback
+  that changes no snapshot passed with rollbacks not noticed. Resolved:
+  the test counts the readers' reads from the first block.
+- **F396 (MINOR; the window never widened)** — one dense stretch kept the
+  reader at one block for good. Resolved: the window doubles after four
+  answers in a row (W38-5), with a test.
+- **F397 (NIT; a read cut short by a rollback handed on its addresses)**
+  — Resolved, with a test.
+- **F398 (NIT; a refusal printed on a signal)** — the refusal was printed
+  whenever one was held, also when a signal stopped the node and the
+  exit was 0. Resolved: printed only when it is the reason.
+- **F399 (NIT; ADR 0063 said more than the code)** — that the node is
+  told nothing before the refusal, that every broken deployment is now
+  refused, and nothing of T133a. Resolved in the ADR's "As built".
+- **F400 (NIT; the guide said the clock is cross-checked throughout)** —
+  it is compared once, at start. Resolved.
+- **F401 (MINOR; no records)** — the W38 entries, the note at W28-2 and
+  the ticks were missing. Resolved by this addendum's commit.
+
+## Addendum 63 — 2026-12-11 (the check of the fixes of the WP38 review: F402–F411)
+
+The fixes (`e6a8ae2`) were checked; each of their tests was run with its
+fix reverted, in a copy. F393, F397 and F398 hold as fixed; what was
+changed is in `deviations.md`, W38-8, and the commit `5dba7fd`.
+
+- **F402 (MINOR; a race in the two-indexer test)** — it waited for a
+  request and then asserted the clock was read, which is cleared only
+  after the answer is parsed; a stub slow to answer failed it. Resolved:
+  the test waits for the node to read the clock.
+- **F403 (MINOR; the rollback count was not per reader)** — each reader
+  reads the first range twice as the registries are named, so the
+  count could grow with three readers of five noticing. Resolved: each
+  reader is counted apart, and each must grow.
+- **F404 (MINOR; the window helper did not hold the rule)** — it counted
+  requests, not windows, with a literal 4, and nothing tested that a
+  window cut short does not count. Resolved: windows counted against
+  `WIDEN_AFTER`, and a test of the cut-short windows; each shown to fail
+  with the rule broken.
+- **F405 (NIT; a refusal of one block left the run counted)** —
+  Resolved.
+- **F406 (MINOR; the missing token variable unnamed)** — with two
+  variables, `TokenEnv` did not say which, and named a key that does
+  not exist. Resolved: it carries the key, with a test.
+- **F407 (NIT; the token variables set by each test)** — set once for
+  the binary.
+- **F408 (NIT; the disagreement on the clock shows only as starting)** —
+  the anchor's fault goes to the log, and the status has no chain while
+  the node starts. Kept: the guide and the ADR say so; a status of the
+  anchor is left to WP39's review of the operator's view.
+- **F409 (NIT; the guide said the status names the disagreement)** —
+  true once the node reads the chain, not for the clock. Resolved.
+- **F410 (NIT; the ADR's timing of a refusal)** — a refusal can follow
+  given epochs after a rollback that changes the parameters. Resolved.
+- **F411 (NIT; the guide spoke of one token)** — Resolved.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 2,983 tests pass, the six of the pin with their
+recorded digests.

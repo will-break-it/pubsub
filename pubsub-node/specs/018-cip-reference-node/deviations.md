@@ -10773,6 +10773,9 @@ Each of those packages lifts its refusal; `tasks.md` has a note at each.
 The follower gets no ledger-nonce source (`None`) until WP38, and the
 check `min_notice ≥ max_cutoff_lead + cutoff_margin` is WP38's as the
 note at this package says.
+*Since WP38*: the refusal of `chain.indexer_url_secondary` is lifted, the
+follower gets the indexer as its nonce source (W38-6), and the check of
+`min_notice` is made by the follower and stops the node (W38-3).
 
 ### W28-3 — exit code 2 for every refusal the operator fixes in a file
 
@@ -11088,4 +11091,154 @@ W35-8 broader than its risk (F391) and `docs/configuration.md` saying
 more than the code does (F392); changed in `dc7d398`.
 
 **Counts.** 2,957 tests where 2,922 were after WP28; the six of the pin
+pass with their recorded digests.
+
+## WP38 — Ledger-nonce wiring, cross-check, rollback hardening
+
+Starting commit `58b33e0`. ADR 0063 is the package's decision record,
+with a section "As built by WP38". It builds `CrossChecked`
+(`src/chain/cross_check.rs`), the descriptor check of the indexer reader
+(`src/chain/koios.rs`), the windowed reads and the check of the
+deployment's rules in the follower (`src/chain/follower.rs`), the ledger
+nonces and the second indexer in the runtime (`src/runtime/mod.rs`), and
+the refusal's exit (`src/cli/run.rs`). Beyond the plan's file list it
+changed `src/chain/source.rs` (`ChainSource::beacon_mismatch`),
+`src/config/{raw,mod,validate}.rs` (W38-2), `docs/configuration.md`, and
+the test support in `tests/common/` (the indexer stub moved there from
+`tests/koios_reader.rs`). No dependency changed and `Cargo.lock` is as it
+was; the six pin tests pass with their recorded digests.
+
+### W38-1 — what the cross-check compares, and what it takes
+
+DESIGN 11.9 asks that a second source's answers agree. Built as
+`CrossChecked<A, B>`, a `ChainSource` and a `LedgerNonceSource`:
+- the block at a height and the full result of a range of transactions
+  must be equal; the network must be one;
+- the clock is compared when the anchor is read, once, at start: the two
+  anchors must have one slot length and place every slot at the same
+  time;
+- the tip is the lower of the two, so that what is confirmed is
+  confirmed on both;
+- the nonce of a ledger epoch is had when both have it and agree; one
+  that one source has and the other not yet is not had;
+- a descriptor is a mismatch if either source finds it one.
+A disagreement is `ChainError::Unavailable("sources disagree on …")`,
+on which the node holds as on any source that does not answer. A
+disagreement on the clock leaves the node starting, with no chain status
+(F408).
+
+### W38-2 — each indexer its own token
+
+DESIGN's configuration (15.2) has one `indexer_token_env`. Sent to
+both indexers, the first's token would reach the second, which another
+party may run (F393). Built: a key `chain.indexer_token_env_secondary`,
+refused without `chain.indexer_url_secondary` and with a devnet; each
+indexer is sent its own token or none. `RuntimeError::TokenEnv` names
+the key whose variable is not set (F406).
+
+### W38-3 — the deployment's rules are the follower's, and stop the node
+
+DESIGN 15.3 steps 5 and 10 check the beacon at start-up, and the note at
+this package put the check in `start_with` after the anchor is read.
+Built in the follower, which is where the parameter output is first
+read (W28-1): when it reads parameters whose beacon, cutoff margin or
+least notice differ from those last found sound, it refuses the
+deployment (`deployment_refusal`, and the source's
+`beacon_mismatch`, W38-4) if
+- the beacon is the deterministic test beacon off a devnet;
+- the cutoff margin is below the beacon's floor;
+- `min_notice` is below `max_cutoff_lead(beacon, cutoff_margin)`
+  (appendix B, R-B3; equality is taken);
+- the descriptor is not the network's.
+It says why as `FollowerOutput::Refused`, last, and asks nothing more;
+the loop ends with the reason, and the runtime stops the node with
+`StopReason::DeploymentRefused`, which `run` prints and exits 2 for.
+Appendix E 2.5 gives 2 to `Config` and `Key` only; 2 here by the
+criterion of W28-3, a value the operator (or the deployer) changes.
+
+Before WP38 the test beacon off a devnet left every epoch
+`ParameterUnreadable` and the node held; it is now refused. Parameters
+whose schedule cannot be read, and the ledger beacon on a devnet, which
+has no nonce source, still leave the epochs unreadable, and the node
+holds. The addresses of the registrations read in the poll of the
+refusal are handed on before it. After a deep rollback that changes the
+parameters, the refusal can come after epochs were given.
+
+### W38-4 — the descriptor check
+
+Appendix B 2.8 compares a ledger descriptor with the network. Built as
+`koios::descriptor_mismatch(beacon, genesis, tip)`: the length of a
+ledger epoch, the stabilisation window `⌈4k·den/num⌉` in integers, and
+where the descriptor places the tip against the ledger epoch and slot
+the indexer states. `ChainSource::beacon_mismatch` answers it, `None` by
+default (a devnet and a chain in memory have no ledger descriptor to
+hold to). The Koios endpoints are still unconfirmed against an instance
+(T133a, open); the check is tested against the recorded genesis and tip.
+
+### W38-5 — windows that halve and widen again
+
+The note from the review of WP37 has the follower halve a window on
+`RangeTooLarge`, and T134 asks that it "not ask for the same range again
+on the next poll". Built: the window halves at each refusal, down to one
+block, and doubles after four windows (`WIDEN_AFTER`) answered in a row
+at its width; a window cut short by the target does not count, and a
+refusal ends the run. A width kept for good would hold the reader at one
+block after a single dense stretch (F396), so a source may be asked
+again for a width it refused, at most once in four answers. The horizon
+moves with each window, the addresses are handed on once a poll, and a
+read cut short by a deep rollback hands none on (F397).
+
+### W38-6 — the ledger nonces
+
+The runtime gives the follower the indexer as its nonce source (a clone
+of the client, which shares the genesis it read), through `CrossChecked`
+with a second indexer. A devnet has none. W28-2's refusal of
+`chain.indexer_url_secondary` is lifted.
+
+### W38-7 — tests
+
+Library: `src/chain/cross_check/tests.rs` (agreement, a differing block
+hash and transaction list, the lower tip, the clocks, the nonces, a
+refusal of either source),
+`src/chain/koios.rs` (the descriptor of the network, and each way one
+differs), `src/chain/follower/tests.rs` (each rule refused and the
+deployments of the tests taken, `min_notice` equal to the lead taken,
+the halved and widened windows, a rollback met between windows, a
+rollback read again in windows, the loop that ends with the reason).
+Integration: `tests/cip_in_process.rs` (a ledger epoch boundary whose
+nonce comes late, a deep rollback that changes no snapshot and one that
+changes the running snapshot), `tests/runtime_start.rs` (a deployment
+whose `min_notice` breaks R-B3 stops a running node with exit 2, its
+reason carrying no path), `tests/runtime_indexers.rs` (a node over two
+stub indexers, each asked with its own token; held when their clocks
+disagree; a token variable that is not set named by its key),
+`tests/koios_reader.rs` (the descriptor against the recorded genesis and
+tip), `src/config/tests.rs` (the second token's key).
+
+The in-process tests run on a chain in memory of a Cardano network, as
+the ledger beacon needs, with a confirmation depth of 0: the floor of 10
+on a Cardano network is the configuration's, which these tests do not
+read. The refusals of the margin, the descriptor and the test beacon on
+a Cardano network are tested at the follower and the reader, not with a
+running node; the running node's refusal is the same path, tested with
+R-B3 on a devnet.
+
+Shown to fail: each fix of the review and of its check was reverted in
+a copy and its test failed (W38-8).
+
+### W38-8 — the review, its check, and what was changed
+
+The review (`analysis.md`, addendum 62, F393 to F401) found the first
+indexer's token sent to the second (F393), the runtime's wiring without
+a test (F394), a rollback test that passed with rollbacks not noticed
+(F395), a window that never widened (F396), addresses of a read a
+rollback cut short handed on (F397), a refusal printed when a signal
+stopped the node (F398), ADR 0063 and the guide saying more than the
+code (F399, F400) and these records missing (F401); changed in
+`e6a8ae2`. The check (addendum 63, F402 to F411) found a race in the
+two-indexer test (F402), a rollback count that was not per reader
+(F403), a window helper that did not hold the rule (F404), and smaller
+points; changed in `5dba7fd`, F408 kept.
+
+**Counts.** 2,983 tests where 2,957 were after WP35; the six of the pin
 pass with their recorded digests.

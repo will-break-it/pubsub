@@ -3341,6 +3341,16 @@ and the bound port; SIGINT and SIGTERM are the node's from the start.
 `runtime::start_with` takes `StartParts { chain, also_notify }` for an
 in-process node of a test.
 
+**Note (from WP38)**: a node refuses a deployment whose parameters break a
+rule of its beacon and stops with exit 2 (`deviations.md`, W38-3). The
+parameters the tooling writes keep them: `min_notice` at least
+`max_cutoff_lead(beacon, cutoff_margin)` (for the deterministic beacon,
+`lead + cutoff_margin`), the margin at least the beacon's floor
+(`epoch::check_cutoff_margin`), and the deterministic beacon only on a
+devnet. `chain::deployment_refusal(parameters, network)` says whether a
+datum would be refused, and a test of the tooling can hold every
+deployment it writes to it.
+
 - [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`
       validates; every genesis entry is in the epoch 0 snapshot (cutoff `s0 +
@@ -4324,7 +4334,16 @@ rollback (ADR 0053). `without_randomness` in `src/chain/follower.rs` maps
 `DescriptorMismatch` and `MarginBelowFloor` to `ParameterUnreadable` for
 the epoch; nothing produces either yet.
 
-- [ ] T134 [US8] Tests first, failing for the right reason before T135:
+**As built** (`deviations.md`, WP38; ADR 0063, "As built by WP38"): the
+rules of the beacon are checked by the follower when it reads the
+parameters, not by `start_with`, and a refused deployment stops a running
+node with exit 2 (W38-3); each indexer has its own token, under
+`chain.indexer_token_env_secondary` (W38-2); the window widens again
+after four answers, so the "same range" of T134 may be asked again once
+in four (W38-5). T133a is still open: the wiring is tested against the
+recorded answers only.
+
+- [x] T134 [US8] Tests first, failing for the right reason before T135:
       `CrossChecked` passes agreement and turns a differing block hash or
       transaction list into `Unavailable`, on which the node holds; the
       runtime refuses a margin below the floor, a descriptor that does not
@@ -4342,7 +4361,7 @@ the epoch; nothing produces either yet.
       transactions reads the whole history, from height 0 and after a
       deep rollback, in windows it halves on that answer, and does not ask
       for the same range again on the next poll.
-- [ ] T135 [US8] Implement. Scope: DESIGN 10.3 (rules), 11.7 (deep rollback),
+- [x] T135 [US8] Implement. Scope: DESIGN 10.3 (rules), 11.7 (deep rollback),
       11.9, 15.3 (steps 5 and 10). Files:
       `src/chain/{cross_check,follower,mod}.rs`, `src/runtime/mod.rs`,
       `src/config/validate.rs`, `tests/cip_in_process.rs`,
@@ -4353,12 +4372,12 @@ the epoch; nothing produces either yet.
       floor. Added after the review of WP37: the follower asks for its
       ranges in windows of heights and halves a window on
       `ChainError::RangeTooLarge` (the note from the review of WP37, above).
-- [ ] T136 [US8] Write ADR 0063 (Indexer trust, cross-checking and rollback
+- [x] T136 [US8] Write ADR 0063 (Indexer trust, cross-checking and rollback
       handling) in
       `docs/decisions/0063-indexer-trust-cross-checking-rollback.md`, in the
       existing ADR format, with the decision summarised in DESIGN 19, and add
       it to `docs/decisions/README.md`.
-- [ ] T137 [US8] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T137 [US8] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: not touched. Record any
@@ -4454,6 +4473,16 @@ epoch inputs are not recovery state and go beside it, not in it; the
 same way of writing, and `pubsub_node::chain::Durability`, serve them.
 A refusal names the file within its directory and no path (ADR 0060).
 
+**Note (from WP38)**: the rules of the deployment's beacon are checked in
+the follower's poll (`FollowerCore::check_deployment`; `deviations.md`,
+W38-3), when it reads parameters other than those last found sound. A
+frozen epoch carries parameters forward without a poll that reads them:
+the parameters it carries were checked when they were read, and a
+`Freeze` that took parameters from elsewhere (an imported snapshot) has
+to check them with `chain::deployment_refusal` itself. A refused
+deployment ends the follower's loop, and the runtime stops the node
+(`StopReason::DeploymentRefused`); `Freeze` is no answer to a refusal.
+
 - [ ] T153 [US11] Tests first: the derived randomness vector; the frozen
   install, the late freezer, the return to the chain, the interleaving
   property, the pin, the epoch store (PLAN, WP43)
@@ -4468,6 +4497,15 @@ A refusal names the file within its directory and no path (ADR 0060).
 
 **Story**: US9 · **Depends on**: WP36, WP38, WP42, WP43 · **Size**: M ·
 **ADR**: none
+
+**Note (from WP38)**: the operator documents say that the indexer is
+trusted for confirmed history (ADR 0063), what a second indexer checks and
+that it has its own token (`docs/configuration.md` has the keys), and that
+a node whose two indexers disagree on the clock stays starting with no
+chain in its status, the disagreement in the log only (`analysis.md`,
+F408): the review of the operator's view decides whether the anchor's
+fault goes into the status. T133a, the check of the indexer reader against
+an instance, is still open and comes before any use on a public network.
 
 **Note (with App F)**: WP40 to WP43 were added after this package was
 numbered and are built before it. `docs/cip-feedback.md` also carries what
