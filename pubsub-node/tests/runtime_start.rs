@@ -1225,6 +1225,18 @@ async fn a_kept_epoch_is_exported_and_a_node_pinned_to_it_runs_frozen_on_it() {
         "{err}"
     );
 
+    // Pinned to the epoch it kept, with another snapshot: none is kept.
+    let wrong = Some((installed.index.get(), [0xee; 32]));
+    let refused = refused_with(
+        config::load(&devnet.config_file(0, &freezing(wrong))).expect("a configuration"),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(refused, RuntimeError::PinnedEpochMissing),
+        "{refused}"
+    );
+
     // A node pinned to it: refused without the file, started with it.
     let pin = Some((installed.index.get(), installed.snapshot_digest));
     let pinned = config::load(&devnet.config_file(1, &freezing(pin))).expect("a configuration");

@@ -352,8 +352,10 @@ Delivery on the stream is at most once, and in the order of the cursors.
 {"event":"chain_conflict","cursor":21,"topic":"…","publisher":"…","sequence":7,"message":"…","parent_claimed":"…","predecessors":["…"]}
 {"event":"equivocation","cursor":22,"topic":"…","publisher":"…","sequence":7,"first":"…","second":"…"}
 {"event":"catch_up_completed","cursor":23,"topic":"…","epoch":12,"asked":3,"answered":2}
+{"event":"frozen_entered","cursor":24,"epoch":13,"snapshot_digest":"…","pinned":false}
+{"event":"frozen_left","cursor":25,"epoch":15}
 {"event":"lagged","missed":120}
-{"event":"unknown","cursor":24}
+{"event":"unknown","cursor":26}
 ```
 
 (Each event is one line; the first is broken here to fit the page.)
@@ -394,6 +396,15 @@ Delivery on the stream is at most once, and in the order of the cursors.
 - **`catch_up_completed`**: the node has asked its peers what they hold
   of the topic, in the dissemination epoch `epoch`: `asked` peers, of
   which `answered` did.
+- **`frozen_entered`**: the node went on in a frozen epoch, `epoch`, on
+  the snapshot `snapshot_digest` of the last epoch the chain gave; with
+  `pinned`, on a pinned checkpoint
+  ([configuration](configuration.md#frozen-epochs)). Not told again at
+  the frozen epochs that follow.
+- **`frozen_left`**: the node installed `epoch` from the chain and runs on
+  the chain's epochs again.
+- These two are about the node and not a topic: they are told on every
+  stream, whatever topics it names.
 - **`unknown`**: a notification this version of the protocol has no line
   for. Keep its cursor and go on. A client should treat an event whose
   name it does not know in the same way.
@@ -420,7 +431,8 @@ connection.
 ```
 {"node_id":"…","phase":"running",
  "epoch":{"index":6,"start_slot":120,"end_slot":140,"eta":"…","snapshot_digest":"…"},
- "now_slot":133,"overrun_slots":null,"chain":"healthy","horizon_height":812,"registered":true,
+ "now_slot":133,"overrun_slots":null,"frozen":null,"chain":"healthy","horizon_height":812,
+ "registered":true,
  "topics":[{"topic":"…","members":5,"bucket_count":1,"population_in_range":true,"policy":"open",
             "retention":3,"links":[{"peer":"…","state":"active"}],"admissions_granted":2,
             "revoked":[],"revoked_total":0}],
@@ -436,6 +448,7 @@ connection.
 | `epoch` | the dissemination epoch the node installed last, or `null`: its index, its first slot, the slot after its last, its randomness and the digest of the registry snapshot it was derived from. Two nodes in the same epoch show the same digest |
 | `now_slot` | the latest slot the node's clock has told |
 | `overrun_slots` | in the phase `overrun`, for how many slots; otherwise `null` |
+| `frozen` | in a frozen epoch, `{"since_epoch":…,"pinned":…}`: the first frozen epoch of this run of them, and whether it is on a pinned checkpoint; otherwise `null`. The epoch's snapshot is the one of the last epoch the chain gave |
 | `chain` | how the chain reader is doing: `healthy`, `unavailable`, `deep_rollback`, `parameter_unreadable`, `schedule_inconsistent`, `snapshot_diverged`, or `null` before it has said. The node's log has the particulars |
 | `horizon_height` | the height of the last confirmed block the reader took in, while `chain` is `healthy` |
 | `registered` | whether the node's own registration is active in the snapshot of its epoch |

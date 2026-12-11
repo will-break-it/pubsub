@@ -73,3 +73,4 @@ its package.
 | [0062](0062-cip-profile-construction-and-core-accessors.md) | CIP-profile construction and core accessors | Accepted |
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |
 | [0065](0065-publisher-signature-schemes-and-message-v2.md) | Publisher signature schemes and message version 2 | Accepted (in part) |
+| [0066](0066-frozen-snapshot-mode.md) | Frozen-snapshot mode | Accepted |

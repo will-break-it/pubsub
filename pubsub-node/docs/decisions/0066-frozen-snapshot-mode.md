@@ -1,0 +1,112 @@
+# ADR 0066: Frozen-snapshot mode
+
+**Status**: Accepted
+**Date**: 2026-12-11
+**Feature**: 018-cip-reference-node (work package WP43)
+**Source**: `specs/018-cip-reference-node/design/post-quantum-frozen.md` (appendix F) section F.5; DESIGN 9.5; ADR 0052 (the epoch engine's phases and degraded mode); ADR 0053 (epoch randomness); `specs/018-cip-reference-node/deviations.md`, WP43
+
+## Context
+
+A node whose epoch ends with nothing prepared holds the ended epoch for
+at most `max_hold_epochs` epoch lengths and then stops (ADR 0052). A
+deployment whose chain, or whose operators' only indexer, may be away for
+longer than that loses its overlay at the end of the hold, although every
+node still holds what it needs to go on: the last snapshot, the schedule,
+and the last randomness.
+
+CIP-0201 forbids carrying a parameter value forward. Going on past the
+hold does exactly that, so it cannot be the default and is not part of
+the CIP.
+
+## Decision
+
+1. **A third policy, `Freeze`** (`epoch.degraded_policy = "freeze"`).
+   Where `Hold` would stop, for an expired hold or a next epoch whose
+   parameters cannot be read, the node installs a frozen epoch instead. A
+   snapshot that the chain shows to have changed (`snapshot_diverged`)
+   still stops the node: it is no base to go on from.
+2. **What a frozen epoch is.** The base is the last epoch the node
+   installed from the chain, with the narrowings in force then. Frozen
+   epoch `i` has the base's snapshot, the slots the base's schedule gives
+   `i`, and randomness ratcheted one step for each index after the base:
+   `η(i) = SHA-256(LP("pubsub/frozen-eta/v1") ‖ LP(deployment) ‖ LP(η(i−1)) ‖ be64(i))`
+   with LP a 32-bit big-endian length, output as the deterministic beacon
+   outputs it (ADR 0053). The index is the one the clock is in, never one
+   before the base or before an epoch the node installed: two nodes with
+   the same base are in the same frozen epoch with the same randomness,
+   whenever each began to freeze. At the end of a frozen epoch the next
+   is installed at once.
+3. **Leaving it.** While the installed epoch is frozen, chain inputs for
+   its own index or a later one replace it (DESIGN 9.2 drops inputs for
+   an index not above the installed one; the exception holds only while
+   frozen). The application is told once on entering
+   (`FrozenEntered`) and once on leaving (`FrozenLeft`); the status shows
+   `frozen: {since_epoch, snapshot_digest, pinned}`.
+4. **A pinned checkpoint** (`epoch.pinned_epoch` and
+   `epoch.pinned_snapshot`, both or neither, only under `Freeze`). The
+   node takes no chain input at all and runs frozen on the pinned epoch
+   from its first slot. The pinned epoch must be kept in the data
+   directory with that digest, or the node does not start.
+5. **Persistence.** Under `Freeze` the core asks the shell to keep each
+   chain epoch it installs, and the base again when a tip view narrows
+   it (`Effect::KeepEpoch`, carried out by
+   `RecoveryPersistence::keep_epoch`). The shell writes it to
+   `<data_dir>/epochs/<index>-<digest>.epoch`, whole or not at all, keeps
+   the four greatest epochs, and keeps the chain's clock beside them. At
+   start-up the greatest sound epoch, or the pinned one, is handed to the
+   core (`Event::LastChainEpoch`), which installs nothing from it until
+   its hold has run out at the clock's next slot. A node with a kept
+   clock reads the slot from it at once, so it can freeze while the
+   chain is away. `ctl snapshot export` writes a kept epoch to a file and
+   `run --import-snapshot` puts one beside the kept epochs.
+6. **Opt-in, and outside CIP-0201.** The default stays `Hold`. The
+   operator documents say that `Freeze` carries the last epoch forward,
+   which the CIP forbids, that every node of a topic has to run it for it
+   to help, and that the gain of an attacker who chooses when the chain
+   stops is not analysed (appendix F, F-D5).
+
+## Consequences
+
+- A topic of nodes that all freeze keeps delivering across any outage of
+  the chain, and returns to the chain's epochs when it comes back, in
+  the epoch the chain then gives.
+- For as long as the freeze lasts, the topology of every frozen epoch is
+  predictable and nobody can join or leave. Revocations at the chain's
+  tip do not reach a node that cannot read the tip.
+- Nodes return to the chain at different moments; for that time links
+  between frozen and returned nodes fail the gate and are retried.
+- `Hold` and `Stop` are unchanged: their tests pass unedited, no effect
+  is added under them, and nothing is written to `epochs/`.
+
+## Alternatives rejected
+
+- **Repeating the last randomness.** Every frozen epoch would have the
+  same links: one bad draw would last the whole outage.
+- **Randomness from the wall clock or a local source.** Nodes would not
+  agree on it.
+- **A pin that takes chain inputs above the pinned epoch only.** Appendix
+  F's wording allows inputs up to the pinned index; a pin exists for a
+  chain that cannot be trusted, so the node takes none
+  (`deviations.md`, WP43).
+
+## As built by WP43
+
+- The core: `src/epoch/frozen.rs` (`derive_frozen_eta`, `frozen_inputs`),
+  `src/state/epoch.rs` (`freeze`, `overrun_or_stop`, `install_epoch`,
+  `refuse_inputs`, `handle_last_chain_epoch`). Tests:
+  `src/state/tests/cip_epoch_frozen.rs`, with the pinned vector in
+  `src/epoch/frozen.rs`.
+- The shell: `src/runtime/epoch_store.rs` (the store, its file format, the
+  clock file, `KeepingEpochs`), `src/chain/snapshot.rs`
+  (`snapshot_layout`, `snapshot_from_layout`: the digest's layout read
+  back), `src/runtime/mod.rs` (step 4b, 8b and the kept clock),
+  `src/cli/ctl.rs` (`snapshot export`), `src/cli/run.rs`
+  (`--import-snapshot`).
+- End to end: `tests/runtime_start.rs`
+  (`a_kept_epoch_is_exported_and_a_node_pinned_to_it_runs_frozen_on_it`),
+  `tests/cip_in_process.rs`
+  (`five_nodes_whose_chain_goes_away_deliver_in_frozen_epochs_and_return_to_the_chain`),
+  `tests/devnet_process.rs` (`degraded_freeze`: the chain stalled by
+  holding its lock, one node restarted during the freeze).
+- The settings live in `[epoch]` with the other degraded-mode settings,
+  not in a `[degraded]` table as appendix F writes them.

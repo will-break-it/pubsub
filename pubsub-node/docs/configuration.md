@@ -134,9 +134,11 @@ stack and reads a devnet only.
 
 | Key | Default | Takes |
 | --- | --- | --- |
-| `degraded_policy` | `"hold"` | What the node does when an epoch ends and the next cannot be read: `"hold"` keeps the links of the ended epoch for a bounded time, `"stop"` stops taking part at once. |
+| `degraded_policy` | `"hold"` | What the node does when an epoch ends and the next cannot be read: `"hold"` keeps the links of the ended epoch for a bounded time, `"stop"` stops taking part at once, `"freeze"` holds as `"hold"` does and then goes on in frozen epochs (below). |
 | `redial_interval_slots` | 30 | How many slots pass between two dial passes of an epoch, once the first retries after its start are done. At least 1. |
-| `max_hold_epochs` | 1 | For how many epoch lengths the links of an ended epoch are kept under `"hold"`. Any whole number. |
+| `max_hold_epochs` | 1 | For how many epoch lengths the links of an ended epoch are kept under `"hold"`, and under `"freeze"` before the node freezes. Any whole number. |
+| `pinned_epoch` | none | With `pinned_snapshot`, a checkpoint the node runs frozen on from its start: the epoch. Taken only with `degraded_policy = "freeze"`. |
+| `pinned_snapshot` | none | With `pinned_epoch`: the digest of that epoch's snapshot, 64 hexadecimal digits. |
 
 **A long hold has a cost.** While a node holds an ended epoch it acts on
 the publication policies of that epoch. As long as the reader can read the
@@ -146,6 +148,56 @@ the node, and `max_hold_epochs` is the only limit on the time the node
 goes on accepting publications under policies it cannot refresh. A very
 large value is no limit at all. Choose the longest outage of the chain
 source you are willing to ride through with stale policies, and no more.
+
+### Frozen epochs
+
+**`"freeze"` is not part of CIP-0201.** It is an extension of this
+implementation for a deployment whose chain may be away for longer than
+it would hold an epoch, and every node of a topic has to run it for it
+to help. A node that freezes and one that holds or stops leave each other
+once their epochs differ.
+
+Under `"freeze"`, when the hold of an ended epoch runs out, or at once
+when the parameters of the next epoch cannot be read, the node goes on
+in a frozen epoch instead of stopping. A frozen epoch has the snapshot
+and the narrowings of the last epoch the chain gave, the slots its
+schedule gives the index, and randomness derived from that epoch's, one
+step for each index after it. Two nodes with the same last epoch are in
+the same frozen epoch with the same randomness, whenever each began to
+freeze, and so find each other. At the end of a frozen epoch the next
+one follows at once. When the chain gives the inputs of the frozen index
+or of a later one again, the node installs them and leaves frozen
+epochs. A snapshot that the chain shows to have changed is no base to go
+on from: the node stops then, as it would under `"hold"`.
+
+The cost is the one of a long hold, with no limit: the node acts on
+the publication policies of the last epoch the chain gave for as long as
+the chain is away. Its status says that it is frozen and since when
+(`frozen` in the [status](local-interface.md#the-status)), and the
+notification stream says when it enters frozen epochs and when it leaves
+them.
+
+Frozen epochs are predictable: anyone can compute their links for as
+long as the chain is away, though nobody can choose them by registering,
+since nobody can register. What an attacker who can choose the moment
+the chain stops gains from that has not been analysed.
+
+A node that freezes keeps the last four epochs it installed from the
+chain, and the chain's clock, in `epochs/` in its data directory, so that
+a node restarted while the chain is away starts from them. A file there
+that is not whole, or whose snapshot is not the one its name states, is
+passed over.
+
+**A pinned checkpoint.** With `pinned_epoch` and `pinned_snapshot` the
+node takes nothing from the chain: it runs frozen epochs on the pinned
+epoch from its first slot. The pinned epoch has to be kept in `epochs/`
+with that snapshot, or the node does not start. To give it a node that
+never installed it, export it on a node that did, with
+`pubsub-node ctl --config <node.toml> snapshot export --out <file>
+[--epoch <n>]` (which reads that node's data directory and prints the
+epoch and its snapshot's digest), and start the other with
+`pubsub-node run --config <node.toml> --import-snapshot <file>`. A file
+that is not an epoch, or is another deployment's, is refused.
 
 ## `[transport]`
 
