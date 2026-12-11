@@ -3347,7 +3347,7 @@ parameters the tooling writes keep them: `min_notice` at least
 `max_cutoff_lead(beacon, cutoff_margin)` (for the deterministic beacon,
 `lead + cutoff_margin`), the margin at least the beacon's floor
 (`epoch::check_cutoff_margin`), and the deterministic beacon only on a
-devnet. `chain::deployment_refusal(parameters, network)` says whether a
+devnet. `chain::follower::deployment_refusal(parameters, network)` says whether a
 datum would be refused, and a test of the tooling can hold every
 deployment it writes to it.
 
@@ -4479,7 +4479,7 @@ W38-3), when it reads parameters other than those last found sound. A
 frozen epoch carries parameters forward without a poll that reads them:
 the parameters it carries were checked when they were read, and a
 `Freeze` that took parameters from elsewhere (an imported snapshot) has
-to check them with `chain::deployment_refusal` itself. A refused
+to check them with `chain::follower::deployment_refusal` itself. A refused
 deployment ends the follower's loop, and the runtime stops the node
 (`StopReason::DeploymentRefused`); `Freeze` is no answer to a refusal.
 
