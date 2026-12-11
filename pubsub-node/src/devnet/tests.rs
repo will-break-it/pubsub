@@ -9,11 +9,11 @@ use super::{
 use crate::chain::follower::deployment_refusal;
 use crate::chain::{
     build_snapshot, ChainSource, CipRules, DatumPolicy, DevnetChain, DevnetTx, Durability,
-    NetworkKind, RegistryIndex, Slot,
+    NetworkKind, PublisherEntry, RegistryIndex, Slot,
 };
 use crate::config::{self, ChainSection, DevnetClockKind};
 use crate::epoch::{cutoff_slot, EpochIndex, EpochSchedule, ManualClock, WallClock};
-use crate::DeploymentId;
+use crate::{DeploymentId, SignatureScheme};
 
 const START_MS: u64 = 1_700_000_000_000;
 
@@ -205,9 +205,19 @@ fn every_genesis_entry_is_in_the_first_snapshot() {
     assert_eq!(snapshot.topics.len(), 2);
     let news = manifest.topic_id("news").expect("a topic");
     let publisher = &manifest.publishers[0];
+    // The genesis writes the publisher list in its tagged form, one entry
+    // with Ed25519's identifier, and the reader gives it back.
+    let publisher_key = super::public_key(&publisher.public).expect("a key");
     assert_eq!(
         view.topics[&news].policy,
-        DatumPolicy::Restricted([super::public_key(&publisher.public).expect("a key")].into())
+        DatumPolicy::Restricted(vec![PublisherEntry {
+            alg_id: 0,
+            key: publisher_key.to_vec(),
+        }])
+    );
+    assert_eq!(
+        view.topics[&news].policy.publishers(),
+        Some(BTreeMap::from([(publisher_key, SignatureScheme::Ed25519)]))
     );
     assert_eq!(
         load_manifest(root.path()).expect("the manifest"),

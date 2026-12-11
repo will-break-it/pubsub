@@ -67,6 +67,7 @@ pub(super) fn snapshot_without(topics: &[TopicId], absent: u16) -> RegistrySnaps
                     policy: PublicationPolicy::Open,
                     retention: RETENTION,
                     ends_at: None,
+                    schemes: BTreeMap::new(),
                 },
             )
         }),
@@ -85,6 +86,7 @@ fn snapshot_retaining(topics: &[TopicId], retention: u64) -> RegistrySnapshot {
                     policy: PublicationPolicy::Open,
                     retention,
                     ends_at: None,
+                    schemes: BTreeMap::new(),
                 },
             )
         }),
@@ -113,6 +115,7 @@ pub(super) fn snapshot_leaving_out(left_out: u16) -> RegistrySnapshot {
                 policy: PublicationPolicy::Open,
                 retention: RETENTION,
                 ends_at: None,
+                schemes: BTreeMap::new(),
             },
         )],
     )
@@ -132,6 +135,7 @@ pub(super) fn snapshot_with(others: impl IntoIterator<Item = PeerId>) -> Registr
                 policy: PublicationPolicy::Open,
                 retention: RETENTION,
                 ends_at: None,
+                schemes: BTreeMap::new(),
             },
         )],
     )
@@ -882,6 +886,7 @@ fn the_chain_vectors_bring_one_conflict_and_the_fork_two_equivocations() {
         policy: PublicationPolicy::Restricted(BTreeSet::from([publisher])),
         retention: RETENTION,
         ends_at: None,
+        schemes: BTreeMap::new(),
     };
     install_as(
         &mut state,

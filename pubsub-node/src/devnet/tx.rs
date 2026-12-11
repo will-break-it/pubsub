@@ -194,14 +194,14 @@ fn check_endpoints(endpoints: &[Endpoint]) -> Result<(), TxError> {
 
 /// The key hash a credential of a publisher key would be.
 #[must_use]
-pub fn key_hash(key: &[u8; 32]) -> Hash28 {
+pub fn key_hash(key: &[u8]) -> Hash28 {
     Blake2b::<U28>::digest(key).into()
 }
 
 fn check_owner(owner: &Credential, policy: &DatumPolicy) -> Result<(), TxError> {
     match (owner, policy) {
         (Credential::Key(hash), DatumPolicy::Restricted(keys))
-            if keys.iter().any(|key| key_hash(key) == *hash) =>
+            if keys.iter().any(|entry| key_hash(&entry.key) == *hash) =>
         {
             Err(TxError::OwnerIsPublisher)
         }

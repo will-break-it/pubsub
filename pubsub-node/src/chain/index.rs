@@ -815,7 +815,7 @@ mod tests {
     }
 
     fn restricted(publishers: &[u8]) -> DatumPolicy {
-        DatumPolicy::Restricted(publishers.iter().map(|byte| [*byte; 32]).collect())
+        DatumPolicy::restricted_ed25519(publishers.iter().map(|byte| [*byte; 32]))
     }
 
     /// The identifier a topic has whose creating transaction's first input

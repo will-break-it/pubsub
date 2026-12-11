@@ -65,11 +65,10 @@ async fn meshed(kind: ChainKind, policy: DatumPolicy) -> World {
 
 /// A restricted policy that lists the keys of the nodes numbered `nodes`.
 fn listing(nodes: &[u8]) -> DatumPolicy {
-    DatumPolicy::Restricted(
+    DatumPolicy::restricted_ed25519(
         nodes
             .iter()
-            .map(|n| common::cip::signer(*n).public_key_bytes())
-            .collect(),
+            .map(|n| common::cip::signer(*n).public_key_bytes()),
     )
 }
 

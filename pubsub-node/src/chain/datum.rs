@@ -61,11 +61,12 @@
 //! host name outside the rule, a zero where the layout wants at least one)
 //! is written as it stands and will not decode.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use super::plutus_data::DatumError;
 use super::plutus_data::{self, PlutusData};
 use super::types::{Hash28, Slot};
+use crate::crypto::scheme::SignatureScheme;
 use crate::epoch::EpochIndex;
 
 /// The most endpoints kept from one node registration.
@@ -220,8 +221,83 @@ pub struct NodeDatum {
 pub enum DatumPolicy {
     /// Every registered node identity.
     Open,
-    /// These keys, as their 32 bytes. An empty set authorises nobody.
-    Restricted(BTreeSet<[u8; 32]>),
+    /// The publisher list, entry by entry in the datum's order, each as the
+    /// datum states it. An empty list authorises nobody. Which entries name
+    /// a publisher is [`DatumPolicy::publishers`]'s to say.
+    Restricted(Vec<PublisherEntry>),
+}
+
+/// One entry of a restricted topic's publisher list,
+/// `Constr 0 [alg_id : Int, key : Bytes]` (Appendix F, F.2).
+///
+/// The datum's reader keeps an entry whatever its identifier and the length
+/// of its key, so that the datum is read back as it was written; an entry
+/// the node cannot use is skipped by [`DatumPolicy::publishers`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublisherEntry {
+    /// The scheme's identifier ([`SignatureScheme::alg_id`]).
+    pub alg_id: u64,
+    /// The public key's bytes.
+    pub key: Vec<u8>,
+}
+
+impl PublisherEntry {
+    /// The entry of `key` under `scheme`.
+    #[must_use]
+    pub fn new(scheme: SignatureScheme, key: [u8; 32]) -> Self {
+        Self {
+            alg_id: u64::from(scheme.alg_id()),
+            key: key.to_vec(),
+        }
+    }
+
+    /// The entry of an Ed25519 key.
+    #[must_use]
+    pub fn ed25519(key: [u8; 32]) -> Self {
+        Self::new(SignatureScheme::Ed25519, key)
+    }
+
+    /// The entry's scheme and key, if the node can use it: its identifier
+    /// is a scheme the node knows, and its key has that scheme's length.
+    #[must_use]
+    pub fn usable(&self) -> Option<(SignatureScheme, [u8; 32])> {
+        let scheme = SignatureScheme::from_alg_id(self.alg_id)?;
+        if self.key.len() != scheme.public_key_len() {
+            return None;
+        }
+        Some((scheme, self.key.as_slice().try_into().ok()?))
+    }
+}
+
+impl DatumPolicy {
+    /// A restricted policy listing `keys`, each as an Ed25519 key, in
+    /// ascending order of their bytes.
+    #[must_use]
+    pub fn restricted_ed25519(keys: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        let keys: BTreeSet<[u8; 32]> = keys.into_iter().collect();
+        Self::Restricted(keys.into_iter().map(PublisherEntry::ed25519).collect())
+    }
+
+    /// The publishers a restricted policy names, each with its scheme;
+    /// `None` for an open policy.
+    ///
+    /// The reader's rules (Appendix F, F.2): an entry whose identifier is
+    /// not a scheme the node knows, or whose key is not of its scheme's
+    /// length, is skipped and the rest of the list stands, so that the
+    /// publisher it names is not authorised; and rule T7, the same key bytes
+    /// in two entries, under any schemes: the first in list order is the
+    /// publisher, the later ones are skipped.
+    #[must_use]
+    pub fn publishers(&self) -> Option<BTreeMap<[u8; 32], SignatureScheme>> {
+        let Self::Restricted(entries) = self else {
+            return None;
+        };
+        let mut publishers = BTreeMap::new();
+        for (scheme, key) in entries.iter().filter_map(PublisherEntry::usable) {
+            publishers.entry(key).or_insert(scheme);
+        }
+        Some(publishers)
+    }
 }
 
 /// Whether a topic is live or ending.
@@ -576,14 +652,26 @@ fn policy_from(data: &PlutusData) -> Result<DatumPolicy, DatumError> {
         }
         (1, fields) => {
             let [publishers] = arity(fields, what)?;
-            Ok(DatumPolicy::Restricted(set_of_32(
-                publishers,
-                "publishers",
-                "publisher key",
-            )?))
+            Ok(DatumPolicy::Restricted(
+                list(publishers, "publishers")?
+                    .iter()
+                    .map(publisher_entry_from)
+                    .collect::<Result<_, _>>()?,
+            ))
         }
         (found, _) => Err(DatumError::Constructor { what, found }),
     }
+}
+
+/// A publisher entry, `Constr 0 [alg_id, key]`. The bare 32-byte form of
+/// before is not an entry.
+fn publisher_entry_from(data: &PlutusData) -> Result<PublisherEntry, DatumError> {
+    let what = "publisher entry";
+    let [alg_id, key] = record(data, what)?;
+    Ok(PublisherEntry {
+        alg_id: unsigned(alg_id, "publisher scheme")?,
+        key: byte_string(key, "publisher key")?.to_vec(),
+    })
 }
 
 fn topic_state_from(data: &PlutusData) -> Result<TopicEntryState, DatumError> {
@@ -713,7 +801,15 @@ fn node_to_data(datum: &NodeDatum) -> PlutusData {
 fn topic_to_data(datum: &TopicDatum) -> PlutusData {
     let policy = match &datum.policy {
         DatumPolicy::Open => PlutusData::Constr(0, vec![]),
-        DatumPolicy::Restricted(publishers) => PlutusData::Constr(1, vec![list_of_32(publishers)]),
+        DatumPolicy::Restricted(publishers) => PlutusData::Constr(
+            1,
+            vec![PlutusData::List(
+                publishers
+                    .iter()
+                    .map(|entry| PlutusData::Constr(0, vec![int(entry.alg_id), bytes(&entry.key)]))
+                    .collect(),
+            )],
+        ),
     };
     let state = match datum.state {
         TopicEntryState::Live => PlutusData::Constr(0, vec![]),
@@ -733,7 +829,7 @@ fn topic_to_data(datum: &TopicDatum) -> PlutusData {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::collection::{btree_set, vec};
     use proptest::prelude::*;
@@ -744,10 +840,11 @@ mod tests {
     use super::{
         decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
         Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr,
-        NodeDatum, NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState,
-        MAX_ENDPOINTS,
+        NodeDatum, NodeEntryState, ParametersDatum, PendingChange, PublisherEntry, TopicDatum,
+        TopicEntryState, MAX_ENDPOINTS,
     };
     use crate::chain::types::Slot;
+    use crate::crypto::scheme::SignatureScheme;
     use crate::epoch::EpochIndex;
 
     // ---- the fixtures ------------------------------------------------------
@@ -823,7 +920,8 @@ mod tests {
         "d87985",
         "58200101010101010101010101010101010101010101010101010101010101010101",
         "d87981581cdddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "d87a818158200909090909090909090909090909090909090909090909090909090909090909",
+        "d87a8182d879820058200909090909090909090909090909090909090909090909090909090909090909\
+         d879820458200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
         "02",
         "d87a8109",
     ];
@@ -833,7 +931,8 @@ mod tests {
         "d8799f",
         "58200101010101010101010101010101010101010101010101010101010101010101",
         "d8799f581cddddddddddddddddddddddddddddddddddddddddddddddddddddddddff",
-        "d87a9f9f58200909090909090909090909090909090909090909090909090909090909090909ffff",
+        "d87a9f9fd8799f0058200909090909090909090909090909090909090909090909090909090909090909ff\
+         d8799f0458200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affffff",
         "02",
         "d87a9f09ff",
         "ff",
@@ -894,7 +993,10 @@ mod tests {
         TopicDatum {
             topic_id: [0x01; 32],
             owner: Credential::Key([0xdd; 28]),
-            policy: DatumPolicy::Restricted(BTreeSet::from([[0x09; 32]])),
+            policy: DatumPolicy::Restricted(vec![
+                PublisherEntry::ed25519([0x09; 32]),
+                PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, [0x0a; 32]),
+            ]),
             retention: 2,
             state: TopicEntryState::Ending {
                 ends_at: EpochIndex::new(9),
@@ -1098,7 +1200,7 @@ mod tests {
     }
 
     /// Every integer field: where it is and what an error calls it.
-    const INTEGERS: [(Datum, &[usize], &str); 18] = [
+    const INTEGERS: [(Datum, &[usize], &str); 20] = [
         (Datum::Parameters, &[1], "epoch length"),
         (Datum::Parameters, &[2], "anchor epoch"),
         (Datum::Parameters, &[3], "anchor slot"),
@@ -1117,10 +1219,15 @@ mod tests {
         (Datum::WithdrawingNode, &[6, 0], "claimable epoch"),
         (Datum::Topic, &[3], "retention"),
         (Datum::Topic, &[4, 0], "end epoch"),
+        (Datum::Topic, &[2, 0, 0, 0], "publisher scheme"),
+        (Datum::Topic, &[2, 0, 1, 0], "publisher scheme"),
     ];
 
     /// Every byte string of a fixed length.
-    const FIXED_BYTES: [(Datum, &[usize], &str, usize); 10] = [
+    ///
+    /// A publisher's key is not among them: its length is its scheme's, and
+    /// an entry whose key has another length is skipped, not refused.
+    const FIXED_BYTES: [(Datum, &[usize], &str, usize); 9] = [
         (Datum::Parameters, &[0, 0], "node registry", 28),
         (Datum::Parameters, &[0, 1], "topic registry", 28),
         (Datum::Parameters, &[5, 0, 0], "authority credential", 28),
@@ -1130,13 +1237,12 @@ mod tests {
         (Datum::Node, &[7], "registration proof", 64),
         (Datum::Topic, &[0], "topic identifier", 32),
         (Datum::Topic, &[1, 0], "owner", 28),
-        (Datum::Topic, &[2, 0, 0], "publisher key", 32),
     ];
 
     /// Every place that holds a constructor: what an error calls it, how
     /// many constructors the layout has there, and how many fields the one
     /// the fixture uses has.
-    const CONSTRUCTORS: [(Datum, &[usize], &str, u64, usize); 14] = [
+    const CONSTRUCTORS: [(Datum, &[usize], &str, u64, usize); 16] = [
         (Datum::Parameters, &[], "parameters", 1, 11),
         (Datum::Parameters, &[0], "registries", 1, 2),
         (Datum::Parameters, &[4], "pending change", 2, 2),
@@ -1151,6 +1257,8 @@ mod tests {
         (Datum::Topic, &[1], "owner", 2, 1),
         (Datum::Topic, &[2], "publication policy", 2, 1),
         (Datum::Topic, &[4], "topic state", 2, 1),
+        (Datum::Topic, &[2, 0, 0], "publisher entry", 1, 2),
+        (Datum::Topic, &[2, 0, 1], "publisher entry", 1, 2),
     ];
 
     #[test]
@@ -1786,23 +1894,181 @@ mod tests {
     fn the_publication_policies() {
         let open = topic_with(&[2], Constr(0, vec![]));
         assert_eq!(open.map(|topic| topic.policy), Ok(DatumPolicy::Open));
+        assert_eq!(DatumPolicy::Open.publishers(), None);
 
         // A restricted policy with no key is a policy: it authorises nobody.
         let nobody = topic_with(&[2], Constr(1, vec![List(vec![])]));
         assert_eq!(
             nobody.map(|topic| topic.policy),
-            Ok(DatumPolicy::Restricted(BTreeSet::new())),
+            Ok(DatumPolicy::Restricted(Vec::new())),
         );
-
-        let key = |byte: u8| Bytes(vec![byte; 32]);
-        let repeated = topic_with(&[2, 0], List(vec![key(8), key(2), key(8)]));
         assert_eq!(
-            repeated.map(|topic| topic.policy),
-            Ok(DatumPolicy::Restricted(BTreeSet::from([[2; 32], [8; 32]]))),
+            DatumPolicy::Restricted(Vec::new()).publishers(),
+            Some(BTreeMap::new())
         );
 
         let live = topic_with(&[4], Constr(0, vec![]));
         assert_eq!(live.map(|topic| topic.state), Ok(TopicEntryState::Live));
+    }
+
+    fn entry(alg_id: i128, key: &[u8]) -> PlutusData {
+        Constr(0, vec![Int(alg_id), Bytes(key.to_vec())])
+    }
+
+    fn publishers_of(entries: Vec<PlutusData>) -> Option<BTreeMap<[u8; 32], SignatureScheme>> {
+        topic_with(&[2, 0], List(entries))
+            .expect("the datum decodes")
+            .policy
+            .publishers()
+    }
+
+    #[test]
+    fn both_schemes_are_read_with_their_keys() {
+        let topic = decode_topic(&bytes_of(TOPIC)).expect("decodes");
+        assert_eq!(
+            topic.policy.publishers(),
+            Some(BTreeMap::from([
+                ([0x09; 32], SignatureScheme::Ed25519),
+                ([0x0a; 32], SignatureScheme::SlhDsaSha2_128s),
+            ])),
+        );
+    }
+
+    #[test]
+    fn the_entries_are_kept_as_the_datum_states_them() {
+        let entries = vec![
+            entry(0x0004, &[3; 32]),
+            entry(0x0001, &[1; 1312]),
+            entry(0, &[2; 31]),
+            entry(0, &[3; 32]),
+        ];
+        let topic = topic_with(&[2, 0], List(entries)).expect("decodes");
+        assert_eq!(
+            topic.policy,
+            DatumPolicy::Restricted(vec![
+                PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, [3; 32]),
+                PublisherEntry {
+                    alg_id: 1,
+                    key: vec![1; 1312],
+                },
+                PublisherEntry {
+                    alg_id: 0,
+                    key: vec![2; 31],
+                },
+                PublisherEntry::ed25519([3; 32]),
+            ]),
+        );
+        let bytes = encode_topic(&topic);
+        assert_eq!(decode_topic(&bytes), Ok(topic));
+    }
+
+    #[test]
+    fn an_entry_the_node_cannot_use_is_skipped_and_the_rest_stands() {
+        let unusable = [
+            // Identifiers CIP-0206 assigns to schemes this node does not have.
+            entry(0x0001, &[5; 32]),
+            entry(0x0002, &[5; 32]),
+            entry(0x0003, &[5; 32]),
+            // Identifiers no scheme has.
+            entry(0x0005, &[5; 32]),
+            entry(0xffff, &[5; 32]),
+            entry(1 << 16, &[5; 32]),
+            entry(i128::from(u64::MAX), &[5; 32]),
+            // A known scheme with a key of another length.
+            entry(0, &[5; 0]),
+            entry(0, &[5; 31]),
+            entry(0, &[5; 33]),
+            entry(0x0004, &[5; 31]),
+            entry(0x0004, &[5; 64]),
+        ];
+        for bad in unusable {
+            let around = vec![entry(0, &[1; 32]), bad.clone(), entry(4, &[9; 32])];
+            assert_eq!(
+                publishers_of(around),
+                Some(BTreeMap::from([
+                    ([1; 32], SignatureScheme::Ed25519),
+                    ([9; 32], SignatureScheme::SlhDsaSha2_128s),
+                ])),
+                "{bad:?}",
+            );
+            // Alone, it leaves a policy that authorises nobody: closed, not
+            // open.
+            assert_eq!(publishers_of(vec![bad]), Some(BTreeMap::new()));
+        }
+    }
+
+    #[test]
+    fn the_same_key_twice_keeps_the_first_entry() {
+        // T7, in both orders of the schemes.
+        for (first, second) in [(0, 4), (4, 0)] {
+            let scheme = |id: i128| {
+                SignatureScheme::from_alg_id(u64::try_from(id).expect("small")).expect("known")
+            };
+            let listed = vec![
+                entry(first, &[7; 32]),
+                entry(0, &[2; 32]),
+                entry(second, &[7; 32]),
+            ];
+            assert_eq!(
+                publishers_of(listed),
+                Some(BTreeMap::from([
+                    ([2; 32], SignatureScheme::Ed25519),
+                    ([7; 32], scheme(first)),
+                ])),
+            );
+        }
+        // An entry that is skipped does not count as the first.
+        let listed = vec![entry(1, &[7; 32]), entry(4, &[7; 32]), entry(0, &[7; 32])];
+        assert_eq!(
+            publishers_of(listed),
+            Some(BTreeMap::from([(
+                [7; 32],
+                SignatureScheme::SlhDsaSha2_128s
+            )])),
+        );
+        // The same entry twice is one publisher.
+        let listed = vec![entry(0, &[8; 32]), entry(0, &[8; 32])];
+        assert_eq!(
+            publishers_of(listed),
+            Some(BTreeMap::from([([8; 32], SignatureScheme::Ed25519)])),
+        );
+    }
+
+    #[test]
+    fn the_bare_key_form_is_refused() {
+        let bare = |byte: u8| Bytes(vec![byte; 32]);
+        for list in [vec![bare(8)], vec![entry(0, &[1; 32]), bare(8)]] {
+            assert_eq!(
+                topic_with(&[2, 0], List(list)),
+                Err(DatumError::Kind {
+                    what: "publisher entry"
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn a_publisher_key_takes_nothing_but_bytes() {
+        for value in [Int(1), List(vec![]), Constr(0, vec![]), Map(vec![])] {
+            assert_eq!(
+                Datum::Topic.put(&[2, 0, 0, 1], value),
+                Err(DatumError::Kind {
+                    what: "publisher key"
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn a_publisher_scheme_takes_nothing_but_an_integer() {
+        for value in [Bytes(vec![0]), List(vec![]), Constr(0, vec![]), Map(vec![])] {
+            assert_eq!(
+                Datum::Topic.put(&[2, 0, 0, 0], value),
+                Err(DatumError::Kind {
+                    what: "publisher scheme"
+                }),
+            );
+        }
     }
 
     // ---- endpoints ---------------------------------------------------------
@@ -2238,10 +2504,21 @@ mod tests {
             )
     }
 
+    /// A publisher entry: mostly of a scheme the node knows with a key of
+    /// its length, drawn from few keys so that some repeat; else any
+    /// identifier with a key of any length.
+    fn any_publisher_entry() -> impl Strategy<Value = PublisherEntry> {
+        let usable = (prop::sample::select(SignatureScheme::ALL.to_vec()), 0_u8..4)
+            .prop_map(|(scheme, byte)| PublisherEntry::new(scheme, [byte; 32]));
+        let any = (prop_oneof![0_u64..8, any::<u64>()], vec(any::<u8>(), 0..40))
+            .prop_map(|(alg_id, key)| PublisherEntry { alg_id, key });
+        prop_oneof![3 => usable, 1 => any]
+    }
+
     fn any_topic() -> impl Strategy<Value = TopicDatum> {
         let policy = prop_oneof![
             Just(DatumPolicy::Open),
-            btree_set(any::<[u8; 32]>(), 0..4).prop_map(DatumPolicy::Restricted),
+            vec(any_publisher_entry(), 0..5).prop_map(DatumPolicy::Restricted),
         ];
         let state = prop_oneof![
             Just(TopicEntryState::Live),
@@ -2328,6 +2605,36 @@ mod tests {
         #[test]
         fn a_topic_registration_round_trips(datum in any_topic()) {
             prop_assert_eq!(decode_topic(&encode_topic(&datum)), Ok(datum));
+        }
+
+        /// The definite encoding of an accepted topic datum, decoded and
+        /// written again, is the same bytes: the reader keeps every entry,
+        /// in its order.
+        #[test]
+        fn a_topic_datum_decoded_and_encoded_is_the_same_bytes(datum in any_topic()) {
+            let bytes = encode_topic(&datum);
+            let decoded = decode_topic(&bytes).expect("an encoded datum decodes");
+            prop_assert_eq!(encode_topic(&decoded), bytes);
+        }
+
+        /// The publishers are the usable entries, each key with the scheme
+        /// of its first usable entry.
+        #[test]
+        fn the_publishers_are_the_first_usable_entry_of_each_key(
+            entries in vec(any_publisher_entry(), 0..8),
+        ) {
+            let mut expected = BTreeMap::new();
+            for entry in &entries {
+                let Some(scheme) = SignatureScheme::from_alg_id(entry.alg_id) else {
+                    continue;
+                };
+                if entry.key.len() != scheme.public_key_len() {
+                    continue;
+                }
+                let key: [u8; 32] = entry.key.as_slice().try_into().expect("32 bytes today");
+                expected.entry(key).or_insert(scheme);
+            }
+            prop_assert_eq!(DatumPolicy::Restricted(entries).publishers(), Some(expected));
         }
 
         /// Indefinite arrays, chunked byte strings, wider heads, the general

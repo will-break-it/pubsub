@@ -9,12 +9,13 @@ use super::{
 };
 use crate::chain::{
     encode_node, ChainSource, CipRules, Credential, DatumPolicy, DevnetChain, DevnetOutput,
-    DevnetTx, Durability, Endpoint, HostAddr, NodeDatum, NodeEntryState, RegistryIndex, Slot,
+    DevnetTx, Durability, Endpoint, HostAddr, NodeDatum, NodeEntryState, PublisherEntry,
+    RegistryIndex, Slot,
 };
 use crate::cip::registration;
 use crate::devnet::{fuel, init, DevnetLedger, DevnetSpec, Manifest};
 use crate::epoch::{EpochIndex, EpochSchedule, ManualClock};
-use crate::Ed25519Signer;
+use crate::{Ed25519Signer, SignatureScheme};
 
 const START_MS: u64 = 1_700_000_000_000;
 const SLOT_MS: u64 = 1_000;
@@ -470,20 +471,14 @@ fn a_topic_keeps_its_rules() {
     let key = [0x42; 32];
     owner_key.operator = key_hash(&key);
     assert_eq!(
-        create_topic(
-            &owner_key,
-            DatumPolicy::Restricted(BTreeSet::from([key])),
-            1,
-            fuel
-        )
-        .map(|_| ()),
+        create_topic(&owner_key, DatumPolicy::restricted_ed25519([key]), 1, fuel).map(|_| ()),
         Err(TxError::OwnerIsPublisher)
     );
     let tx = set_policy(
         &registries,
         &ledger,
         &news,
-        DatumPolicy::Restricted(BTreeSet::from([key])),
+        DatumPolicy::restricted_ed25519([key]),
     )
     .expect("a policy");
     world.submit(tx);
@@ -492,7 +487,49 @@ fn a_topic_keeps_its_rules() {
             .ledger()
             .topic(&news)
             .map(|entry| entry.2.policy.clone()),
-        Some(DatumPolicy::Restricted(BTreeSet::from([key])))
+        Some(DatumPolicy::restricted_ed25519([key]))
+    );
+}
+
+// A publisher list with a key of each scheme is written in its tagged form,
+// and the ledger and the reader give it back entry for entry. The owner may
+// not be a publisher under either scheme.
+#[test]
+fn a_publisher_list_of_both_schemes_is_written_and_read_back() {
+    let mut world = World::new();
+    let registries = world.registries;
+    let news = world.topic("news");
+    let (ed25519, slh_dsa) = ([0x42; 32], [0x43; 32]);
+    let policy = DatumPolicy::Restricted(vec![
+        PublisherEntry::ed25519(ed25519),
+        PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, slh_dsa),
+    ]);
+    let ledger = world.ledger();
+    let tx = set_policy(&registries, &ledger, &news, policy.clone()).expect("a policy");
+    world.submit(tx);
+    assert_eq!(
+        world
+            .ledger()
+            .topic(&news)
+            .map(|entry| entry.2.policy.clone()),
+        Some(policy.clone())
+    );
+    let view = world.view();
+    assert_eq!(view.topics[&news].policy, policy);
+    assert_eq!(
+        view.topics[&news].policy.publishers(),
+        Some(BTreeMap::from([
+            (ed25519, SignatureScheme::Ed25519),
+            (slh_dsa, SignatureScheme::SlhDsaSha2_128s),
+        ]))
+    );
+
+    let mut owner_key = registries;
+    owner_key.operator = key_hash(&slh_dsa);
+    let fuel = world.fuel();
+    assert_eq!(
+        create_topic(&owner_key, policy, 1, fuel).map(|_| ()),
+        Err(TxError::OwnerIsPublisher)
     );
 }
 
@@ -668,14 +705,19 @@ impl World {
                 let policy = if open {
                     DatumPolicy::Open
                 } else {
-                    DatumPolicy::Restricted(BTreeSet::new())
+                    DatumPolicy::Restricted(Vec::new())
                 };
                 create_topic(&registries, policy, 2, fuel)?.0
             }
             Step::SetPolicy(news, keys) => {
                 let topic = self.topic(if news { "news" } else { "t0" });
-                let keys = (0..keys).map(|k| [k + 1; 32]).collect();
-                set_policy(&registries, &ledger, &topic, DatumPolicy::Restricted(keys))?
+                let keys = (0..keys).map(|k| [k + 1; 32]);
+                set_policy(
+                    &registries,
+                    &ledger,
+                    &topic,
+                    DatumPolicy::restricted_ed25519(keys),
+                )?
             }
             Step::AnnounceEnd(news, ahead) => {
                 let topic = self.topic(if news { "news" } else { "t0" });

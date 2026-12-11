@@ -4374,7 +4374,7 @@ mod tests {
                         },
                         owner: Credential::Key([0x0e; 28]),
                         policy: if restricted {
-                            DatumPolicy::Restricted(BTreeSet::from([[7; 32]]))
+                            DatumPolicy::restricted_ed25519([[7; 32]])
                         } else {
                             DatumPolicy::Open
                         },

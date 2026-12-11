@@ -165,7 +165,7 @@ fn topic_datum(id: [u8; 32], policy: DatumPolicy) -> TopicDatum {
 
 /// A restricted policy that lists the keys of these nodes.
 fn listing(nodes: &[u8]) -> DatumPolicy {
-    DatumPolicy::Restricted(nodes.iter().copied().map(node_id).collect())
+    DatumPolicy::restricted_ed25519(nodes.iter().copied().map(node_id))
 }
 
 // ---- transactions ---------------------------------------------------------------

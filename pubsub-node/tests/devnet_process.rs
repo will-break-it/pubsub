@@ -279,7 +279,7 @@ async fn restricted_topic() {
     let one = net.id(1);
     net.transact(|turn| {
         let registries = turn.manifest().registries()?;
-        let policy = DatumPolicy::Restricted([key, one].into());
+        let policy = DatumPolicy::restricted_ed25519([key, one]);
         Ok((
             tx::set_policy(&registries, &turn.ledger, &topic, policy)?,
             (),
@@ -334,7 +334,7 @@ async fn revocation_at_tip() {
     let set = |net: &mut ProcNet, keys: BTreeSet<[u8; 32]>| {
         net.transact(|turn| {
             let registries = turn.manifest().registries()?;
-            let policy = DatumPolicy::Restricted(keys);
+            let policy = DatumPolicy::restricted_ed25519(keys);
             Ok((
                 tx::set_policy(&registries, &turn.ledger, &topic, policy)?,
                 (),
@@ -1128,7 +1128,7 @@ async fn revoked_before_the_restart_is_not_recovered() {
     net.kill(2).await;
     net.transact(|turn| {
         let registries = turn.manifest().registries()?;
-        let policy = DatumPolicy::Restricted([other].into());
+        let policy = DatumPolicy::restricted_ed25519([other]);
         Ok((
             tx::set_policy(&registries, &turn.ledger, &topic, policy)?,
             (),

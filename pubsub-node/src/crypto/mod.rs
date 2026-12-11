@@ -21,6 +21,7 @@ use std::fmt;
 pub mod ed25519;
 pub mod keyfile;
 pub mod mock;
+pub mod scheme;
 
 /// Write `bytes` to `f` as a contiguous lowercase hex string.
 fn write_lower_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {

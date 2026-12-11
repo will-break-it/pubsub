@@ -4,7 +4,7 @@ One file per structural decision (constitution, principle III): its context, the
 consequences and the alternatives rejected. A record is added to this index by the change that
 writes it. There is one file per number and there are no records 0026 and 0027.
 
-Numbers 0049 to 0063 belong to feature 018 (the CIP reference implementation) and are written by
+Numbers 0049 to 0066 belong to feature 018 (the CIP reference implementation) and are written by
 the work packages named in `specs/018-cip-reference-node/design/PLAN.md`; each is added here by
 its package.
 
@@ -72,3 +72,4 @@ its package.
 | [0063](0063-indexer-trust-cross-checking-rollback.md) | Indexer trust, cross-checking and rollback handling | Accepted |
 | [0062](0062-cip-profile-construction-and-core-accessors.md) | CIP-profile construction and core accessors | Accepted |
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |
+| [0065](0065-publisher-signature-schemes-and-message-v2.md) | Publisher signature schemes and message version 2 | Accepted (in part) |

@@ -270,6 +270,7 @@ fn cip_open_topic() -> TopicRecord {
         policy: PublicationPolicy::Open,
         retention: 1,
         ends_at: None,
+        schemes: BTreeMap::new(),
     }
 }
 

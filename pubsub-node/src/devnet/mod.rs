@@ -894,12 +894,11 @@ fn genesis(
     for topic in &topics {
         let policy = match topic.policy {
             PolicyKind::Open => DatumPolicy::Open,
-            PolicyKind::Restricted => DatumPolicy::Restricted(
+            PolicyKind::Restricted => DatumPolicy::restricted_ed25519(
                 publishers
                     .iter()
                     .filter(|(publisher, _)| publisher.topic == topic.alias)
-                    .map(|(_, key)| key.public_key_bytes())
-                    .collect(),
+                    .map(|(_, key)| key.public_key_bytes()),
             ),
         };
         // The topic's identifier is derived from the transaction's only

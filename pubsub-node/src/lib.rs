@@ -202,6 +202,7 @@ pub use config::NodeConfig;
 pub use connection_state::{LinkKey, LinkKind, LinkState};
 pub use crypto::ed25519::{parse_public_key, Ed25519KeyError, Ed25519Signer, Ed25519Verifier};
 pub use crypto::mock::{derive_public, KeyPair, MockCryptoScheme, TestSigner, TestVerifier};
+pub use crypto::scheme::SignatureScheme;
 pub use crypto::{
     MessageHash, PrivateKey, PublicKey, Signature, Signer, Timestamp, Verifier, VerifyError,
 };

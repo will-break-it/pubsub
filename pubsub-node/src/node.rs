@@ -2204,6 +2204,7 @@ mod tests {
                         policy: PublicationPolicy::Open,
                         retention: 1,
                         ends_at: None,
+                        schemes: BTreeMap::new(),
                     },
                 )]
                 .into_iter()

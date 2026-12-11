@@ -350,8 +350,8 @@ fn policy(kind: PolicyKind, publishers: &[String]) -> Result<DatumPolicy, Devnet
                     spec_error("a publisher key is a pubsub1… key or 64 hexadecimal digits")
                 })
             })
-            .collect::<Result<BTreeSet<_>, _>>()
-            .map(DatumPolicy::Restricted),
+            .collect::<Result<Vec<_>, _>>()
+            .map(DatumPolicy::restricted_ed25519),
     }
 }
 
@@ -549,7 +549,7 @@ fn show(dir: &Path, json: bool, out: &mut dyn Write) -> Result<(), DevnetError> 
                 DatumPolicy::Open => (PolicyKind::Open, Vec::new()),
                 DatumPolicy::Restricted(keys) => (
                     PolicyKind::Restricted,
-                    keys.iter().map(hex::encode).collect(),
+                    keys.iter().map(|entry| hex::encode(&entry.key)).collect(),
                 ),
             };
             ShownTopic {

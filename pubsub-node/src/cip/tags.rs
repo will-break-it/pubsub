@@ -51,8 +51,9 @@ tags! {
     pub const SESSION_ID_V1: &[u8] = b"pubsub/session/v1/id";
     /// The epoch randomness derived from the ledger epoch nonce.
     pub const BEACON_LEDGER_V1: &[u8] = b"pubsub/beacon/ledger-nonce/v1";
-    /// The digest of a registry snapshot.
-    pub const SNAPSHOT_V1: &[u8] = b"pubsub/snapshot/v1";
+    /// The digest of a registry snapshot. Version 2 covers each publisher's
+    /// signature scheme; version 1 did not and is no longer written.
+    pub const SNAPSHOT_V2: &[u8] = b"pubsub/snapshot/v2";
 
     // Block 2: tags of this implementation and of its devnet. Never required
     // of another implementation.
@@ -96,7 +97,7 @@ mod tests {
         ("SESSION_KEY_V1", "pubsub/session/v1/key"),
         ("SESSION_ID_V1", "pubsub/session/v1/id"),
         ("BEACON_LEDGER_V1", "pubsub/beacon/ledger-nonce/v1"),
-        ("SNAPSHOT_V1", "pubsub/snapshot/v1"),
+        ("SNAPSHOT_V2", "pubsub/snapshot/v2"),
         ("BEACON_DETERMINISTIC_V1", "pubsub/beacon/deterministic/v1"),
         ("DEVNET_TX_V1", "pubsub/devnet/tx/v1"),
         ("DEVNET_SCRIPT_V1", "pubsub/devnet/script/v1"),

@@ -42,6 +42,7 @@ fn topic_record(policy: PublicationPolicy, retention: u64, ends_at: Option<u64>)
         policy,
         retention,
         ends_at: ends_at.map(EpochIndex::new),
+        schemes: BTreeMap::new(),
     }
 }
 

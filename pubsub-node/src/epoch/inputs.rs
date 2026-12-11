@@ -27,6 +27,7 @@ use std::sync::Arc;
 use super::context::{EpochIndex, EpochRandomness};
 use super::schedule::EpochSchedule;
 use crate::chain::{BlockRef, Slot};
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::PublicKey;
 use crate::profile::DeploymentId;
 use crate::topic::TopicId;
@@ -82,6 +83,25 @@ pub struct TopicRecord {
     /// The epoch from which the topic has ended, if its owner has announced
     /// an end. `None` for a topic with no end announced.
     pub ends_at: Option<EpochIndex>,
+    /// The signature scheme of each publisher of a restricted policy whose
+    /// scheme is not Ed25519. A key not here signs with Ed25519: every
+    /// publisher of an open topic, every node identity, and every publisher
+    /// the prototype profile names. See [`TopicRecord::scheme_of`].
+    pub schemes: BTreeMap<PublicKey, SignatureScheme>,
+}
+
+impl TopicRecord {
+    /// The scheme `publisher` signs with on this topic.
+    ///
+    /// Whether `publisher` may publish at all is the policy's to say; a key
+    /// the policy does not name is given Ed25519 here.
+    #[must_use]
+    pub fn scheme_of(&self, publisher: &PublicKey) -> SignatureScheme {
+        self.schemes
+            .get(publisher)
+            .copied()
+            .unwrap_or(SignatureScheme::Ed25519)
+    }
 }
 
 impl RegistrySnapshot {
@@ -287,7 +307,7 @@ pub enum DegradedPolicy {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
 
@@ -325,6 +345,7 @@ mod tests {
             policy: PublicationPolicy::Open,
             retention: 1,
             ends_at: ends_at.map(EpochIndex::new),
+            schemes: BTreeMap::new(),
         }
     }
 

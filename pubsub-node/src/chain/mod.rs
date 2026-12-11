@@ -58,7 +58,8 @@ pub use cross_check::CrossChecked;
 pub use datum::{
     decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
     Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,
-    NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
+    NodeEntryState, ParametersDatum, PendingChange, PublisherEntry, TopicDatum, TopicEntryState,
+    MAX_ENDPOINTS,
 };
 pub use devnet::{
     devnet_tx_hash, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability, Held,

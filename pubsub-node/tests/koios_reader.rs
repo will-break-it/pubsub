@@ -2396,7 +2396,7 @@ fn registry_history() -> (History, [u8; 32]) {
                 2_000_000,
                 Some(encode_topic(&topic(
                     topic_id,
-                    DatumPolicy::Restricted(BTreeSet::from([node_key(1)])),
+                    DatumPolicy::restricted_ed25519([node_key(1)]),
                 ))),
             ),
         ],

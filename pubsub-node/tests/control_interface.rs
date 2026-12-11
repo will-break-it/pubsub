@@ -1030,7 +1030,7 @@ async fn a_publication_before_the_first_catch_up_round_is_told_to_ask_again() {
 #[tokio::test(start_paused = true)]
 async fn a_signed_message_of_a_key_the_topic_does_not_list_is_refused() {
     let listed = BTreeSet::from([key_bytes(0), key_bytes(1)]);
-    let mut world = linked(DatumPolicy::Restricted(listed)).await;
+    let mut world = linked(DatumPolicy::restricted_ed25519(listed)).await;
     caught_up(&mut world).await;
     let topic = topic_bytes(&world);
     let served = serve_member(world.member(0)).await;

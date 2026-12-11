@@ -15,7 +15,7 @@
 //! The layout, with every integer big-endian and nothing between the parts:
 //!
 //! ```text
-//! LP("pubsub/snapshot/v1")
+//! LP("pubsub/snapshot/v2")
 //! deployment                                   28 bytes
 //! cutoff                                       u64
 //! t_epoch, anchor_epoch, anchor_slot           u64 each
@@ -24,9 +24,14 @@
 //! u32 count of nodes, then per node in ascending key order:
 //!     key (32) ‖ 0x00 active / 0x01 withdrawing ‖ u32 count of topics ‖ topic ids ascending (32 each)
 //! u32 count of topics, then per topic in ascending id order:
-//!     id (32) ‖ 0x00 open / (0x01 ‖ u32 count ‖ publisher keys ascending (32 each)) ‖ retention u64
+//!     id (32) ‖ 0x00 open / (0x01 ‖ u32 count ‖ publishers in ascending key order) ‖ retention u64
 //!     ‖ 0x00 live / (0x01 ‖ ends_at u64)
+//!     where a publisher is: alg_id u16 ‖ key (32)
 //! ```
+//!
+//! Version 2 adds the publisher's signature scheme, by its identifier
+//! ([`SignatureScheme::alg_id`]). The tag changed with it, so no snapshot's
+//! digest under one version can be a digest under the other.
 //!
 //! Every list is preceded by its count and every alternative by a byte that
 //! says which it is, and all else has a fixed length, so two snapshots that
@@ -36,6 +41,7 @@
 //! the policy states the chain confirms after an epoch's registration
 //! cutoff into that epoch's [`Narrowings`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -44,8 +50,9 @@ use super::datum::{DatumPolicy, NodeEntryState, TopicEntryState};
 use super::index::RegistryView;
 use super::types::Slot;
 use crate::cip::lp::lp;
-use crate::cip::tags::SNAPSHOT_V1;
+use crate::cip::tags::SNAPSHOT_V2;
 use crate::crypto::ed25519::parse_public_key;
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::PublicKey;
 use crate::epoch::inputs::{Narrowings, NodeRecord, RegistrySnapshot, TopicRecord};
 use crate::epoch::{EpochSchedule, ScheduleError};
@@ -110,6 +117,7 @@ pub fn build_snapshot(
                     TopicEntryState::Live => None,
                     TopicEntryState::Ending { ends_at } => Some(ends_at),
                 },
+                schemes: publisher_schemes(&datum.policy),
             };
             (TopicId::from_id(*id), record)
         })
@@ -124,17 +132,33 @@ pub fn build_snapshot(
     })
 }
 
-/// The publication policy a topic's datum states, in the state's type.
+/// The publication policy a topic's datum states, in the state's type: the
+/// publishers [`DatumPolicy::publishers`] reads from it, without their
+/// schemes ([`publisher_schemes`] has those).
 #[must_use]
 pub fn publication_policy(policy: &DatumPolicy) -> PublicationPolicy {
-    match policy {
-        DatumPolicy::Open => PublicationPolicy::Open,
-        DatumPolicy::Restricted(keys) => PublicationPolicy::Restricted(
-            keys.iter()
+    match policy.publishers() {
+        None => PublicationPolicy::Open,
+        Some(publishers) => PublicationPolicy::Restricted(
+            publishers
+                .into_keys()
                 .map(|key| PublicKey::new(key.to_vec()))
                 .collect(),
         ),
     }
+}
+
+/// The publishers of a topic's datum whose scheme is not Ed25519, each
+/// with its scheme: [`TopicRecord::schemes`].
+#[must_use]
+pub fn publisher_schemes(policy: &DatumPolicy) -> BTreeMap<PublicKey, SignatureScheme> {
+    policy
+        .publishers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, scheme)| *scheme != SignatureScheme::Ed25519)
+        .map(|(key, scheme)| (PublicKey::new(key.to_vec()), scheme))
+        .collect()
 }
 
 /// `snapshot` with its digest computed and written to its field, whatever
@@ -182,7 +206,7 @@ impl Sink for Sha256 {
 /// Writes the layout of `snapshot` to `out`. `None`, with `out` left
 /// holding a part of the layout, when the snapshot has none.
 fn write_layout(snapshot: &RegistrySnapshot, out: &mut impl Sink) -> Option<()> {
-    out.put(&lp(SNAPSHOT_V1));
+    out.put(&lp(SNAPSHOT_V2));
     out.put(snapshot.deployment.as_bytes());
     out.put(&snapshot.cutoff.0.to_be_bytes());
 
@@ -221,6 +245,7 @@ fn write_layout(snapshot: &RegistrySnapshot, out: &mut impl Sink) -> Option<()> 
                 out.put(&[SECOND]);
                 out.put(&count(publishers.len())?);
                 for publisher in publishers {
+                    out.put(&record.scheme_of(publisher).alg_id().to_be_bytes());
                     out.put(publisher.ed25519_bytes()?);
                 }
             }
@@ -292,18 +317,19 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        build_snapshot, count, publication_policy, snapshot_digest, with_digest, write_layout,
-        NarrowingAccumulator, Sink, SnapshotError,
+        build_snapshot, count, publication_policy, publisher_schemes, snapshot_digest, with_digest,
+        write_layout, NarrowingAccumulator, Sink, SnapshotError,
     };
     use crate::chain::{
         encode_node, encode_parameters, encode_topic, Authority, BeaconSource, ChainTx, CipRules,
         Credential, DatumPolicy, DeploymentConfig, NodeDatum, NodeEntryState, ParametersDatum,
-        PendingChange, RegistryIndex, RegistryView, Slot, TopicDatum, TopicEntryState, TxOutput,
-        TxPosition,
+        PendingChange, PublisherEntry, RegistryIndex, RegistryView, Slot, TopicDatum,
+        TopicEntryState, TxOutput, TxPosition,
     };
     use crate::cip::registration::sign_proof;
     use crate::cip::topic_id;
     use crate::crypto::ed25519::Ed25519Signer;
+    use crate::crypto::scheme::SignatureScheme;
     use crate::crypto::PublicKey;
     use crate::epoch::inputs::{
         Narrowings, NodeRecord, RegistrySnapshot, TipNarrowing, TopicRecord,
@@ -383,6 +409,7 @@ mod tests {
             policy,
             retention,
             ends_at: ends_at.map(EpochIndex::new),
+            schemes: BTreeMap::new(),
         }
     }
 
@@ -401,10 +428,13 @@ mod tests {
     // script of a dozen lines over the layout as the design states it: the
     // first three before the function existed, the fourth when a change to
     // the function showed that the others have as many nodes as topics. The
-    // first is the design's vector.
+    // first is the design's vector. Version 2 of the layout (Appendix F,
+    // F.2) changed the tag and put a scheme before each publisher key; the
+    // four were written again for it, and their digests computed again, by
+    // the same script, and the second given one publisher of each scheme.
 
     const DESIGN_PREIMAGE: &str = concat!(
-        "000000127075627375622f736e617073686f742f7631", // LP("pubsub/snapshot/v1")
+        "000000127075627375622f736e617073686f742f7632", // LP("pubsub/snapshot/v2")
         "22222222222222222222222222222222222222222222222222222222", // deployment
         "0000000000001388",                             // cutoff 5000
         "0000000000000e10",                             // t_epoch 3600
@@ -424,6 +454,7 @@ mod tests {
         "00000002",                                                         // two topics
         "0101010101010101010101010101010101010101010101010101010101010101", // topic 01
         "0100000001",                                                       // restricted to one key
+        "0000",                                                             // Ed25519
         "0909090909090909090909090909090909090909090909090909090909090909",
         "0000000000000002",   // retention 2
         "010000000000000009", // ends at epoch 9
@@ -432,7 +463,7 @@ mod tests {
         "0000000000000001",   // retention 1
         "00",                 // no end
     );
-    const DESIGN_DIGEST: &str = "b03787af423896b28735490924e8d89548d6eb214b861ef014f15867596170f2";
+    const DESIGN_DIGEST: &str = "f6688a08d8888a81626dc9c373700d54cf5ab79c913064723d6d7b7ea70a624c";
 
     /// The snapshot of the design's vector, built with the later entry of
     /// each list first.
@@ -462,7 +493,7 @@ mod tests {
     #[test]
     fn the_design_vector() {
         let expected = unhex(DESIGN_PREIMAGE);
-        assert_eq!(expected.len(), 405);
+        assert_eq!(expected.len(), 407);
         // The vector is consistent in itself, whatever the code does.
         assert_eq!(sha256(&expected), unhex(DESIGN_DIGEST)[..]);
 
@@ -478,7 +509,7 @@ mod tests {
     /// node with no topic, a restricted topic that lists nobody, and the
     /// first and the last epoch as ends.
     const SECOND_PREIMAGE: &str = concat!(
-        "000000127075627375622f736e617073686f742f7631", // LP("pubsub/snapshot/v1")
+        "000000127075627375622f736e617073686f742f7632", // LP("pubsub/snapshot/v2")
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b", // deployment
         "0102030405060708",                             // cutoff
         "1112131415161718",                             // t_epoch
@@ -505,7 +536,9 @@ mod tests {
         "00",                                                               // no end
         "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f", // topic 10..
         "0100000002", // restricted to two keys, ascending
+        "0004",       // SLH-DSA-SHA2-128s
         "050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7de",
+        "0000", // Ed25519
         "e0dddad7d4d1cecbc8c5c2bfbcb9b6b3b0adaaa7a4a19e9b9895928f8c898683",
         "ffffffffffffffff",   // retention
         "01ffffffffffffffff", // ends at the last epoch
@@ -514,12 +547,12 @@ mod tests {
         "0000000000000001",   // retention 1
         "010000000000000000", // ends at epoch 0
     );
-    const SECOND_DIGEST: &str = "3e522ed438e4ee14981b8c78d006b45b8439060f7a175f4fc9fc84a42f5656d4";
+    const SECOND_DIGEST: &str = "e031ce1275506831e6bc1dcfd7773ef478e8b9028b9322889d46008d1dc29c24";
 
     #[test]
     fn a_vector_in_which_no_byte_of_a_field_repeats() {
         let expected = unhex(SECOND_PREIMAGE);
-        assert_eq!(expected.len(), 512);
+        assert_eq!(expected.len(), 516);
         assert_eq!(sha256(&expected), unhex(SECOND_DIGEST)[..]);
 
         let (k1, k2, k3) = (seq(0x40, 1), seq(0x80, 1), seq(0xc0, 0xff));
@@ -531,10 +564,11 @@ mod tests {
         nodes.insert(key(k2), node(false, &[t2, t1]));
         let mut topics = BTreeMap::new();
         topics.insert(topic(t2), topic_record(restricted(&[]), 1, Some(0)));
-        topics.insert(
-            topic(t3),
-            topic_record(restricted(&[p2, p1]), u64::MAX, Some(u64::MAX)),
-        );
+        let mut restricted_to_two = topic_record(restricted(&[p2, p1]), u64::MAX, Some(u64::MAX));
+        restricted_to_two
+            .schemes
+            .insert(key(p1), SignatureScheme::SlhDsaSha2_128s);
+        topics.insert(topic(t3), restricted_to_two);
         topics.insert(
             topic(t1),
             topic_record(PublicationPolicy::Open, 0x4142_4344_4546_4748, None),
@@ -560,7 +594,7 @@ mod tests {
     }
 
     const EMPTY_PREIMAGE: &str = concat!(
-        "000000127075627375622f736e617073686f742f7631", // LP("pubsub/snapshot/v1")
+        "000000127075627375622f736e617073686f742f7632", // LP("pubsub/snapshot/v2")
         "22222222222222222222222222222222222222222222222222222222", // deployment
         "0000000000000000",                             // cutoff 0
         "0000000000000001",                             // t_epoch 1
@@ -570,7 +604,7 @@ mod tests {
         "00000000",                                     // no node
         "00000000",                                     // no topic
     );
-    const EMPTY_DIGEST: &str = "0c008406f35cedd4ccf597e14705125f23a245a4bbb2939983332da9480f12f0";
+    const EMPTY_DIGEST: &str = "d31c584befcb02cc8813a10e5c0eda7bc2504327fc92646ef0326a74d8685b62";
 
     fn empty_snapshot() -> RegistrySnapshot {
         RegistrySnapshot {
@@ -600,7 +634,7 @@ mod tests {
     /// One node that lists one topic, and no topic entry: the two counts of
     /// the layout differ.
     const ONE_NODE_PREIMAGE: &str = concat!(
-        "000000127075627375622f736e617073686f742f7631", // LP("pubsub/snapshot/v1")
+        "000000127075627375622f736e617073686f742f7632", // LP("pubsub/snapshot/v2")
         "22222222222222222222222222222222222222222222222222222222", // deployment
         "0000000000000000",                             // cutoff 0
         "0000000000000001",                             // t_epoch 1
@@ -615,7 +649,7 @@ mod tests {
         "00000000", // no topic entry
     );
     const ONE_NODE_DIGEST: &str =
-        "b2afbd449d5444203100f2c2b5b224328f4432120343e1bb0b26a8d9a137a902";
+        "911f0bc8b5c3b8d6e82e6f7d9e230af45a4ec4d27dda89c2a9488ec93ce694da";
 
     #[test]
     fn a_snapshot_with_a_node_and_no_topic_entry() {
@@ -765,8 +799,13 @@ mod tests {
     type RawNode = ([u8; 32], bool, Vec<[u8; 32]>);
 
     /// A topic entry: its identifier, the publishers it lists if it is
-    /// restricted, its retention, its end.
-    type RawTopic = ([u8; 32], Option<Vec<[u8; 32]>>, u64, Option<u64>);
+    /// restricted (each key with its scheme), its retention, its end.
+    type RawTopic = (
+        [u8; 32],
+        Option<Vec<([u8; 32], SignatureScheme)>>,
+        u64,
+        Option<u64>,
+    );
 
     impl Raw {
         /// The snapshot, with every list inserted in the order it has here.
@@ -787,17 +826,25 @@ mod tests {
             }
             let mut topics = BTreeMap::new();
             for (id, publishers, retention, ends_at) in &self.topics {
+                let mut schemes = BTreeMap::new();
                 let policy = match publishers {
                     None => PublicationPolicy::Open,
                     Some(listed) => {
                         let mut keys = BTreeSet::new();
-                        for id in listed {
+                        for (id, scheme) in listed {
                             keys.insert(key(*id));
+                            if *scheme != SignatureScheme::Ed25519 {
+                                schemes.insert(key(*id), *scheme);
+                            }
                         }
                         PublicationPolicy::Restricted(keys)
                     }
                 };
-                topics.insert(topic(*id), topic_record(policy, *retention, *ends_at));
+                let record = TopicRecord {
+                    schemes,
+                    ..topic_record(policy, *retention, *ends_at)
+                };
+                topics.insert(topic(*id), record);
             }
             RegistrySnapshot {
                 deployment: DeploymentId::from_script_hash(self.deployment),
@@ -828,7 +875,7 @@ mod tests {
 
             let mut out = Vec::new();
             out.extend_from_slice(&[0, 0, 0, 18]);
-            out.extend_from_slice(b"pubsub/snapshot/v1");
+            out.extend_from_slice(b"pubsub/snapshot/v2");
             out.extend_from_slice(&self.deployment);
             for number in [
                 self.cutoff,
@@ -869,7 +916,14 @@ mod tests {
                     Some(listed) => {
                         out.push(1);
                         out.extend_from_slice(&u32_of(listed.len()));
-                        for id in sorted(listed) {
+                        let mut listed = listed.clone();
+                        listed.sort_unstable_by_key(|(id, _)| *id);
+                        for (id, scheme) in listed {
+                            let alg_id: u16 = match scheme {
+                                SignatureScheme::Ed25519 => 0,
+                                SignatureScheme::SlhDsaSha2_128s => 4,
+                            };
+                            out.extend_from_slice(&alg_id.to_be_bytes());
                             out.extend_from_slice(&id);
                         }
                     }
@@ -943,6 +997,19 @@ mod tests {
             .prop_shuffle()
     }
 
+    /// Up to four distinct publisher keys, in any order, each with any
+    /// scheme.
+    fn any_publishers() -> impl Strategy<Value = Vec<([u8; 32], SignatureScheme)>> {
+        any_ids(4).prop_flat_map(|ids| {
+            let schemes = prop::collection::vec(
+                prop::sample::select(SignatureScheme::ALL.to_vec()),
+                ids.len(),
+            );
+            (Just(ids), schemes)
+                .prop_map(|(ids, schemes)| ids.into_iter().zip(schemes).collect::<Vec<_>>())
+        })
+    }
+
     fn any_nodes() -> impl Strategy<Value = Vec<RawNode>> {
         prop::collection::btree_map(any_id(), (any::<bool>(), any_ids(4)), 0..6)
             .prop_map(|nodes| {
@@ -958,7 +1025,7 @@ mod tests {
         prop::collection::btree_map(
             any_id(),
             (
-                prop::option::of(any_ids(4)),
+                prop::option::of(any_publishers()),
                 any::<u64>(),
                 prop::option::of(any::<u64>()),
             ),
@@ -1046,12 +1113,13 @@ mod tests {
         PolicyKind,
         PublisherAdded,
         PublisherRemoved,
+        PublisherScheme,
         Retention,
         EndPresence,
         EndEpoch,
     }
 
-    const CHANGES: [Change; 23] = [
+    const CHANGES: [Change; 24] = [
         Change::Deployment,
         Change::Cutoff,
         Change::EpochLength,
@@ -1072,6 +1140,7 @@ mod tests {
         Change::PolicyKind,
         Change::PublisherAdded,
         Change::PublisherRemoved,
+        Change::PublisherScheme,
         Change::Retention,
         Change::EndPresence,
         Change::EndEpoch,
@@ -1102,12 +1171,30 @@ mod tests {
         }
     }
 
+    /// Every publisher of every restricted topic, with its topic.
+    fn publishers_of(snapshot: &RegistrySnapshot) -> Vec<(TopicId, PublicKey)> {
+        snapshot
+            .topics
+            .iter()
+            .flat_map(|(id, record)| {
+                let publishers = match &record.policy {
+                    PublicationPolicy::Open => None,
+                    PublicationPolicy::Restricted(publishers) => Some(publishers),
+                };
+                publishers
+                    .into_iter()
+                    .flatten()
+                    .map(|publisher| (id.clone(), publisher.clone()))
+            })
+            .collect()
+    }
+
     impl Change {
         /// `snapshot` with this one change made. `None` if the snapshot
         /// has no place for the change (no node to remove, no restricted
         /// topic to list a publisher on) or the changed schedule is not
         /// one the rules allow.
-        #[allow(clippy::too_many_lines)] // one arm for each of 23 changes
+        #[allow(clippy::too_many_lines)] // one arm for each of 24 changes
         fn apply(self, snapshot: &RegistrySnapshot, with: With) -> Option<RegistrySnapshot> {
             let mut changed = snapshot.clone();
             let old = &snapshot.schedule;
@@ -1265,6 +1352,7 @@ mod tests {
                         PublicationPolicy::Open => PublicationPolicy::Restricted(BTreeSet::new()),
                         PublicationPolicy::Restricted(_) => PublicationPolicy::Open,
                     };
+                    record.schemes.clear();
                 }
                 Self::PublisherAdded => {
                     let restricted: Vec<TopicId> = snapshot
@@ -1282,27 +1370,26 @@ mod tests {
                     }
                 }
                 Self::PublisherRemoved => {
-                    let listing: Vec<(TopicId, PublicKey)> = snapshot
-                        .topics
-                        .iter()
-                        .flat_map(|(id, record)| {
-                            let publishers = match &record.policy {
-                                PublicationPolicy::Open => None,
-                                PublicationPolicy::Restricted(publishers) => Some(publishers),
-                            };
-                            publishers
-                                .into_iter()
-                                .flatten()
-                                .map(|publisher| (id.clone(), publisher.clone()))
-                        })
-                        .collect();
-                    let (id, publisher) = with.one_of(&listing)?;
-                    let PublicationPolicy::Restricted(publishers) =
-                        &mut changed.topics.get_mut(&id)?.policy
-                    else {
+                    let (id, publisher) = with.one_of(&publishers_of(snapshot))?;
+                    let record = changed.topics.get_mut(&id)?;
+                    let PublicationPolicy::Restricted(publishers) = &mut record.policy else {
                         return None;
                     };
                     publishers.remove(&publisher);
+                    record.schemes.remove(&publisher);
+                }
+                Self::PublisherScheme => {
+                    let (id, publisher) = with.one_of(&publishers_of(snapshot))?;
+                    let record = changed.topics.get_mut(&id)?;
+                    let other = match record.scheme_of(&publisher) {
+                        SignatureScheme::Ed25519 => SignatureScheme::SlhDsaSha2_128s,
+                        SignatureScheme::SlhDsaSha2_128s => SignatureScheme::Ed25519,
+                    };
+                    if other == SignatureScheme::Ed25519 {
+                        record.schemes.remove(&publisher);
+                    } else {
+                        record.schemes.insert(publisher, other);
+                    }
                 }
                 Self::Retention => {
                     let record = changed.topics.get_mut(&with.one_of(&topic_ids)?)?;
@@ -1591,7 +1678,18 @@ mod tests {
                     retention: 7,
                     ..topic_datum(
                         t2,
-                        DatumPolicy::Restricted([node_id(1), not_a_key, [0x09; 32]].into()),
+                        DatumPolicy::Restricted(vec![
+                            PublisherEntry::ed25519(node_id(1)),
+                            PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, not_a_key),
+                            // Skipped: a scheme this node does not have, and
+                            // a key listed a second time.
+                            PublisherEntry {
+                                alg_id: 2,
+                                key: vec![0x0b; 32],
+                            },
+                            PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, node_id(1)),
+                            PublisherEntry::ed25519([0x09; 32]),
+                        ]),
                         TopicEntryState::Ending {
                             ends_at: EpochIndex::new(12),
                         },
@@ -1613,11 +1711,17 @@ mod tests {
                 (topic(t1), topic_record(PublicationPolicy::Open, 3, None)),
                 (
                     topic(t2),
-                    topic_record(
-                        restricted(&[node_id(1), not_a_key, [0x09; 32]]),
-                        7,
-                        Some(12),
-                    ),
+                    TopicRecord {
+                        schemes: BTreeMap::from([(
+                            key(not_a_key),
+                            SignatureScheme::SlhDsaSha2_128s,
+                        )]),
+                        ..topic_record(
+                            restricted(&[node_id(1), not_a_key, [0x09; 32]]),
+                            7,
+                            Some(12),
+                        )
+                    },
                 ),
             ]),
             digest: [0; 32],
@@ -1734,6 +1838,46 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_that_differ_only_in_a_publisher_s_scheme_have_different_digests() {
+        let snapshot = design_snapshot();
+        let mut other = snapshot.clone();
+        other
+            .topics
+            .get_mut(&topic([1; 32]))
+            .expect("the restricted topic")
+            .schemes
+            .insert(key([9; 32]), SignatureScheme::SlhDsaSha2_128s);
+        assert_ne!(snapshot_digest(&snapshot), snapshot_digest(&other));
+        assert!(snapshot_digest(&other).is_some());
+        // The same snapshot through the reader: one datum lists the key as
+        // Ed25519, the other as SLH-DSA.
+        let view = |scheme| {
+            view_of(
+                Vec::new(),
+                vec![topic_datum(
+                    [0x71; 32],
+                    DatumPolicy::Restricted(vec![PublisherEntry::new(scheme, [9; 32])]),
+                    TopicEntryState::Live,
+                )],
+            )
+        };
+        let ed25519 = build_snapshot(&view(SignatureScheme::Ed25519), deployment(), Slot(1))
+            .expect("a snapshot");
+        let slh_dsa = build_snapshot(
+            &view(SignatureScheme::SlhDsaSha2_128s),
+            deployment(),
+            Slot(1),
+        )
+        .expect("a snapshot");
+        assert_eq!(ed25519.topics.len(), 1);
+        assert_eq!(
+            ed25519.topics.values().next().map(|record| &record.policy),
+            slh_dsa.topics.values().next().map(|record| &record.policy),
+        );
+        assert_ne!(ed25519.digest, slh_dsa.digest);
+    }
+
+    #[test]
     fn a_datum_s_policy_is_the_state_s_policy_of_the_same_keys() {
         assert_eq!(
             publication_policy(&DatumPolicy::Open),
@@ -1741,13 +1885,18 @@ mod tests {
         );
         // A list of no keys stays a list: it authorises nobody.
         assert_eq!(
-            publication_policy(&DatumPolicy::Restricted(BTreeSet::new())),
+            publication_policy(&DatumPolicy::Restricted(Vec::new())),
             PublicationPolicy::Restricted(BTreeSet::new()),
         );
         assert_eq!(
-            publication_policy(&DatumPolicy::Restricted([[9; 32], [7; 32]].into())),
+            publication_policy(&DatumPolicy::restricted_ed25519([[9; 32], [7; 32]])),
             restricted(&[[7; 32], [9; 32]]),
         );
+        assert_eq!(
+            publisher_schemes(&DatumPolicy::restricted_ed25519([[9; 32], [7; 32]])),
+            BTreeMap::new(),
+        );
+        assert_eq!(publisher_schemes(&DatumPolicy::Open), BTreeMap::new());
     }
 
     // ---- from the chain's transactions to the snapshot ----------------------

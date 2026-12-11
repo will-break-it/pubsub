@@ -73,6 +73,7 @@ fn restricted_snapshot(
                 policy: PublicationPolicy::Restricted(listed.into_iter().map(key).collect()),
                 retention,
                 ends_at: None,
+                schemes: BTreeMap::new(),
             },
         )],
     )

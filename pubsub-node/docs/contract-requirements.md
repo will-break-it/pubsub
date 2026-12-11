@@ -79,8 +79,11 @@ NodeRegistration  = C0 [ node_id: B32, operator: Credential, topics: List<B32>  
                        , C0 []  |  C1 [ claimable_from: I ]                      ; active | withdrawing
                        , proof: B64 ]
 
+PublisherEntry    = C0 [ alg_id: I, key: Bytes ]
+                    ; alg_id 0 Ed25519 (32-byte key), 4 SLH-DSA-SHA2-128s (32-byte key)
+
 TopicRegistration = C0 [ topic_id: B32, owner: Credential
-                       , C0 []  |  C1 [ List<B32> ]                              ; open | restricted
+                       , C0 []  |  C1 [ List<PublisherEntry> ]                   ; open | restricted
                        , retention: I          ; epochs, at least 1
                        , C0 []  |  C1 [ ends_at: I ] ]                           ; live | ending
 ```
@@ -103,6 +106,18 @@ ends the entry as far as every node is concerned.
 
 The first beacon alternative is for a devnet. A node on a Cardano network
 refuses a deployment that names it.
+
+A restricted topic's publisher list is the one place where a well-formed
+datum may hold what a node cannot use. Each entry names its key's
+signature scheme by `alg_id`: 4 is the identifier CIP-0206 gives
+SLH-DSA-SHA2-128s, and 0 is this implementation's for Ed25519 (CIP-0206
+reserves 0 and assigns Ed25519 none). An entry with an `alg_id` the node
+does not know, or with a key of another length than its scheme's, is
+skipped, and the rest of the list stands: the publisher it would have
+named is not authorised. A list entry that is not of the
+`PublisherEntry` shape (a bare key, as the list held before) makes the
+datum malformed, like any other field. The same key bytes in two entries
+are rule T7 below.
 
 ## 3. What the reader checks at creation
 
@@ -273,6 +288,16 @@ a validator computing a cutoff.
 - **T4. The owner is not a publisher** (CIP, step 2 "Changing the
   publication policy", rule 1). The owner credential is not the key hash of a listed
   publisher key. *The reader does not check this.*
+- **T7. A key is listed once.** No two entries of a publisher list hold
+  the same key bytes, under the same scheme or different ones. *The reader
+  does not rely on it: of two entries with the same key bytes, the first in
+  list order that the node can use names the publisher and its scheme, and
+  the later ones are skipped.*
+- **No validator proves possession of a publisher key.** The list is the
+  owner's statement. A validator cannot check an SLH-DSA key or signature
+  until the network offers the builtins CIP-0206 proposes, and the CIP
+  asks no proof of possession for Ed25519 either. A key nobody holds
+  authorises nobody; a key someone else holds lets them publish.
 
 ## 5. What a transaction has to look like
 
@@ -334,3 +359,6 @@ conditions met.
   beacon", "The node registry").
 - The endpoint host as a tagged alternative (name, IPv4, IPv6): Plutus
   Data does not tell text from bytes.
+- `alg_id` 0 for Ed25519 in the publisher list. CIP-0206 reserves 0 and
+  assigns Ed25519 no identifier; this implementation takes 0 for it in
+  this list only and never writes an Ed25519 key as a CIP-0206 object.
