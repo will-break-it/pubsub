@@ -56,6 +56,28 @@ pubsub-node run --config ./net/node-0/node.toml
 It prints one line, with its identity, the address it listens on and its
 local interface, and runs until it is stopped (Ctrl-C, or SIGTERM).
 
+Or run them all from one command:
+
+```sh
+pubsub-node devnet up --dir ./net            # every node
+pubsub-node devnet up --dir ./net --only 0,2 # nodes 0 and 2
+```
+
+`devnet up` starts each node as a child process, appends what the node
+logs to `node-<i>/node.log`, and prints one line per node:
+
+```
+node 0 pubsub1… control unix:/…/net/node-0/data/control.sock listen 127.0.0.1:4100
+```
+
+A node of a devnet made with `--base-port 0` has its endpoint registered
+at the port it bound, by a transaction `devnet up` writes as soon as the
+node has started. A node that stops by itself is reported and the others
+run on; once every node has stopped, `devnet up` ends with 1. Ctrl-C (or
+SIGTERM) stops every node gracefully and ends with 0; a node that has not
+stopped 10 seconds later is killed, as is every node at a second Ctrl-C,
+and `devnet up` then ends with 1.
+
 ## Talk to a node
 
 `ctl` uses a running node's local interface. Name the node by its

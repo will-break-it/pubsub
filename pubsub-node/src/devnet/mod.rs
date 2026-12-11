@@ -37,6 +37,7 @@
 
 pub mod ledger;
 pub mod log_clock;
+pub mod supervisor;
 pub mod tx;
 pub mod writer;
 
@@ -568,6 +569,9 @@ pub enum DevnetError {
     /// A transaction would break a rule of the registries.
     #[error(transparent)]
     Tx(#[from] TxError),
+    /// A node process did not start, or not every one stopped as asked.
+    #[error("{0}")]
+    Nodes(String),
     /// A transaction was written, and the manifest that should record what
     /// it made could not be.
     #[error(
@@ -603,6 +607,7 @@ impl DevnetError {
             | Self::Chain(_)
             | Self::Config { .. }
             | Self::Key(_)
+            | Self::Nodes(_)
             | Self::Unrecorded { .. } => crate::cli::EXIT_FAILURE,
         }
     }

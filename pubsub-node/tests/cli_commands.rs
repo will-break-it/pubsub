@@ -1132,6 +1132,212 @@ mod devnet {
     }
 }
 
+mod up {
+    use std::io::{BufRead, BufReader};
+    use std::path::Path;
+    use std::process::{Child, Stdio};
+    use std::time::Instant;
+
+    use super::{binary, run, stderr, stdout, PATIENCE};
+
+    fn text(path: &Path) -> &str {
+        path.to_str().expect("UTF-8")
+    }
+
+    /// A `devnet up` that is stopped if the test ends before it does.
+    struct Up(Child);
+
+    impl Drop for Up {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // `devnet up` starts the nodes, registers the addresses they bound,
+    // says where each is reached, reports a node that stops by itself, and
+    // at SIGINT stops every other node and ends with 0.
+    #[test]
+    fn up_runs_the_nodes_until_interrupted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("net");
+        let init = run(&[
+            "devnet",
+            "init",
+            "--dir",
+            text(&dir),
+            "--nodes",
+            "2",
+            "--clock",
+            "chain-log",
+            "--base-port",
+            "0",
+            "--seed",
+            "7",
+        ]);
+        assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+
+        let mut up = Up(binary()
+            .args(["devnet", "up", "--dir", text(&dir)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("`devnet up` starts"));
+        let mut lines = BufReader::new(up.0.stdout.take().expect("its output")).lines();
+        let mut read = || lines.next().expect("a line").expect("UTF-8");
+        let (first, second, ready) = (read(), read(), read());
+        assert!(first.starts_with("node 0 pubsub1"), "{first}");
+        assert!(second.starts_with("node 1 pubsub1"), "{second}");
+        assert!(ready.starts_with("2 node(s) run"), "{ready}");
+        let control = first
+            .split_whitespace()
+            .skip_while(|word| *word != "control")
+            .nth(1)
+            .expect("a control address")
+            .to_owned();
+
+        let status = run(&["ctl", "--socket", &control, "status"]);
+        assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+
+        // Each node's endpoint is the address it bound.
+        let shown = run(&["devnet", "show", "--dir", text(&dir), "--json"]);
+        let shown: serde_json::Value =
+            serde_json::from_str(stdout(&shown).trim_end()).expect("one JSON object");
+        let listen = first.rsplit(' ').next().expect("an address");
+        assert!(shown.to_string().contains(listen), "{shown}");
+
+        // A node that stops by itself is reported, and the others run on.
+        let second_control = second
+            .split_whitespace()
+            .skip_while(|word| *word != "control")
+            .nth(1)
+            .expect("a control address")
+            .to_owned();
+        let shutdown = run(&["ctl", "--socket", &second_control, "shutdown"]);
+        assert_eq!(shutdown.status.code(), Some(0), "{}", stderr(&shutdown));
+        let mut errors = BufReader::new(up.0.stderr.take().expect("its errors"));
+        let mut report = String::new();
+        errors.read_line(&mut report).expect("a line");
+        assert_eq!(
+            report.trim_end(),
+            "pubsub-node: node 1 stopped by itself (exit code 0); the others run on"
+        );
+        let status = run(&["ctl", "--socket", &control, "status"]);
+        assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+
+        let interrupted = std::process::Command::new("kill")
+            .args(["-INT", &up.0.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(interrupted.success());
+        let started = Instant::now();
+        let ended = loop {
+            if let Some(status) = up.0.try_wait().expect("the child can be waited for") {
+                break status;
+            }
+            assert!(started.elapsed() < PATIENCE, "`devnet up` did not end");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(&mut errors, &mut err).expect("UTF-8");
+        assert_eq!(ended.code(), Some(0), "{err}");
+        assert!(err.is_empty(), "{err}");
+        // The nodes stopped with it: their socket is gone.
+        let gone = run(&["ctl", "--socket", &control, "status"]);
+        assert_eq!(gone.status.code(), Some(1), "{}", stderr(&gone));
+    }
+
+    // `--only` starts the nodes it names; once every one of them has
+    // stopped by itself, `devnet up` ends with 1.
+    #[test]
+    fn up_ends_when_every_node_it_runs_has_stopped() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("net");
+        let init = run(&[
+            "devnet",
+            "init",
+            "--dir",
+            text(&dir),
+            "--nodes",
+            "2",
+            "--clock",
+            "chain-log",
+            "--base-port",
+            "0",
+            "--seed",
+            "8",
+        ]);
+        assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+        let mut up = Up(binary()
+            .args(["devnet", "up", "--dir", text(&dir), "--only", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("`devnet up` starts"));
+        let mut lines = BufReader::new(up.0.stdout.take().expect("its output")).lines();
+        let first = lines.next().expect("a line").expect("UTF-8");
+        assert!(first.starts_with("node 1 pubsub1"), "{first}");
+        let ready = lines.next().expect("a line").expect("UTF-8");
+        assert!(ready.starts_with("1 node(s) run"), "{ready}");
+        assert!(
+            !dir.join("node-0/node.log").exists(),
+            "node 0 was not started"
+        );
+        let control = first
+            .split_whitespace()
+            .skip_while(|word| *word != "control")
+            .nth(1)
+            .expect("a control address")
+            .to_owned();
+        let shutdown = run(&["ctl", "--socket", &control, "shutdown"]);
+        assert_eq!(shutdown.status.code(), Some(0), "{}", stderr(&shutdown));
+        let started = Instant::now();
+        let ended = loop {
+            if let Some(status) = up.0.try_wait().expect("the child can be waited for") {
+                break status;
+            }
+            assert!(started.elapsed() < PATIENCE, "`devnet up` did not end");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(&mut up.0.stderr.take().expect("its errors"), &mut err)
+            .expect("UTF-8");
+        assert_eq!(ended.code(), Some(1), "{err}");
+        assert!(err.contains("node 1 stopped by itself"), "{err}");
+        assert!(err.contains("every node has stopped"), "{err}");
+    }
+
+    // A node `--only` names that the devnet does not have is a usage
+    // error, said without the directory.
+    #[test]
+    fn up_refuses_a_node_the_devnet_does_not_have() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("net");
+        let init = run(&[
+            "devnet",
+            "init",
+            "--dir",
+            text(&dir),
+            "--nodes",
+            "1",
+            "--base-port",
+            "0",
+        ]);
+        assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+        let refused = run(&["devnet", "up", "--dir", text(&dir), "--only", "0,3"]);
+        assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+        assert!(stderr(&refused).contains("0 to 0"), "{}", stderr(&refused));
+        assert!(
+            !stderr(&refused).contains(text(&dir)),
+            "{}",
+            stderr(&refused)
+        );
+        assert!(!dir.join("node-0/node.log").exists(), "no node was started");
+    }
+}
+
 mod ctl {
     use std::io::{BufRead, BufReader};
     use std::path::{Path, PathBuf};

@@ -64,6 +64,15 @@ pub enum DevnetCommand {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         slots: u64,
     },
+    /// Run the devnet's nodes as child processes until Ctrl-C.
+    Up {
+        /// The devnet's directory.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Run only these nodes, by index; repeatable or comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<u16>,
+    },
     /// Print the manifest and the current registry view.
     Show {
         /// The devnet's directory.
@@ -243,6 +252,7 @@ pub fn run_at(
         DevnetCommand::Tx { dir, op } => transaction(dir, op, out),
         DevnetCommand::Tick { dir, slots } => tick(dir, *slots, out),
         DevnetCommand::Show { dir, json } => show(dir, *json, out),
+        DevnetCommand::Up { dir, only } => up(dir, only, out, err),
     };
     match done {
         Ok(()) => EXIT_OK,
@@ -251,6 +261,20 @@ pub fn run_at(
             error.exit_code()
         }
     }
+}
+
+/// `devnet up`, with this very program as each node.
+fn up(
+    dir: &Path,
+    only: &[u16],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DevnetError> {
+    let program = std::env::current_exe().map_err(|source| DevnetError::Io {
+        what: "this program cannot find itself to start the nodes",
+        source,
+    })?;
+    devnet::supervisor::up(dir, only, &program, out, err)
 }
 
 fn output(error: std::io::Error) -> DevnetError {
