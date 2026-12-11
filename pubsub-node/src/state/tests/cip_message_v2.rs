@@ -27,7 +27,7 @@ use super::cip_recovery::{snapshot_with, RETENTION, START};
 use super::*;
 use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::{Signature, VerifyError};
-use crate::recovery::{ChainCheck, Delivery, StreamKey};
+use crate::recovery::{ChainCheck, Delivery, RecoveryMessage, StreamKey};
 use crate::PublisherId;
 
 const SLH: SignatureScheme = SignatureScheme::SlhDsaSha2_128s;
@@ -209,7 +209,7 @@ fn assert_dropped(state: &mut NodeState, from: u16, message: &SignedMessage, cau
 
 // A message of the SLH-DSA publisher is verified by the SLH-DSA verifier,
 // under the version 2 signature input, then stored, delivered and relayed
-// as any other: the relays forward the very bytes they were given.
+// as any other: the relays forward the message as they were given it.
 #[test]
 fn a_version_2_message_of_a_listed_key_is_verified_under_its_scheme_and_relayed() {
     let (mut state, verifiers) = node();
@@ -371,26 +371,55 @@ fn a_version_2_message_with_an_invalid_signature_severs_the_link() {
 }
 
 // A signature made under version 2 is no signature of the same fields
-// under version 1, and the other way round: the scheme is signed.
+// under version 1, and the other way round: the scheme is signed. The
+// stand-in verifies both versions here, so that only the signed bytes
+// differ.
 #[test]
 fn a_signature_does_not_carry_over_between_the_versions() {
     let (mut state, _) = node();
-    let m = slh_message(PQ, 0, b"carried");
-    let v1_preimage = profile()
-        .message_preimage(&PlainMessage {
-            scheme: SignatureScheme::Ed25519,
-            ..m.plain.clone()
-        })
-        .expect("a CIP form");
-    // Signed by the stand-in over the version 1 bytes.
-    let mut over_v1 = m.clone();
-    over_v1.signature = Signature::new(stub_signature(&v1_preimage));
-    let (outcome, _) = receive_message(&mut state, id(1), over_v1);
-    assert_eq!(outcome, Err(DropCause::InvalidSignature));
-    assert_ne!(
-        hash_of(&m).as_bytes(),
-        Sha256::digest(&v1_preimage).as_slice()
+    state.install_verifier(SignatureScheme::Ed25519, Arc::new(Stub));
+    let preimage = |plain: &PlainMessage, scheme: SignatureScheme| {
+        profile()
+            .message_preimage(&PlainMessage {
+                scheme,
+                ..plain.clone()
+            })
+            .expect("a CIP form")
+    };
+    let v2 = slh_message(PQ, 0, b"carried");
+    let v1_plain = plain(ED, topic_t(), 0, b"carried");
+
+    // The version 2 message under a signature of its version 1 bytes.
+    let over_v1 = SignedMessage {
+        signature: Signature::new(stub_signature(&preimage(
+            &v2.plain,
+            SignatureScheme::Ed25519,
+        ))),
+        plain: v2.plain.clone(),
+    };
+    assert_eq!(
+        receive_message(&mut state, id(1), over_v1).0,
+        Err(DropCause::InvalidSignature)
     );
+    // The version 1 message under a signature of its version 2 bytes.
+    let over_v2 = SignedMessage {
+        signature: Signature::new(stub_signature(&preimage(&v1_plain, SLH))),
+        plain: v1_plain.clone(),
+    };
+    assert_eq!(
+        receive_message(&mut state, id(2), over_v2).0,
+        Err(DropCause::InvalidSignature)
+    );
+    // Each under a signature of its own bytes is taken.
+    let own = SignedMessage {
+        signature: Signature::new(stub_signature(&preimage(
+            &v1_plain,
+            SignatureScheme::Ed25519,
+        ))),
+        plain: v1_plain,
+    };
+    assert_eq!(receive_message(&mut state, id(3), own).0, Ok(()));
+    assert_eq!(receive_message(&mut state, id(3), v2).0, Ok(()));
 }
 
 // ---- recovery of a version 2 stream ----------------------------------------
@@ -502,4 +531,262 @@ fn a_version_2_head_is_recovered_by_catch_up() {
         assert!(store(mesh.node(NODE)).contains(&hash_of(message)));
     }
     assert_eq!((verifiers.slh.asked(), verifiers.ed25519.asked()), (3, 0));
+}
+
+// ---- when a range of a version 2 stream is asked for ------------------------
+
+/// The range requests among `effects`, by the stream they ask about.
+fn range_asks(effects: &[Effect]) -> Vec<PublisherId> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Send {
+                message: Message::Recovery(RecoveryMessage::RangeRequest(request)),
+                ..
+            } => Some(request.publisher.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// A stream is asked about once its allowance covers the reserve and the
+// largest message its publisher's scheme can send. Two streams of eight
+// messages that leave the same allowance after one tick, between the two
+// thresholds: the Ed25519 stream is asked about at that tick, as before
+// version 2 existed, and the SLH-DSA stream, whose largest message counts
+// 7,792 bytes more, only once a second tick has covered it.
+#[test]
+fn a_range_is_asked_for_once_the_allowance_covers_the_largest_message_of_the_scheme() {
+    use crate::recovery::{
+        largest_accounted, ACCEPT_BUCKET_CAPACITY, ACCEPT_BUCKET_REFILL, ACCEPT_HEAD_RESERVE,
+    };
+    // Charged: 8 × 65,100 bytes. Left after one tick's refill: between
+    // the two thresholds.
+    let charged = 8 * 65_100;
+    let left = ACCEPT_BUCKET_CAPACITY - charged + ACCEPT_BUCKET_REFILL;
+    assert!(left >= ACCEPT_HEAD_RESERVE + largest_accounted(SignatureScheme::Ed25519));
+    assert!(left < ACCEPT_HEAD_RESERVE + largest_accounted(SLH));
+
+    let (mut state, _) = node_of(NODE, snapshot_v2(), prompt(), &[1], true, false);
+    for sequence in 20..28 {
+        let ed = sign(
+            ED,
+            plain(ED, topic_t(), sequence, &vec![0xed; 65_100 - 256]),
+        );
+        let pq = slh_message(PQ, sequence, &vec![0x9c; 65_100 - 256 - 7_792]);
+        for m in [ed, pq] {
+            assert_eq!(receive_message(&mut state, id(1), m).0, Ok(()));
+        }
+    }
+
+    let first = range_asks(&apply(&mut state, tick(START + 1)));
+    assert_eq!(first, [PublisherId::new(key(ED))]);
+    let second = range_asks(&apply(&mut state, tick(START + 2)));
+    assert_eq!(second, [PublisherId::new(key(PQ))]);
+}
+
+// A node built without the SLH-DSA verifier asks a peer for the heads of
+// the topic: it takes the Ed25519 head and drops the SLH-DSA one, which
+// says nothing of the peer. The link stays and the peer answered.
+#[test]
+fn a_node_without_the_schemes_verifier_drops_a_recovered_version_2_head_and_keeps_the_peer() {
+    let classic = sign(ED, plain(ED, topic_t(), 0, b"classic"));
+    let held = [slh_chain(1), vec![classic.clone()]].concat();
+    let (asker, verifiers) = node_of(NODE, snapshot_v2(), prompt(), &[1], false, true);
+    let mut mesh = Mesh::of([(NODE, asker), (1, holding(1, &[5, NODE], &held))]);
+
+    for slot in START + 1..=START + 20 {
+        mesh.tick(slot);
+    }
+
+    let taken: Vec<SignedMessage> = mesh
+        .deliveries(NODE)
+        .into_iter()
+        .map(|delivery| delivery.message)
+        .collect();
+    assert_eq!(taken, [classic]);
+    assert!(!store(mesh.node(NODE)).contains(&hash_of(&held[0])));
+    assert_eq!(mesh.rounds(NODE), [(1, 1)]);
+    let key_of_1 = LinkKey::new(topic_t(), id(1), LinkKind::Relay);
+    assert!(mesh.node(NODE).upstream.contains_key(&key_of_1));
+    assert!(mesh.node(NODE).downstream.contains_key(&key_of_1));
+    assert_eq!((verifiers.slh.asked(), verifiers.ed25519.asked()), (0, 1));
+}
+
+// ---- a key restated under another scheme at the chain tip -------------------
+
+/// The chain reader's tip view that gives the epoch of these tests the
+/// narrowing of the topic after it confirmed the topic restricted to
+/// nodes [`ED`] and [`PQ`], with `schemes` for their keys.
+fn restated(schemes: &BTreeMap<PublicKey, SignatureScheme>) -> Event {
+    let mut narrowing = TipNarrowing::default();
+    narrowing.observe_stated(
+        &PublicationPolicy::Restricted([key(ED), key(PQ)].into()),
+        schemes,
+    );
+    Event::TipView(Box::new(TipView {
+        horizon: crate::chain::BlockRef {
+            height: 1,
+            slot: Slot(7),
+            hash: [0xb1; 32],
+        },
+        narrowings: [(
+            EpochIndex::new(EPOCH),
+            Arc::new(Narrowings::from([(topic_t(), narrowing)])),
+        )]
+        .into(),
+    }))
+}
+
+// The chain tip lists the SLH-DSA key under Ed25519: a message under the
+// scheme of the epoch's snapshot is no longer taken, and nobody is asked
+// to verify it. A tip that lists it as the snapshot does changes nothing.
+#[test]
+fn a_key_restated_under_another_scheme_at_the_tip_is_revoked() {
+    let (mut state, verifiers) = node();
+    assert!(apply(&mut state, restated(&[(key(PQ), SLH)].into())).is_empty());
+    let m = slh_message(PQ, 0, b"kept");
+    assert_eq!(receive_message(&mut state, id(1), m).0, Ok(()));
+    assert_eq!(verifiers.slh.asked(), 1);
+
+    assert!(apply(&mut state, restated(&BTreeMap::new())).is_empty());
+    let after = slh_message(PQ, 1, b"restated");
+    assert_dropped(&mut state, 1, &after, DropCause::PublisherRevoked);
+    assert_eq!(verifiers.slh.asked(), 1);
+    // The Ed25519 key, stated under its own scheme throughout, keeps its
+    // standing.
+    let classic = sign(ED, plain(ED, topic_t(), 0, b"classic"));
+    assert_eq!(receive_message(&mut state, id(1), classic).0, Ok(()));
+}
+
+// ---- a version 2 message handed in signed ------------------------------------
+
+/// What the node answers a request to publish `message`, which is signed,
+/// with what else the request did.
+fn publish_signed(state: &mut NodeState, message: &SignedMessage) -> (PublishOutcome, Vec<Effect>) {
+    let mut effects = apply(
+        state,
+        Event::PublishSigned {
+            request_id: 41,
+            message: message.clone(),
+        },
+    );
+    let Some(Effect::PublishOutcome {
+        request_id: 41,
+        outcome,
+    }) = effects.pop()
+    else {
+        panic!("the answer is the last effect");
+    };
+    (outcome, effects)
+}
+
+// A version 2 message handed in signed is verified under its scheme and
+// sent on every link.
+#[test]
+fn a_signed_version_2_message_is_published() {
+    let (mut state, verifiers) = node();
+    let m = slh_message(PQ, 0, b"handed in");
+    let (outcome, effects) = publish_signed(&mut state, &m);
+    assert_eq!(
+        outcome,
+        PublishOutcome::Accepted {
+            sequence: 0,
+            hash: hash_of(&m),
+            forwarded_to: 3,
+        }
+    );
+    assert_eq!(forwards(&effects), forwarded(&m, &[1, 2, 3]));
+    assert_eq!(verifiers.slh.asked(), 1);
+}
+
+// What the message path drops is answered with its cause, and no verifier
+// is asked for what comes before the signature: a payload over the limit,
+// a version 2 message on an open topic, a scheme the list does not give
+// the key, a scheme the node has no verifier for. A signature that does
+// not verify is answered as such, and nothing is severed: there is no
+// link.
+#[test]
+fn a_signed_version_2_message_the_path_drops_is_answered_with_its_cause() {
+    let refused = |state: &mut NodeState, m: &SignedMessage, rejection: PublishRejection| {
+        let (outcome, effects) = publish_signed(state, m);
+        assert_eq!(
+            outcome,
+            PublishOutcome::Rejected(rejection.clone()),
+            "{rejection:?}"
+        );
+        assert!(effects.is_empty(), "{rejection:?}");
+    };
+
+    let (mut state, verifiers) = node();
+    // Over the limit there are no signed bytes: the signature is filler.
+    let too_large = SignedMessage {
+        plain: PlainMessage {
+            scheme: SLH,
+            ..plain(
+                PQ,
+                topic_t(),
+                0,
+                &vec![0; crate::cip::message::MAX_PAYLOAD_LEN + 1],
+            )
+        },
+        signature: Signature::new(vec![0; 7_856]),
+    };
+    refused(
+        &mut state,
+        &too_large,
+        PublishRejection::PayloadTooLarge {
+            len: crate::cip::message::MAX_PAYLOAD_LEN + 1,
+            max: crate::cip::message::MAX_PAYLOAD_LEN,
+        },
+    );
+    refused(
+        &mut state,
+        &slh_message(ED, 0, b"mismatch"),
+        PublishRejection::Check(DropCause::SchemeMismatch),
+    );
+    let mut forged = slh_message(PQ, 0, b"forged");
+    forged.signature = Signature::new(vec![0x5a; 7_856]);
+    refused(&mut state, &forged, PublishRejection::InvalidSignature);
+    assert_eq!(verifiers.slh.asked(), 1, "the forged message alone");
+    assert_eq!(state.upstream.len(), 3);
+
+    let (mut open, verifiers) = node_of(
+        NODE,
+        snapshot_with([]),
+        RecoveryConfig::default(),
+        &[1, 2, 3],
+        true,
+        false,
+    );
+    refused(
+        &mut open,
+        &slh_message(PQ, 0, b"open"),
+        PublishRejection::Check(DropCause::VersionNotAllowed),
+    );
+    assert_eq!(verifiers.slh.asked(), 0);
+
+    let (mut unbuilt, verifiers) = node_of(
+        NODE,
+        snapshot_v2(),
+        RecoveryConfig::default(),
+        &[1, 2, 3],
+        false,
+        false,
+    );
+    refused(
+        &mut unbuilt,
+        &slh_message(PQ, 0, b"unbuilt"),
+        PublishRejection::Check(DropCause::SchemeNotBuilt),
+    );
+    assert_eq!((verifiers.slh.asked(), verifiers.ed25519.asked()), (0, 0));
+    assert_eq!(
+        [
+            DropCause::VersionNotAllowed,
+            DropCause::SchemeMismatch,
+            DropCause::SchemeNotBuilt
+        ]
+        .map(|cause| PublishRejection::from(cause).code()),
+        ["version_not_allowed", "scheme_mismatch", "scheme_not_built"]
+    );
 }

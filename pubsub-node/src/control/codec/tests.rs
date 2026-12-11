@@ -778,16 +778,17 @@ fn a_refused_publication_is_answered_with_its_code_and_a_sentence() {
 
 #[test]
 fn the_longest_answer_to_messages_is_a_line_a_client_reads() {
-    use crate::cip::message::MAX_ENCODED_LEN;
+    use crate::cip::message::MAX_ENCODED_LEN_V2;
     use crate::control::{
         MessagesReply, MAX_MESSAGES_PAYLOAD_BYTES, MAX_MESSAGES_PER_REQUEST, MAX_RESPONSE_LINE,
     };
     // The page at its bounds: the two messages of the first sequence
     // number at the greatest size, then messages up to the count whose
     // payloads fill the bound on the bytes, each with the rest of its
-    // encoding.
-    let rest = MAX_ENCODED_LEN - MAX_PAYLOAD_LEN;
-    let mut sizes = vec![MAX_ENCODED_LEN; 2];
+    // encoding. All of version 2, whose encoding around the payload is the
+    // longer.
+    let rest = MAX_ENCODED_LEN_V2 - MAX_PAYLOAD_LEN;
+    let mut sizes = vec![MAX_ENCODED_LEN_V2; 2];
     let others = MAX_MESSAGES_PER_REQUEST - 2;
     sizes.extend(vec![MAX_MESSAGES_PAYLOAD_BYTES / others + rest; others]);
     let reply = MessagesReply {

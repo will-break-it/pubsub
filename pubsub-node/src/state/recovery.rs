@@ -202,6 +202,7 @@ use super::{
     accept_and_fanout, authenticate, validate_dissemination, Effect, LinkKey, LinkKind, LinkState,
     MessageOutcome, NodeState, Standing,
 };
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::{MessageHash, PublicKey, Signer};
 use crate::epoch::EpochIndex;
 use crate::message::{Message, PublisherId, SignedMessage};
@@ -211,13 +212,13 @@ use crate::received::{Origin, ReceivedDelivery};
 use crate::recovery::persist::{PersistOp, RestoredRecovery};
 use crate::recovery::{
     accounted_size, bound_below, catch_up_response_bytes, check_edges, check_heads, check_run,
-    range_response_bytes, serve_heads, serve_range, AppNotification, AskLimits, CatchUpRequest,
-    CatchUpResponse, ChainCheck, Charge, Completed, Contents, Delivery, DeliveryRecord,
-    DeliverySource, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd, PeerClass, PersistenceMode,
-    RangeAsk, RangeOutcome, RangeRequest, RangeResponse, Recovery, RecoveryMessage, ResponseStatus,
-    SeqRange, SlotClass, SlotVerdict, Sought, StreamKey, StreamTrack, Tick, TrackEvent,
-    TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY, ACCEPT_HEAD_RESERVE,
-    LARGEST_ACCOUNTED_BYTES,
+    largest_accounted, range_response_bytes, serve_heads, serve_range, AppNotification, AskLimits,
+    CatchUpRequest, CatchUpResponse, ChainCheck, Charge, Completed, Contents, Delivery,
+    DeliveryRecord, DeliverySource, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd, PeerClass,
+    PersistenceMode, RangeAsk, RangeOutcome, RangeRequest, RangeResponse, Recovery,
+    RecoveryMessage, ResponseStatus, SeqRange, SlotClass, SlotVerdict, Sought, StreamKey,
+    StreamTrack, Tick, TrackEvent, TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY,
+    ACCEPT_HEAD_RESERVE,
 };
 use crate::state::DropCause;
 use crate::topic::TopicId;
@@ -1089,13 +1090,23 @@ fn survey_ranges(recovery: &mut Recovery) {
 /// A recovered message is for a gap the application was told of, so the
 /// acceptance point takes it only while the reserve of its stream's
 /// allowance is left after it. A stream is ready to be asked about when
-/// its allowance covers the reserve and one of the largest messages: the
-/// first message of an answer is then accepted, whatever its
+/// its allowance covers the reserve and the largest message its
+/// publisher's scheme can send: the first message of an answer is then accepted, whatever its
 /// size.
 fn pursue_ranges(state: &NodeState, recovery: &mut Recovery, epoch: EpochIndex) -> Vec<Effect> {
     survey_ranges(recovery);
     let limits = AskLimits::of(&recovery.config);
-    let needed = ACCEPT_HEAD_RESERVE.saturating_add(LARGEST_ACCOUNTED_BYTES);
+    // The scheme the topic gives the publisher; Ed25519 for a topic the
+    // node no longer holds, whose ranges are not asked for anyway.
+    let needed = |stream: &StreamKey| {
+        let scheme = state
+            .registered_topics
+            .get(&stream.topic)
+            .map_or(SignatureScheme::Ed25519, |entry| {
+                entry.scheme_of(stream.publisher.as_public_key())
+            });
+        ACCEPT_HEAD_RESERVE.saturating_add(largest_accounted(scheme))
+    };
     let Recovery {
         requester,
         tracks,
@@ -1106,7 +1117,7 @@ fn pursue_ranges(state: &NodeState, recovery: &mut Recovery, epoch: EpochIndex) 
     let ready = |stream: &StreamKey| {
         tracks
             .get(stream)
-            .is_some_and(|track| track.allows(now, needed))
+            .is_some_and(|track| track.allows(now, needed(stream)))
     };
     let sweep = requester.ask_ranges(now, epoch, &limits, &Links { state, epoch }, &ready);
     let mut effects = Vec::new();

@@ -231,6 +231,9 @@ before and did nothing.
 | `no_local_key` | the node holds no key file for `publisher` | no |
 | `topic_not_subscribed`, `topic_not_registered` | the node is no member of the topic, or the topic does not exist | no |
 | `publisher_not_authorized`, `publisher_revoked` | the key may not publish on the topic | no |
+| `version_not_allowed` | a message of a post-quantum publisher on an open topic, which takes Ed25519 messages only | no |
+| `scheme_mismatch` | the message is signed under another scheme than the topic lists its key under | no |
+| `scheme_not_built` | the node was built without the verifier of the message's scheme | no, not on this node |
 | `own_equivocation` | the stream holds messages under this key that the node cannot continue: somebody else publishes with it | no |
 | `sequence_exhausted` | the stream's sequence numbers are used up | no |
 | `invalid_signature` | the signature of a signed message does not verify | no |

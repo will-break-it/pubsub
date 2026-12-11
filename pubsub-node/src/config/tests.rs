@@ -18,7 +18,7 @@ use super::{
     MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES, MAX_PUBLISHERS, MAX_SETTING_MS, MAX_WORKER_THREADS,
     MIN_FRAME_PAYLOAD,
 };
-use crate::cip::message::{DecodedMessage, MAX_ENCODED_LEN};
+use crate::cip::message::{DecodedMessage, MAX_ENCODED_LEN_V2};
 use crate::epoch::DegradedPolicy;
 use crate::error::ConfigError;
 use crate::network::{QueueBound, Rate, TransportLimits};
@@ -1303,6 +1303,16 @@ fn message_with_payload(payload: usize) -> DecodedMessage {
     }
 }
 
+/// The longest message there is: of version 2, with the largest payload.
+fn longest_v2() -> DecodedMessage {
+    let scheme = crate::SignatureScheme::SlhDsaSha2_128s;
+    DecodedMessage {
+        scheme,
+        signature: vec![0x44; scheme.signature_len()],
+        ..message_with_payload(crate::cip::message::MAX_PAYLOAD_LEN)
+    }
+}
+
 /// How long `message` is as a response embeds it.
 fn embedded_len(message: &DecodedMessage) -> usize {
     message.encode().len()
@@ -1329,8 +1339,8 @@ fn the_least_frame_size_holds_the_longest_message_of_every_kind() {
     // without a payload.
     let small = embedded_len(&message_with_payload(0));
     let filled = |count: usize| {
-        let rest = MAX_RESPONSE_BYTES - 3 * MAX_ENCODED_LEN - (count - 4) * small;
-        let mut messages = vec![message_of_len(MAX_ENCODED_LEN); 3];
+        let rest = MAX_RESPONSE_BYTES - 3 * MAX_ENCODED_LEN_V2 - (count - 4) * small;
+        let mut messages = vec![longest_v2(); 3];
         messages.push(message_of_len(rest));
         messages.resize(count, message_with_payload(0));
         assert_eq!(
@@ -1340,8 +1350,9 @@ fn the_least_frame_size_holds_the_longest_message_of_every_kind() {
         messages
     };
 
-    let published = WireMessage::Dissemination(message_of_len(MAX_ENCODED_LEN));
-    assert_eq!(frame(&published), 1 + 2 + MAX_ENCODED_LEN);
+    assert_eq!(embedded_len(&longest_v2()), MAX_ENCODED_LEN_V2);
+    let published = WireMessage::Dissemination(longest_v2());
+    assert_eq!(frame(&published), 1 + 2 + MAX_ENCODED_LEN_V2);
     assert!(frame(&published) <= MIN_FRAME_PAYLOAD);
 
     let heads = CatchUpResponseBody {

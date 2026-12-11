@@ -228,9 +228,6 @@ const RESERVE: usize = WIDEST_AROUND_PAYLOAD - SHORTEST_PUBLISHED;
 /// compare, into a buffer of the body's length, through the CIP's encoder.
 const MOST_REQUESTS: usize = 5;
 
-/// The length of an Ed25519 signature, which the decoder copies.
-const SIGNATURE: usize = 64;
-
 /// A published message that is refused for its structure may cost one
 /// request of this many bytes at most, whatever its length: the CBOR
 /// library that reads it puts a short fixed text into the error it
@@ -245,13 +242,28 @@ const ERROR_TEXT: usize = 32;
 /// body again, through the same encoder, into a buffer of the body's
 /// length.
 fn usage_of_published(input_len: usize, payload_len: usize) -> Usage {
-    let encoded = WIDEST_AROUND_PAYLOAD + payload_len;
+    usage_of_published_as(input_len, payload_len, SignatureScheme::Ed25519)
+}
+
+/// The CBOR bytes around the payload of a message of `scheme` at their
+/// widest, which the CIP's encoder reserves for each message it writes.
+fn widest_around_payload(scheme: SignatureScheme) -> usize {
+    match scheme {
+        SignatureScheme::Ed25519 => WIDEST_AROUND_PAYLOAD,
+        SignatureScheme::SlhDsaSha2_128s => WIDEST_AROUND_PAYLOAD_V2,
+    }
+}
+
+/// [`usage_of_published`] for a message of `scheme`, whose widest buffer
+/// and signature are its scheme's.
+fn usage_of_published_as(input_len: usize, payload_len: usize, scheme: SignatureScheme) -> Usage {
+    let encoded = widest_around_payload(scheme) + payload_len;
     let body = input_len - 2;
     Usage {
         // An empty payload is copied into nothing.
         requests: 4 + usize::from(payload_len > 0),
         largest: encoded,
-        total: 2 * encoded + payload_len + SIGNATURE + body,
+        total: 2 * encoded + payload_len + scheme.signature_len() + body,
     }
 }
 
@@ -437,7 +449,7 @@ fn an_accepted_message_costs_its_bytes_three_times_and_its_payload_and_signature
 const WIDEST_AROUND_PAYLOAD_V2: usize = MAX_ENCODED_LEN_V2 - MAX_PAYLOAD_LEN;
 
 /// `message` as a version 2 message of an SLH-DSA publisher.
-fn slh(message: DecodedMessage) -> DecodedMessage {
+fn slh_message(message: DecodedMessage) -> DecodedMessage {
     let scheme = SignatureScheme::SlhDsaSha2_128s;
     DecodedMessage {
         scheme,
@@ -454,10 +466,14 @@ fn an_accepted_version_2_message_costs_the_same_up_to_the_largest_frame() {
     let widest = |payload_len| DecodedMessage {
         sequence: u64::MAX,
         timestamp_ms: u64::MAX,
-        ..slh(message(payload_len))
+        ..slh_message(message(payload_len))
     };
     for len in [0, 1, 255, 65_535, MAX_MESSAGE_PAYLOAD] {
-        for message in [slh(shortest(len)), slh(message(len)), widest(len)] {
+        for message in [
+            slh_message(shortest(len)),
+            slh_message(message(len)),
+            widest(len),
+        ] {
             let (input, usage) = accepted(&message);
             let encoded = WIDEST_AROUND_PAYLOAD_V2 + len;
             assert_eq!(
@@ -657,6 +673,20 @@ const SHORTEST_EMBEDDED: usize = SHORTEST_PUBLISHED;
 /// buffer and the payload; and for the comparison the body once and each
 /// message once more through the CIP's encoder.
 fn usage_of_response(input_len: usize, lists: &[&[usize]]) -> Usage {
+    let lists: Vec<Vec<(usize, SignatureScheme)>> = lists
+        .iter()
+        .map(|list| {
+            list.iter()
+                .map(|len| (*len, SignatureScheme::Ed25519))
+                .collect()
+        })
+        .collect();
+    usage_of_response_as(input_len, &lists)
+}
+
+/// [`usage_of_response`] for lists of messages with payloads of these
+/// lengths under these schemes.
+fn usage_of_response_as(input_len: usize, lists: &[Vec<(usize, SignatureScheme)>]) -> Usage {
     let mut usage = Usage::NONE;
     let mut ask = |size: usize| {
         usage = Usage {
@@ -669,17 +699,17 @@ fn usage_of_response(input_len: usize, lists: &[&[usize]]) -> Usage {
         if !list.is_empty() {
             ask(list.len() * HELD);
         }
-        for payload_len in *list {
-            ask(WIDEST_AROUND_PAYLOAD + payload_len);
+        for (payload_len, scheme) in list {
+            ask(widest_around_payload(*scheme) + payload_len);
             if *payload_len > 0 {
                 ask(*payload_len);
             }
-            ask(SIGNATURE);
+            ask(scheme.signature_len());
         }
     }
     ask(input_len - 2);
-    for payload_len in lists.iter().flat_map(|list| list.iter()) {
-        ask(WIDEST_AROUND_PAYLOAD + payload_len);
+    for (payload_len, scheme) in lists.iter().flat_map(|list| list.iter()) {
+        ask(widest_around_payload(*scheme) + payload_len);
     }
     usage
 }
@@ -780,6 +810,29 @@ fn an_accepted_response_costs_what_its_messages_say() {
         assert_eq!(usage, usage_of_response(bytes.len(), &lists), "{lists:?}");
         assert!(usage.largest <= bytes.len() + bytes.len() / 6, "{lists:?}");
     }
+
+    // Messages of version 2 among them, the largest included: each costs
+    // its own widest buffer and its own signature.
+    let slh = SignatureScheme::SlhDsaSha2_128s;
+    let ed = SignatureScheme::Ed25519;
+    let largest = DecodedMessage {
+        sequence: u64::MAX,
+        timestamp_ms: u64::MAX,
+        ..slh_message(message(MAX_MESSAGE_PAYLOAD))
+    };
+    let response = run(
+        vec![slh_message(shortest(0)), message(300)],
+        vec![largest, slh_message(message(23))],
+    );
+    let lists = [
+        vec![(0, slh), (300, ed)],
+        vec![(MAX_MESSAGE_PAYLOAD, slh), (23, slh)],
+    ];
+    let bytes = encode(&response);
+    let (result, usage) = measured(|| decode(&bytes));
+    assert_eq!(result, Ok(Decoded::Message(response)));
+    assert_eq!(usage, usage_of_response_as(bytes.len(), &lists));
+    assert!(usage.largest <= bytes.len() + bytes.len() / 6);
 }
 
 #[test]
@@ -1039,9 +1092,25 @@ fn any_message() -> impl Strategy<Value = WireMessage> {
                 ..message(0)
             })
         });
+    // Version 2: a long signature, and payloads short and at the limit.
+    let any_published_v2 = (
+        any_integer(),
+        any_integer(),
+        prop_oneof![3 => 0_usize..300, 1 => MAX_MESSAGE_PAYLOAD - 2..MAX_MESSAGE_PAYLOAD + 20],
+        any::<u8>(),
+    )
+        .prop_map(|(sequence, timestamp_ms, len, fill)| {
+            WireMessage::Dissemination(DecodedMessage {
+                sequence,
+                timestamp_ms,
+                payload: vec![fill; len],
+                ..slh_message(message(0))
+            })
+        });
     prop_oneof![
         3 => any_link.boxed(),
         3 => any_published.boxed(),
+        1 => any_published_v2.boxed(),
         2 => any_shortest.boxed(),
         3 => any_recovery().boxed(),
     ]
@@ -1050,14 +1119,26 @@ fn any_message() -> impl Strategy<Value = WireMessage> {
 /// A recovery message the decoder accepts.
 fn any_recovery() -> impl Strategy<Value = WireMessage> {
     let embedded = || {
-        (any_integer(), any_integer(), 0_usize..300, any::<u8>()).prop_map(
-            |(sequence, timestamp_ms, len, fill)| DecodedMessage {
-                sequence,
-                timestamp_ms,
-                payload: vec![fill; len],
-                ..message(0)
-            },
+        (
+            any_integer(),
+            any_integer(),
+            0_usize..300,
+            any::<u8>(),
+            proptest::bool::weighted(0.2),
         )
+            .prop_map(|(sequence, timestamp_ms, len, fill, v2)| {
+                let base = if v2 {
+                    slh_message(message(0))
+                } else {
+                    message(0)
+                };
+                DecodedMessage {
+                    sequence,
+                    timestamp_ms,
+                    payload: vec![fill; len],
+                    ..base
+                }
+            })
     };
     let list = move |most: usize| proptest::collection::vec(embedded(), 0..=most);
     prop_oneof![
@@ -1116,8 +1197,8 @@ fn any_recovery() -> impl Strategy<Value = WireMessage> {
 
 /// The lengths of the payloads of the messages of each list of an
 /// accepted response.
-fn payload_lens(message: &WireMessage) -> Vec<Vec<usize>> {
-    let lens = |list: &[DecodedMessage]| list.iter().map(|m| m.payload.len()).collect();
+fn payload_lens(message: &WireMessage) -> Vec<Vec<(usize, SignatureScheme)>> {
+    let lens = |list: &[DecodedMessage]| list.iter().map(|m| (m.payload.len(), m.scheme)).collect();
     match message {
         WireMessage::CatchUpResponse(body) => vec![lens(&body.heads)],
         WireMessage::RangeResponse(body) => vec![lens(&body.run), lens(&body.conflicts)],
@@ -1196,9 +1277,7 @@ proptest! {
             prop_assert!(usage.requests <= 3 + 3 * (len / SHORTEST_EMBEDDED), "{:?}", usage);
             prop_assert!(usage.total <= 6 * len + ERROR_TEXT, "{:?}", usage);
             if let Ok(Decoded::Message(message)) = &result {
-                let lists = payload_lens(message);
-                let lists: Vec<&[usize]> = lists.iter().map(Vec::as_slice).collect();
-                prop_assert_eq!(usage, usage_of_response(len, &lists));
+                prop_assert_eq!(usage, usage_of_response_as(len, &payload_lens(message)));
             }
             return Ok(());
         }
@@ -1210,7 +1289,10 @@ proptest! {
         );
         match result {
             Ok(Decoded::Message(WireMessage::Dissemination(message))) => {
-                prop_assert_eq!(usage, usage_of_published(bytes.len(), message.payload.len()));
+                prop_assert_eq!(
+                    usage,
+                    usage_of_published_as(bytes.len(), message.payload.len(), message.scheme)
+                );
                 prop_assert!(usage.largest <= bytes.len() + RESERVE, "{:?}", usage);
                 prop_assert!(message.payload.capacity() <= bytes.len());
             }

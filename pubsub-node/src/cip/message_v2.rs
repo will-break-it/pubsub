@@ -513,7 +513,11 @@ mod tests {
             parent in any::<[u8; 32]>(),
             sequence in any::<u64>(),
             timestamp_ms in any::<u64>(),
-            payload in proptest::collection::vec(any::<u8>(), 0..300),
+            payload in prop_oneof![
+                3 => proptest::collection::vec(any::<u8>(), 0..300),
+                1 => (MAX_PAYLOAD_LEN - 300..=MAX_PAYLOAD_LEN, any::<u8>())
+                    .prop_map(|(len, fill)| vec![fill; len]),
+            ],
             fill in any::<u8>(),
         ) {
             let message = DecodedMessage {

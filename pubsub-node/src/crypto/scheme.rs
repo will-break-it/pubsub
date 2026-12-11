@@ -136,12 +136,6 @@ impl SchemeVerifiers {
         self
     }
 
-    /// Whether there is a verifier for `scheme`.
-    #[must_use]
-    pub fn has(&self, scheme: SignatureScheme) -> bool {
-        scheme == SignatureScheme::Ed25519 || self.others.contains_key(&scheme)
-    }
-
     /// Whether `signature` is `key`'s over `message` under `scheme`.
     ///
     /// # Errors

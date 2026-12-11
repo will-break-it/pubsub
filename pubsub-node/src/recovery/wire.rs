@@ -1501,7 +1501,6 @@ pub(crate) mod tests {
         message
     }
 
-    /// The longest message there is.
     /// The longest message there is: of version 2, with the longest
     /// signature, the largest payload and the widest integers.
     pub(crate) fn longest() -> DecodedMessage {

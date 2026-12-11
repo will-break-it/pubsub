@@ -535,7 +535,7 @@ impl Mesh {
 
     /// The rounds node `n` told its application to have ended on the
     /// topic, as `(asked, answered)`.
-    fn rounds(&self, n: u16) -> Vec<(u8, u8)> {
+    pub(super) fn rounds(&self, n: u16) -> Vec<(u8, u8)> {
         self.told_to(n)
             .iter()
             .filter_map(|notification| match notification {

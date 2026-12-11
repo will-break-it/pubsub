@@ -1608,18 +1608,33 @@ pub(crate) mod tests {
             any_integer(),
             any_payload(),
             any_signature(),
+            proptest::bool::weighted(0.25),
         )
             .prop_map(
-                |(topic, publisher, parent, sequence, timestamp_ms, payload, signature)| {
+                |(topic, publisher, parent, sequence, timestamp_ms, payload, signature, v2)| {
+                    // Now and then a message of version 2, its signature
+                    // the Ed25519 one repeated to the scheme's length.
+                    let (scheme, signature) = if v2 {
+                        let scheme = SignatureScheme::SlhDsaSha2_128s;
+                        let long = signature
+                            .iter()
+                            .copied()
+                            .cycle()
+                            .take(scheme.signature_len())
+                            .collect();
+                        (scheme, long)
+                    } else {
+                        (SignatureScheme::Ed25519, signature.to_vec())
+                    };
                     DecodedMessage {
                         topic,
-                        scheme: SignatureScheme::Ed25519,
+                        scheme,
                         publisher,
                         parent,
                         sequence,
                         timestamp_ms,
                         payload,
-                        signature: signature.to_vec(),
+                        signature,
                     }
                 },
             )

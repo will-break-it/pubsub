@@ -24,7 +24,8 @@ pub enum DropCause {
     TopicNotRegistered,
     /// A message of version 2, which a publisher whose scheme is not
     /// Ed25519 sends, on an open topic. Only a restricted topic says which
-    /// scheme a key is of, so an open topic takes version 1 alone.
+    /// scheme a key is of, so an open topic takes version 1 alone. Its
+    /// signature is not checked.
     VersionNotAllowed,
     /// The publisher's key is not permitted by the topic's publication
     /// policy in the epoch's snapshot.

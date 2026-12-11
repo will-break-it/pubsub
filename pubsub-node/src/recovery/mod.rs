@@ -128,8 +128,17 @@ pub const STORED_OVERHEAD_BYTES: u64 = 256;
 /// well.
 pub const COVERED_SIGNATURE_BYTES: u64 = 64;
 
-/// What the largest message counts for in the store and in a stream's
-/// acceptance allowance: the largest payload with the longest signature.
+/// What the largest message of a publisher of `scheme` counts for in the
+/// store and in a stream's acceptance allowance: the largest payload with
+/// the scheme's signature.
+#[must_use]
+pub const fn largest_accounted(scheme: SignatureScheme) -> u64 {
+    MAX_PAYLOAD_LEN as u64 + STORED_OVERHEAD_BYTES + scheme.signature_len() as u64
+        - COVERED_SIGNATURE_BYTES
+}
+
+/// What the largest message of any scheme counts for: the largest payload
+/// with the longest signature.
 pub const LARGEST_ACCOUNTED_BYTES: u64 = MAX_PAYLOAD_LEN as u64
     + STORED_OVERHEAD_BYTES
     + (SignatureScheme::LONGEST_SIGNATURE_LEN as u64 - COVERED_SIGNATURE_BYTES);
@@ -514,6 +523,7 @@ mod tests {
         REQUEST_COST_BYTES, STORED_OVERHEAD_BYTES,
     };
     use crate::cip::message::{MAX_ENCODED_LEN, MAX_ENCODED_LEN_V2};
+    use crate::crypto::scheme::SignatureScheme;
 
     // Both ends of an exchange must hold the same values, so they are
     // written out here a second time.
@@ -546,5 +556,13 @@ mod tests {
         assert_eq!(COVERED_SIGNATURE_BYTES, 64);
         assert_eq!(LARGEST_ACCOUNTED_BYTES, 73_584);
         assert_eq!(LARGEST_ACCOUNTED_BYTES - ACCEPT_BUCKET_REFILL, 7_856 - 64);
+        assert_eq!(
+            super::largest_accounted(SignatureScheme::Ed25519),
+            ACCEPT_BUCKET_REFILL
+        );
+        assert_eq!(
+            super::largest_accounted(SignatureScheme::SlhDsaSha2_128s),
+            LARGEST_ACCOUNTED_BYTES
+        );
     }
 }
