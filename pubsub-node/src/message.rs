@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cip;
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
 use crate::epoch::EpochIndex;
 use crate::peer::PeerId;
@@ -239,6 +240,11 @@ pub struct PlainMessage {
     pub topic: TopicId,
     /// The originator of the message (whose key signs it).
     pub publisher_id: PublisherId,
+    /// The publisher's signature scheme. Every message of the prototype
+    /// profile, and every message of an Ed25519 publisher, is Ed25519; the
+    /// CIP profile writes a message of another scheme as version 2. Not in
+    /// the prototype's signed bytes ([`PlainMessage::signed_bytes`]).
+    pub scheme: SignatureScheme,
     /// Hash of this publisher's previous message on this topic, if any.
     pub parent_hash: Option<MessageHash>,
     /// Per-publisher monotonic sequence number.
@@ -679,6 +685,7 @@ mod tests {
 
     fn message(topic: TopicId, payload: MessagePayload) -> PlainMessage {
         PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic,
             publisher_id: PublisherId::new(PublicKey::new(b"alice_public".to_vec())),
             parent_hash: Some(MessageHash::new([0xa5; 32])),
@@ -1057,6 +1064,7 @@ mod tests {
             n in any::<u64>(),
         ) {
             let with = |payload| PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: topic(&name),
                 publisher_id: PublisherId::new(PublicKey::new(key.clone())),
                 parent_hash: parent.map(MessageHash::new),

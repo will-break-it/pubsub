@@ -47,7 +47,7 @@
 //! names at most [`MAX_RANGE_LEN`] sequence numbers; `run` and `conflicts`
 //! hold at most [`MAX_RUN_MESSAGES`] messages each and `heads` at most
 //! [`MAX_HEAD_MESSAGES`]; an embedded message is at most
-//! [`MAX_ENCODED_LEN`] bytes, and those of one response
+//! [`MAX_ENCODED_LEN_V2`] bytes, and those of one response
 //! [`MAX_RESPONSE_BYTES`] together.
 //!
 //! The bodies' readers apply every one of them to bytes from a peer before
@@ -61,7 +61,9 @@
 //! body that breaks more than one is refused for the same one by both.
 
 use super::{MAX_HEAD_MESSAGES, MAX_RANGE_LEN, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES};
-use crate::cip::message::{self, DecodedMessage, MAX_ENCODED_LEN, MAX_PAYLOAD_LEN};
+use crate::cip::message::{self, DecodedMessage, MAX_ENCODED_LEN_V2, MAX_PAYLOAD_LEN};
+use crate::cip::message_v2;
+use crate::crypto::scheme::SignatureScheme;
 use crate::epoch::EpochIndex;
 use crate::message::{PublisherId, SignedMessage};
 use crate::topic::TopicId;
@@ -266,13 +268,18 @@ const SHORTEST_MESSAGE_LEN: usize = FIXED_LEN + 3;
 /// message behind the two-byte head of its byte string.
 const SHORTEST_EMBEDDED_LEN: usize = 2 + SHORTEST_MESSAGE_LEN;
 
-/// The length of the CIP encoding of a message with this sequence number,
-/// this timestamp and a payload of `payload_len` bytes: what
-/// [`cip::message::encode_cbor`](crate::cip::message::encode_cbor) would
-/// write, found without writing it.
-fn encoded_len(sequence: u64, timestamp_ms: u64, payload_len: usize) -> usize {
+/// The length of the CIP encoding of a message under `scheme` with this
+/// sequence number, this timestamp and a payload of `payload_len` bytes:
+/// what [`DecodedMessage::encode`] would write, found without writing it.
+fn encoded_len(
+    scheme: SignatureScheme,
+    sequence: u64,
+    timestamp_ms: u64,
+    payload_len: usize,
+) -> usize {
     let payload_head = head_len(u64::try_from(payload_len).unwrap_or(u64::MAX));
     FIXED_LEN
+        .saturating_add(message_v2::len_beyond_v1(scheme))
         .saturating_add(head_len(sequence))
         .saturating_add(head_len(timestamp_ms))
         .saturating_add(payload_head)
@@ -284,6 +291,7 @@ fn encoded_len(sequence: u64, timestamp_ms: u64, payload_len: usize) -> usize {
 pub(crate) fn embedded_size(message: &SignedMessage) -> u64 {
     let plain = &message.plain;
     let len = encoded_len(
+        plain.scheme,
         plain.sequence,
         plain.timestamp.as_millis(),
         plain.payload.opaque_bytes().len(),
@@ -294,6 +302,7 @@ pub(crate) fn embedded_size(message: &SignedMessage) -> u64 {
 /// [`embedded_size`] for a message as the wire holds it.
 fn embedded_len(message: &DecodedMessage) -> usize {
     encoded_len(
+        message.scheme,
         message.sequence,
         message.timestamp_ms,
         message.payload.len(),
@@ -383,7 +392,7 @@ impl CatchUpResponseBody {
     /// Whether [`decode`](crate::wire::decode) would accept the body back:
     /// at most [`MAX_HEAD_MESSAGES`] heads, and none unless the status
     /// [carries messages](ResponseStatus::carries_messages); each at most
-    /// [`MAX_ENCODED_LEN`] bytes encoded and with a payload within the
+    /// [`MAX_ENCODED_LEN_V2`] bytes encoded and with a payload within the
     /// limit, together at most [`MAX_RESPONSE_BYTES`]; and `next` present
     /// exactly when the status is [`ResponseStatus::Partial`]. The error
     /// is the one the body's reader has for the encoding.
@@ -418,7 +427,7 @@ impl RangeResponseBody {
     /// at most [`MAX_RUN_MESSAGES`] messages in the run and as many
     /// conflicts, and none unless the status
     /// [carries messages](ResponseStatus::carries_messages); each at most
-    /// [`MAX_ENCODED_LEN`] bytes encoded and with a payload within the
+    /// [`MAX_ENCODED_LEN_V2`] bytes encoded and with a payload within the
     /// limit, together at most [`MAX_RESPONSE_BYTES`]. The error is the
     /// one the body's reader has for the encoding.
     pub fn validate(&self) -> Result<(), WireError> {
@@ -448,7 +457,7 @@ fn check_next(status: ResponseStatus, present: bool) -> Result<(), WireError> {
 /// 1. the number of messages against the list's limit;
 /// 2. a list of a response that carries nothing holds no message;
 /// 3. for each message in turn, the length of its encoding against
-///    [`MAX_ENCODED_LEN`]; the bytes of the response so far against
+///    [`MAX_ENCODED_LEN_V2`]; the bytes of the response so far against
 ///    [`MAX_RESPONSE_BYTES`]; then what the CIP's decoder requires of
 ///    the message, of which a message that was built can break one
 ///    rule, the length of its payload.
@@ -508,10 +517,10 @@ impl MessageList {
         self.check_count(messages.len())?;
         for message in messages {
             let len = embedded_len(message);
-            if len > MAX_ENCODED_LEN {
+            if len > MAX_ENCODED_LEN_V2 {
                 return Err(WireError::TooLarge {
                     field: MESSAGE,
-                    limit: MAX_ENCODED_LEN,
+                    limit: MAX_ENCODED_LEN_V2,
                     got: len,
                 });
             }
@@ -549,7 +558,7 @@ impl MessageList {
         let room = announced.min(reader.remaining() / SHORTEST_EMBEDDED_LEN);
         let mut messages = Vec::with_capacity(room);
         for _ in 0..announced {
-            let bytes = reader.bytes_up_to(MESSAGE, MAX_ENCODED_LEN)?;
+            let bytes = reader.bytes_up_to(MESSAGE, MAX_ENCODED_LEN_V2)?;
             count_towards_response(total, bytes.len())?;
             messages.push(message::decode_cbor(bytes)?);
         }
@@ -576,10 +585,7 @@ fn count_towards_response(total: &mut usize, len: usize) -> Result<(), WireError
 fn write_messages(out: &mut Vec<u8>, messages: &[DecodedMessage]) {
     write_array(out, messages.len());
     for message in messages {
-        write_bytes(
-            out,
-            &message::encode_cbor(&message.fields(), &message.signature),
-        );
+        write_bytes(out, &message.encode());
     }
 }
 
@@ -748,8 +754,9 @@ pub(crate) mod tests {
         RangeRequestBody, RangeResponseBody, ResponseStatus, SHORTEST_EMBEDDED_LEN,
         SHORTEST_MESSAGE_LEN,
     };
-    use crate::cip::message::{self, DecodedMessage, MAX_ENCODED_LEN, MAX_PAYLOAD_LEN};
+    use crate::cip::message::{DecodedMessage, MAX_ENCODED_LEN_V2, MAX_PAYLOAD_LEN};
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
+    use crate::crypto::scheme::SignatureScheme;
     use crate::crypto::{MessageHash, PublicKey, Timestamp, Verifier};
     use crate::epoch::EpochIndex;
     use crate::message::{Message, MessagePayload, PlainMessage, PublisherId, SignedMessage};
@@ -984,6 +991,7 @@ pub(crate) mod tests {
     ) -> SignedMessage {
         let profile = vector_profile();
         let plain = PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: TopicId::from_id(vector_topic()),
             publisher_id: PublisherId::new(PublicKey::new(unhex(KEY_1))),
             parent_hash: parent.map(|parent| {
@@ -1051,7 +1059,7 @@ pub(crate) mod tests {
         // response vectors; this one is written out.
         assert_eq!(hex::encode(m1.signature.as_bytes()), M1_SIGNATURE);
         let m1 = on_the_wire(&m1);
-        assert_eq!(message::encode_cbor(&m1.fields(), &m1.signature).len(), 182);
+        assert_eq!(m1.encode().len(), 182);
     }
 
     /// The signature of the first test key of RFC 8032 over `m1`.
@@ -1108,7 +1116,7 @@ pub(crate) mod tests {
     #[test]
     fn the_response_vectors_of_the_design_with_filler_signatures() {
         let filled = |mut message: DecodedMessage| {
-            message.signature = [0xaa; 64];
+            message.signature = vec![0xaa; 64];
             message
         };
         let pinned = [
@@ -1137,7 +1145,7 @@ pub(crate) mod tests {
         let [m1, m2, m1x] = chain().map(|message| on_the_wire(&message));
         let [range, _] = response_vectors();
         let embedded_bytes = |message: &DecodedMessage| {
-            let encoded = message::encode_cbor(&message.fields(), &message.signature);
+            let encoded = message.encode();
             // Each is 182 or 183 bytes: a byte string with a two-byte head.
             [
                 vec![0x58, u8::try_from(encoded.len()).expect("short")],
@@ -1466,12 +1474,13 @@ pub(crate) mod tests {
         assert!(n < 24);
         DecodedMessage {
             topic: [0x22; 32],
+            scheme: crate::SignatureScheme::Ed25519,
             publisher: vector_publisher(),
             parent: [0x44; 32],
             sequence: u64::from(n),
             timestamp_ms: 0,
             payload: vec![],
-            signature: [0x33; 64],
+            signature: vec![0x33; 64],
         }
     }
 
@@ -1493,15 +1502,28 @@ pub(crate) mod tests {
     }
 
     /// The longest message there is.
+    /// The longest message there is: of version 2, with the longest
+    /// signature, the largest payload and the widest integers.
     pub(crate) fn longest() -> DecodedMessage {
         let message = DecodedMessage {
             sequence: u64::MAX,
             timestamp_ms: u64::MAX,
             payload: vec![0x5a; MAX_PAYLOAD_LEN],
-            ..shortest(0)
+            ..slh(shortest(0))
         };
-        assert_eq!(embedded_len(&message), MAX_ENCODED_LEN);
+        assert_eq!(embedded_len(&message), MAX_ENCODED_LEN_V2);
         message
+    }
+
+    /// `message` as a version 2 message of an SLH-DSA publisher, with a
+    /// filler signature of the scheme's length.
+    pub(crate) fn slh(message: DecodedMessage) -> DecodedMessage {
+        let scheme = SignatureScheme::SlhDsaSha2_128s;
+        DecodedMessage {
+            scheme,
+            signature: vec![0x33; scheme.signature_len()],
+            ..message
+        }
     }
 
     fn heads_of(heads: Vec<DecodedMessage>) -> WireMessage {
@@ -1534,10 +1556,7 @@ pub(crate) mod tests {
     #[test]
     fn the_shortest_message_is_172_bytes_and_174_embedded() {
         let message = shortest(0);
-        assert_eq!(
-            message::encode_cbor(&message.fields(), &message.signature).len(),
-            SHORTEST_MESSAGE_LEN
-        );
+        assert_eq!(message.encode().len(), SHORTEST_MESSAGE_LEN);
         assert_eq!(SHORTEST_MESSAGE_LEN, 172);
         assert_eq!(embedded(&message).encoded().len(), SHORTEST_EMBEDDED_LEN);
         assert_eq!(SHORTEST_EMBEDDED_LEN, 174);
@@ -1632,22 +1651,22 @@ pub(crate) mod tests {
         let before = bytes_of(&items[..FIRST_MESSAGE]);
         // The byte string announces a length above the longest message,
         // and the bytes are not there, or are.
-        for announced in [MAX_ENCODED_LEN + 1, 1 << 20, 1 << 40] {
+        for announced in [MAX_ENCODED_LEN_V2 + 1, 1 << 20, 1 << 40] {
             let refused = Err(WireError::TooLarge {
                 field: "message",
-                limit: MAX_ENCODED_LEN,
+                limit: MAX_ENCODED_LEN_V2,
                 got: announced,
             });
             let head = head(BYTES, announced as u64);
             let cut = [before.clone(), head.clone()].concat();
             assert_eq!(decode(&cut), refused, "{announced} announced");
-            if announced == MAX_ENCODED_LEN + 1 {
+            if announced == MAX_ENCODED_LEN_V2 + 1 {
                 let whole = [before.clone(), head, vec![0; announced], vec![0xf6]].concat();
                 assert_eq!(decode(&whole), refused, "{announced} present");
             }
         }
         // At the limit and cut short: the input has ended.
-        let cut = [before, head(BYTES, MAX_ENCODED_LEN as u64), vec![0; 100]].concat();
+        let cut = [before, head(BYTES, MAX_ENCODED_LEN_V2 as u64), vec![0; 100]].concat();
         assert_eq!(decode(&cut), Err(WireError::Truncated));
     }
 
@@ -1666,7 +1685,7 @@ pub(crate) mod tests {
     fn the_messages_of_a_response_are_at_most_262_144_bytes_together() {
         assert_eq!(MAX_RESPONSE_BYTES, 262_144);
         // Three of the longest and one that fills the rest to the byte.
-        let rest = MAX_RESPONSE_BYTES - 3 * MAX_ENCODED_LEN;
+        let rest = MAX_RESPONSE_BYTES - 3 * MAX_ENCODED_LEN_V2;
         let filling = |last: usize| vec![longest(), longest(), longest(), of_len(last)];
         let split = |last: usize| {
             let mut run = filling(last);
@@ -1697,7 +1716,7 @@ pub(crate) mod tests {
             sequence,
             timestamp_ms: sequence,
             payload: vec![0x5a; MAX_PAYLOAD_LEN + 1],
-            ..shortest(0)
+            ..slh(shortest(0))
         };
         let payload = WireError::TooLarge {
             field: "payload",
@@ -1706,8 +1725,8 @@ pub(crate) mod tests {
         };
         let message = WireError::TooLarge {
             field: "message",
-            limit: MAX_ENCODED_LEN,
-            got: MAX_ENCODED_LEN + 1,
+            limit: MAX_ENCODED_LEN_V2,
+            got: MAX_ENCODED_LEN_V2 + 1,
         };
         let together = |got: usize| WireError::TooLarge {
             field: "embedded messages",
@@ -1717,12 +1736,12 @@ pub(crate) mod tests {
         // With short integers the encoding is within the longest: only
         // the payload is over.
         let narrow = over(0);
-        assert!(embedded_len(&narrow) <= MAX_ENCODED_LEN);
+        assert!(embedded_len(&narrow) <= MAX_ENCODED_LEN_V2);
         // With the widest integers the encoding is a byte over, too.
         let wide = over(u64::MAX);
-        assert_eq!(embedded_len(&wide), MAX_ENCODED_LEN + 1);
+        assert_eq!(embedded_len(&wide), MAX_ENCODED_LEN_V2 + 1);
         // Behind three of the longest, the response is over as well.
-        let fourth = 3 * MAX_ENCODED_LEN + embedded_len(&narrow);
+        let fourth = 3 * MAX_ENCODED_LEN_V2 + embedded_len(&narrow);
         assert!(fourth > MAX_RESPONSE_BYTES);
         let cases = [
             (heads_of(vec![narrow.clone()]), payload.clone()),
@@ -1760,15 +1779,15 @@ pub(crate) mod tests {
         let mut bytes = bytes_of(&items[..FIRST_LIST]);
         bytes.extend(head(ARRAY, 4));
         bytes.extend(bytes_of(&items[FIRST_MESSAGE..FIRST_MESSAGE + 3]));
-        bytes.extend(head(BYTES, MAX_ENCODED_LEN as u64));
-        bytes.extend(vec![0xff; MAX_ENCODED_LEN]);
+        bytes.extend(head(BYTES, MAX_ENCODED_LEN_V2 as u64));
+        bytes.extend(vec![0xff; MAX_ENCODED_LEN_V2]);
         bytes.push(0xf6);
         assert_eq!(
             decode(&bytes),
             Err(WireError::TooLarge {
                 field: "embedded messages",
                 limit: MAX_RESPONSE_BYTES,
-                got: 4 * MAX_ENCODED_LEN,
+                got: 4 * MAX_ENCODED_LEN_V2,
             }),
         );
     }
@@ -1830,7 +1849,7 @@ pub(crate) mod tests {
             ..message
         };
         let over = bytes_of(&dissemination_items(&over)[BODY..]);
-        assert!(over.len() <= MAX_ENCODED_LEN);
+        assert!(over.len() <= MAX_ENCODED_LEN_V2);
         assert_eq!(
             decode(&with(&over)),
             Err(WireError::TooLarge {
@@ -2101,6 +2120,7 @@ pub(crate) mod tests {
     fn core_message(sequence: u64, timestamp: u64, payload: MessagePayload) -> SignedMessage {
         SignedMessage {
             plain: PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: TopicId::from_id(vector_topic()),
                 publisher_id: PublisherId::new(PublicKey::new(unhex(KEY_1))),
                 parent_hash: None,
@@ -2134,10 +2154,7 @@ pub(crate) mod tests {
             );
             let wire = on_the_wire(&message);
             assert_eq!(embedded_len(&wire) as u64, expected);
-            assert_eq!(
-                message::encode_cbor(&wire.fields(), &wire.signature).len() as u64,
-                expected
-            );
+            assert_eq!(wire.encode().len() as u64, expected);
         }
         // A ping counts as the nine bytes it is signed as.
         assert_eq!(
@@ -2401,7 +2418,7 @@ pub(crate) mod tests {
         /// whatever its integers and its payload.
         #[test]
         fn the_size_of_a_message_is_the_length_of_its_encoding(message in any_dissemination()) {
-            let encoded = message::encode_cbor(&message.fields(), &message.signature);
+            let encoded = message.encode();
             prop_assert_eq!(embedded_len(&message), encoded.len());
             prop_assert_eq!(embedded(&message).encoded().len(), encoded.len() + 2 + usize::from(encoded.len() > 255));
         }

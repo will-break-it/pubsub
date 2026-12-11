@@ -37,6 +37,7 @@ pub mod gate;
 pub mod link;
 pub mod lp;
 pub mod message;
+pub mod message_v2;
 pub mod registration;
 pub mod table2;
 pub mod tags;

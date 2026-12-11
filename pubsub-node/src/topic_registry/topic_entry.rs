@@ -32,8 +32,9 @@
 //! messages are kept: its [`retention`](TopicEntry::retention). The
 //! registry stream states none.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::PublicKey;
 
 /// Who may publish to a topic.
@@ -92,6 +93,9 @@ pub(crate) struct TopicEntry {
     policy: PublicationPolicy,
     source: Source,
     retention: Option<u64>,
+    /// The publishers of a restricted policy whose scheme is not Ed25519.
+    /// Empty but in the CIP profile's entries built from a snapshot.
+    schemes: BTreeMap<PublicKey, SignatureScheme>,
 }
 
 impl TopicEntry {
@@ -104,7 +108,25 @@ impl TopicEntry {
             policy,
             source: Source::Stated,
             retention: None,
+            schemes: BTreeMap::new(),
         }
+    }
+
+    /// This entry, with the scheme of each publisher that is not Ed25519
+    /// ([`TopicRecord::schemes`](crate::epoch::inputs::TopicRecord::schemes)).
+    #[must_use]
+    pub(crate) fn with_schemes(mut self, schemes: BTreeMap<PublicKey, SignatureScheme>) -> Self {
+        self.schemes = schemes;
+        self
+    }
+
+    /// The scheme `key` signs with on this topic: the one the entry states
+    /// for it, else Ed25519.
+    pub(crate) fn scheme_of(&self, key: &PublicKey) -> SignatureScheme {
+        self.schemes
+            .get(key)
+            .copied()
+            .unwrap_or(SignatureScheme::Ed25519)
     }
 
     /// This entry, stating that the topic's messages are kept for
@@ -134,6 +156,7 @@ impl TopicEntry {
             policy: policy_of_set(publishers),
             source: Source::Stream,
             retention: None,
+            schemes: BTreeMap::new(),
         }
     }
 

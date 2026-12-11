@@ -449,7 +449,7 @@ is refused with a code that says to ask again.
 
 | What | Limit | Beyond it |
 | --- | --- | --- |
-| A request line | 140,000 bytes | `bad_request`, and the connection is closed |
+| A request line | 160,000 bytes | `bad_request`, and the connection is closed |
 | A line that is not a JSON object | none is accepted | `bad_request`, and the connection is closed |
 | Connections served at once | 64 | one more is answered `busy` and closed; try again |
 | TCP connections that have not proved the token | 64 | the one that has waited longest is closed without a line |

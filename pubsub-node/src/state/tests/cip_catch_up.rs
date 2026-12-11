@@ -38,7 +38,7 @@ use crate::strategies::view::NodeView;
 // ---- fixtures --------------------------------------------------------------
 
 /// The selection secret of the fixtures' nodes, unless a test names one.
-const SECRET: [u8; 32] = [0x33; 32];
+pub(super) const SECRET: [u8; 32] = [0x33; 32];
 
 /// A second topic.
 fn topic_u() -> TopicId {
@@ -75,7 +75,7 @@ impl ConnectionStrategy for Chosen {
 /// The strategies of node `n` with `secret` as its selection secret, which
 /// selects the peers numbered `picks` itself: symmetric, without a gate
 /// and without a bound on admissions.
-fn strategies_with(n: u16, secret: [u8; 32], picks: &[u16]) -> NodeStrategies {
+pub(super) fn strategies_with(n: u16, secret: [u8; 32], picks: &[u16]) -> NodeStrategies {
     let dial = Chosen {
         picks: picks.iter().map(|pick| id(*pick)).collect(),
         secret: Selection::new(id(n), secret),

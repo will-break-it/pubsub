@@ -101,6 +101,7 @@ pub fn build_signed_message(
     timestamp: Timestamp,
 ) -> Message {
     let plain = PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic,
         publisher_id: PublisherId::from(signer.public_key()),
         parent_hash,

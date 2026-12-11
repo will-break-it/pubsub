@@ -73,7 +73,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 
 use super::types::StreamKey;
-use super::STORED_OVERHEAD_BYTES;
+use super::{COVERED_SIGNATURE_BYTES, STORED_OVERHEAD_BYTES};
 use crate::crypto::MessageHash;
 use crate::epoch::EpochIndex;
 use crate::message::{PublisherId, SignedMessage};
@@ -708,12 +708,20 @@ impl MessageStore {
 }
 
 /// What a message counts for in the store: its payload length plus
-/// [`STORED_OVERHEAD_BYTES`].
+/// [`STORED_OVERHEAD_BYTES`], plus what its signature is longer than the
+/// [`COVERED_SIGNATURE_BYTES`] the overhead covers. An Ed25519 message
+/// counts exactly as before.
 pub(crate) fn accounted_size(message: &SignedMessage) -> u64 {
     let payload = message.plain.payload.opaque_bytes().len();
+    let signature = message.signature.as_bytes().len();
     u64::try_from(payload)
         .unwrap_or(u64::MAX)
         .saturating_add(STORED_OVERHEAD_BYTES)
+        .saturating_add(
+            u64::try_from(signature)
+                .unwrap_or(u64::MAX)
+                .saturating_sub(COVERED_SIGNATURE_BYTES),
+        )
 }
 
 #[cfg(test)]
@@ -767,6 +775,7 @@ mod tests {
             .and_then(|len| usize::try_from(len).ok())
             .expect("a stored message counts for at least the overhead");
         let plain = PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: topic(topic_n),
             publisher_id: publisher(publisher_n),
             parent_hash: None,
@@ -841,7 +850,11 @@ mod tests {
                         assert_eq!(plain.sequence, *sequence);
                         let payload = u64::try_from(plain.payload.opaque_bytes().len())
                             .expect("a payload length fits a u64");
-                        assert_eq!(stored.size, payload + STORED_OVERHEAD_BYTES);
+                        let signature = stored.message.signature.as_bytes().len() as u64;
+                        assert_eq!(
+                            stored.size,
+                            payload + STORED_OVERHEAD_BYTES + signature.saturating_sub(64)
+                        );
                         stream_bytes += stored.size;
                         by_expiry.insert((stored.expires_at, *sequence, position));
                     }
@@ -888,6 +901,41 @@ mod tests {
     }
 
     // ---- verdicts ---------------------------------------------------------
+
+    // A message counts its payload and the overhead, and what its
+    // signature is longer than an Ed25519 one: version 1 as before, the
+    // largest version 2 message at the largest accounted size; a stream at
+    // its smallest bound holds two of those.
+    #[test]
+    fn a_long_signature_counts_beyond_the_overhead() {
+        use crate::cip::message::MAX_PAYLOAD_LEN;
+        use crate::crypto::scheme::SignatureScheme;
+        use crate::recovery::config::MIN_STREAM_MAX_BYTES;
+        use crate::recovery::LARGEST_ACCOUNTED_BYTES;
+
+        let sized = |payload: usize, signature: usize, scheme: SignatureScheme, variant: u8| {
+            let (_, mut signed) = message(1, 1, 0, variant, STORED_OVERHEAD_BYTES + payload as u64);
+            signed.plain.scheme = scheme;
+            signed.signature = Signature::new(vec![0; signature]);
+            signed
+        };
+        let ed25519 = sized(100, 64, SignatureScheme::Ed25519, 0);
+        assert_eq!(super::accounted_size(&ed25519), 100 + 256);
+        let slh = SignatureScheme::SlhDsaSha2_128s;
+        let small = sized(100, 7_856, slh, 0);
+        assert_eq!(super::accounted_size(&small), 100 + 256 + 7_792);
+        let largest = sized(MAX_PAYLOAD_LEN, 7_856, slh, 1);
+        assert_eq!(super::accounted_size(&largest), LARGEST_ACCOUNTED_BYTES);
+
+        let mut store = MessageStore::new(MIN_STREAM_MAX_BYTES, MIN_STREAM_MAX_BYTES);
+        let other = sized(MAX_PAYLOAD_LEN, 7_856, slh, 2);
+        for signed in [largest, other] {
+            let hash = MessageHash::of(&signed.plain);
+            assert_eq!(store.insert(hash, signed, epoch(1), 2), Vec::new());
+        }
+        assert_eq!(store.bytes(), MIN_STREAM_MAX_BYTES);
+        assert_invariants(&store);
+    }
 
     #[test]
     fn a_slot_says_first_then_conflict_then_excess_and_duplicate_for_what_it_records() {
@@ -1735,6 +1783,7 @@ mod tests {
     fn a_ping_counts_for_nine_payload_bytes() {
         let mut store = roomy();
         let plain = PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: topic(1),
             publisher_id: publisher(1),
             parent_hash: None,

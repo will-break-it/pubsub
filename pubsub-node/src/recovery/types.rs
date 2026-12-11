@@ -434,6 +434,7 @@ mod tests {
     fn the_stream_of_a_message_is_its_topic_and_its_publisher() {
         let message = SignedMessage {
             plain: PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: TopicId::from_id([5; 32]),
                 publisher_id: PublisherId::new(PublicKey::new(vec![6; 32])),
                 parent_hash: None,

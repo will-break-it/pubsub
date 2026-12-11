@@ -8,8 +8,9 @@
 /// Why a message was dropped.
 ///
 /// The first group is the message path, in the order of its checks: the
-/// link the message arrived on, the topic, the publisher's standing, the
-/// signature, then what the node already holds. The second group is the
+/// link the message arrived on, the topic, the message's version, the
+/// publisher's standing and scheme, the signature and whether the node can
+/// check it, then what the node already holds. The second group is the
 /// link handshake of the CIP profile. Then a node that is in no
 /// dissemination epoch, and last the recovery exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,14 +22,26 @@ pub enum DropCause {
     TopicNotSubscribed,
     /// The topic is not registered.
     TopicNotRegistered,
+    /// A message of version 2, which a publisher whose scheme is not
+    /// Ed25519 sends, on an open topic. Only a restricted topic says which
+    /// scheme a key is of, so an open topic takes version 1 alone.
+    VersionNotAllowed,
     /// The publisher's key is not permitted by the topic's publication
     /// policy in the epoch's snapshot.
     PublisherNotAuthorized,
     /// The publisher's key was revoked at the chain tip.
     PublisherRevoked,
+    /// The message states another signature scheme than the one the
+    /// topic's list gives its key. Its signature is not checked, so this
+    /// says nothing of the peer that delivered it.
+    SchemeMismatch,
     /// The message has no form in the node's profile, so there are no bytes
     /// its signature could cover.
     MalformedForProfile,
+    /// The node was built without a verifier for the message's scheme. Its
+    /// signature is not checked, so this says nothing of the peer that
+    /// delivered it.
+    SchemeNotBuilt,
     /// The signature does not verify.
     InvalidSignature,
     /// The node already accepted this content.
@@ -97,9 +110,12 @@ impl DropCause {
             Self::NotLinked => "not_connected",
             Self::TopicNotSubscribed => "topic_not_subscribed",
             Self::TopicNotRegistered => "topic_not_registered",
+            Self::VersionNotAllowed => "version_not_allowed",
             Self::PublisherNotAuthorized => "publisher_not_authorized",
             Self::PublisherRevoked => "publisher_revoked",
+            Self::SchemeMismatch => "scheme_mismatch",
             Self::MalformedForProfile => "malformed_for_profile",
+            Self::SchemeNotBuilt => "scheme_not_built",
             Self::InvalidSignature => "invalid_signature",
             Self::Duplicate => "duplicate",
             Self::SequenceConflict => "sequence_conflict",
@@ -156,13 +172,16 @@ mod tests {
 
     /// Every cause, written out: a cause added to the enum is added here by
     /// the `match` below, which does not compile without it.
-    const ALL: [DropCause; 25] = [
+    const ALL: [DropCause; 28] = [
         DropCause::NotLinked,
         DropCause::TopicNotSubscribed,
         DropCause::TopicNotRegistered,
+        DropCause::VersionNotAllowed,
         DropCause::PublisherNotAuthorized,
         DropCause::PublisherRevoked,
+        DropCause::SchemeMismatch,
         DropCause::MalformedForProfile,
+        DropCause::SchemeNotBuilt,
         DropCause::InvalidSignature,
         DropCause::Duplicate,
         DropCause::SequenceConflict,
@@ -191,28 +210,31 @@ mod tests {
             DropCause::NotLinked => 0,
             DropCause::TopicNotSubscribed => 1,
             DropCause::TopicNotRegistered => 2,
-            DropCause::PublisherNotAuthorized => 3,
-            DropCause::PublisherRevoked => 4,
-            DropCause::MalformedForProfile => 5,
-            DropCause::InvalidSignature => 6,
-            DropCause::Duplicate => 7,
-            DropCause::SequenceConflict => 8,
-            DropCause::Settled => 9,
-            DropCause::GapLimit => 10,
-            DropCause::StreamLimit => 11,
-            DropCause::RateLimited => 12,
-            DropCause::LinkVocabularyDisabled => 13,
-            DropCause::PrototypeVocabularyDisabled => 14,
-            DropCause::EmitterNotSender => 15,
-            DropCause::SelfEmitter => 16,
-            DropCause::InvalidLinkSignature => 17,
-            DropCause::EpochMismatch => 18,
-            DropCause::NotParticipating => 19,
-            DropCause::RecoveryDisabled => 20,
-            DropCause::MalformedRequest => 21,
-            DropCause::ServeBudgetExhausted => 22,
-            DropCause::UnsolicitedResponse => 23,
-            DropCause::MalformedResponse => 24,
+            DropCause::VersionNotAllowed => 3,
+            DropCause::PublisherNotAuthorized => 4,
+            DropCause::PublisherRevoked => 5,
+            DropCause::SchemeMismatch => 6,
+            DropCause::MalformedForProfile => 7,
+            DropCause::SchemeNotBuilt => 8,
+            DropCause::InvalidSignature => 9,
+            DropCause::Duplicate => 10,
+            DropCause::SequenceConflict => 11,
+            DropCause::Settled => 12,
+            DropCause::GapLimit => 13,
+            DropCause::StreamLimit => 14,
+            DropCause::RateLimited => 15,
+            DropCause::LinkVocabularyDisabled => 16,
+            DropCause::PrototypeVocabularyDisabled => 17,
+            DropCause::EmitterNotSender => 18,
+            DropCause::SelfEmitter => 19,
+            DropCause::InvalidLinkSignature => 20,
+            DropCause::EpochMismatch => 21,
+            DropCause::NotParticipating => 22,
+            DropCause::RecoveryDisabled => 23,
+            DropCause::MalformedRequest => 24,
+            DropCause::ServeBudgetExhausted => 25,
+            DropCause::UnsolicitedResponse => 26,
+            DropCause::MalformedResponse => 27,
         }
     }
 

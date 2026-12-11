@@ -80,7 +80,7 @@ use sha2::{Digest, Sha256};
 use super::types::{SeqRange, StreamKey};
 use super::PublisherCursor;
 use crate::chain::Durability;
-use crate::cip::message::MAX_ENCODED_LEN;
+use crate::cip::message::MAX_ENCODED_LEN_V2;
 use crate::crypto::{MessageHash, PublicKey};
 use crate::epoch::EpochIndex;
 use crate::message::{PublisherId, SignedMessage};
@@ -1039,7 +1039,7 @@ fn read_segment(bytes: &[u8]) -> (Vec<SignedMessage>, usize) {
     let mut messages = Vec::new();
     let mut rest = bytes;
     while let Some((body, after)) = read_record(rest) {
-        if body.len() > MAX_ENCODED_LEN {
+        if body.len() > MAX_ENCODED_LEN_V2 {
             break;
         }
         let Ok(message) = published_from_bytes(body) else {

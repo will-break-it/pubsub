@@ -928,6 +928,7 @@ impl World {
         payload: &[u8],
     ) -> PlainMessage {
         PlainMessage {
+            scheme: pubsub_node::SignatureScheme::Ed25519,
             topic: self.topic(),
             publisher_id: PublisherId::new(signer(publisher).public_key()),
             parent_hash: parent,

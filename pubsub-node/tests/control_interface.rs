@@ -312,6 +312,7 @@ fn delivery(
     AppNotification::Delivered(Box::new(Delivery {
         message: SignedMessage {
             plain: PlainMessage {
+                scheme: pubsub_node::SignatureScheme::Ed25519,
                 topic: TopicId::from_id(stream.0),
                 publisher_id: PublisherId::new(PublicKey::new(stream.1.to_vec())),
                 parent_hash: parent.map(MessageHash::new),
@@ -1595,7 +1596,7 @@ async fn a_line_longer_than_a_request_may_be_is_refused_and_the_connection_close
     assert_eq!(
         raw.line().await.as_deref(),
         Some(
-            r#"{"ok":false,"code":"bad_request","message":"the line is longer than a request may be, 140000 bytes"}"#
+            r#"{"ok":false,"code":"bad_request","message":"the line is longer than a request may be, 160000 bytes"}"#
         )
     );
     assert_eq!(raw.line().await, None);

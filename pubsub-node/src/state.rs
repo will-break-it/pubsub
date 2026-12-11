@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
 use crate::crypto::ed25519::parse_public_key;
+use crate::crypto::scheme::{SchemeVerifiers, SchemeVerifyError, SignatureScheme};
 use crate::crypto::{MessageHash, PublicKey, Signer, Verifier};
 use crate::epoch::EpochContext;
 use crate::event::Event;
@@ -37,7 +38,7 @@ use crate::strategies::fanout::FanoutStrategy;
 use crate::strategies::view::NodeView;
 use crate::subscription_registry::MembershipEvent;
 use crate::topic::TopicId;
-use crate::topic_registry::{OpenRule, TopicEntry, TopicRegistryEvent};
+use crate::topic_registry::{OpenRule, PublicationPolicy, TopicEntry, TopicRegistryEvent};
 
 /// The node's full mutable state as one explicit value.
 ///
@@ -58,6 +59,10 @@ pub(crate) struct NodeState {
     subscriptions: BTreeSet<TopicId>,
     received: Vec<ReceivedDelivery>,
     verifier: Arc<dyn Verifier>,
+    /// The verifiers of published messages, by scheme: `verifier` for
+    /// Ed25519, and one for each other scheme the node was given
+    /// ([`NodeState::install_verifier`]).
+    verifiers: SchemeVerifiers,
     /// Per-topic members of each registered topic, folded from the
     /// subscription-registry stream (`Event::MembershipUpdate`). Each set is a
     /// topic's **full membership including this node** (ADR 0038): identical
@@ -289,6 +294,7 @@ impl NodeState {
             self_id,
             subscriptions,
             received: Vec::new(),
+            verifiers: SchemeVerifiers::new(Arc::clone(&verifier)),
             verifier,
             candidates: BTreeMap::new(),
             registered_topics: HashMap::new(),
@@ -494,6 +500,19 @@ impl NodeState {
                 .share_a_prepared_topic(self.self_id.as_public_key(), peer.as_public_key())
     }
 
+    /// Gives the node a verifier for `scheme`, in place of the one it had.
+    /// Ed25519's is the one the state was built with, for links as for
+    /// messages; this replaces it for published messages only.
+    // Used by the tests; the runtime gives it the SLH-DSA verifier when that is built.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn install_verifier(
+        &mut self,
+        scheme: SignatureScheme,
+        verifier: Arc<dyn Verifier>,
+    ) {
+        self.verifiers = self.verifiers.clone().with(scheme, verifier);
+    }
+
     /// Whether `key` may publish on `topic`: the one authorisation
     /// predicate. The message path asks it for every message, received or
     /// published here.
@@ -528,10 +547,9 @@ impl NodeState {
             return Standing::NotInSnapshot;
         }
         // The epoch engine keeps narrowings in the CIP profile only.
-        let revoked = self
-            .epoch_state
-            .narrowing(topic)
-            .is_some_and(|narrowing| !narrowing.permits(key, &self.registered_nodes));
+        let revoked = self.epoch_state.narrowing(topic).is_some_and(|narrowing| {
+            !narrowing.permits_under(key, &self.registered_nodes, entry.scheme_of(key))
+        });
         if revoked {
             Standing::RevokedAtTip
         } else {
@@ -1499,8 +1517,9 @@ pub(crate) type MessageOutcome = Result<(), DropCause>;
 
 /// The checks of the message path that need no signature, shared by the
 /// receive and publish paths (R9): the topic is subscribed, the topic is
-/// registered, and the publisher may publish on it
-/// ([`NodeState::publisher_standing`]).
+/// registered, a message of version 2 is on a restricted topic, the
+/// publisher may publish on it ([`NodeState::publisher_standing`]), and the
+/// scheme the message states is the one the topic's list gives its key.
 ///
 /// Returns the drop cause if a check fails, or `None` if the message passes
 /// all of them. The path-specific bits stay in the callers — the connection
@@ -1534,9 +1553,22 @@ fn validate_dissemination(state: &NodeState, plain: &PlainMessage) -> Option<Dro
             );
             Some(DropCause::TopicNotRegistered)
         }
-        Some(entry) => state
-            .standing_under(&plain.topic, entry, plain.publisher_id.as_public_key())
-            .refusal(),
+        Some(entry) => {
+            // Only a restricted topic's list says which scheme a key is
+            // of: an open topic takes version 1, Ed25519, alone.
+            if plain.scheme != SignatureScheme::Ed25519
+                && matches!(entry.policy(), PublicationPolicy::Open)
+            {
+                return Some(DropCause::VersionNotAllowed);
+            }
+            let key = plain.publisher_id.as_public_key();
+            if let Some(cause) = state.standing_under(&plain.topic, entry, key).refusal() {
+                return Some(cause);
+            }
+            // The message states its scheme, the list the key's: a
+            // message under another scheme is not verified at all.
+            (plain.scheme != entry.scheme_of(key)).then_some(DropCause::SchemeMismatch)
+        }
     }
 }
 
@@ -1579,7 +1611,10 @@ fn fanout(
 ///   [`DropCause::Duplicate`], and the verifier is not asked again. A known
 ///   hash under other signature bytes says nothing of those bytes, so they
 ///   are verified like any other.
-/// - A signature that does not verify: [`DropCause::InvalidSignature`].
+/// - A message of a scheme the node has no verifier for:
+///   [`DropCause::SchemeNotBuilt`], which says nothing of the signature.
+/// - A signature that does not verify under the message's scheme:
+///   [`DropCause::InvalidSignature`].
 ///
 /// Reads the state and changes nothing.
 fn authenticate(state: &NodeState, signed: &SignedMessage) -> Result<MessageHash, DropCause> {
@@ -1598,13 +1633,17 @@ fn authenticate(state: &NodeState, signed: &SignedMessage) -> Result<MessageHash
         return Err(DropCause::Duplicate);
     }
     state
-        .verifier
+        .verifiers
         .verify(
+            signed.plain.scheme,
             signed.plain.publisher_id.as_public_key(),
             &preimage,
             &signed.signature,
         )
-        .map_err(|_| DropCause::InvalidSignature)?;
+        .map_err(|error| match error {
+            SchemeVerifyError::NotBuilt(_) => DropCause::SchemeNotBuilt,
+            SchemeVerifyError::Invalid => DropCause::InvalidSignature,
+        })?;
     Ok(hash)
 }
 

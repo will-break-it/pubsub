@@ -72,7 +72,7 @@ pub const MAX_MESSAGE_LEN: usize = MAX_FRAME_PAYLOAD - 1;
 pub const MAX_MESSAGE_PAYLOAD: usize = message::MAX_PAYLOAD_LEN;
 
 /// The largest dissemination message, in its envelope, fits a frame.
-const _: () = assert!(2 + message::MAX_ENCODED_LEN <= MAX_MESSAGE_LEN);
+const _: () = assert!(2 + message::MAX_ENCODED_LEN_V2 <= MAX_MESSAGE_LEN);
 
 /// What a message is to the session that carries it: the queue it waits in
 /// and the limit it counts against.
@@ -195,7 +195,7 @@ impl WireBody for DecodedMessage {
     /// [`decode_body`](Self::decode_body) and the conversion from a value
     /// of the core are where the limit is applied.
     fn encode_body(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&message::encode_cbor(&self.fields(), &self.signature));
+        out.extend_from_slice(&self.encode());
     }
 
     /// The CIP's decoder, which accepts the deterministic form only.
@@ -206,10 +206,10 @@ impl WireBody for DecodedMessage {
     /// then too large however far over it is, and not only where the
     /// decoder gets as far as the payload.
     fn decode_body(body: &[u8]) -> Result<Self, WireError> {
-        if body.len() > message::MAX_ENCODED_LEN {
+        if body.len() > message::MAX_ENCODED_LEN_V2 {
             return Err(WireError::TooLarge {
                 field: "message",
-                limit: message::MAX_ENCODED_LEN,
+                limit: message::MAX_ENCODED_LEN_V2,
                 got: body.len(),
             });
         }
@@ -609,6 +609,7 @@ pub(crate) mod tests {
     use crate::cip::link::Action;
     use crate::cip::message::{DecodedMessage, MessageDecodeError};
     use crate::crypto::ed25519::Ed25519Signer;
+    use crate::crypto::scheme::SignatureScheme;
     use crate::crypto::Signer;
     use crate::recovery::wire::tests::{any_recovery_message, recovery_items};
 
@@ -800,18 +801,27 @@ pub(crate) mod tests {
     /// The ten items of a dissemination message: the envelope, the kind,
     /// and the CIP's array of seven.
     pub(crate) fn dissemination_items(message: &DecodedMessage) -> Vec<Item> {
-        vec![
+        // Version 2 names its scheme after the topic.
+        let scheme = message.scheme;
+        let version_2 = scheme != SignatureScheme::Ed25519;
+        let alg_id = version_2.then(|| Item::uint(u64::from(scheme.alg_id())));
+        [
             Item::array(2),
             Item::uint(0),
-            Item::array(7),
+            Item::array(if version_2 { 8 } else { 7 }),
             Item::bytes(&message.topic),
+        ]
+        .into_iter()
+        .chain(alg_id)
+        .chain([
             Item::bytes(&message.publisher),
             Item::bytes(&message.parent),
             Item::uint(message.sequence),
             Item::uint(message.timestamp_ms),
             Item::bytes(&message.payload),
             Item::bytes(&message.signature),
-        ]
+        ])
+        .collect()
     }
 
     pub(crate) fn items_of(message: &WireMessage) -> Vec<Item> {
@@ -975,12 +985,13 @@ pub(crate) mod tests {
     pub(crate) fn message_vector() -> DecodedMessage {
         DecodedMessage {
             topic: counting(0x00),
+            scheme: SignatureScheme::Ed25519,
             publisher: array(KEY_1),
             parent: counting(0x20),
             sequence: 42,
             timestamp_ms: 1_700_000_000_123,
             payload: b"hello".to_vec(),
-            signature: array(MESSAGE_SIGNATURE),
+            signature: array::<64>(MESSAGE_SIGNATURE).to_vec(),
         }
     }
 
@@ -1008,7 +1019,7 @@ pub(crate) mod tests {
     #[test]
     fn a_dissemination_body_is_the_cip_encoding_of_the_message() {
         let vector = message_vector();
-        let body = cip::message::encode_cbor(&vector.fields(), &vector.signature);
+        let body = vector.encode();
         assert_eq!(body.len(), 186);
         let encoded = encode(&WireMessage::Dissemination(vector));
         assert_eq!(encoded[..2], [0x82, 0x00]);
@@ -1428,17 +1439,21 @@ pub(crate) mod tests {
         };
         let message = |got| WireError::TooLarge {
             field: "message",
-            limit: 65_728,
+            limit: 73_522,
             got,
         };
         let cases = [
-            // The longest body the CIP's decoder reads, and one byte more.
-            (shortest(65_552), 65_728, payload(65_552)),
-            (shortest(65_553), 65_729, message(65_729)),
+            // The longest body the CIP's decoder reads, the longest message
+            // of either version, and one byte more.
+            (shortest(73_346), 73_522, payload(73_346)),
+            (shortest(73_347), 73_523, message(73_523)),
+            // Over the longest message of version 1 and still read.
+            (shortest(65_553), 65_729, payload(65_553)),
+            (message_with_payload_len(65_537), 65_729, payload(65_537)),
             // One byte over the limit behind integers of nine bytes.
-            (message_with_payload_len(65_537), 65_729, message(65_729)),
-            (shortest(70_000), 70_176, message(70_176)),
-            (message_with_payload_len(70_000), 70_192, message(70_192)),
+            (message_with_payload_len(73_331), 73_523, message(73_523)),
+            (shortest(80_000), 80_176, message(80_176)),
+            (message_with_payload_len(80_000), 80_192, message(80_192)),
         ];
         for (over, body_len, expected) in cases {
             let bytes = encode(&WireMessage::Dissemination(over));
@@ -1447,25 +1462,34 @@ pub(crate) mod tests {
         }
     }
 
-    /// A body longer than the longest published message is refused by its
-    /// length, whatever it holds: the largest message with a byte behind
-    /// it, and bytes that are no message at all.
+    /// A body longer than the longest published message of either version
+    /// is refused by its length, whatever it holds: the largest message
+    /// with a byte behind it, and bytes that are no message at all.
     #[test]
     fn a_dissemination_body_longer_than_the_longest_message_is_too_large() {
-        assert_eq!(cip::message::MAX_ENCODED_LEN, 65_728);
+        assert_eq!(cip::message::MAX_ENCODED_LEN_V2, 73_522);
         let too_large = Err(WireError::TooLarge {
             field: "message",
-            limit: 65_728,
-            got: 65_729,
+            limit: 73_522,
+            got: 73_523,
         });
+        let largest =
+            crate::recovery::wire::tests::slh(message_with_payload_len(MAX_MESSAGE_PAYLOAD));
+        let mut bytes = encode(&WireMessage::Dissemination(largest));
+        assert_eq!(bytes.len(), 2 + 73_522);
+        bytes.push(0x00);
+        assert_eq!(decode(&bytes), too_large);
+
+        // The largest message of version 1 with a byte behind it is read,
+        // and is not a message.
         let mut bytes = encode(&WireMessage::Dissemination(message_with_payload_len(
             MAX_MESSAGE_PAYLOAD,
         )));
         bytes.push(0x00);
-        assert_eq!(decode(&bytes), too_large);
+        assert_eq!(decode(&bytes), Err(BAD_MESSAGE));
 
         let mut garbage = header(0);
-        garbage.resize(2 + 65_729, 0xff);
+        garbage.resize(2 + 73_523, 0xff);
         assert_eq!(decode(&garbage), too_large);
         // One byte less is read, and is not a message.
         garbage.pop();
@@ -1589,12 +1613,13 @@ pub(crate) mod tests {
                 |(topic, publisher, parent, sequence, timestamp_ms, payload, signature)| {
                     DecodedMessage {
                         topic,
+                        scheme: SignatureScheme::Ed25519,
                         publisher,
                         parent,
                         sequence,
                         timestamp_ms,
                         payload,
-                        signature,
+                        signature: signature.to_vec(),
                     }
                 },
             )

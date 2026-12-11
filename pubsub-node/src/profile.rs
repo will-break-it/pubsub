@@ -18,6 +18,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::cip;
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::{MessageHash, Signer};
 use crate::message::{PlainMessage, SignedMessage};
 use crate::recovery::RecoveryConfigError;
@@ -110,14 +111,19 @@ impl Profile {
     /// The bytes a publisher signs for `plain`, which are also the bytes the
     /// message hash is taken over.
     ///
-    /// Prototype: [`PlainMessage::signed_bytes`], always `Some`. CIP: the
-    /// signature input of [`cip::message::preimage`], and `None` when the
-    /// message has no CIP form: its topic is a name and not a 32-byte
-    /// identifier, its publisher key is not 32 bytes, or its payload is
-    /// longer than [`cip::message::MAX_PAYLOAD_LEN`].
+    /// Prototype: [`PlainMessage::signed_bytes`] for an Ed25519 message,
+    /// and `None` for a message of another scheme, which the prototype has
+    /// no form for. CIP: the signature input of [`cip::message::preimage`]
+    /// for an Ed25519 message and of [`cip::message_v2::preimage`] for
+    /// another scheme, and `None` when the message has no CIP form: its
+    /// topic is a name and not a 32-byte identifier, its publisher key is
+    /// not of its scheme's length, or its payload is longer than
+    /// [`cip::message::MAX_PAYLOAD_LEN`].
     pub(crate) fn message_preimage(&self, plain: &PlainMessage) -> Option<Vec<u8>> {
         match self {
-            Self::Prototype => Some(plain.signed_bytes()),
+            Self::Prototype => {
+                (plain.scheme == SignatureScheme::Ed25519).then(|| plain.signed_bytes())
+            }
             Self::Cip(_) => {
                 let topic = plain.topic.id()?;
                 let publisher = plain.publisher_id.as_public_key().ed25519_bytes()?;
@@ -129,14 +135,20 @@ impl Profile {
                 if payload.len() > cip::message::MAX_PAYLOAD_LEN {
                     return None;
                 }
-                Some(cip::message::preimage(&cip::message::MessageFields {
+                let fields = cip::message::MessageFields {
                     topic,
                     publisher,
                     parent,
                     sequence: plain.sequence,
                     timestamp_ms: plain.timestamp.as_millis(),
                     payload: &payload,
-                }))
+                };
+                Some(match plain.scheme {
+                    SignatureScheme::Ed25519 => cip::message::preimage(&fields),
+                    scheme @ SignatureScheme::SlhDsaSha2_128s => {
+                        cip::message_v2::preimage(&fields, scheme)
+                    }
+                })
             }
         }
     }
@@ -239,6 +251,7 @@ mod tests {
     /// The CIP's message vector as the core holds a message.
     fn vector_message() -> PlainMessage {
         PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: TopicId::from_id(array(VECTOR_TOPIC)),
             publisher_id: PublisherId::new(PublicKey::new(unhex(VECTOR_PUBLISHER))),
             parent_hash: Some(MessageHash::new(array(VECTOR_PARENT))),
@@ -416,6 +429,7 @@ mod tests {
         let alice = scheme.keypair_from_alias("alice");
         let signer = TestSigner::new(alice.private);
         let plain = PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: "prices".parse().expect("valid topic name"),
             publisher_id: PublisherId::new(alice.public),
             parent_hash: None,
@@ -560,6 +574,7 @@ mod tests {
             payload in any_payload(),
         ) -> PlainMessage {
             PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: topic.topic(),
                 publisher_id: PublisherId::new(PublicKey::new(key)),
                 parent_hash: parent.map(MessageHash::new),
@@ -584,6 +599,7 @@ mod tests {
     impl CipValues {
         fn plain(&self) -> PlainMessage {
             PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: TopicId::from_id(self.topic),
                 publisher_id: PublisherId::new(PublicKey::new(self.publisher.to_vec())),
                 parent_hash: self.parent.map(MessageHash::new),

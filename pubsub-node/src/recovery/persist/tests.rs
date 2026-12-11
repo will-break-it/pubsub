@@ -53,6 +53,7 @@ fn message_of(
     payload: &[u8],
 ) -> (MessageHash, SignedMessage) {
     let plain = PlainMessage {
+        scheme: crate::SignatureScheme::Ed25519,
         topic: topic.clone(),
         publisher_id: publisher(),
         parent_hash: parent.cloned(),
@@ -248,6 +249,50 @@ fn what_is_written_is_read_back() {
         .collect();
     assert_eq!(bodies, [(4, 0), (4, 1), (5, 2), (5, 3)]);
     assert_eq!(restored.bodies[3].1, chain[3].1);
+}
+
+// A version 2 body is written and read back as itself, the largest one
+// there is included: the bound of a record is the longest message of
+// either version.
+#[test]
+fn a_version_2_body_is_read_back() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (mut store, _) = open(dir.path());
+    let slh = crate::SignatureScheme::SlhDsaSha2_128s;
+    let as_v2 = |(_, mut message): (MessageHash, SignedMessage)| {
+        message.plain.scheme = slh;
+        message.plain.sequence = u64::MAX - message.plain.sequence;
+        message.plain.timestamp = Timestamp::from_millis(u64::MAX);
+        message.signature = Signature::new(vec![0xbb; slh.signature_len()]);
+        message
+    };
+    let small = as_v2(message(0, None, b"v2"));
+    let largest = as_v2(message(
+        1,
+        None,
+        &vec![0x5a; crate::cip::message::MAX_PAYLOAD_LEN],
+    ));
+    assert_eq!(
+        crate::recovery::wire::embedded_size(&largest),
+        crate::cip::message::MAX_ENCODED_LEN_V2 as u64
+    );
+    for message in [&small, &largest] {
+        store
+            .apply(PersistOp::Body {
+                first_epoch: EpochIndex::new(4),
+                message: message.clone(),
+            })
+            .expect("appended");
+    }
+    drop(store);
+
+    let (_, restored) = open(dir.path());
+    let bodies: Vec<SignedMessage> = restored
+        .bodies
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect();
+    assert_eq!(bodies, [small, largest]);
 }
 
 // A segment cut at any byte reads back as the records before the cut,

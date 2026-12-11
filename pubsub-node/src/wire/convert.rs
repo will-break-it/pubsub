@@ -41,6 +41,7 @@ use super::{LinkControl, WireError, WireMessage, MAX_MESSAGE_PAYLOAD};
 use crate::cip::link::Action;
 use crate::cip::message::{DecodedMessage, ZERO_PARENT};
 use crate::crypto::ed25519::{parse_public_key, parse_public_key_bytes};
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::PublicKey;
 use crate::crypto::{MessageHash, Signature, Timestamp};
 use crate::epoch::EpochIndex;
@@ -59,6 +60,8 @@ use crate::topic::TopicId;
 
 const NAMED_TOPIC: WireError = WireError::NotEncodable("the topic is not a 32-byte identifier");
 const SIGNATURE_LEN: WireError = WireError::NotEncodable("the signature is not 64 bytes");
+const SCHEME_SIGNATURE_LEN: WireError =
+    WireError::NotEncodable("the signature is not of its scheme's length");
 
 /// The wire value of a message of the core.
 ///
@@ -96,10 +99,15 @@ fn published_to_wire(signed: &SignedMessage) -> Result<DecodedMessage, WireError
         MessagePayload::Opaque(bytes) => bytes,
         MessagePayload::Ping(_) => return Err(WireError::NotEncodable("the payload is a ping")),
     };
-    let signature = signature_to_wire(&signed.signature)?;
+    let scheme = plain.scheme;
+    let signature = signed.signature.as_bytes();
+    if signature.len() != scheme.signature_len() {
+        return Err(SCHEME_SIGNATURE_LEN);
+    }
     check_payload_len(payload.len())?;
     Ok(DecodedMessage {
         topic,
+        scheme,
         publisher,
         parent: plain
             .parent_hash
@@ -108,7 +116,7 @@ fn published_to_wire(signed: &SignedMessage) -> Result<DecodedMessage, WireError
         sequence: plain.sequence,
         timestamp_ms: plain.timestamp.as_millis(),
         payload: payload.to_vec(),
-        signature,
+        signature: signature.to_vec(),
     })
 }
 
@@ -298,10 +306,17 @@ fn bound_from_wire(bound: [u8; 32]) -> PublisherId {
 
 fn published_from_wire(message: DecodedMessage) -> Result<SignedMessage, WireError> {
     check_payload_len(message.payload.len())?;
-    let publisher = parse_public_key(&message.publisher)
-        .map_err(|_| WireError::BadValue { field: "publisher" })?;
+    // An Ed25519 key is parsed, as every key of version 1 was. A key of
+    // another scheme has its length, which the decoder checked, and is
+    // otherwise its verifier's to judge.
+    let publisher = match message.scheme {
+        SignatureScheme::Ed25519 => parse_public_key(&message.publisher)
+            .map_err(|_| WireError::BadValue { field: "publisher" })?,
+        SignatureScheme::SlhDsaSha2_128s => PublicKey::new(message.publisher.to_vec()),
+    };
     Ok(SignedMessage {
         plain: PlainMessage {
+            scheme: message.scheme,
             topic: TopicId::from_id(message.topic),
             publisher_id: PublisherId::new(publisher),
             parent_hash: (message.parent != ZERO_PARENT).then(|| MessageHash::new(message.parent)),
@@ -309,7 +324,7 @@ fn published_from_wire(message: DecodedMessage) -> Result<SignedMessage, WireErr
             timestamp: Timestamp::from_millis(message.timestamp_ms),
             payload: MessagePayload::Opaque(Arc::from(message.payload)),
         },
-        signature: Signature::new(message.signature.to_vec()),
+        signature: Signature::new(message.signature),
     })
 }
 
@@ -319,10 +334,7 @@ fn published_from_wire(message: DecodedMessage) -> Result<SignedMessage, WireErr
 /// refuses the message.
 pub(crate) fn published_bytes(signed: &SignedMessage) -> Result<Vec<u8>, WireError> {
     let message = published_to_wire(signed)?;
-    Ok(crate::cip::message::encode_cbor(
-        &message.fields(),
-        &message.signature,
-    ))
+    Ok(message.encode())
 }
 
 /// The published message `bytes` hold, as [`published_bytes`] wrote it:
@@ -363,6 +375,7 @@ mod tests {
     use crate::cip::link::Action;
     use crate::cip::message::DecodedMessage;
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
+    use crate::crypto::scheme::SignatureScheme;
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp, Verifier};
     use crate::epoch::EpochIndex;
     use crate::message::{
@@ -397,6 +410,7 @@ mod tests {
         let wire = message_vector();
         SignedMessage {
             plain: PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: TopicId::from_id(counting(0x00)),
                 publisher_id: PublisherId::new(PublicKey::new(unhex(KEY_1))),
                 parent_hash: Some(MessageHash::new(counting(0x20))),
@@ -404,7 +418,7 @@ mod tests {
                 timestamp: Timestamp::from_millis(1_700_000_000_123),
                 payload: MessagePayload::Opaque(Arc::from(&b"hello"[..])),
             },
-            signature: Signature::new(wire.signature.to_vec()),
+            signature: Signature::new(wire.signature.clone()),
         }
     }
 
@@ -467,6 +481,61 @@ mod tests {
                 &signed.signature,
             )
             .is_ok());
+    }
+
+    // A version 2 message crosses the wire as itself, alone and in a
+    // response: the scheme, the key and the long signature come back, and
+    // the hash is version 2's.
+    #[test]
+    fn a_version_2_message_crosses_the_wire_alone_and_in_a_response() {
+        let wire = crate::recovery::wire::tests::slh(message_vector());
+        let core = core_of(&wire);
+        assert_eq!(core.plain.scheme, SignatureScheme::SlhDsaSha2_128s);
+        assert_eq!(core.signature.as_bytes(), wire.signature.as_slice());
+        let profile = Profile::Cip(CipProfile {
+            deployment: DeploymentId::from_script_hash([0x11; DeploymentId::LEN]),
+        });
+        assert_eq!(
+            profile.message_hash(&core.plain),
+            Some(MessageHash::new(wire.hash()))
+        );
+        assert_ne!(wire.hash(), message_vector().hash());
+
+        let alone = Message::Dissemination(core.clone());
+        assert_eq!(
+            to_wire(&alone),
+            Ok(WireMessage::Dissemination(wire.clone()))
+        );
+        assert_eq!(from_bytes(&as_wire(&alone).expect("encodable")), Ok(alone));
+
+        let response = Message::Recovery(RecoveryMessage::RangeResponse(RangeResponse {
+            request_id: 9,
+            status: ResponseStatus::Complete,
+            run: vec![core.clone(), core_of(&longest())],
+            conflicts: vec![core],
+        }));
+        assert_eq!(
+            from_bytes(&as_wire(&response).expect("encodable")),
+            Ok(response)
+        );
+    }
+
+    // A core message whose signature is not of its scheme's length has no
+    // encoding, under either scheme.
+    #[test]
+    fn a_signature_of_another_schemes_length_has_no_encoding() {
+        let mut slh = core_of(&crate::recovery::wire::tests::slh(message_vector()));
+        slh.signature = Signature::new(vec![0x5a; 64]);
+        let mut ed25519 = core_message_vector();
+        ed25519.signature = Signature::new(vec![0x5a; 7_856]);
+        for message in [slh, ed25519] {
+            assert_eq!(
+                to_wire(&Message::Dissemination(message)),
+                Err(WireError::NotEncodable(
+                    "the signature is not of its scheme's length"
+                ))
+            );
+        }
     }
 
     #[test]
@@ -687,15 +756,15 @@ mod tests {
             ),
             (
                 with(|m| m.signature = Signature::new(b"alice_public:sig".to_vec())),
-                "the signature is not 64 bytes",
+                "the signature is not of its scheme's length",
             ),
             (
                 with(|m| m.signature = Signature::new(vec![0x5a; 65])),
-                "the signature is not 64 bytes",
+                "the signature is not of its scheme's length",
             ),
             (
                 with(|m| m.signature = Signature::new(vec![])),
-                "the signature is not 64 bytes",
+                "the signature is not of its scheme's length",
             ),
         ];
         for (message, what) in cases {
@@ -1005,7 +1074,7 @@ mod tests {
         short.signature = Signature::new(vec![0x5a; 63]);
         assert_eq!(
             not_encodable(&heads(short)),
-            "the signature is not 64 bytes"
+            "the signature is not of its scheme's length"
         );
         let mut large = m1;
         large.plain.payload = MessagePayload::Opaque(Arc::from(vec![0; MAX_MESSAGE_PAYLOAD + 1]));
@@ -1235,7 +1304,7 @@ mod tests {
                 WireError::TooLarge {
                     field: "embedded messages",
                     limit: MAX_RESPONSE_BYTES,
-                    got: 4 * crate::cip::message::MAX_ENCODED_LEN,
+                    got: 4 * crate::cip::message::MAX_ENCODED_LEN_V2,
                 },
             ),
         ];
@@ -1476,6 +1545,7 @@ mod tests {
                 |(topic, publisher, parent, sequence, timestamp, payload, signature)| {
                     Message::Dissemination(SignedMessage {
                         plain: PlainMessage {
+                            scheme: crate::SignatureScheme::Ed25519,
                             topic: TopicId::from_id(topic),
                             publisher_id: PublisherId::new(PublicKey::new(publisher.to_vec())),
                             parent_hash: parent.map(MessageHash::new),
@@ -1510,6 +1580,7 @@ mod tests {
                 |(topic, publisher, parent, sequence, timestamp, payload, signature)| {
                     SignedMessage {
                         plain: PlainMessage {
+                            scheme: crate::SignatureScheme::Ed25519,
                             topic: TopicId::from_id(topic),
                             publisher_id: PublisherId::new(PublicKey::new(unhex(publisher))),
                             parent_hash: parent.map(MessageHash::new),
@@ -1655,6 +1726,7 @@ mod tests {
             .prop_map(
                 |(topic, key, parent, sequence, timestamp, payload, signature)| SignedMessage {
                     plain: PlainMessage {
+                        scheme: crate::SignatureScheme::Ed25519,
                         topic,
                         publisher_id: PublisherId::new(PublicKey::new(key)),
                         parent_hash: parent.map(MessageHash::new),
@@ -1687,12 +1759,13 @@ mod tests {
         ) {
             let published = WireMessage::Dissemination(DecodedMessage {
                 topic,
+                scheme: crate::SignatureScheme::Ed25519,
                 publisher: key,
                 parent,
                 sequence,
                 timestamp_ms,
                 payload,
-                signature,
+                signature: signature.to_vec(),
             });
             let handshake = WireMessage::Link(LinkControl {
                 emitter: key,

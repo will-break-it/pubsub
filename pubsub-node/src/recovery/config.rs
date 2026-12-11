@@ -4,8 +4,7 @@
 //! complete epochs. The type carries no file format: the configuration layer
 //! reads its own structure and builds this one.
 
-use super::{MAX_RESPONSE_BYTES, REQUEST_COST_BYTES, STORED_OVERHEAD_BYTES};
-use crate::cip::message::MAX_PAYLOAD_LEN;
+use super::{LARGEST_ACCOUNTED_BYTES, MAX_RESPONSE_BYTES, REQUEST_COST_BYTES};
 
 /// Whether accepted messages are also kept in the node's list of received
 /// deliveries.
@@ -224,9 +223,9 @@ pub enum RecoveryConfigError {
     CatchUpPeerBounds,
 }
 
-/// The smallest `stream_max_bytes`: two messages of the largest payload, so
-/// that a stream can hold both of two conflicting publications.
-pub const MIN_STREAM_MAX_BYTES: u64 = 2 * (MAX_PAYLOAD_LEN as u64 + STORED_OVERHEAD_BYTES);
+/// The smallest `stream_max_bytes`: two of the largest messages, so that a
+/// stream can hold both of two conflicting publications, of either version.
+pub const MIN_STREAM_MAX_BYTES: u64 = 2 * LARGEST_ACCOUNTED_BYTES;
 
 /// The smallest `serve_peer_capacity_bytes`: one request with the largest
 /// response.
@@ -437,7 +436,7 @@ mod tests {
             1,
         ),
         ("max_retention_epochs", |c, v| c.max_retention_epochs = v, 1),
-        ("stream_max_bytes", |c, v| c.stream_max_bytes = v, 131_584),
+        ("stream_max_bytes", |c, v| c.stream_max_bytes = v, 147_168),
         (
             "serve_peer_capacity_bytes",
             |c, v| c.serve_peer_capacity_bytes = v,
@@ -452,8 +451,10 @@ mod tests {
 
     #[test]
     fn the_derived_minimums_have_their_values() {
-        // Two messages of 65,536 payload bytes, each accounted with 256 more.
-        assert_eq!(MIN_STREAM_MAX_BYTES, 2 * (65_536 + 256));
+        // Two messages of 65,536 payload bytes with an SLH-DSA signature,
+        // each accounted with 256 more and the 7,792 bytes its signature
+        // is longer than an Ed25519 one.
+        assert_eq!(MIN_STREAM_MAX_BYTES, 2 * (65_536 + 256 + 7_792));
         // One request (512) with the largest response (262,144).
         assert_eq!(MIN_SERVE_PEER_CAPACITY_BYTES, 262_144 + 512);
         // That for each of the two halves of the shared allowance.
@@ -628,11 +629,11 @@ mod tests {
     fn an_error_names_the_setting_and_its_bound() {
         let too_small = RecoveryConfigError::TooSmall {
             name: "stream_max_bytes",
-            min: 131_584,
+            min: 147_168,
         };
         assert_eq!(
             too_small.to_string(),
-            "stream_max_bytes must be at least 131584"
+            "stream_max_bytes must be at least 147168"
         );
         assert_eq!(
             RecoveryConfigError::StreamExceedsStore.to_string(),

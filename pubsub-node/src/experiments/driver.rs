@@ -396,6 +396,7 @@ impl Driver {
         let scheme = MockCryptoScheme::with_seed([0u8; 32]);
         let signer = scheme.signer(participant.key_pair().private.clone());
         let plain = PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: self.population.topic().clone(),
             publisher_id: PublisherId::new(participant.key_pair().public.clone()),
             parent_hash: None,

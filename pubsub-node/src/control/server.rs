@@ -1703,7 +1703,7 @@ mod tests {
         let refusal = refused(peer.reply::<Hello>().await, code::BAD_REQUEST);
         assert_eq!(
             refusal.message,
-            "the line is longer than a request may be, 140000 bytes"
+            "the line is longer than a request may be, 160000 bytes"
         );
         assert_eq!(peer.line().await, None);
 

@@ -3043,6 +3043,7 @@ mod tests {
     fn message_of(topic_n: u8, publisher_n: u8, sequence: u64, payload: &[u8]) -> SignedMessage {
         SignedMessage {
             plain: PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: topic(topic_n),
                 publisher_id: publisher(publisher_n),
                 parent_hash: None,

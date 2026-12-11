@@ -559,8 +559,9 @@ fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
         .iter()
         .filter(|(topic, _)| snapshot.topic_live(topic, index))
         .map(|(topic, record)| {
-            let entry =
-                TopicEntry::from_policy(record.policy.clone()).with_retention(record.retention);
+            let entry = TopicEntry::from_policy(record.policy.clone())
+                .with_retention(record.retention)
+                .with_schemes(record.schemes.clone());
             (topic.clone(), entry)
         })
         .collect();

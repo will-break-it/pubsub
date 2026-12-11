@@ -20,6 +20,13 @@
 //! key and parent hash as 32-byte strings (`58 20`); sequence and timestamp
 //! as unsigned integers in their shortest form; the payload as a
 //! definite-length byte string; the signature as a 64-byte string (`58 40`).
+//!
+//! That is version 1, the CIP's, which an Ed25519 publisher sends. A
+//! publisher of another signature scheme sends version 2
+//! ([`message_v2`](super::message_v2)): an array of eight items, the
+//! scheme's identifier after the topic, and a signature of the scheme's
+//! length. [`decode_cbor`] reads both and tells them apart by the array
+//! head; a [`DecodedMessage`] states its scheme, and with it its version.
 
 use std::convert::Infallible;
 
@@ -27,7 +34,9 @@ use minicbor::{Decoder, Encoder};
 use sha2::{Digest, Sha256};
 
 use super::lp::lp_into;
+use super::message_v2;
 use super::tags;
+use crate::crypto::scheme::SignatureScheme;
 
 /// The largest payload this implementation publishes, forwards or decodes.
 /// The CIP states no limit; this one is the reference implementation's own.
@@ -38,9 +47,15 @@ pub const MAX_PAYLOAD_LEN: usize = 65_536;
 /// maximum-length payload and the 64-byte signature.
 const MAX_OVERHEAD: usize = 1 + 3 * 34 + 9 + 9 + 5 + 66;
 
-/// The longest CBOR encoding of a message whose payload is within
+/// The longest CBOR encoding of a version 1 message whose payload is within
 /// [`MAX_PAYLOAD_LEN`]: 65,728 bytes.
 pub const MAX_ENCODED_LEN: usize = MAX_PAYLOAD_LEN + MAX_OVERHEAD;
+
+/// The longest CBOR encoding of any message, of either version, whose
+/// payload is within [`MAX_PAYLOAD_LEN`]: that of version 2 under
+/// SLH-DSA-SHA2-128s, 73,522 bytes. Every bound of the node that holds a
+/// whole encoded message is stated in this one.
+pub const MAX_ENCODED_LEN_V2: usize = message_v2::MAX_ENCODED_LEN;
 
 /// The parent hash of a publisher's first message on a topic.
 pub const ZERO_PARENT: [u8; 32] = [0; 32];
@@ -87,12 +102,19 @@ pub fn hash(fields: &MessageFields<'_>) -> [u8; 32] {
     Sha256::digest(preimage(fields)).into()
 }
 
-/// The deterministic CBOR encoding of a message with its signature.
+/// The deterministic CBOR encoding of a version 1 message with its
+/// signature.
 ///
 /// The payload is encoded whatever its length; [`decode_cbor`] is where the
 /// limit is enforced.
 #[must_use]
 pub fn encode_cbor(fields: &MessageFields<'_>, signature: &[u8; 64]) -> Vec<u8> {
+    encode_v1(fields, signature)
+}
+
+/// [`encode_cbor`] over a signature of any length, which is written as it
+/// is: [`decode_cbor`] refuses one that is not 64 bytes.
+fn encode_v1(fields: &MessageFields<'_>, signature: &[u8]) -> Vec<u8> {
     let capacity = MAX_OVERHEAD.saturating_add(fields.payload.len());
     let mut encoder = Encoder::new(Vec::with_capacity(capacity));
     write_items(&mut encoder, fields, signature).expect("writing into a Vec does not fail");
@@ -104,7 +126,7 @@ pub fn encode_cbor(fields: &MessageFields<'_>, signature: &[u8; 64]) -> Vec<u8> 
 fn write_items(
     encoder: &mut Encoder<Vec<u8>>,
     fields: &MessageFields<'_>,
-    signature: &[u8; 64],
+    signature: &[u8],
 ) -> Result<(), minicbor::encode::Error<Infallible>> {
     encoder
         .array(7)?
@@ -118,14 +140,17 @@ fn write_items(
     Ok(())
 }
 
-/// A message decoded from its CBOR form, owned.
+/// A message decoded from its CBOR form, owned, of either version.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodedMessage {
     /// The raw 32-byte topic identifier.
     pub topic: [u8; 32],
-    /// The publisher's raw 32-byte public key. Not checked to be a curve
-    /// point: authorisation rejects unknown keys and the verifier invalid
-    /// ones.
+    /// The publisher's signature scheme, which the encoding states: Ed25519
+    /// for version 1, the identifier in the message for version 2.
+    pub scheme: SignatureScheme,
+    /// The publisher's raw public key, of its scheme's length (32 bytes for
+    /// both schemes). Not checked to be a key: authorisation rejects
+    /// unknown keys and the verifier invalid ones.
     pub publisher: [u8; 32],
     /// The hash of the publisher's previous message.
     pub parent: [u8; 32],
@@ -135,8 +160,10 @@ pub struct DecodedMessage {
     pub timestamp_ms: u64,
     /// The payload, at most [`MAX_PAYLOAD_LEN`] bytes.
     pub payload: Vec<u8>,
-    /// The publisher's signature over [`preimage`]. Not verified here.
-    pub signature: [u8; 64],
+    /// The publisher's signature over the message's signature input
+    /// ([`DecodedMessage::preimage`]), of its scheme's length. Not verified
+    /// here.
+    pub signature: Vec<u8>,
 }
 
 impl DecodedMessage {
@@ -150,6 +177,37 @@ impl DecodedMessage {
             sequence: self.sequence,
             timestamp_ms: self.timestamp_ms,
             payload: &self.payload,
+        }
+    }
+
+    /// The bytes the publisher signed: version 1's for Ed25519, version
+    /// 2's for another scheme.
+    #[must_use]
+    pub fn preimage(&self) -> Vec<u8> {
+        match self.scheme {
+            SignatureScheme::Ed25519 => preimage(&self.fields()),
+            scheme @ SignatureScheme::SlhDsaSha2_128s => {
+                message_v2::preimage(&self.fields(), scheme)
+            }
+        }
+    }
+
+    /// The message hash: SHA-256 of [`preimage`](Self::preimage).
+    #[must_use]
+    pub fn hash(&self) -> [u8; 32] {
+        Sha256::digest(self.preimage()).into()
+    }
+
+    /// The deterministic CBOR encoding of the message, in the version its
+    /// scheme has. The signature is written as it is: [`decode_cbor`]
+    /// refuses one that is not of the scheme's length.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        match self.scheme {
+            SignatureScheme::Ed25519 => encode_v1(&self.fields(), &self.signature),
+            scheme @ SignatureScheme::SlhDsaSha2_128s => {
+                message_v2::encode_cbor(&self.fields(), scheme, &self.signature)
+            }
         }
     }
 }
@@ -175,11 +233,15 @@ pub enum MessageDecodeError {
     NotDeterministic,
 }
 
-/// Decodes a message from untrusted bytes, strictly.
+/// Decodes a message of either version from untrusted bytes, strictly.
 ///
-/// Accepted are exactly the outputs of [`encode_cbor`] for payloads of at
-/// most [`MAX_PAYLOAD_LEN`] bytes. In order: an input longer than
-/// [`MAX_ENCODED_LEN`] is [`Malformed`](MessageDecodeError::Malformed); the
+/// The number of items says the version: an array of eight is version 2
+/// (`message_v2::decode`), and anything else is read as version 1. An
+/// input longer than [`MAX_ENCODED_LEN_V2`] is
+/// [`Malformed`](MessageDecodeError::Malformed) either way.
+///
+/// Of version 1, accepted are exactly the outputs of [`encode_cbor`] for
+/// payloads of at most [`MAX_PAYLOAD_LEN`] bytes. In order: the
 /// outer item must be a definite-length array of seven; topic, publisher and
 /// parent must be byte strings of exactly 32 bytes; sequence and timestamp
 /// unsigned integers; the payload a definite-length byte string, and one
@@ -193,28 +255,75 @@ pub enum MessageDecodeError {
 /// The signature is not verified and the publisher key is not checked to be
 /// a curve point.
 pub fn decode_cbor(bytes: &[u8]) -> Result<DecodedMessage, MessageDecodeError> {
+    // The versions differ in the number of items: eight is version 2,
+    // anything else is read as version 1 and refused there as it always
+    // was. A wider head of either is read and then refused as not
+    // deterministic. Both are read up to the longest message of either
+    // version, so that a version 1 payload over the limit is too large
+    // however far over it is.
+    if bytes.len() > MAX_ENCODED_LEN_V2 {
+        return Err(MessageDecodeError::Malformed);
+    }
+    if array_len(bytes) == Some(8) {
+        return message_v2::decode(bytes);
+    }
     let (fields, signature) = parse(bytes)?;
     if encode_cbor(&fields, signature) != bytes {
         return Err(MessageDecodeError::NotDeterministic);
     }
-    Ok(DecodedMessage {
-        topic: *fields.topic,
-        publisher: *fields.publisher,
-        parent: *fields.parent,
-        sequence: fields.sequence,
-        timestamp_ms: fields.timestamp_ms,
-        payload: fields.payload.to_vec(),
-        signature: *signature,
-    })
+    Ok(DecodedMessage::owned(
+        &fields,
+        SignatureScheme::Ed25519,
+        signature,
+    ))
+}
+
+/// The number of items of the definite-length array that `bytes` begin
+/// with, in a head of any width; `None` if they begin with anything else.
+/// Read by hand, so that a refusal asks for nothing: the CBOR library
+/// writes a text into the error of an item of the wrong type.
+fn array_len(bytes: &[u8]) -> Option<u64> {
+    let (&first, rest) = bytes.split_first()?;
+    let width = match first {
+        0x80..=0x97 => return Some(u64::from(first - 0x80)),
+        0x98 => 1,
+        0x99 => 2,
+        0x9a => 4,
+        0x9b => 8,
+        _ => return None,
+    };
+    let argument = rest.get(..width)?;
+    Some(
+        argument
+            .iter()
+            .fold(0, |value, byte| (value << 8) | u64::from(*byte)),
+    )
+}
+
+impl DecodedMessage {
+    /// The message of `fields`, `scheme` and `signature`, copied.
+    pub(super) fn owned(
+        fields: &MessageFields<'_>,
+        scheme: SignatureScheme,
+        signature: &[u8],
+    ) -> Self {
+        Self {
+            topic: *fields.topic,
+            scheme,
+            publisher: *fields.publisher,
+            parent: *fields.parent,
+            sequence: fields.sequence,
+            timestamp_ms: fields.timestamp_ms,
+            payload: fields.payload.to_vec(),
+            signature: signature.to_vec(),
+        }
+    }
 }
 
 /// Reads the seven items and checks every size, borrowing from the input:
 /// nothing is copied or allocated here, so no check comes after an
 /// allocation that untrusted bytes could size.
 fn parse(bytes: &[u8]) -> Result<(MessageFields<'_>, &[u8; 64]), MessageDecodeError> {
-    if bytes.len() > MAX_ENCODED_LEN {
-        return Err(MessageDecodeError::Malformed);
-    }
     let mut decoder = Decoder::new(bytes);
     // `None` is an indefinite-length array.
     if decoder.array().map_err(malformed)? != Some(7) {
@@ -248,7 +357,7 @@ fn parse(bytes: &[u8]) -> Result<(MessageFields<'_>, &[u8; 64]), MessageDecodeEr
 }
 
 /// A definite-length byte string of exactly `N` bytes.
-fn fixed_bytes<'b, const N: usize>(
+pub(super) fn fixed_bytes<'b, const N: usize>(
     decoder: &mut Decoder<'b>,
 ) -> Result<&'b [u8; N], MessageDecodeError> {
     let bytes = decoder.bytes().map_err(malformed)?;
@@ -256,7 +365,7 @@ fn fixed_bytes<'b, const N: usize>(
 }
 
 /// Every failure of the CBOR library is the same answer to the sender.
-fn malformed(_: minicbor::decode::Error) -> MessageDecodeError {
+pub(super) fn malformed(_: minicbor::decode::Error) -> MessageDecodeError {
     MessageDecodeError::Malformed
 }
 
@@ -265,9 +374,11 @@ mod tests {
     use proptest::prelude::*;
     use sha2::{Digest, Sha256};
 
+    use crate::crypto::scheme::SignatureScheme;
+
     use super::{
-        decode_cbor, encode_cbor, hash, preimage, DecodedMessage, MessageDecodeError,
-        MAX_ENCODED_LEN, MAX_PAYLOAD_LEN, ZERO_PARENT,
+        decode_cbor, hash, preimage, DecodedMessage, MessageDecodeError, MAX_ENCODED_LEN,
+        MAX_ENCODED_LEN_V2, MAX_PAYLOAD_LEN, ZERO_PARENT,
     };
 
     // ---- the CIP's message vector (docs/cip/message-encoding-vector.md) ----
@@ -304,18 +415,19 @@ mod tests {
 
     fn vector() -> DecodedMessage {
         DecodedMessage {
+            scheme: SignatureScheme::Ed25519,
             topic: array("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
             publisher: array("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
             parent: array("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"),
             sequence: 42,
             timestamp_ms: 1_700_000_000_123,
             payload: b"hello".to_vec(),
-            signature: array(VECTOR_SIGNATURE),
+            signature: array::<64>(VECTOR_SIGNATURE).to_vec(),
         }
     }
 
     fn encode(message: &DecodedMessage) -> Vec<u8> {
-        encode_cbor(&message.fields(), &message.signature)
+        message.encode()
     }
 
     #[test]
@@ -694,10 +806,11 @@ mod tests {
             }),
         );
 
-        // The largest payload that fits the encoded limit at all.
-        let widest = MAX_ENCODED_LEN - encode(&message_with_payload_len(0, 0)).len() - 4;
+        // The largest payload that fits the encoded limit of either version
+        // at all: read as version 1, it is too large, not malformed.
+        let widest = MAX_ENCODED_LEN_V2 - encode(&message_with_payload_len(0, 0)).len() - 4;
         let over = encode(&message_with_payload_len(widest, 0));
-        assert_eq!(over.len(), MAX_ENCODED_LEN);
+        assert_eq!(over.len(), MAX_ENCODED_LEN_V2);
         assert_eq!(
             decode_cbor(&over),
             Err(MessageDecodeError::PayloadTooLarge {
@@ -724,13 +837,28 @@ mod tests {
 
     #[test]
     fn an_input_over_the_encoded_limit_is_rejected_unread() {
+        // Over the limit of version 1 but within that of version 2: read,
+        // and its payload is what is refused.
         let long = encode(&message_with_payload_len(MAX_PAYLOAD_LEN + 1, u64::MAX));
         assert!(long.len() > MAX_ENCODED_LEN);
-        assert_eq!(decode_cbor(&long), Err(MessageDecodeError::Malformed));
+        assert_eq!(
+            decode_cbor(&long),
+            Err(MessageDecodeError::PayloadTooLarge {
+                got: MAX_PAYLOAD_LEN + 1,
+                max: MAX_PAYLOAD_LEN,
+            }),
+        );
 
-        // Garbage of that length is refused on its length alone.
-        let garbage = vec![0x87; MAX_ENCODED_LEN + 1];
-        assert_eq!(decode_cbor(&garbage), Err(MessageDecodeError::Malformed));
+        // Over the limit of both: refused on its length alone, whatever it
+        // holds.
+        let widest = MAX_ENCODED_LEN_V2 - encode(&message_with_payload_len(0, 0)).len() - 3;
+        let longer = encode(&message_with_payload_len(widest, 0));
+        assert_eq!(longer.len(), MAX_ENCODED_LEN_V2 + 1);
+        assert_eq!(decode_cbor(&longer), Err(MessageDecodeError::Malformed));
+        for first in [0x87, 0x88] {
+            let garbage = vec![first; MAX_ENCODED_LEN_V2 + 1];
+            assert_eq!(decode_cbor(&garbage), Err(MessageDecodeError::Malformed));
+        }
     }
 
     #[test]
@@ -819,12 +947,13 @@ mod tests {
                     signature[32..].copy_from_slice(&s);
                     DecodedMessage {
                         topic,
+                        scheme: SignatureScheme::Ed25519,
                         publisher,
                         parent,
                         sequence,
                         timestamp_ms,
                         payload,
-                        signature,
+                        signature: signature.to_vec(),
                     }
                 },
             )
@@ -988,7 +1117,7 @@ mod tests {
             prop_assert_ne!(&first, &second);
             let first = decode_cbor(&first).map_err(|e| TestCaseError::fail(e.to_string()))?;
             let second = decode_cbor(&second).map_err(|e| TestCaseError::fail(e.to_string()))?;
-            prop_assert_ne!(first.signature, second.signature);
+            prop_assert_ne!(&first.signature, &second.signature);
             prop_assert_eq!(hash(&first.fields()), reference_hash(&message));
             prop_assert_eq!(hash(&second.fields()), reference_hash(&message));
         }

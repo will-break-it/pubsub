@@ -585,6 +585,7 @@ mod tests {
         payload: &[u8],
     ) -> Held {
         let plain = PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: topic(topic_n),
             publisher_id: publisher(publisher_n),
             parent_hash: parent.cloned(),

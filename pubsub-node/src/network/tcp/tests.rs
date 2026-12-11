@@ -161,6 +161,7 @@ fn link_of(from: u8, to: u8, action: ConnectionAction) -> Message {
 /// A message published by node `by`, signed as the CIP profile signs it.
 pub(super) fn published(by: u8, sequence: u64, payload: &[u8]) -> Message {
     let plain = PlainMessage {
+        scheme: crate::SignatureScheme::Ed25519,
         topic: topic(),
         publisher_id: PublisherId::new(signer(by).public_key()),
         parent_hash: None,

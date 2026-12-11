@@ -624,9 +624,7 @@ pub fn refusal_of(rejection: &PublishRejection) -> Refusal {
 #[must_use]
 pub fn message_to_cbor(message: &SignedMessage) -> Option<Vec<u8>> {
     match to_wire(&Message::Dissemination(message.clone())) {
-        Ok(WireMessage::Dissemination(decoded)) => {
-            Some(message::encode_cbor(&decoded.fields(), &decoded.signature))
-        }
+        Ok(WireMessage::Dissemination(decoded)) => Some(decoded.encode()),
         _ => None,
     }
 }

@@ -838,6 +838,7 @@ fn plain(
     payload: &[u8],
 ) -> PlainMessage {
     PlainMessage {
+        scheme: crate::SignatureScheme::Ed25519,
         topic: TopicId::from_id([0x11; 32]),
         publisher_id: PublisherId::new(key_of(publisher)),
         parent_hash: parent,
@@ -1099,6 +1100,7 @@ fn notification_of(event: &StreamEvent) -> AppNotification {
         StreamEvent::Message(told) => AppNotification::Delivered(Box::new(Delivery {
             message: SignedMessage {
                 plain: PlainMessage {
+                    scheme: crate::SignatureScheme::Ed25519,
                     topic: TopicId::from_id(told.topic.0),
                     publisher_id: PublisherId::new(key(&told.publisher)),
                     parent_hash: (told.parent.0 != [0; 32]).then(|| hash(&told.parent)),
@@ -1672,4 +1674,38 @@ fn a_session_value_is_written_as_sixteen_digits() {
         Hex8([0, 1, 2, 3, 0xaa, 0xbb, 0xcc, 0xff])
     );
     assert!(serde_json::from_str::<Hex8>("\"0001\"").is_err());
+}
+
+// The largest message of version 2, in a request to publish it as signed,
+// is a line the node reads, and its message reads back as itself.
+#[test]
+fn the_largest_version_2_message_is_a_request_the_node_reads() {
+    use crate::cip::message::{DecodedMessage, MAX_ENCODED_LEN_V2};
+    use crate::crypto::scheme::SignatureScheme;
+    let scheme = SignatureScheme::SlhDsaSha2_128s;
+    let largest = DecodedMessage {
+        topic: [0x11; 32],
+        scheme,
+        publisher: [0x22; 32],
+        parent: [0x33; 32],
+        sequence: u64::MAX,
+        timestamp_ms: u64::MAX,
+        payload: vec![0x5a; MAX_PAYLOAD_LEN],
+        signature: vec![0x44; scheme.signature_len()],
+    };
+    let bytes = largest.encode();
+    assert_eq!(bytes.len(), MAX_ENCODED_LEN_V2);
+    let line = format!(
+        r#"{{"id":"{}","cmd":"publish_signed","message_hex":"{}"}}"#,
+        "x".repeat(MAX_ID_LEN),
+        hex::encode(&bytes)
+    );
+    assert!(line.len() <= MAX_REQUEST_LINE, "{}", line.len());
+    let (_, request) = request_of_line(&line);
+    let Request::PublishSigned { message } = request else {
+        panic!("a request to publish a signed message");
+    };
+    let signed = message_from_cbor(&message.0).expect("a message");
+    assert_eq!(signed.plain.scheme, scheme);
+    assert_eq!(message_to_cbor(&signed), Some(bytes));
 }

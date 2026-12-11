@@ -12,6 +12,7 @@ mod cip_catch_up;
 mod cip_epoch;
 mod cip_link;
 mod cip_message;
+mod cip_message_v2;
 mod cip_persistence;
 mod cip_publish;
 mod cip_queries;
@@ -401,6 +402,7 @@ fn signed_ping(signer: &TestSigner, topic: TopicId, n: u64) -> Message {
 /// Build a validly-signed message on `topic` carrying `payload`.
 fn signed_payload(signer: &TestSigner, topic: TopicId, payload: MessagePayload) -> Message {
     let plain = PlainMessage {
+        scheme: crate::SignatureScheme::Ed25519,
         topic,
         publisher_id: signer.public_key().into(),
         parent_hash: None,

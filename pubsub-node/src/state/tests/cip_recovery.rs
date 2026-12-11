@@ -38,7 +38,7 @@ use crate::recovery::{
 // ---- fixtures --------------------------------------------------------------
 
 /// The retention the fixtures' topics state, in epochs.
-const RETENTION: u64 = 2;
+pub(super) const RETENTION: u64 = 2;
 
 /// The retention the fixtures' nodes give a topic that states none, in
 /// epochs. Not the one the topics state.
@@ -836,6 +836,7 @@ fn vector(
 ) -> (MessageHash, SignedMessage) {
     let signer = vector_signer();
     let plain = PlainMessage {
+        scheme: crate::SignatureScheme::Ed25519,
         topic: vector_topic(),
         publisher_id: signer.public_key().into(),
         parent_hash: parent.cloned(),
@@ -1893,7 +1894,7 @@ fn a_stream_the_node_published_on_is_tracked_when_its_topic_has_ended() {
 
 // The store is divided among the topics the node subscribes to in the
 // epoch, from the install on and before any of them holds a body. The
-// smallest store holds 131,584 bytes. Subscribed to three topics, a body
+// smallest store holds 147,168 bytes. Subscribed to three topics, a body
 // of 50,256 bytes is above a topic's share and is not kept; subscribed to
 // one, the next is kept; and subscribed to three again, that body is
 // above the share and leaves at the install.

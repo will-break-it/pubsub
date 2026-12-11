@@ -137,6 +137,7 @@ pub(super) fn restricted(nodes: &[u16]) -> PublicationPolicy {
 /// An unsigned message of node `publisher` on `topic`.
 pub(super) fn plain(publisher: u16, topic: TopicId, sequence: u64, payload: &[u8]) -> PlainMessage {
     PlainMessage {
+        scheme: crate::SignatureScheme::Ed25519,
         topic,
         publisher_id: key(publisher).into(),
         parent_hash: None,
@@ -1846,7 +1847,7 @@ fn the_ceiling_outlasts_the_bodies_of_a_slot() {
 }
 
 /// Settings with the smallest store `validate` permits, which is also the
-/// bound of a stream: 131,584 bytes, all of them the share of the one topic
+/// bound of a stream: 147,168 bytes, all of them the share of the one topic
 /// of [`ready_with`].
 pub(super) fn smallest_store() -> RecoveryConfig {
     RecoveryConfig {
@@ -1967,13 +1968,13 @@ fn a_message_whose_body_the_share_took_is_dropped_where_it_is_replayed() {
 #[test]
 fn a_message_whose_body_the_share_took_stays_dropped_when_the_store_has_room() {
     let (mut state, _) = ready_with(smallest_store());
-    let forgotten = sized(5, 0, 20_000);
-    let third_of_three = sized(3, 0, 35_000);
+    let forgotten = sized(5, 0, 24_000);
+    let third_of_three = sized(3, 0, 39_000);
     for m in [
         &forgotten,
-        &sized(5, 1, 20_000),
-        &sized(1, 0, 30_000),
-        &sized(2, 0, 30_000),
+        &sized(5, 1, 24_000),
+        &sized(1, 0, 34_000),
+        &sized(2, 0, 34_000),
         &third_of_three,
     ] {
         let (outcome, effects) = receive(&mut state, 1, m);
@@ -1986,11 +1987,11 @@ fn a_message_whose_body_the_share_took_stays_dropped_when_the_store_has_room() {
     assert!(slot(&state, &forgotten).is_empty());
     assert_eq!(store(&state).len(), 4);
 
-    // Publisher 5's stream would be the largest again: 40,512 bytes
-    // against publisher 3's 35,256.
+    // Publisher 5's stream would be the largest again: 48,512 bytes
+    // against publisher 3's 39,256.
     assert_dropped_unchanged(&mut state, 1, &forgotten, DropCause::Settled);
 
-    // Publisher 3's stream grows to 45,512 bytes, within the share.
+    // Publisher 3's stream grows to 49,512 bytes, within the share.
     let grown = sized(3, 1, 10_000);
     let (_, effects) = receive(&mut state, 1, &grown);
     assert_eq!(forwards(&effects), forwarded(&grown, &[2, 3]));

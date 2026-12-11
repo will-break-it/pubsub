@@ -12,8 +12,9 @@
 //! What it finds, and holds, for a published message and a link message:
 //! no request is larger than the input and a fixed reserve of 18 bytes,
 //! or than the 32 bytes of the text of an error where that is more; no
-//! input costs more than four requests; a message that is accepted costs
-//! exactly what its length and its payload's length say; a message that
+//! input costs more than five requests; a message that is accepted costs
+//! exactly what its length, its payload's length and its signature's
+//! length say, of either version; a message that
 //! is read and refused because it is in another form than its encoding
 //! costs that one encoding; and what the envelope refuses, or a link
 //! message that cannot be read, costs nothing.
@@ -37,7 +38,9 @@ use std::cell::Cell;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use pubsub_node::cip::link::Action;
-use pubsub_node::cip::message::{DecodedMessage, MAX_ENCODED_LEN, MAX_PAYLOAD_LEN};
+use pubsub_node::cip::message::{
+    DecodedMessage, MAX_ENCODED_LEN, MAX_ENCODED_LEN_V2, MAX_PAYLOAD_LEN,
+};
 use pubsub_node::recovery::wire::{
     CatchUpRequestBody, CatchUpResponseBody, RangeRequestBody, RangeResponseBody,
 };
@@ -46,6 +49,7 @@ use pubsub_node::wire::{
     decode, encode, Decoded, LinkControl, WireError, WireMessage, MAX_MESSAGE_LEN,
     MAX_MESSAGE_PAYLOAD,
 };
+use pubsub_node::SignatureScheme;
 
 // ---- the instrument ----
 
@@ -181,12 +185,13 @@ fn link() -> LinkControl {
 fn message(payload_len: usize) -> DecodedMessage {
     DecodedMessage {
         topic: [0x22; 32],
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         publisher: [0x11; 32],
         parent: [0x44; 32],
         sequence: 42,
         timestamp_ms: 1_700_000_000_123,
         payload: vec![0x5a; payload_len],
-        signature: [0x33; 64],
+        signature: vec![0x33; 64],
     }
 }
 
@@ -219,9 +224,12 @@ const RESERVE: usize = WIDEST_AROUND_PAYLOAD - SHORTEST_PUBLISHED;
 
 /// Reading a message that is accepted makes at most this many requests:
 /// the CIP's decoder encodes what it read to compare and copies the
-/// payload, and the envelope encodes the body to compare, into a buffer of
-/// the body's length, through the CIP's encoder.
-const MOST_REQUESTS: usize = 4;
+/// payload and the signature, and the envelope encodes the body to
+/// compare, into a buffer of the body's length, through the CIP's encoder.
+const MOST_REQUESTS: usize = 5;
+
+/// The length of an Ed25519 signature, which the decoder copies.
+const SIGNATURE: usize = 64;
 
 /// A published message that is refused for its structure may cost one
 /// request of this many bytes at most, whatever its length: the CBOR
@@ -232,17 +240,18 @@ const ERROR_TEXT: usize = 32;
 
 /// What reading an accepted published message of `input_len` bytes with a
 /// payload of `payload_len` asks for, exactly: the CIP's decoder encodes
-/// what it read into the widest buffer and copies the payload, once, into
-/// its own length; the envelope encodes the body again, through the same
-/// encoder, into a buffer of the body's length.
+/// what it read into the widest buffer and copies the payload and the
+/// signature, once each, into their own lengths; the envelope encodes the
+/// body again, through the same encoder, into a buffer of the body's
+/// length.
 fn usage_of_published(input_len: usize, payload_len: usize) -> Usage {
     let encoded = WIDEST_AROUND_PAYLOAD + payload_len;
     let body = input_len - 2;
     Usage {
         // An empty payload is copied into nothing.
-        requests: 3 + usize::from(payload_len > 0),
+        requests: 4 + usize::from(payload_len > 0),
         largest: encoded,
-        total: 2 * encoded + payload_len + body,
+        total: 2 * encoded + payload_len + SIGNATURE + body,
     }
 }
 
@@ -318,14 +327,17 @@ fn a_payload_over_the_limit_is_not_copied() {
         ..message(payload_len)
     };
     let cases = [
-        // Within the longest message there is, where the CIP's decoder
-        // meets the payload: by one byte, and by all that fits.
+        // Within the longest message there is, of either version, where
+        // the CIP's decoder meets the payload: by one byte, and by all
+        // that fits.
         (shortest(MAX_MESSAGE_PAYLOAD + 1), "payload"),
-        (shortest(MAX_MESSAGE_PAYLOAD + 16), "payload"),
+        (widest(MAX_MESSAGE_PAYLOAD + 1), "payload"),
+        (message(70_000), "payload"),
+        (shortest(MAX_MESSAGE_PAYLOAD + 7_810), "payload"),
         // Longer than the longest message, where nothing is read.
-        (shortest(MAX_MESSAGE_PAYLOAD + 17), "message"),
-        (widest(MAX_MESSAGE_PAYLOAD + 1), "message"),
-        (message(70_000), "message"),
+        (shortest(MAX_MESSAGE_PAYLOAD + 7_811), "message"),
+        (widest(MAX_MESSAGE_PAYLOAD + 7_795), "message"),
+        (message(80_000), "message"),
     ];
     for (over, field) in cases {
         let payload_len = over.payload.len();
@@ -339,7 +351,7 @@ fn a_payload_over_the_limit_is_not_copied() {
             },
             _ => WireError::TooLarge {
                 field,
-                limit: MAX_ENCODED_LEN,
+                limit: MAX_ENCODED_LEN_V2,
                 got: bytes.len() - 2,
             },
         };
@@ -398,7 +410,7 @@ fn accepted(message: &DecodedMessage) -> (usize, Usage) {
 }
 
 #[test]
-fn an_accepted_message_costs_its_bytes_three_times_and_its_payload_once() {
+fn an_accepted_message_costs_its_bytes_three_times_and_its_payload_and_signature_once() {
     let widest = |payload_len| DecodedMessage {
         sequence: u64::MAX,
         timestamp_ms: u64::MAX,
@@ -418,6 +430,51 @@ fn an_accepted_message_costs_its_bytes_three_times_and_its_payload_once() {
         assert!(usage.largest <= input + RESERVE, "{len} of {input}");
         assert!(usage.total <= MOST_REQUESTS * (input + RESERVE));
     }
+}
+
+/// The CBOR bytes around the payload of an SLH-DSA message at their
+/// widest, which the CIP's encoder reserves beside its payload.
+const WIDEST_AROUND_PAYLOAD_V2: usize = MAX_ENCODED_LEN_V2 - MAX_PAYLOAD_LEN;
+
+/// `message` as a version 2 message of an SLH-DSA publisher.
+fn slh(message: DecodedMessage) -> DecodedMessage {
+    let scheme = SignatureScheme::SlhDsaSha2_128s;
+    DecodedMessage {
+        scheme,
+        signature: vec![0x33; scheme.signature_len()],
+        ..message
+    }
+}
+
+// A version 2 message costs what a version 1 message costs, with its own
+// widest buffer and its own signature: up to the largest frame there is.
+#[test]
+fn an_accepted_version_2_message_costs_the_same_up_to_the_largest_frame() {
+    assert_eq!(WIDEST_AROUND_PAYLOAD_V2, 7_986);
+    let widest = |payload_len| DecodedMessage {
+        sequence: u64::MAX,
+        timestamp_ms: u64::MAX,
+        ..slh(message(payload_len))
+    };
+    for len in [0, 1, 255, 65_535, MAX_MESSAGE_PAYLOAD] {
+        for message in [slh(shortest(len)), slh(message(len)), widest(len)] {
+            let (input, usage) = accepted(&message);
+            let encoded = WIDEST_AROUND_PAYLOAD_V2 + len;
+            assert_eq!(
+                usage,
+                Usage {
+                    requests: 4 + usize::from(len > 0),
+                    largest: encoded,
+                    total: 2 * encoded + len + 7_856 + (input - 2),
+                },
+                "{len} of {input}",
+            );
+            assert!(usage.requests <= MOST_REQUESTS);
+            assert!(usage.total <= MOST_REQUESTS * (input + RESERVE));
+        }
+    }
+    let (input, _) = accepted(&widest(MAX_MESSAGE_PAYLOAD));
+    assert_eq!(input, 2 + MAX_ENCODED_LEN_V2);
 }
 
 #[test]
@@ -617,6 +674,7 @@ fn usage_of_response(input_len: usize, lists: &[&[usize]]) -> Usage {
             if *payload_len > 0 {
                 ask(*payload_len);
             }
+            ask(SIGNATURE);
         }
     }
     ask(input_len - 2);
@@ -627,8 +685,9 @@ fn usage_of_response(input_len: usize, lists: &[&[usize]]) -> Usage {
 }
 
 #[test]
-fn a_list_holds_200_bytes_for_a_message_of_174_at_least() {
-    assert_eq!(HELD, 200);
+fn a_list_holds_168_bytes_for_a_message_of_174_at_least() {
+    // The signature is held apart, in a buffer of its own length.
+    assert_eq!(HELD, 168);
     let one = encode(&heads(vec![shortest(0)]));
     let none = encode(&heads(vec![]));
     assert_eq!(one.len() - none.len(), SHORTEST_EMBEDDED);
@@ -822,15 +881,24 @@ fn an_embedded_length_the_input_announces_is_not_allocated() {
     let valid = encode(&heads(vec![shortest(0), shortest(1)]));
     // The head of the first embedded message is at offset 6.
     assert_eq!(valid[6..8], [0x58, 0xac]);
-    for announced in [u64::MAX, 1 << 40, 16 << 20, 70_000, 65_729, 65_728, 1000] {
+    for announced in [
+        u64::MAX,
+        1 << 40,
+        16 << 20,
+        80_000,
+        73_523,
+        73_522,
+        65_729,
+        1000,
+    ] {
         let mut bytes = valid[..6].to_vec();
         bytes.extend_from_slice(&announcing(announced));
         bytes.extend_from_slice(&valid[8..]);
         let (result, usage) = measured(|| decode(&bytes));
-        let expected = if announced > MAX_ENCODED_LEN as u64 {
+        let expected = if announced > MAX_ENCODED_LEN_V2 as u64 {
             WireError::TooLarge {
                 field: "message",
-                limit: MAX_ENCODED_LEN,
+                limit: MAX_ENCODED_LEN_V2,
                 got: usize::try_from(announced).expect("a 64-bit machine"),
             }
         } else {
@@ -1101,9 +1169,9 @@ fn peer_bytes() -> impl Strategy<Value = Vec<u8>> {
 proptest! {
     /// No input makes the decoder panic, and none makes it ask for more at
     /// a time than the input's own length and a fixed reserve, or the
-    /// fixed text of an error where that is more; four times at most. A
-    /// message that is accepted costs exactly what its length and its
-    /// payload's say. What is refused before a body was read in full
+    /// fixed text of an error where that is more; five times at most. A
+    /// message that is accepted costs exactly what its length, its
+    /// payload's and its signature's say. What is refused before a body was read in full
     /// costs nothing, or that text.
     ///
     /// Under the kinds of the two recovery responses the bounds are those

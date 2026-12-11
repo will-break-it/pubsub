@@ -58,7 +58,8 @@ pub mod wire;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cip::message::MAX_ENCODED_LEN;
+use crate::cip::message::{MAX_ENCODED_LEN_V2, MAX_PAYLOAD_LEN};
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::MessageHash;
 use crate::epoch::EpochIndex;
 use crate::profile::DeploymentId;
@@ -110,9 +111,9 @@ pub const MAX_HEAD_MESSAGES: usize = 2 * MAX_HEAD_PUBLISHERS;
 pub const MAX_RESPONSE_BYTES: usize = 262_144;
 
 // A responder must supply both of two conflicting heads, so two messages of
-// the largest encoded size have to fit one response. Checked when the crate
-// is compiled.
-const _: () = assert!(2 * MAX_ENCODED_LEN <= MAX_RESPONSE_BYTES);
+// the largest encoded size, of either version, have to fit one response.
+// Checked when the crate is compiled.
+const _: () = assert!(2 * MAX_ENCODED_LEN_V2 <= MAX_RESPONSE_BYTES);
 
 /// What a request costs the peer that sends it, in bytes of its serving
 /// allowance, before any message is served.
@@ -122,15 +123,27 @@ pub const REQUEST_COST_BYTES: u64 = 512;
 /// accounts a message as its payload length plus this.
 pub const STORED_OVERHEAD_BYTES: u64 = 256;
 
+/// The signature length that [`STORED_OVERHEAD_BYTES`] covers: an Ed25519
+/// signature's. A message with a longer signature counts the difference as
+/// well.
+pub const COVERED_SIGNATURE_BYTES: u64 = 64;
+
+/// What the largest message counts for in the store and in a stream's
+/// acceptance allowance: the largest payload with the longest signature.
+pub const LARGEST_ACCOUNTED_BYTES: u64 = MAX_PAYLOAD_LEN as u64
+    + STORED_OVERHEAD_BYTES
+    + (SignatureScheme::LONGEST_SIGNATURE_LEN as u64 - COVERED_SIGNATURE_BYTES);
+
 /// The most bytes of messages one publisher can have accepted on one topic
 /// in a burst: the capacity of the stream's acceptance allowance. A message
-/// counts as it does in the store, its payload length plus
-/// [`STORED_OVERHEAD_BYTES`]. A constant of the implementation, not a
+/// counts as it does in the store (see [`LARGEST_ACCOUNTED_BYTES`]). A constant of the implementation, not a
 /// setting.
 pub const ACCEPT_BUCKET_CAPACITY: u64 = 1_048_576;
 
 /// The bytes a stream's acceptance allowance regains per tick: one message
-/// of the largest payload.
+/// of the largest payload with an Ed25519 signature. A stream of SLH-DSA
+/// messages of the largest payload regains slightly less than one per
+/// tick.
 pub const ACCEPT_BUCKET_REFILL: u64 = 65_792;
 
 /// The part of a stream's acceptance allowance that is kept from what the
@@ -496,10 +509,11 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::{
+        ACCEPT_BUCKET_REFILL, COVERED_SIGNATURE_BYTES, LARGEST_ACCOUNTED_BYTES,
         MAX_HEAD_PUBLISHERS, MAX_RANGE_LEN, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES,
         REQUEST_COST_BYTES, STORED_OVERHEAD_BYTES,
     };
-    use crate::cip::message::MAX_ENCODED_LEN;
+    use crate::cip::message::{MAX_ENCODED_LEN, MAX_ENCODED_LEN_V2};
 
     // Both ends of an exchange must hold the same values, so they are
     // written out here a second time.
@@ -520,5 +534,17 @@ mod tests {
     fn a_run_covers_a_whole_range_and_the_largest_message_is_65_728_bytes() {
         assert_eq!(u64::try_from(MAX_RUN_MESSAGES), Ok(MAX_RANGE_LEN));
         assert_eq!(MAX_ENCODED_LEN, 65_728);
+    }
+
+    // The largest version 2 message: the largest payload with an SLH-DSA
+    // signature. Two of them still fit one response, and it counts for its
+    // signature beyond an Ed25519 one.
+    #[test]
+    fn the_largest_version_2_message_is_73_522_bytes_and_counts_73_584() {
+        assert_eq!(MAX_ENCODED_LEN_V2, 73_522);
+        assert_eq!(MAX_RESPONSE_BYTES - 2 * MAX_ENCODED_LEN_V2, 115_100);
+        assert_eq!(COVERED_SIGNATURE_BYTES, 64);
+        assert_eq!(LARGEST_ACCOUNTED_BYTES, 73_584);
+        assert_eq!(LARGEST_ACCOUNTED_BYTES - ACCEPT_BUCKET_REFILL, 7_856 - 64);
     }
 }

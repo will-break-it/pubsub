@@ -49,10 +49,14 @@ pub use token::TokenFileError;
 /// The version of the protocol, which `hello` states.
 pub const PROTOCOL: u32 = 1;
 
-/// The longest line a request may be, in bytes, without its newline: a
-/// payload of the greatest length in hexadecimal digits, and the rest of
-/// the request.
-pub const MAX_REQUEST_LINE: usize = 140_000;
+/// The longest line a request may be, in bytes, without its newline: the
+/// longest message there is, of either version, in hexadecimal digits,
+/// and the rest of the request.
+pub const MAX_REQUEST_LINE: usize = 160_000;
+
+// The longest signed message in hexadecimal, with room for the rest of a
+// request, fits a line. Checked when the crate is compiled.
+const _: () = assert!(2 * crate::cip::message::MAX_ENCODED_LEN_V2 + 4_096 <= MAX_REQUEST_LINE);
 
 /// How many connections the interface serves at once.
 pub const MAX_CONNECTIONS: usize = 64;

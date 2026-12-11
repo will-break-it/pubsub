@@ -747,6 +747,7 @@ fn signed(
         .duration_since(std::time::UNIX_EPOCH)
         .expect("after 1970");
     let plain = pubsub_node::PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic: pubsub_node::TopicId::from_id(topic),
         publisher_id: pubsub_node::PublisherId::new(signer.public_key()),
         parent_hash: parent.map(pubsub_node::MessageHash::new),

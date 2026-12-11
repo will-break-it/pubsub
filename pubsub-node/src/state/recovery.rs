@@ -216,8 +216,8 @@ use crate::recovery::{
     DeliverySource, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd, PeerClass, PersistenceMode,
     RangeAsk, RangeOutcome, RangeRequest, RangeResponse, Recovery, RecoveryMessage, ResponseStatus,
     SeqRange, SlotClass, SlotVerdict, Sought, StreamKey, StreamTrack, Tick, TrackEvent,
-    TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY, ACCEPT_BUCKET_REFILL,
-    ACCEPT_HEAD_RESERVE,
+    TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY, ACCEPT_HEAD_RESERVE,
+    LARGEST_ACCOUNTED_BYTES,
 };
 use crate::state::DropCause;
 use crate::topic::TopicId;
@@ -1089,13 +1089,13 @@ fn survey_ranges(recovery: &mut Recovery) {
 /// A recovered message is for a gap the application was told of, so the
 /// acceptance point takes it only while the reserve of its stream's
 /// allowance is left after it. A stream is ready to be asked about when
-/// its allowance covers the reserve and one message of the largest
-/// payload: the first message of an answer is then accepted, whatever its
+/// its allowance covers the reserve and one of the largest messages: the
+/// first message of an answer is then accepted, whatever its
 /// size.
 fn pursue_ranges(state: &NodeState, recovery: &mut Recovery, epoch: EpochIndex) -> Vec<Effect> {
     survey_ranges(recovery);
     let limits = AskLimits::of(&recovery.config);
-    let needed = ACCEPT_HEAD_RESERVE.saturating_add(ACCEPT_BUCKET_REFILL);
+    let needed = ACCEPT_HEAD_RESERVE.saturating_add(LARGEST_ACCOUNTED_BYTES);
     let Recovery {
         requester,
         tracks,

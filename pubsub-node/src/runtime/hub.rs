@@ -314,6 +314,7 @@ mod tests {
         AppNotification::Delivered(Box::new(Delivery {
             message: SignedMessage {
                 plain: PlainMessage {
+                    scheme: crate::SignatureScheme::Ed25519,
                     topic: TopicId::from_id([7; 32]),
                     publisher_id: PublisherId::new(PublicKey::new(vec![9; 32])),
                     parent_hash: None,

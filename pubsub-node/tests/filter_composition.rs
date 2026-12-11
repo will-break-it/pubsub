@@ -25,6 +25,7 @@ fn bogus_signature_message(t: TopicId, n: u64) -> Message {
     let mut scheme = MockCryptoScheme::with_seed([7u8; 32]);
     let kp = scheme.generate_keypair();
     let plain = PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic: t,
         publisher_id: PublisherId::from(kp.public),
         parent_hash: None,

@@ -14,6 +14,12 @@
 //! where no CIP-0206 object is read, and never writes an Ed25519 key as a
 //! CIP-0206 object.
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use super::{PublicKey, Signature, Verifier};
+
 /// A signature scheme a publisher key can be of.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub enum SignatureScheme {
@@ -26,6 +32,10 @@ pub enum SignatureScheme {
 impl SignatureScheme {
     /// Every scheme, in the order of their identifiers.
     pub const ALL: [Self; 2] = [Self::Ed25519, Self::SlhDsaSha2_128s];
+
+    /// The length of the longest signature of any scheme, in bytes: the
+    /// bound every size limit of a message is stated with.
+    pub const LONGEST_SIGNATURE_LEN: usize = Self::SlhDsaSha2_128s.signature_len();
 
     /// The scheme's identifier: `0x0000` for Ed25519 (this
     /// implementation's), `0x0004` for SLH-DSA-SHA2-128s (CIP-0206's).
@@ -83,6 +93,96 @@ impl SignatureScheme {
     }
 }
 
+/// Why [`SchemeVerifiers::verify`] refused a signature.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SchemeVerifyError {
+    /// The signature does not verify under the scheme.
+    #[error("invalid signature")]
+    Invalid,
+    /// The node was built without a verifier for the scheme. Nothing is
+    /// known of the signature.
+    #[error("no verifier for the scheme {0}")]
+    NotBuilt(SignatureScheme),
+}
+
+/// Verifies under the scheme given: one verifier for each scheme the node
+/// was built with (Appendix F, F.1.3). Ed25519's is always there.
+#[derive(Clone)]
+pub struct SchemeVerifiers {
+    ed25519: Arc<dyn Verifier>,
+    others: BTreeMap<SignatureScheme, Arc<dyn Verifier>>,
+}
+
+impl SchemeVerifiers {
+    /// Verifiers with `ed25519` for Ed25519 and none for any other scheme.
+    #[must_use]
+    pub fn new(ed25519: Arc<dyn Verifier>) -> Self {
+        Self {
+            ed25519,
+            others: BTreeMap::new(),
+        }
+    }
+
+    /// These verifiers, with `verifier` for `scheme` in place of what was
+    /// there.
+    #[must_use]
+    pub fn with(mut self, scheme: SignatureScheme, verifier: Arc<dyn Verifier>) -> Self {
+        match scheme {
+            SignatureScheme::Ed25519 => self.ed25519 = verifier,
+            other @ SignatureScheme::SlhDsaSha2_128s => {
+                self.others.insert(other, verifier);
+            }
+        }
+        self
+    }
+
+    /// Whether there is a verifier for `scheme`.
+    #[must_use]
+    pub fn has(&self, scheme: SignatureScheme) -> bool {
+        scheme == SignatureScheme::Ed25519 || self.others.contains_key(&scheme)
+    }
+
+    /// Whether `signature` is `key`'s over `message` under `scheme`.
+    ///
+    /// # Errors
+    ///
+    /// [`SchemeVerifyError::NotBuilt`] when there is no verifier for the
+    /// scheme, and [`SchemeVerifyError::Invalid`] when the signature does
+    /// not verify.
+    pub fn verify(
+        &self,
+        scheme: SignatureScheme,
+        key: &PublicKey,
+        message: &[u8],
+        signature: &Signature,
+    ) -> Result<(), SchemeVerifyError> {
+        let verifier = match scheme {
+            SignatureScheme::Ed25519 => &self.ed25519,
+            other @ SignatureScheme::SlhDsaSha2_128s => self
+                .others
+                .get(&other)
+                .ok_or(SchemeVerifyError::NotBuilt(other))?,
+        };
+        verifier
+            .verify(key, message, signature)
+            .map_err(|_| SchemeVerifyError::Invalid)
+    }
+}
+
+impl fmt::Debug for SchemeVerifiers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SchemeVerifiers")
+            .field("schemes", &self.others.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for SignatureScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SignatureScheme;
@@ -116,5 +216,14 @@ mod tests {
             (Ed25519.message_version(), SlhDsaSha2_128s.message_version()),
             (1, 2)
         );
+    }
+
+    #[test]
+    fn the_longest_signature_is_the_longest_of_every_scheme() {
+        let longest = SignatureScheme::ALL
+            .into_iter()
+            .map(SignatureScheme::signature_len)
+            .max();
+        assert_eq!(longest, Some(SignatureScheme::LONGEST_SIGNATURE_LEN));
     }
 }

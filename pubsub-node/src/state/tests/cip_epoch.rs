@@ -92,6 +92,7 @@ fn index_of(state: &NodeState) -> Option<u64> {
 /// CIP's bytes.
 fn published(publisher: u16, topic: TopicId, sequence: u64) -> SignedMessage {
     let plain = PlainMessage {
+        scheme: crate::SignatureScheme::Ed25519,
         topic,
         publisher_id: key(publisher).into(),
         parent_hash: None,

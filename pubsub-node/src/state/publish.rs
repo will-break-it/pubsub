@@ -310,6 +310,7 @@ fn sign_local(
     // and nothing else of the message, so they are made before the
     // message has a sequence number.
     let mut plain = PlainMessage {
+        scheme: crate::SignatureScheme::Ed25519,
         topic,
         publisher_id: key.into(),
         parent_hash: None,

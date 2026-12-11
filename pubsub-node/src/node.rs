@@ -1772,6 +1772,7 @@ mod tests {
     fn message(sequence: u64) -> SignedMessage {
         SignedMessage {
             plain: PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: TopicId::from_id([0x77; 32]),
                 publisher_id: PublisherId::new(PublicKey::new(vec![4; 32])),
                 parent_hash: None,
@@ -2377,6 +2378,7 @@ mod tests {
 
             // A message signed by node 1's key under the CIP's encodings.
             let plain = PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: topic(),
                 publisher_id: PublisherId::new(signer(1).public_key()),
                 parent_hash: None,
@@ -2458,6 +2460,7 @@ mod tests {
             // A message of node 2, published at node 2, reaches node 1
             // over the link.
             let plain = PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: topic(),
                 publisher_id: PublisherId::new(signer(2).public_key()),
                 parent_hash: None,
@@ -3291,6 +3294,7 @@ mod tests {
             // A message of node 2's on the topic, under a signature that
             // is not one: node 2's link is given up for it.
             let plain = PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: topic(),
                 publisher_id: PublisherId::new(signer(2).public_key()),
                 parent_hash: None,
@@ -3377,6 +3381,7 @@ mod tests {
         /// key over the CIP's bytes.
         fn signed_by(n: u8, sequence: u64, bytes: &[u8]) -> SignedMessage {
             let plain = PlainMessage {
+                scheme: crate::SignatureScheme::Ed25519,
                 topic: topic(),
                 publisher_id: PublisherId::new(signer(n).public_key()),
                 parent_hash: None,

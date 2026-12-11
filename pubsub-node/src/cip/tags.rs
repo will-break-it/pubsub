@@ -34,6 +34,9 @@ tags! {
 
     /// The signature input and hash preimage of a published message.
     pub const MESSAGE_V1: &[u8] = b"pubsub/message/v1";
+    /// The signature input and hash preimage of a published message of a
+    /// publisher whose scheme is not Ed25519 (Appendix F, F.3).
+    pub const MESSAGE_V2: &[u8] = b"pubsub/message/v2";
     /// The relay gate of the evaluated hash baseline.
     pub const GATE_RELAY_V1: &[u8] = b"pubsub/gate/relay/v1";
     /// The link handshake signature input, version 3 (recipient and
@@ -89,6 +92,7 @@ mod tests {
     /// edited, dropped or added without a decision fails here.
     const DESIGN: &[(&str, &str)] = &[
         ("MESSAGE_V1", "pubsub/message/v1"),
+        ("MESSAGE_V2", "pubsub/message/v2"),
         ("GATE_RELAY_V1", "pubsub/gate/relay/v1"),
         ("LINK_V3", "pubsub/link/v3"),
         ("REGISTER_V1", "pubsub/register/v1"),

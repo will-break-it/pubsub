@@ -56,7 +56,7 @@ use sha2::{Digest, Sha256};
 
 use crate::chain::Hash28;
 use crate::cip::lp::lp_into;
-use crate::cip::message::MAX_ENCODED_LEN;
+use crate::cip::message::MAX_ENCODED_LEN_V2;
 use crate::cip::tags::PROFILE_DIGEST_V1;
 use crate::error::ConfigError;
 use crate::network::TransportLimits;
@@ -86,7 +86,7 @@ pub const MIN_FRAME_PAYLOAD: usize = MAX_RESPONSE_BYTES + 1_024;
 /// The floor is a frame size: at most the protocol's own, and room for
 /// the longest published message in its envelope behind the type byte.
 const _: () =
-    assert!(MIN_FRAME_PAYLOAD <= MAX_FRAME_PAYLOAD && MIN_FRAME_PAYLOAD > 3 + MAX_ENCODED_LEN);
+    assert!(MIN_FRAME_PAYLOAD <= MAX_FRAME_PAYLOAD && MIN_FRAME_PAYLOAD > 3 + MAX_ENCODED_LEN_V2);
 
 /// The longest time a setting in milliseconds may state: one day.
 pub const MAX_SETTING_MS: u64 = 86_400_000;

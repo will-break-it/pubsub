@@ -62,6 +62,7 @@ fn full_message() -> PlainMessage {
         *byte = value;
     }
     PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic: topic(TOPIC),
         publisher_id: PublisherId::new(signer("alice").public_key()),
         parent_hash: Some(MessageHash::new(parent)),
@@ -82,6 +83,7 @@ fn opaque_message() -> PlainMessage {
 /// A message whose every field is at its smallest: no parent, zeros.
 fn minimal_message() -> PlainMessage {
     PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic: topic("t1"),
         publisher_id: PublisherId::new(signer("a").public_key()),
         parent_hash: None,

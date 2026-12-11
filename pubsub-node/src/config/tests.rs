@@ -18,7 +18,7 @@ use super::{
     MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES, MAX_PUBLISHERS, MAX_SETTING_MS, MAX_WORKER_THREADS,
     MIN_FRAME_PAYLOAD,
 };
-use crate::cip::message::{encode_cbor, DecodedMessage, MAX_ENCODED_LEN};
+use crate::cip::message::{DecodedMessage, MAX_ENCODED_LEN};
 use crate::epoch::DegradedPolicy;
 use crate::error::ConfigError;
 use crate::network::{QueueBound, Rate, TransportLimits};
@@ -1293,18 +1293,19 @@ fn the_frame_size_is_at_least_the_largest_frame_of_the_protocol() {
 fn message_with_payload(payload: usize) -> DecodedMessage {
     DecodedMessage {
         topic: [0x11; 32],
+        scheme: crate::SignatureScheme::Ed25519,
         publisher: [0x22; 32],
         parent: [0x33; 32],
         sequence: u64::MAX,
         timestamp_ms: u64::MAX,
         payload: vec![0x5a; payload],
-        signature: [0x44; 64],
+        signature: vec![0x44; 64],
     }
 }
 
 /// How long `message` is as a response embeds it.
 fn embedded_len(message: &DecodedMessage) -> usize {
-    encode_cbor(&message.fields(), &message.signature).len()
+    message.encode().len()
 }
 
 /// A message whose encoding is `len` bytes long.
