@@ -5621,8 +5621,8 @@ is in `deviations.md`, W28-10, and the commit `00a6b6c`.
 - **F370 (NIT; the start-up error twice on standard error)** — once.
 - **F371 (NIT; a second signal did nothing)** — it ends the stop, exit 1.
 - **F372 (NIT; the anchor test polled)** — it waits on a `Notify`. The
-  tests that call `wait` install the process's signal handlers in the
-  test binary; that is harmless there and left.
+  tests that start a node with `start` take the test binary's signals
+  over; since F377 those that use `start_with` do not.
 - **F373 (NIT; the chain's detail, and standard output locked)** —
   standard output is no longer held locked; the devnet's message is
   reduced to its kind for the reason of F363, which is the rule's price.
@@ -5630,3 +5630,27 @@ is in `deviations.md`, W28-10, and the commit `00a6b6c`.
 Gates after the change: formatting clean; clippy clean with all
 targets and all features; 2,922 tests pass, the six of the pin with
 their recorded digests. `Cargo.lock` is unchanged.
+
+## Addendum 59 — 2026-12-11 (the check of the fixes of the WP28 review: F374–F378)
+
+The fixes (`00a6b6c`) and the records (`db6a49a`) were checked. F359,
+F361, F362, F364, F366 and F371 hold as recorded; one delivery of a
+signal is seen once, by `wait` or by the stop, never both. What was
+changed is in `deviations.md`, W28-11.
+
+- **F374 (MINOR; the chain's refusal still carried a path)** — only
+  `ChainError::Io` was reduced; the devnet's `Malformed` names its
+  genesis file. Resolved: `Malformed` and `Unavailable` are reduced too,
+  and the redaction test opens a malformed devnet.
+- **F375 (MINOR; the absolute path could pass the system's limit)** —
+  the socket was bound at the path made absolute. Resolved: bound and
+  checked as configured; absolute in the start-up line only.
+- **F376 (NIT; a signal left pending cut the stop short)** — `wait`
+  takes a signal first. Both signals sent is a second word and ends the
+  stop, as recorded.
+- **F377 (NIT; a library function took the process's signals over)** —
+  only `start` and a caller that asks.
+- **F378 (NIT; a count in W28-9)** — 13 tests.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; the tests as below.

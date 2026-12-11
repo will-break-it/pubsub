@@ -10814,7 +10814,10 @@ both, and the mode of a directory the node created.
 
 ### W28-6 — the signals are taken over at start
 
-`signals::Terminate::install()` is the first thing `start_with` does, so
+`signals::Terminate::install()` is the first thing `start` does (through
+`start_with` with `StartParts::take_signals`; a caller of `start_with`
+that leaves it false keeps the process's signals as they were, which the
+in-process tests do), so
 a SIGTERM sent as soon as the start-up line is read, as a supervisor
 does, is a graceful stop and not the signal's default action. A second
 signal while the node stops ends `run` at once with exit code 1
@@ -10849,7 +10852,7 @@ jump needs a notion of "too far" the design does not give.
 
 ### W28-9 — tests
 
-`tests/runtime_start.rs` (14 tests): a node on a devnet in a temporary
+`tests/runtime_start.rs` (13 tests): a node on a devnet in a temporary
 directory, with the system clock and 100 ms slots, reaches `running`
 after the deployment; while a source withholds the anchor the node is
 `starting`, answers `hello` and `status`, and then runs; a second
@@ -10895,3 +10898,19 @@ the proxy of the Terminated test (F367), above.
 
 **Counts.** 2,922 tests where 2,902 were; the six of the pin pass with
 their recorded digests.
+
+### W28-11 — the check of the review's fixes, and what was changed for it
+
+The check read `00a6b6c` and `db6a49a` and found two minor things and
+three small ones (`analysis.md`, addendum 59, F374 to F378). Changed: a
+chain source's `Malformed` and `Unavailable` are reduced to the kind of
+trouble as `Io` is, since the devnet's messages of both name its files
+(F374), with a malformed genesis in the redaction test; the socket is
+bound and checked at the path as configured, and only the start-up line
+and `RunningNode::control_addr` give it absolute, so a relative path
+within the system's limit of a socket's path stays within it (F375);
+`wait` looks at a signal first (`biased`), so of a signal and another
+reason at once the signal is taken and not left to cut the stop short;
+a SIGINT and a SIGTERM both sent still do, which is the operator's
+second word (F376); `start_with` takes the signals over only when asked,
+and `start` asks (F377); the count of tests above (F378).

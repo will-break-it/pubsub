@@ -21,9 +21,24 @@ pub struct Terminate {
     interrupt: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(not(unix))]
+    ctrl_c: bool,
 }
 
 impl Terminate {
+    /// No signal taken over: [`recv`](Self::recv) never resolves.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            #[cfg(unix)]
+            interrupt: None,
+            #[cfg(unix)]
+            terminate: None,
+            #[cfg(not(unix))]
+            ctrl_c: false,
+        }
+    }
+
     /// Takes the two signals over. A signal whose handler cannot be
     /// installed is logged and keeps its default action; the node can
     /// still be stopped by the other, by its local interface and by
@@ -53,7 +68,7 @@ impl Terminate {
         }
         #[cfg(not(unix))]
         {
-            Self {}
+            Self { ctrl_c: true }
         }
     }
 
@@ -79,7 +94,7 @@ impl Terminate {
         }
         #[cfg(not(unix))]
         {
-            if tokio::signal::ctrl_c().await.is_err() {
+            if !self.ctrl_c || tokio::signal::ctrl_c().await.is_err() {
                 std::future::pending::<()>().await;
             }
         }

@@ -376,6 +376,7 @@ async fn while_the_clock_anchor_is_unavailable_the_node_is_starting_and_answers(
                 tick_period: DEVNET_TICK_PERIOD,
             }),
             also_notify: None,
+            take_signals: false,
         },
     )
     .await
@@ -640,6 +641,7 @@ async fn a_stopped_event_loop_is_a_reason_to_stop() {
         StartParts {
             chain: None,
             also_notify: Some(Arc::new(Panics)),
+            take_signals: false,
         },
     )
     .await
@@ -789,12 +791,25 @@ fn a_refusal_names_the_setting_and_not_its_path() {
         addr: "10.9.8.7:6543".parse().expect("an address"),
         source: std::io::Error::from(std::io::ErrorKind::AddrInUse),
     };
+    // A devnet whose genesis is not one: its message names the file.
+    let broken = tempfile::tempdir().expect("a temporary directory");
+    let secret = broken.path().join("secret");
+    std::fs::create_dir(&secret).expect("a directory");
+    std::fs::write(secret.join("genesis.toml"), "not a genesis").expect("a file");
+    std::fs::write(secret.join("chain.log"), "").expect("a file");
+    let Err(malformed) = DevnetChain::open(&secret, Arc::new(SystemClock), Durability::NoSync)
+    else {
+        panic!("a genesis that is not one is refused");
+    };
+    assert!(malformed.to_string().contains("secret"), "{malformed}");
     let errors = [
         RuntimeError::key(
             "node.key_file",
             &keyfile::read_secret(path).expect_err("no file"),
         ),
         RuntimeError::chain(&chain),
+        RuntimeError::chain(&malformed),
+        RuntimeError::chain(&ChainError::Unavailable("http://10.9.8.7/".to_owned())),
         RuntimeError::transport(&bind),
     ];
     for error in errors {

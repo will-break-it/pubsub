@@ -238,9 +238,15 @@ fn describe_key_error(error: &KeyFileError) -> String {
 /// What went wrong with the chain source, without a path.
 fn describe_chain_error(error: &ChainError) -> String {
     match error {
-        // The message of an error of the devnet's files names the file.
+        // The message of an error of the devnet's files names the file,
+        // and so may a source's word that its data is not what it should
+        // be: only the kind of trouble is said.
         ChainError::Io(source) => format!("its files cannot be read ({})", source.kind()),
-        other => other.to_string(),
+        ChainError::Malformed(_) => "what it holds is not a chain this version reads".to_owned(),
+        ChainError::Unavailable(_) => "it does not answer".to_owned(),
+        other @ (ChainError::DeepRollback { .. } | ChainError::RangeTooLarge { .. }) => {
+            other.to_string()
+        }
     }
 }
 
@@ -290,6 +296,10 @@ pub struct StartParts {
     /// the node's event loop: it must not wait. A test watches the node
     /// with it.
     pub also_notify: Option<Arc<dyn NotificationSink>>,
+    /// Whether the process's SIGINT and SIGTERM are taken over, as
+    /// [`start`] does. Without, no signal is a reason to stop and the
+    /// signals keep their default action.
+    pub take_signals: bool,
 }
 
 /// The chain a node reads, and the clock it reads the slot from.
@@ -382,7 +392,9 @@ impl RunningNode {
                 std::future::pending::<()>().await;
             }
         };
+        // A signal first: of two reasons at once, the operator's.
         tokio::select! {
+            biased;
             () = self.terminate.recv() => StopReason::Signal,
             () = stdin => StopReason::StdinClosed,
             () = self.server.shutdown_requested() => StopReason::ControlRequest,
@@ -455,8 +467,19 @@ impl ShellStatusSource for Shell {
 
 /// Starts a node from its configuration (DESIGN 15.3), reading the chain
 /// `[chain]` names.
+///
+/// The process's SIGINT and SIGTERM are taken over first, for good: they
+/// are the node's from then on, a reason to stop that [`RunningNode::wait`]
+/// returns.
 pub async fn start(config: NodeConfig) -> Result<RunningNode, RuntimeError> {
-    start_with(config, StartParts::default()).await
+    start_with(
+        config,
+        StartParts {
+            take_signals: true,
+            ..StartParts::default()
+        },
+    )
+    .await
 }
 
 /// The chain source and clock `[chain]` names.
@@ -513,27 +536,34 @@ fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
 /// would build.
 #[allow(clippy::too_many_lines)] // The steps of DESIGN 15.3, in order.
 pub async fn start_with(
-    mut config: NodeConfig,
+    config: NodeConfig,
     parts: StartParts,
 ) -> Result<RunningNode, RuntimeError> {
-    // The signals are taken over first: from here a SIGINT or SIGTERM is
-    // the node's to act on, also while it starts.
-    let terminate = signals::Terminate::install();
+    // The signals are taken over first, if asked: from here a SIGINT or
+    // SIGTERM is the node's to act on, also while it starts.
+    let terminate = if parts.take_signals {
+        signals::Terminate::install()
+    } else {
+        signals::Terminate::none()
+    };
     if config.recovery.persistence != PersistenceMode::Off {
         return Err(RuntimeError::Unsupported(
             "recovery.persistence is not supported by this version; leave it out or state \"off\"",
         ));
     }
-    // The start-up line names the socket by an absolute path.
-    if let ControlAddr::Unix(path) = &config.control.listen {
-        if path.is_relative() {
+    // The start-up line names the socket by an absolute path; the bind
+    // and the check use the path as configured, which may be shorter than
+    // the system's limit where the absolute one is not.
+    let shown = match &config.control.listen {
+        ControlAddr::Unix(path) if path.is_relative() => {
             let here = std::env::current_dir().map_err(|source| RuntimeError::ControlSocket {
                 what: "the working directory, which the path is relative to, cannot be read",
                 source,
             })?;
-            config.control.listen = ControlAddr::Unix(here.join(path));
+            Some(ControlAddr::Unix(here.join(path)))
         }
-    }
+        _ => None,
+    };
 
     // 1. The node's key and the publishers' keys.
     let signer = read_key("node.key_file", &config.node.key_file)?;
@@ -640,7 +670,7 @@ pub async fn start_with(
         },
     )
     .await?;
-    let control = server.local_addr().clone();
+    let control = shown.unwrap_or_else(|| server.local_addr().clone());
 
     // 10 and 11. The clock anchor, read until it is had, and then the
     // slot ticker and the chain follower. The node owns the task, which
