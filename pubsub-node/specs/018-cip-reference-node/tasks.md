@@ -4543,16 +4543,29 @@ state the scheme (W41-7, W41-8). The test fixtures in
 is not an Ed25519 point) are a starting point for the real verifier's
 path tests.
 
-- [ ] T149 [US10] Tests first: the NIST vectors; key file and text form;
+- [x] T149 [US10] Tests first: the NIST vectors; key file and text form;
   two publications on one stream; shutdown while signing
-- [ ] T150 [US10] `src/crypto/slh_dsa.rs` behind the feature; tagged key
+- [x] T150 [US10] `src/crypto/slh_dsa.rs` behind the feature; tagged key
   files; `key generate --scheme`; the devnet tooling lists a tagged
   publisher; local publication signs off the core's task
-- [ ] T151 [US10] End to end in one process and as a devnet of processes: a
+- [x] T151 [US10] End to end in one process and as a devnet of processes: a
   topic with one publisher of each scheme, a restart and catch-up; the
   build without the feature
-- [ ] T152 [US10] ADR 0065 finished; gates with and without the feature at
+- [x] T152 [US10] ADR 0065 finished; gates with and without the feature at
   the minimum toolchain
+
+**As built** (`cbbeb2b`, `79e4499`, `f875b6e`, `c2d8fda`, `b21e2f1`):
+`fips205` 0.5.0 (MIT OR Apache-2.0, Rust 1.85, unaudited), pure, empty
+context, deterministic, checked by NIST's ACVP vectors and CIP-0206's; the
+key file's scheme is the line's first word, a key without Bech32 form is
+written as its CIP-0206 object in hexadecimal (W42-4); the node refuses a
+publisher key it cannot verify or whose signer does not sign as it
+(W42-5); a local SLH-DSA publication is signed off the core, its number
+read again when the signature comes back (W42-1, a bug the review found)
+and the signature alone handed back (W42-2); `signing_failed` (W42-7);
+the message event's `scheme` (W42-9); the devnet takes a publisher of
+each scheme (W42-6). The crate builds on Rust 1.85 again and CI checks it
+(W42-11). Deviations W42-1 to W42-14; analysis addenda 74 and 75.
 
 ## WP43 — Frozen-snapshot mode
 
@@ -4564,6 +4577,13 @@ passes unedited. `Freeze` carries a parameter value forward, which CIP-0201
 forbids; the ADR and the operator documents say that it is outside the CIP.
 The case of an attacker who chooses when the chain stops is not analysed
 (F-D5) and the ADR says so.
+
+**Note (from WP42)**: a frozen epoch is installed as any epoch is, so the
+once-per-topic `scheme_not_built` log (`src/state/epoch.rs`,
+`tell_unverifiable_schemes`) and the per-scheme verifiers carry over with
+no change; a publication still signing off the core when a frozen epoch
+is installed is checked again when its signature comes back (W42-1), as
+on any boundary.
 
 **Note (from WP35)**: the recovery state is in `<data_dir>/recovery`
 (`src/recovery/persist.rs`), with a `deployment` file that names whose
@@ -4635,6 +4655,19 @@ operator's guide to a devnet, and `docs/local-interface.md` does not yet
 mention `ctl`. Two limits that stay (`analysis.md`, F433,
 F435): `wait` on a TCP interface ends at once before the node's first
 start, and `Held::chain` can be appended through.
+
+**Note (from WP42)**: the operator documents already describe
+`pq-signatures`, the SLH-DSA key file, `key generate --scheme`, the key's
+text form, `signing_failed` and the message event's `scheme`
+(`docs/configuration.md`, `docs/local-interface.md`,
+`docs/running-a-devnet.md`); `README.md` still says signing is a mock
+scheme. Left from WP42 (`deviations.md`, W42-13): `Bech32Error::WrongPrefix`
+repeats the input's prefix in the peer list, the devnet's node names and
+the key file reader, which ADR 0060 does not allow; `key show` without the
+feature refuses an SLH-DSA file. CIP feedback from WP42: F.4's reservation
+of the number before signing cannot hold against messages from elsewhere,
+and the node reads the number again (W42-1); a CIP that adds a stateful
+scheme would need a real reservation.
 
 **Note (with App F)**: WP40 to WP43 were added after this package was
 numbered and are built before it. `docs/cip-feedback.md` also carries what

@@ -6167,3 +6167,85 @@ changed is in `0b702f3`.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 3,101 tests pass, the six of the pin with their
 recorded digests.
+
+## Addendum 74 — 2026-12-11 (the review of WP42: F500–F510)
+
+WP42 (`79e4499`) was reviewed against App F (F.1.3, F.4), ADR 0065 and
+tasks T149–T152. The crypto use (pure, empty context, deterministic, the
+consistency check of a read secret, redaction), the vectors' provenance,
+the key file's parsing, the drain of the waiting queue, shutdown, and the
+feature gating were found correct. What changed is in `f875b6e`.
+
+- **F500 (BUG; the number of a slow signature)** — the number was taken
+  when the message was handed out and not looked at again. A message of
+  the stream accepted while the signature was made (from `publish_signed`,
+  a peer, catch-up) could leave the node publishing a second message at a
+  position of its own stream. Resolved: the number is read again when the
+  signature comes back; the message is numbered anew and signed again, or
+  refused (W42-1). Two tests fail without it.
+- **F501 (RISK; the shell's message)** — the core published the message
+  the shell handed back, comparing only its topic and publisher. Resolved:
+  the core keeps the message and takes back the signature alone (W42-2).
+- **F502 (DOC; the records)** — ADR 0065 did not yet hold the crate's
+  facts that two comments pointed to. Resolved with the records.
+- **F503 (GAP; CI)** — CI ran with all features only: no lint or test of
+  the default build, no job at the minimum toolchain. Resolved (W42-11).
+- **F504 (GAP; tests)** — no test of a revocation while signing, of
+  failures in a row, or of a publication waiting behind one still signing
+  at shutdown. Resolved. The cause of the drop at a node without the
+  verifier is held by WP41's state test.
+- **F505 (DOC; the answer's place)** — the module and the effect said each
+  request is answered as the last effect of its own transition. Resolved.
+- **F506 (RISK; the probe)** — the start-up probe signed on an async
+  worker, and a signer that panicked stopped the start. Resolved: on a
+  blocking thread, and a panic is a refusal (W42-5).
+- **F507 (DOC; the log's topics)** — the configuration document said the
+  log names every topic that lists such a key; it names those the node is
+  a member of. Resolved (W42-8).
+- **F508 (LEAK; the key text's error)** — a Bech32 prefix of the input
+  could be repeated by `KeyTextError`. Resolved; see F516.
+- **F509 (NOTE; wiping)** — the crate's `try_from_bytes` takes the secret
+  by value. Accepted (ADR 0065).
+- **F510 (DOC; smaller points)** — `set-policy`'s key forms, the
+  `publisher` field's form, whether to ask again after `signing_failed`:
+  resolved. `key show` without the feature, the unbounded wait and the
+  experiments driver: accepted (W42-7, W42-13).
+
+## Addendum 75 — 2026-12-11 (the check of the fixes of the WP42 review: F511–F520)
+
+The fixes (`f875b6e`) were checked. Every path of a returned signature was
+found to answer its request once or hand it out again, no request to be
+left in flight, and the drain to stop at the next one handed out. Mutations
+tried: the number not read again (the move ignored; every refusal
+ignored), each caught. What changed is in `b21e2f1` and `c2d8fda`.
+
+- **F511 (DOC; the departure from F.4)** — reading the number again
+  instead of reserving it was not recorded. Resolved (W42-1, W42-2).
+- **F512 (RISK; the event)** — `#[doc(hidden)]` did not stop code outside
+  the crate from pushing `PublicationSigned`. Resolved: it carries a
+  `SignedBack` only the crate can make.
+- **F513 (DOC; the order of answers)** — `PublishLocal`, `publish_local`
+  and the executor still promised the old order. Resolved.
+- **F514 (RISK; signing again)** — a renumbered message was signed again
+  without the checks a new request has. Resolved, with a test that fails
+  without them. That the rounds are not bounded is recorded (W42-1).
+- **F515 (RISK; a panicking Ed25519 signer)** — it still signs on the
+  core and in the start-up check. Documented on `Signer` (W42-3).
+- **F516 (LEAK; the guard)** — the prefix guard could never keep a
+  prefix, and other callers repeat prefixes. Simplified; the other
+  callers are WP39's (W42-13).
+- **F517 (GAP; queue tests)** — a publication waiting behind one
+  renumbered, following a head from elsewhere, every waiting publication
+  refused on a stream that cannot be continued. Resolved.
+- **F518 (NIT; wrapping)** — two doc lines. Resolved.
+- **F519 (LOG; the request)** — `signing_failed` did not name the request.
+  Resolved (W42-7).
+- **F520 (BUG; a test's bound)** — while the gates ran, the allocation
+  property of the recovery responses failed on a case it generated: its
+  request bound left out the re-encoding of each message, which the same
+  test's exact cost counts. Resolved (W42-12).
+
+Gates after the change: formatting clean; clippy clean with all targets,
+with and without all features; 3,140 tests pass with all features and
+2,894 with the default ones, the six of the pin with their recorded
+digests; `cargo check` with and without the feature on Rust 1.85.

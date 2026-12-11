@@ -268,7 +268,11 @@ pub fn built_scheme_verifiers() -> Vec<(scheme::SignatureScheme, std::sync::Arc<
 /// Produces signatures over arbitrary byte slices.
 ///
 /// Implementations are thread-shareable (`Send + Sync`) and define no
-/// associated types per ADR 0009.
+/// associated types per ADR 0009. `sign` does not panic: an Ed25519
+/// signer signs on the node's own task, where a panic stops the node. A
+/// signer of another scheme signs on a thread of its own, and one that
+/// panics there is refused as the node starts, or its publication is
+/// refused (`signing_failed`).
 pub trait Signer: Send + Sync {
     /// Return the public key matching this signer's secret.
     fn public_key(&self) -> PublicKey;

@@ -11822,3 +11822,180 @@ either way, `SchemeNotBuilt` counted as forged, `permits` in place of
 `permits_under`, and the range publisher parsed as a point. What each
 point was and what changed is in `analysis.md`, addenda 72 (F484 to F492)
 and 73 (F493 to F499).
+
+## WP42 — SLH-DSA behind `pq-signatures`, keys and local publication
+
+Starting commit `0356aab`. App F sections F.1.3 and F.4; ADR 0065, "As
+built by WP42", has the dependency (`fips205` 0.5.0), the signing choices
+and the key forms. Commits `cbbeb2b` (the minimum toolchain), `79e4499`
+(the package), `f875b6e` (the review), `c2d8fda` (an older test's bound),
+`b21e2f1` (the check). The experiments pin passes unedited with its
+recorded digests.
+
+### W42-1 — the number is read again, not reserved
+
+F.4: "sequence and parent are reserved before signing". The node numbers
+the message before it is signed but holds nothing: a sequence number is
+taken only when a message is accepted (`Recovery::note_publication`), and
+while a signature is made a message of the stream may be accepted from
+elsewhere: one the application hands in with `publish_signed`, one under
+the key from a peer, one that catch-up or recovery brings. A reservation
+cannot hold a position against a peer's message. So when the signature
+comes back, the core asks `next_publication` again. The same number: the
+message is published. Another: the message is checked again as a new
+request would be, numbered after what came, and signed again under the
+same request; the signature over the old number is dropped, never sent or
+stored. A stream that can no longer be continued (`own_equivocation`,
+`catch_up_pending`) refuses it, and each publication that waited behind it
+in turn. What results is what a publication asked for at the moment the
+signature came back would have got.
+
+Re-signing is sound because SLH-DSA is stateless; a stateful scheme (XMSS,
+LMS) would need a real reservation. A stream that keeps moving can make a
+publication be signed again more than once; each round ends when the
+stream stops moving, and nothing bounds the number of rounds. Rejected:
+refusing or queuing `publish_signed` on a stream being signed, which holds
+the position against the application only.
+
+### W42-2 — the shell hands back the signature alone
+
+F.4: the shell "hands the core the signed message". The core keeps the
+message it numbered for each request (`Signing::in_flight`) and the shell
+returns only the signature (`Event::PublicationSigned(SignedBack)`, whose
+fields only the crate can set), which is verified on the message path as
+every signature is.
+
+### W42-3 — Ed25519 publications are signed on the core
+
+F.4 keeps signing off the core because an SLH-DSA signature takes a
+tenth of a second and more. An Ed25519 signature takes tens of
+microseconds, so `sign_local` still signs Ed25519 publications in the
+transition, synchronously, and their order and answers are as before. A
+`Signer` must not panic (its documentation says so): an Ed25519 signer
+that panics stops the node's loop. A signer of another scheme that panics
+is refused at start, or its publication is refused.
+
+### W42-4 — the key file's scheme field is the line's first word
+
+F.4: "Key files (ADR 0050) get a `scheme` field". The key file stays one
+line: `slh-dsa-sha2-128s <128 hexadecimal digits>`. A line whose first
+word is not a scheme's name is an Ed25519 `pubsub_sk1…` (Bech32 has no
+space), so every existing file reads as before. A first word `ed25519` is
+refused as needless, so that each key has one form. The node key reader
+refuses a file of another scheme, and `key registration-proof` refuses
+such a key: the node's own key is Ed25519 (App F, F.1). A public key file
+of another scheme holds the key's text form, the CIP-0206 object in
+hexadecimal. `MAX_FILE_LEN` is 148 bytes.
+
+### W42-5 — the checks at start
+
+App F leaves open how a node learns that its publisher keys can be used.
+The state refuses a publisher key of a scheme with no verifier installed
+(`LocalSchemeNotVerified`) and one of the wrong length for its scheme
+(`LocalKeyNotOfItsScheme`). The node then signs the tag
+`pubsub-node/signer-probe/v1` with each SLH-DSA signer, on a blocking
+thread, and verifies the signature under the key; one that does not
+verify, or a signer that panics, is refused
+(`LocalSignerNotOfItsScheme`), reported as a signer that does not produce
+the scheme's signatures. Start-up takes one signature longer per such
+key.
+
+### W42-6 — the devnet's publishers of each scheme
+
+F.4 names "the devnet tooling's `topic set-publishers`"; the tooling's
+command is `devnet tx set-policy --publisher`, and it takes the text form
+of a key of either scheme. `devnet init --publisher alias=i[:scheme]`
+makes a publisher key of the scheme from the devnet's seed; the key file
+of an Ed25519 key keeps its name (`keys/publisher-<alias>.sk`), another
+scheme's has the scheme's name after the alias. A topic takes at most one
+key of each scheme, so that `ctl` and the tests name a topic's publisher
+by its scheme; the registry allows more.
+
+### W42-7 — `signing_failed`
+
+A signer of another scheme that gives no signature (it panicked on its
+thread) is answered `signing_failed`, a new refusal code, and the number
+it was to have goes to the next publication. The shell logs
+`signing_failed` with the request's id, beside the core's
+`publish_refused`. The local interface says not to ask again before the
+signer is mended: a deterministic signer that failed fails again. The
+publications waiting on a stream have no bound of their own. Through the
+local interface they are bounded all the same: a connection handles one
+request at a time, and the connections are bounded. An application that
+embeds the node and calls `Node::publish_local` is its own bound.
+
+### W42-8 — the log of a scheme the build cannot verify
+
+App F: "`run` logs once per topic" whose scheme it cannot verify. The node
+logs `scheme_not_built` when it installs an epoch, once in the process for
+each topic it is a member of that lists a key under such a scheme; a topic
+it is not a member of brings it no messages to drop. The drops themselves
+are `SchemeNotBuilt`, as WP41 built them.
+
+### W42-9 — the message event's `scheme`
+
+The local interface's message event has a `scheme` field (`ed25519`,
+`slh-dsa-sha2-128s`) after `publisher`. A line without it is read as
+Ed25519, so a client of the earlier version reads both. The recorded
+event fixture was written again with the field.
+
+### W42-10 — the dependency in the dev profile, and the vectors kept
+
+`[profile.dev.package.fips205]` and `[profile.dev.package.sha2]` are at
+`opt-level = 3`: unoptimised, one SLH-DSA signature takes about nine
+seconds. Release builds are unaffected; `sha2` is also the node's own
+hash, so debug builds hash faster than before.
+
+Of the ACVP files, the groups of SLH-DSA-SHA2-128s are kept, and of
+signing and verification those of the external interface without
+pre-hashing, deterministic and hedged. The node's signer is checked
+against the one deterministic case with an empty context; the crate is
+checked on every kept case, its hedged signing through a randomness source
+that gives the case's `additionalRandomness`.
+
+### W42-11 — the minimum toolchain
+
+The crate declares Rust 1.85. It had not built there since WP23: the TCP
+session read its fields with const generic arguments inferred by `_`,
+which Rust 1.89 first accepts. The arguments are spelled out (`cbbeb2b`)
+and the crate checks on 1.85 with and without the feature. CI had built
+only with all features on stable; it now also runs clippy and the tests
+with the default features and a 1.85 job.
+
+### W42-12 — an older allocation test's bound
+
+The property `reading_any_bytes_allocates_no_more_than_the_bytes_and_a_reserve_at_a_time`
+(`tests/wire_allocation.rs`, from WP32) bounded a recovery response's
+requests by three for each message the bytes could hold and three beside;
+the exact cost the same test asserts for an accepted response is four for
+each message (the fourth encodes it again to compare) and two beside. A
+run found a response of three messages near the shortest length costing
+14 against 12. The bound is four for each message; the case is kept in
+`tests/wire_allocation.proptest-regressions`. No decoder changed.
+
+### W42-13 — what is left
+
+- `Bech32Error::WrongPrefix` repeats the prefix of the input outside the
+  key text parser: the peer list, the devnet's node names and the key
+  file reader (which strips it for unknown prefixes). WP39's.
+- `key show` in a build without the feature refuses an SLH-DSA file; its
+  public key is in it and could be shown.
+- The experiments driver lets `Effect::Sign` go; the prototype profile
+  never emits it.
+
+### W42-14 — the review
+
+The review found the number not reserved against a message accepted while
+the signature was made, so that the node could publish two messages at one
+position of its own stream (W42-1), the core taking back a message from
+the shell (W42-2), the probe signing on an async worker, CI without a
+default-feature or 1.85 job, and gaps in the tests and the documents. The
+check confirmed the fix and found the variant forgeable from outside the
+crate, no check before signing again, public documents still promising the
+old order of answers, and missing queue tests. Mutations tried after the
+fixes, each caught: hedged signing; a context of one byte; the busy check
+removed; the probe's refusal removed; the scheme field never read; the
+number not read again (twice: the move ignored, and every refusal
+ignored); the check before signing again removed. What each point was and
+what changed is in `analysis.md`, addenda 74 (F500 to F510) and 75 (F511
+to F520).
