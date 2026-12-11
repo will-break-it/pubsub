@@ -548,13 +548,16 @@ pub async fn start(config: NodeConfig) -> Result<RunningNode, RuntimeError> {
 fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
     match &config.chain {
         ChainSection::Devnet { dir, clock, .. } => {
-            if *clock == DevnetClockKind::ChainLog {
-                return Err(RuntimeError::Unsupported(
-                    "chain.devnet_clock = \"chain-log\" is not supported by this version; \
-                     use \"system\"",
-                ));
-            }
-            let wall: Arc<dyn WallClock> = Arc::new(SystemClock);
+            // With the chain-log clock the time is the log's: it passes when
+            // a record with a later slot is appended, by `devnet tick` or a
+            // test, and the node never appends a tick of its own.
+            let wall: Arc<dyn WallClock> = match clock {
+                DevnetClockKind::System => Arc::new(SystemClock),
+                DevnetClockKind::ChainLog => Arc::new(
+                    crate::devnet::LogClock::open(dir)
+                        .map_err(|error| RuntimeError::chain(&error))?,
+                ),
+            };
             let source = DevnetChain::open(dir, Arc::clone(&wall), Durability::Sync)
                 .map_err(|error| RuntimeError::chain(&error))?;
             Ok(ChainParts {

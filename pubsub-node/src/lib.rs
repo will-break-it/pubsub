@@ -177,6 +177,7 @@ pub mod config;
 mod connection_state;
 pub mod control;
 pub mod crypto;
+pub mod devnet;
 pub mod epoch;
 mod error;
 mod event;

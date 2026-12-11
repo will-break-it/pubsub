@@ -1,0 +1,293 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::{
+    init, load_manifest, DevnetError, DevnetSpec, PolicyKind, PublisherSpec, TopicSpec,
+    MANIFEST_FILE,
+};
+use crate::chain::follower::deployment_refusal;
+use crate::chain::{
+    build_snapshot, ChainSource, CipRules, DatumPolicy, DevnetChain, Durability, NetworkKind,
+    RegistryIndex, Slot,
+};
+use crate::config::{self, ChainSection, DevnetClockKind};
+use crate::epoch::{cutoff_slot, EpochIndex, EpochSchedule, ManualClock, WallClock};
+use crate::DeploymentId;
+
+const START_MS: u64 = 1_700_000_000_000;
+
+fn clock() -> Arc<dyn WallClock> {
+    Arc::new(ManualClock::new(START_MS))
+}
+
+fn spec(nodes: u16) -> DevnetSpec {
+    DevnetSpec {
+        seed: Some(7),
+        ..DevnetSpec::new(nodes)
+    }
+}
+
+/// Every file under `dir`, by its path within it.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(&at).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("a file");
+                files.insert(path.strip_prefix(dir).expect("within").to_path_buf(), bytes);
+            }
+        }
+    }
+    files
+}
+
+fn restricted_spec() -> DevnetSpec {
+    DevnetSpec {
+        ghosts: 2,
+        topics: vec![
+            "t0".parse().expect("a topic"),
+            "news:restricted".parse().expect("a topic"),
+        ],
+        publishers: vec!["news=1".parse().expect("a publisher")],
+        ..spec(3)
+    }
+}
+
+// With a seed and a clock that reads the same, two devnets are the same
+// bytes, file for file.
+#[test]
+fn init_with_a_seed_is_reproducible_byte_for_byte() {
+    let one = tempfile::tempdir().expect("a directory");
+    let two = tempfile::tempdir().expect("a directory");
+    let first = init(one.path(), &restricted_spec(), &clock()).expect("a devnet");
+    init(two.path(), &restricted_spec(), &clock()).expect("a devnet");
+    let written = files(one.path());
+    assert!(written.contains_key(Path::new(MANIFEST_FILE)));
+    assert!(written.contains_key(Path::new("chain/chain.log")));
+    assert!(written.contains_key(Path::new("keys/publisher-news.sk")));
+    assert!(written.contains_key(Path::new("keys/ghost-1.sk")));
+    assert!(written.contains_key(Path::new("node-2/node.toml")));
+    assert_eq!(written, files(two.path()));
+
+    // Another seed is another devnet.
+    let three = tempfile::tempdir().expect("a directory");
+    let other = DevnetSpec {
+        seed: Some(8),
+        ..restricted_spec()
+    };
+    let manifest = init(three.path(), &other, &clock()).expect("a devnet");
+    assert_ne!(manifest.devnet_id, first.devnet_id);
+    assert_ne!(manifest.nodes[0].id, first.nodes[0].id);
+}
+
+// Every node's configuration validates, reads the devnet's chain and
+// deployment, and listens where the manifest says.
+#[test]
+fn every_written_configuration_validates() {
+    let root = tempfile::tempdir().expect("a directory");
+    let spec = DevnetSpec {
+        clock: DevnetClockKind::ChainLog,
+        ..restricted_spec()
+    };
+    let manifest = init(root.path(), &spec, &clock()).expect("a devnet");
+    assert_eq!(manifest.nodes.len(), 3);
+    for node in &manifest.nodes {
+        let path = root.path().join(&node.config);
+        let text = std::fs::read_to_string(&path).expect("the file");
+        let config = config::parse(&text, path.parent().expect("a directory"))
+            .expect("the configuration validates");
+        assert_eq!(
+            config.deployment.parameter_script_hash,
+            manifest.parameter_script().expect("a hash")
+        );
+        let ChainSection::Devnet { dir, clock, .. } = &config.chain else {
+            panic!("a devnet node")
+        };
+        assert_eq!(
+            dir.canonicalize().expect("the chain"),
+            root.path().join("chain").canonicalize().expect("the chain")
+        );
+        assert_eq!(*clock, DevnetClockKind::ChainLog);
+        assert_eq!(config.transport.listen.to_string(), node.listen);
+        // Node 1 holds the publisher key of the restricted topic.
+        assert_eq!(config.publishers.len(), usize::from(node.index == 1));
+    }
+}
+
+// A devnet of one node states that its key never published; one whose
+// slots are not a second has the waits of recovery in its slots.
+#[test]
+fn a_lone_node_starts_fresh_and_waits_are_in_slots() {
+    let root = tempfile::tempdir().expect("a directory");
+    let quick = DevnetSpec {
+        slot_ms: 250,
+        ..spec(1)
+    };
+    let manifest = init(root.path(), &quick, &clock()).expect("a devnet");
+    let path = root.path().join(&manifest.nodes[0].config);
+    let config = config::parse(
+        &std::fs::read_to_string(&path).expect("the file"),
+        path.parent().expect("a directory"),
+    )
+    .expect("valid");
+    assert!(config.recovery.fresh_start);
+    assert_eq!(config.recovery.gap_grace_ticks, 8);
+    assert_eq!(config.recovery.request_timeout_ticks, 40);
+
+    let root = tempfile::tempdir().expect("a directory");
+    let manifest = init(root.path(), &spec(2), &clock()).expect("a devnet");
+    let path = root.path().join(&manifest.nodes[0].config);
+    let text = std::fs::read_to_string(&path).expect("the file");
+    assert!(!text.contains("fresh_start"));
+    assert!(!text.contains("[recovery]"));
+}
+
+// The genesis is at the slot the clock reads; the first epoch's cutoff is
+// the slot after, so every node, ghost and topic of the genesis is in the
+// first snapshot. And no node refuses the deployment.
+#[test]
+fn every_genesis_entry_is_in_the_first_snapshot() {
+    let root = tempfile::tempdir().expect("a directory");
+    let spec = restricted_spec();
+    let manifest = init(root.path(), &spec, &clock()).expect("a devnet");
+    let mut chain = DevnetChain::open(&root.path().join("chain"), clock(), Durability::NoSync)
+        .expect("the chain");
+    let mut index = RegistryIndex::new(
+        manifest.deployment().expect("a deployment"),
+        Arc::new(CipRules),
+    );
+    let tip = chain.tip().expect("a tip");
+    assert_eq!(tip.slot, Slot(0));
+    for tx in chain
+        .transactions(&index.watched(), 0, tip.height)
+        .expect("the genesis")
+    {
+        index.apply(&tx).expect("in order");
+    }
+    // The registries are named by the parameter output: read again for them.
+    let index = {
+        let mut again = RegistryIndex::new(
+            manifest.deployment().expect("a deployment"),
+            Arc::new(CipRules),
+        );
+        let watched = index.watched();
+        for tx in chain
+            .transactions(&watched, 0, tip.height)
+            .expect("the genesis")
+        {
+            again.apply(&tx).expect("in order");
+        }
+        again
+    };
+    let view = index.view().expect("a view");
+    assert_eq!(
+        deployment_refusal(&view.parameters, NetworkKind::Devnet),
+        None
+    );
+    let schedule = EpochSchedule::from_parameters(&view.parameters).expect("a schedule");
+    assert_eq!(schedule.start_slot(EpochIndex::ZERO), Ok(Slot(4)));
+    let cutoff = cutoff_slot(
+        &schedule,
+        &view.parameters.beacon,
+        view.parameters.cutoff_margin,
+        EpochIndex::ZERO,
+    )
+    .expect("a cutoff");
+    assert_eq!(cutoff, Slot(1));
+    let id = DeploymentId::from_script_hash(manifest.parameter_script().expect("a hash"));
+    let snapshot = build_snapshot(&view, id, cutoff).expect("a snapshot");
+    assert_eq!(snapshot.nodes.len(), 5, "three nodes and two ghosts");
+    assert_eq!(snapshot.topics.len(), 2);
+    let news = manifest.topic_id("news").expect("a topic");
+    let publisher = &manifest.publishers[0];
+    assert_eq!(
+        view.topics[&news].policy,
+        DatumPolicy::Restricted([super::public_key(&publisher.public).expect("a key")].into())
+    );
+    assert_eq!(
+        load_manifest(root.path()).expect("the manifest"),
+        manifest,
+        "the manifest reads back"
+    );
+}
+
+// What `init` refuses, and that it writes nothing into a directory that
+// is not empty.
+#[test]
+fn what_init_refuses() {
+    let refused = |spec: &DevnetSpec| {
+        let root = tempfile::tempdir().expect("a directory");
+        let error = init(root.path(), spec, &clock()).expect_err("refused");
+        assert!(matches!(error, DevnetError::Spec(_)), "{error}");
+        assert!(files(root.path()).is_empty(), "nothing written");
+        error.to_string()
+    };
+    refused(&spec(0));
+    refused(&spec(65));
+    refused(&DevnetSpec {
+        topics: vec![
+            "a".parse().expect("a topic"),
+            "a:restricted".parse().expect("a topic"),
+        ],
+        ..spec(2)
+    });
+    refused(&DevnetSpec {
+        publishers: vec!["t0=0".parse().expect("a publisher")],
+        ..spec(2)
+    });
+    refused(&DevnetSpec {
+        topics: vec!["n:restricted".parse().expect("a topic")],
+        publishers: vec![PublisherSpec {
+            topic: "n".to_owned(),
+            holder: 2,
+        }],
+        ..spec(2)
+    });
+    refused(&DevnetSpec {
+        base_port: 65_535,
+        ..spec(2)
+    });
+    refused(&DevnetSpec {
+        epoch_slots: 4,
+        ..spec(2)
+    });
+
+    let root = tempfile::tempdir().expect("a directory");
+    std::fs::write(root.path().join("something"), b"here").expect("a file");
+    let error = init(root.path(), &spec(1), &clock()).expect_err("refused");
+    assert!(matches!(error, DevnetError::Exists));
+    assert!(!error.to_string().contains(&*root.path().to_string_lossy()));
+    assert_eq!(files(root.path()).len(), 1);
+}
+
+#[test]
+fn topics_and_publishers_are_read_from_the_command_line() {
+    assert_eq!(
+        "news:restricted".parse::<TopicSpec>(),
+        Ok(TopicSpec {
+            alias: "news".to_owned(),
+            policy: PolicyKind::Restricted
+        })
+    );
+    assert_eq!(
+        "t1".parse::<TopicSpec>().map(|topic| topic.policy),
+        Ok(PolicyKind::Open)
+    );
+    assert!("t1:closed".parse::<TopicSpec>().is_err());
+    assert!("".parse::<TopicSpec>().is_err());
+    assert!("a b".parse::<TopicSpec>().is_err());
+    assert_eq!(
+        "news=3".parse::<PublisherSpec>(),
+        Ok(PublisherSpec {
+            topic: "news".to_owned(),
+            holder: 3
+        })
+    );
+    assert!("news".parse::<PublisherSpec>().is_err());
+    assert!("news=x".parse::<PublisherSpec>().is_err());
+}
