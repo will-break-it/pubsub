@@ -1260,14 +1260,15 @@ proptest! {
     /// a time than the input's own length and a fixed reserve, or the
     /// fixed text of an error where that is more; five times at most. A
     /// message that is accepted costs exactly what its length, its
-    /// payload's and its signature's say. What is refused before a body was read in full
-    /// costs nothing, or that text.
+    /// payload's and its signature's say. What is refused before a body
+    /// was read in full costs nothing, or that text.
     ///
     /// Under the kinds of the two recovery responses the bounds are those
     /// of a list of messages: no request larger than the input and a
     /// sixth of it, or than the input and the reserve where that is more;
-    /// for each message the bytes could hold, three requests, and three
-    /// beside them; all of them together at most six times the input and
+    /// for each message the bytes could hold, four requests (three as it
+    /// is read, one as it is encoded again to compare), and three beside
+    /// them; all of them together at most six times the input and
     /// the text of an error. A response that is accepted costs exactly
     /// what its messages say.
     #[test]
@@ -1282,7 +1283,7 @@ proptest! {
                 "{:?}",
                 usage
             );
-            prop_assert!(usage.requests <= 3 + 3 * (len / SHORTEST_EMBEDDED), "{:?}", usage);
+            prop_assert!(usage.requests <= 3 + 4 * (len / SHORTEST_EMBEDDED), "{:?}", usage);
             prop_assert!(usage.total <= 6 * len + ERROR_TEXT, "{:?}", usage);
             if let Ok(Decoded::Message(message)) = &result {
                 prop_assert_eq!(usage, usage_of_response_as(len, &payload_lens(message)));
