@@ -746,6 +746,7 @@ fn each_runtime_error_maps_to_its_exit_code() {
     })
     .err()
     .expect("a pick count of 0 is refused");
+    #[cfg_attr(not(feature = "indexer"), allow(unused_mut))]
     let mut usage = vec![
         RuntimeError::key("node.key_file", &no_key),
         RuntimeError::ControlDirectoryOpen { mode: 0o755 },

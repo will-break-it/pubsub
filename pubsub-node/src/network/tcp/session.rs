@@ -182,18 +182,18 @@ impl Hello {
     /// copied out; a connection that is not speaking this protocol costs
     /// nothing more.
     pub(crate) fn decode(bytes: &[u8; HELLO_LEN]) -> Result<Self, SessionError> {
-        if field::<_, 0, { MAGIC.len() }>(bytes) != MAGIC {
+        if field::<HELLO_LEN, 0, { MAGIC.len() }>(bytes) != MAGIC {
             return Err(SessionError::BadMagic);
         }
-        let [version] = field::<_, VERSION_AT, 1>(bytes);
+        let [version] = field::<HELLO_LEN, VERSION_AT, 1>(bytes);
         if version != SESSION_VERSION {
             return Err(SessionError::UnsupportedVersion(version));
         }
         Ok(Self {
-            deployment: field::<_, DEPLOYMENT_AT, _>(bytes),
-            initiator: field::<_, INITIATOR_AT, _>(bytes),
-            responder: field::<_, RESPONDER_AT, _>(bytes),
-            eph_i: field::<_, EPH_I_AT, _>(bytes),
+            deployment: field::<HELLO_LEN, DEPLOYMENT_AT, DEPLOYMENT_LEN>(bytes),
+            initiator: field::<HELLO_LEN, INITIATOR_AT, PUBLIC_KEY_LEN>(bytes),
+            responder: field::<HELLO_LEN, RESPONDER_AT, PUBLIC_KEY_LEN>(bytes),
+            eph_i: field::<HELLO_LEN, EPH_I_AT, EPHEMERAL_LEN>(bytes),
         })
     }
 
@@ -314,7 +314,7 @@ fn session_id(transcript: &[u8]) -> [u8; SESSION_ID_LEN] {
     lp_into(&mut preimage, tag);
     preimage.extend_from_slice(transcript);
     let digest: [u8; 32] = Sha256::digest(&preimage).into();
-    field::<_, 0, _>(&digest)
+    field::<32, 0, SESSION_ID_LEN>(&digest)
 }
 
 /// The keys of the side in `role`.
@@ -474,8 +474,8 @@ impl Initiator {
         verifier: &dyn Verifier,
     ) -> Result<([u8; FINISH_LEN], SessionKeys), SessionError> {
         signer_is(signer, &self.hello.initiator)?;
-        let eph_r: [u8; EPHEMERAL_LEN] = field::<_, 0, _>(reply);
-        let sig_r: [u8; SIGNATURE_LEN] = field::<_, EPHEMERAL_LEN, _>(reply);
+        let eph_r: [u8; EPHEMERAL_LEN] = field::<REPLY_LEN, 0, EPHEMERAL_LEN>(reply);
+        let sig_r: [u8; SIGNATURE_LEN] = field::<REPLY_LEN, EPHEMERAL_LEN, SIGNATURE_LEN>(reply);
         let transcript = transcript(&self.hello, &eph_r);
         verify(
             verifier,
