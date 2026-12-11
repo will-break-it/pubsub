@@ -750,7 +750,7 @@ fn each_runtime_error_maps_to_its_exit_code() {
         RuntimeError::key("node.key_file", &no_key),
         RuntimeError::ControlDirectoryOpen { mode: 0o755 },
         RuntimeError::DataDirOpen { mode: 0o755 },
-        RuntimeError::TokenEnv,
+        RuntimeError::TokenEnv("chain.indexer_token_env"),
         RuntimeError::StaleRecovery,
         RuntimeError::Unsupported("not built"),
         RuntimeError::Strategy(strategy),

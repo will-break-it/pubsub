@@ -928,19 +928,44 @@ fn a_range_the_source_refuses_as_too_large_is_read_in_halved_windows() {
 /// Of the ranges `asked` in turn, those the source `refused` come at the
 /// first read, before any was answered, or right after another refused,
 /// as the window halves, or after a run of answered windows: the reader
-/// widens only then.
+/// widens only then. A range asked twice in a row, as the registries are
+/// named, is one window.
 fn assert_widened_only_after_a_run(asked: &[(u64, u64)], refused: &[(u64, u64)]) {
     let mut answered = None::<u32>;
+    let mut last = None;
     for range in asked {
+        if last == Some(range) {
+            continue;
+        }
+        last = Some(range);
         if refused.contains(range) {
             if let Some(run) = answered.filter(|run| *run > 0) {
-                assert!(run >= 4, "widened after {run} answers: {asked:?}");
+                assert!(
+                    run >= super::WIDEN_AFTER,
+                    "widened after {run} answers: {asked:?}"
+                );
             }
             answered = Some(0);
         } else {
             answered = answered.map(|run| run + 1);
         }
     }
+}
+
+// A window cut short by the target is no answer to the width: polls that
+// each find a block or two do not widen the window.
+#[test]
+fn windows_cut_short_by_the_target_do_not_widen_the_window() {
+    let mut world = dense_world();
+    world.source.script().most_txs = Some(2);
+    world.poll_at(1_000);
+    let (width, _) = world.core.window.expect("a window");
+    assert!(width > 1, "a window of more than one block");
+    for n in 0..(4 * u64::from(super::WIDEN_AFTER)) {
+        world.block(1_000 + n, Vec::new());
+        world.poll_at(1_000 + n + 1);
+    }
+    assert_eq!(world.core.window.map(|(window, _)| window), Some(width));
 }
 
 // A deep rollback met after some windows were read throws the whole read

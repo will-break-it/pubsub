@@ -169,10 +169,9 @@ pub enum RuntimeError {
     #[cfg(feature = "indexer")]
     #[error("[chain]: {0}")]
     Indexer(#[from] crate::chain::KoiosConfigError),
-    /// The environment variable `chain.token_env` names is not set, or is
-    /// not text.
-    #[error("chain.token_env names an environment variable that is not set, or not text")]
-    TokenEnv,
+    /// The environment variable the key names is not set, or is not text.
+    #[error("{0} names an environment variable that is not set, or not text")]
+    TokenEnv(&'static str),
     /// What the configuration asks for is not built in this version.
     #[error("{0}")]
     Unsupported(&'static str),
@@ -200,7 +199,7 @@ impl RuntimeError {
             Self::Key { .. }
             | Self::ControlDirectoryOpen { .. }
             | Self::DataDirOpen { .. }
-            | Self::TokenEnv
+            | Self::TokenEnv(_)
             | Self::StaleRecovery
             | Self::Unsupported(_)
             | Self::Strategy(_) => crate::cli::EXIT_USAGE,
@@ -575,24 +574,27 @@ fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
         } => {
             // Each indexer is sent its own token, if any: the first's is
             // never sent to the second, which another party may run.
-            let client = |url: &String, token_env: &Option<String>| {
+            let client = |url: &String, (key, token_env): (&'static str, &Option<String>)| {
                 let mut koios = crate::chain::KoiosConfig::new(
                     url.clone(),
                     config.deployment.network_magic.unwrap_or_default(),
                 );
                 if let Some(name) = token_env {
-                    let token = std::env::var(name).map_err(|_| RuntimeError::TokenEnv)?;
+                    let token = std::env::var(name).map_err(|_| RuntimeError::TokenEnv(key))?;
                     koios.bearer_token = Some(token);
                 }
                 Ok::<_, RuntimeError>(crate::chain::KoiosClient::new(koios)?)
             };
-            let first = client(url, token_env)?;
+            let first = client(url, ("chain.indexer_token_env", token_env))?;
             // A clone shares the genesis it read: one answers for the
             // chain, the other for the nonces.
             let (source, nonces): (Box<dyn ChainSource>, Box<dyn LedgerNonceSource>) =
                 match secondary_url {
                     Some(secondary) => {
-                        let second = client(secondary, secondary_token_env)?;
+                        let second = client(
+                            secondary,
+                            ("chain.indexer_token_env_secondary", secondary_token_env),
+                        )?;
                         (
                             Box::new(CrossChecked::new(first.clone(), second.clone())),
                             Box::new(CrossChecked::new(first, second)),

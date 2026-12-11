@@ -107,7 +107,9 @@ design documents; in short:
   before the node starts: the parameter output is first known to the
   reader, after the start (ADR 0060, W28-1, reads the clock anchor after
   the local interface is bound). The refusal comes in the poll that first
-  reads the parameters, before any epoch is given to the node; the
+  reads the parameters, before any epoch is given to the node, or in the
+  poll that reads parameters changed by a deep rollback, which may come
+  after epochs were given; the
   addresses of the registrations read in that poll are handed on before
   it, so the node may admit a session from a registered peer in the
   moment before it stops.
@@ -130,7 +132,8 @@ design documents; in short:
 - One honest indexer of two is enough to keep a node from taking a forged
   snapshot; it is not enough to keep it running: a node whose indexers
   disagree holds until they agree, and an operator who sees
-  `sources disagree` in the status has to find out which one lies.
+  `sources disagree` in the status (or, for the clock, a node that stays
+  starting) has to find out which one lies.
 - A node reads a long history in many requests where an indexer bounds its
   answers: at the first poll, and again after a deep rollback. The windows
   widen again over sparse stretches, at the cost of a refused request now

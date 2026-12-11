@@ -701,7 +701,13 @@ impl FollowerCore {
                         self.window = Some((width / 2, 0));
                         continue;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        // A refusal of one block ends the run as well.
+                        if matches!(error, Interrupted::TooLarge(_)) {
+                            self.window = Some((1, 0));
+                        }
+                        return Err(error);
+                    }
                 }
                 self.window = self.window.map(|(window, answered)| {
                     // A window cut short by the target says nothing of

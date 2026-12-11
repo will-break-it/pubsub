@@ -16,8 +16,8 @@ The same rules hold for every file:
 - **The file is at most 262,144 bytes**, is a regular file, and is UTF-8
   text. A longer file is refused before it is parsed.
 - **No secret is written in the file.** The file names the files that hold
-  secret keys and the control token, and the environment variable that
-  holds the indexer's token. It never holds any of them.
+  secret keys and the control token, and the environment variables that
+  hold the indexers' tokens. It never holds any of them.
 - **A refusal does not repeat what the file holds.** The message names the
   file, the line and the column, or the key, and says what belongs there.
   It never shows the value it found, so a key file or a token file named
@@ -120,10 +120,11 @@ choosing two indexers run by two parties is the operator's part.
 
 With a second indexer the node takes from the chain only what both
 indexers say alike: the blocks, the transactions at the registries, the
-ledger's epoch nonces, and the clock when the node first reads it. Where they differ the node holds, as
-when an indexer does not answer, and its status says that the sources
-disagree; it goes on once they agree again. It reads as far as the lower
-of the two tips.
+ledger's epoch nonces, and the clock when the node first reads it. Where
+they differ the node holds, as when an indexer does not answer, and goes
+on once they agree again. While they differ on the clock the node is
+starting; once it reads the chain, its status says that the sources
+disagree. It reads as far as the lower of the two tips.
 
 `source = "koios"` needs a build with the `indexer` feature. A build
 without it refuses the file and says so; the default build has no TLS

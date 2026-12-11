@@ -205,15 +205,31 @@ pub enum ChainKind {
     Memory,
 }
 
-/// A chain in memory that several readers share, and how many times its
-/// readers have asked for the transactions from its first block.
+/// A chain in memory that several readers share; and how many times this
+/// reader, and each reader, has asked for the transactions from its first
+/// block.
 #[derive(Clone)]
 struct SharedMemory {
     chain: Arc<Mutex<MemoryChain>>,
     from_the_first: Arc<AtomicU64>,
+    readers: Arc<Mutex<Vec<Arc<AtomicU64>>>>,
 }
 
 impl SharedMemory {
+    /// The chain for a reader of its own, counted apart.
+    fn reader(&self) -> Self {
+        let from_the_first = Arc::new(AtomicU64::new(0));
+        self.readers
+            .lock()
+            .expect("no test panics with the readers")
+            .push(Arc::clone(&from_the_first));
+        Self {
+            chain: Arc::clone(&self.chain),
+            from_the_first,
+            readers: Arc::clone(&self.readers),
+        }
+    }
+
     fn with<R>(&self, ask: impl FnOnce(&mut MemoryChain) -> R) -> R {
         ask(&mut self.chain.lock().expect("no test panics with the chain"))
     }
@@ -299,6 +315,7 @@ impl Chain {
                 Self::Memory(SharedMemory {
                     chain: Arc::new(Mutex::new(MemoryChain::new(anchor, network))),
                     from_the_first: Arc::new(AtomicU64::new(0)),
+                    readers: Arc::default(),
                 })
             }
         }
@@ -311,7 +328,7 @@ impl Chain {
                 DevnetChain::open(dir.path(), wall.clone(), Durability::NoSync)
                     .expect("the devnet opens"),
             ),
-            Self::Memory(shared) => Box::new(shared.clone()),
+            Self::Memory(shared) => Box::new(shared.reader()),
         }
     }
 
@@ -578,14 +595,21 @@ impl World {
         shared.with(|chain| chain.tip().expect("a tip").height)
     }
 
-    /// How many times the world's readers have asked a chain in memory for
-    /// the transactions from its first block: once each when it begins to
-    /// read, and again each time it reads the chain again from the start.
-    pub fn reads_from_the_first_block(&self) -> u64 {
+    /// How many times each reader of a chain in memory, in the order they
+    /// were started, has asked for the transactions from its first block:
+    /// when it begins to read, and again each time it reads the chain again
+    /// from the start.
+    pub fn reads_from_the_first_block(&self) -> Vec<u64> {
         let Chain::Memory(shared) = &self.chain else {
             panic!("a devnet is not counted by the tests");
         };
-        shared.from_the_first.load(Ordering::SeqCst)
+        shared
+            .readers
+            .lock()
+            .expect("no test panics with the readers")
+            .iter()
+            .map(|reads| reads.load(Ordering::SeqCst))
+            .collect()
     }
 
     /// A chain in memory loses its blocks above `height`; the blocks of

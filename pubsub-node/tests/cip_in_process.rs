@@ -733,9 +733,14 @@ async fn a_deep_rollback_that_changes_no_snapshot_changes_nothing() {
     world.roll_back_to(height - 4);
     world.advance_to(start_of(0) + 8).await;
     // Every reader noticed, and read the chain again from the start.
+    assert_eq!(reads.len(), world.members.len());
+    let again = world.reads_from_the_first_block();
     assert!(
-        world.reads_from_the_first_block() >= reads + world.members.len() as u64,
-        "every reader reads the chain again"
+        reads
+            .iter()
+            .zip(&again)
+            .all(|(before, after)| after > before),
+        "every reader reads the chain again: {reads:?} then {again:?}"
     );
     for member in &world.members {
         assert_eq!(member.epoch(), Some(0));
