@@ -68,6 +68,7 @@ its package.
 | [0058](0058-message-store-stream-tracking-equivocation-ceiling.md) | Message store, stream tracking and the equivocation ceiling | Accepted |
 | [0059](0059-catch-up-range-recovery-serving-persistence.md) | Catch-up, range recovery, serving budgets and persistence | Accepted |
 | [0060](0060-node-runtime-commands-configuration-local-interface.md) | Node runtime: commands, configuration and the local interface (supersedes ADR 0037 on one point: `serde_json` is a dependency of every build) | Accepted |
+| [0061](0061-local-devnet-and-process-tests.md) | Local devnet and process tests | Accepted |
 | [0063](0063-indexer-trust-cross-checking-rollback.md) | Indexer trust, cross-checking and rollback handling | Accepted |
 | [0062](0062-cip-profile-construction-and-core-accessors.md) | CIP-profile construction and core accessors | Accepted |
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |

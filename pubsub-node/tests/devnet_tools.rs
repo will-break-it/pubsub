@@ -47,7 +47,10 @@ async fn a_node_on_the_chain_log_clock_moves_when_the_log_is_ticked() {
     .await;
     assert!(read.is_ok(), "the node reads the chain");
     assert_eq!(node.node().watch_status().borrow().now_slot.0, 0);
-    assert_ne!(node.node().watch_status().borrow().phase, EpochPhase::Running);
+    assert_ne!(
+        node.node().watch_status().borrow().phase,
+        EpochPhase::Running
+    );
 
     // The first epoch starts at slot 4.
     let chain = devnet::chain_dir(root.path(), &manifest);

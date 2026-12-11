@@ -144,6 +144,12 @@ fn schedule(ledger: &DevnetLedger) -> Result<EpochSchedule, TxError> {
     EpochSchedule::from_parameters(parameters(ledger)?).map_err(|_| TxError::NoParameters)
 }
 
+/// The epoch `slot` is in under the parameters `ledger` holds; the anchor
+/// epoch before the anchor.
+pub fn epoch_now(ledger: &DevnetLedger, slot: Slot) -> Result<EpochIndex, TxError> {
+    Ok(epoch_at(&schedule(ledger)?, slot))
+}
+
 /// The epoch `slot` is in; the anchor epoch before the anchor.
 fn epoch_at(schedule: &EpochSchedule, slot: Slot) -> EpochIndex {
     schedule

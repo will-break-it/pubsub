@@ -291,3 +291,38 @@ fn topics_and_publishers_are_read_from_the_command_line() {
     assert!("news".parse::<PublisherSpec>().is_err());
     assert!("news=x".parse::<PublisherSpec>().is_err());
 }
+
+// An endpoint is host:port: an IPv4 address, a bracketed IPv6 address or
+// a host name, and a port that is not 0.
+#[test]
+fn endpoints_parse_as_host_and_port() {
+    use crate::chain::{Endpoint, HostAddr};
+    let at = |host, port| Some(Endpoint { host, port });
+    assert_eq!(
+        super::parse_endpoint("127.0.0.1:4100"),
+        at(HostAddr::V4([127, 0, 0, 1]), 4100)
+    );
+    assert_eq!(
+        super::parse_endpoint("[::1]:9"),
+        at(HostAddr::V6(std::net::Ipv6Addr::LOCALHOST.octets()), 9)
+    );
+    assert_eq!(
+        super::parse_endpoint("relay-1.example:443"),
+        at(HostAddr::Name("relay-1.example".to_owned()), 443)
+    );
+    for bad in [
+        "127.0.0.1",
+        "127.0.0.1:0",
+        "127.0.0.1:65536",
+        "::1:9",
+        "[::1]9",
+        ":9",
+        "under_score:9",
+        "[nonsense]:9",
+    ] {
+        assert_eq!(super::parse_endpoint(bad), None, "{bad}");
+    }
+    let longest = "a".repeat(255);
+    assert!(super::parse_endpoint(&format!("{longest}:1")).is_some());
+    assert_eq!(super::parse_endpoint(&format!("{longest}a:1")), None);
+}

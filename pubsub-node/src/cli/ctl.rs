@@ -1,0 +1,383 @@
+//! `pubsub-node ctl`: talks to a running node through its local interface.
+//!
+//! | Command | What it prints |
+//! | --- | --- |
+//! | `status [--watch]` | the node's status as one JSON line; with `--watch`, one per change |
+//! | `wait [--phase P] [--timeout-ms T]` | nothing: it ends when the node is in phase `P` (default `running`) |
+//! | `publish --topic T (--text X \| --hex X \| --file F) [--publisher K] [--retry-ms T]` | `{"sequence","hash","forwarded_to","duplicate"}` |
+//! | `publish-signed --message-hex X` | the same |
+//! | `subscribe [--topics T,…] [--after C]` | one JSON line per notification, until the node closes the stream |
+//! | `gaps --topic T --publisher K` | the ranges the node misses of a stream, as JSON |
+//! | `shutdown` | nothing: the node stops |
+//!
+//! The node is named by `--socket unix:<path>` or `--socket tcp:<address>`
+//! (with `--token-file`), or by `--config <node.toml>`, whose `[control]`
+//! table says where it listens. A topic and a key are 64 hexadecimal
+//! digits; a key may also be given as `pubsub1…`.
+//!
+//! Exit codes: 0 done; 1 the node could not be reached or the connection
+//! failed; 2 the command or what it names is not usable; 3 the node
+//! refused (the refusal's code is printed); 4 the deadline of `wait` or of
+//! `publish --retry-ms` passed. No message repeats a path or an address.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use super::{EXIT_FAILURE, EXIT_OK, EXIT_REFUSED, EXIT_TIMEOUT, EXIT_USAGE};
+use crate::config::{self, ControlAddr};
+use crate::control::{ClientError, ControlClient, PhaseView};
+
+/// The arguments of `ctl`.
+#[derive(clap::Args, Clone, Debug)]
+pub struct CtlArgs {
+    /// `unix:<path>` or `tcp:<address>:<port>`: where the node's local
+    /// interface listens.
+    #[arg(long, conflicts_with = "config")]
+    pub socket: Option<String>,
+    /// The file that holds the token of a TCP interface.
+    #[arg(long, conflicts_with = "config")]
+    pub token_file: Option<PathBuf>,
+    /// The node's configuration file: its `[control]` table names the
+    /// interface.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// What to ask.
+    #[command(subcommand)]
+    pub op: CtlCommand,
+}
+
+/// The payload of `publish`: exactly one of the three.
+#[derive(clap::Args, Clone, Debug)]
+#[group(required = true, multiple = false)]
+pub struct PayloadArg {
+    /// The payload as UTF-8 text.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// The payload in hexadecimal.
+    #[arg(long)]
+    pub hex: Option<String>,
+    /// A file whose bytes are the payload.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+}
+
+/// One request of `ctl`.
+#[derive(clap::Subcommand, Clone, Debug)]
+pub enum CtlCommand {
+    /// One status object as JSON; `--watch` prints one per change until interrupted.
+    Status {
+        /// Print the status again whenever it changes.
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Block until the node is in `phase` (default `running`); exit 4 on timeout.
+    Wait {
+        /// `starting`, `idle`, `running`, `overrun` or `stopped`.
+        #[arg(long, default_value = "running")]
+        phase: String,
+        /// How long to wait, in milliseconds.
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+    },
+    /// Publish bytes; prints `{"sequence":…,"hash":…,"forwarded_to":…,"duplicate":…}`.
+    Publish {
+        /// The topic, 64 hexadecimal digits.
+        #[arg(long)]
+        topic: String,
+        /// The payload.
+        #[command(flatten)]
+        payload: PayloadArg,
+        /// The publisher key to sign with, if not the node's own.
+        #[arg(long)]
+        publisher: Option<String>,
+        /// Retry while the node answers `catch_up_pending` or
+        /// `not_participating`, up to this long.
+        #[arg(long, default_value_t = 0)]
+        retry_ms: u64,
+    },
+    /// Publish an already signed message (CIP CBOR, hex).
+    PublishSigned {
+        /// The message's CBOR in hexadecimal.
+        #[arg(long)]
+        message_hex: String,
+    },
+    /// Print one JSON line per notification until interrupted.
+    Subscribe {
+        /// The topics; every topic if none.
+        #[arg(long, value_delimiter = ',')]
+        topics: Vec<String>,
+        /// The cursor to go on from.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
+    /// The ranges the node misses of a stream.
+    Gaps {
+        /// The topic.
+        #[arg(long)]
+        topic: String,
+        /// The publisher key.
+        #[arg(long)]
+        publisher: String,
+    },
+    /// Ask the node to stop.
+    Shutdown,
+}
+
+/// Why `ctl` did not do what it was asked.
+#[derive(Debug, thiserror::Error)]
+enum CtlError {
+    /// The command, or something it names, is not usable.
+    #[error("{0}")]
+    Usage(String),
+    /// The node refused.
+    #[error("the node refused: {code}: {message}")]
+    Refused { code: String, message: String },
+    /// The deadline passed.
+    #[error("{0}")]
+    Timeout(&'static str),
+    /// The node could not be reached, or the connection failed.
+    #[error("{0}")]
+    Client(ClientError),
+    /// What was asked for could not be printed.
+    #[error("cannot write to standard output: {0}")]
+    Output(std::io::Error),
+}
+
+impl From<ClientError> for CtlError {
+    fn from(error: ClientError) -> Self {
+        match error {
+            ClientError::Refused { code, message } => Self::Refused { code, message },
+            other => Self::Client(other),
+        }
+    }
+}
+
+impl CtlError {
+    const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) => EXIT_USAGE,
+            Self::Refused { .. } => EXIT_REFUSED,
+            Self::Timeout(_) => EXIT_TIMEOUT,
+            Self::Client(_) | Self::Output(_) => EXIT_FAILURE,
+        }
+    }
+}
+
+/// Runs `ctl` on a runtime of its own. What was asked for goes to `out`, a
+/// failure to `err`; the exit code is returned.
+pub fn run(args: &CtlArgs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = writeln!(
+                err,
+                "pubsub-node: cannot start the asynchronous runtime: {error}"
+            );
+            return EXIT_FAILURE;
+        }
+    };
+    match runtime.block_on(ctl(args, out)) {
+        Ok(()) => EXIT_OK,
+        Err(error) => {
+            let _ = writeln!(err, "pubsub-node: {error}");
+            error.exit_code()
+        }
+    }
+}
+
+/// Where the node listens, and the token file of a TCP interface.
+fn address(args: &CtlArgs) -> Result<(ControlAddr, Option<PathBuf>), CtlError> {
+    match (&args.socket, &args.config) {
+        (Some(socket), None) => {
+            let addr = socket
+                .parse::<ControlAddr>()
+                .map_err(|error| CtlError::Usage(format!("--socket: {error}")))?;
+            Ok((addr, args.token_file.clone()))
+        }
+        (None, Some(path)) => {
+            let config = config::load(path).map_err(|error| CtlError::Usage(error.to_string()))?;
+            Ok((config.control.listen, config.control.token_file))
+        }
+        _ => Err(CtlError::Usage(
+            "name the node with --socket or with --config".to_owned(),
+        )),
+    }
+}
+
+async fn connect(args: &CtlArgs) -> Result<ControlClient, CtlError> {
+    let (addr, token_file) = address(args)?;
+    Ok(ControlClient::connect(&addr, token_file.as_deref()).await?)
+}
+
+fn hex32(what: &str, text: &str) -> Result<[u8; 32], CtlError> {
+    let mut bytes = [0_u8; 32];
+    hex::decode_to_slice(text, &mut bytes)
+        .map(|()| bytes)
+        .map_err(|_| CtlError::Usage(format!("{what} is 64 hexadecimal digits")))
+}
+
+fn key(what: &str, text: &str) -> Result<[u8; 32], CtlError> {
+    crate::devnet::public_key(text).ok_or_else(|| {
+        CtlError::Usage(format!("{what} is a pubsub1… key or 64 hexadecimal digits"))
+    })
+}
+
+fn print(out: &mut dyn Write, value: &impl Serialize) -> Result<(), CtlError> {
+    let line = serde_json::to_string(value).expect("a reply serialises");
+    writeln!(out, "{line}")
+        .and_then(|()| out.flush())
+        .map_err(CtlError::Output)
+}
+
+fn phase(text: &str) -> Result<PhaseView, CtlError> {
+    Ok(match text {
+        "starting" => PhaseView::Starting,
+        "idle" => PhaseView::Idle,
+        "running" => PhaseView::Running,
+        "overrun" => PhaseView::Overrun,
+        "stopped" => PhaseView::Stopped,
+        _ => {
+            return Err(CtlError::Usage(
+                "a phase is starting, idle, running, overrun or stopped".to_owned(),
+            ))
+        }
+    })
+}
+
+fn payload(arg: &PayloadArg) -> Result<Vec<u8>, CtlError> {
+    match (&arg.text, &arg.hex, &arg.file) {
+        (Some(text), None, None) => Ok(text.as_bytes().to_vec()),
+        (None, Some(text), None) => {
+            hex::decode(text).map_err(|_| CtlError::Usage("--hex is hexadecimal".to_owned()))
+        }
+        (None, None, Some(path)) => std::fs::read(path)
+            .map_err(|error| CtlError::Usage(format!("--file cannot be read: {}", error.kind()))),
+        _ => Err(CtlError::Usage(
+            "the payload is one of --text, --hex and --file".to_owned(),
+        )),
+    }
+}
+
+/// The refusals after which a publication can succeed if tried again.
+const RETRIED: [&str; 2] = ["catch_up_pending", "not_participating"];
+
+async fn ctl(args: &CtlArgs, out: &mut dyn Write) -> Result<(), CtlError> {
+    match &args.op {
+        CtlCommand::Status { watch: false } => {
+            let status = connect(args).await?.status().await?;
+            print(out, &status)
+        }
+        CtlCommand::Status { watch: true } => {
+            let mut stream = connect(args).await?.watch_status().await?;
+            while let Some(status) = stream.next().await? {
+                print(out, &status)?;
+            }
+            Ok(())
+        }
+        CtlCommand::Wait {
+            phase: want,
+            timeout_ms,
+        } => {
+            let want = phase(want)?;
+            let reached = async {
+                let mut stream = connect(args).await?.watch_status().await?;
+                while let Some(status) = stream.next().await? {
+                    if status.phase == want {
+                        return Ok(());
+                    }
+                }
+                Err(CtlError::Client(ClientError::Closed))
+            };
+            tokio::time::timeout(Duration::from_millis(*timeout_ms), reached)
+                .await
+                .unwrap_or(Err(CtlError::Timeout(
+                    "the node did not reach the phase in time",
+                )))
+        }
+        CtlCommand::Publish {
+            topic,
+            payload: arg,
+            publisher,
+            retry_ms,
+        } => {
+            let topic = hex32("--topic", topic)?;
+            let publisher = publisher
+                .as_deref()
+                .map(|text| key("--publisher", text))
+                .transpose()?;
+            let bytes = payload(arg)?;
+            let answer = publish(args, topic, &bytes, publisher, *retry_ms).await?;
+            print(out, &answer)
+        }
+        CtlCommand::PublishSigned { message_hex } => {
+            let message = hex::decode(message_hex)
+                .map_err(|_| CtlError::Usage("--message-hex is hexadecimal".to_owned()))?;
+            let published = connect(args).await?.publish_signed(&message).await?;
+            print(out, &published)
+        }
+        CtlCommand::Subscribe { topics, after } => {
+            let topics = topics
+                .iter()
+                .map(|topic| hex32("a topic", topic))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut stream = connect(args)
+                .await?
+                .subscribe(&topics, Some(*after))
+                .await?;
+            while let Some(event) = stream.next().await? {
+                print(out, &event)?;
+            }
+            Ok(())
+        }
+        CtlCommand::Gaps { topic, publisher } => {
+            let topic = hex32("--topic", topic)?;
+            let publisher = key("--publisher", publisher)?;
+            let gaps = connect(args).await?.gaps(topic, publisher).await?;
+            print(out, &gaps)
+        }
+        CtlCommand::Shutdown => Ok(connect(args).await?.shutdown().await?),
+    }
+}
+
+/// Publishes, and while the node answers with a refusal that time can
+/// lift, waits for its status to change and tries again, until `retry_ms`
+/// have passed.
+async fn publish(
+    args: &CtlArgs,
+    topic: [u8; 32],
+    payload: &[u8],
+    publisher: Option<[u8; 32]>,
+    retry_ms: u64,
+) -> Result<crate::control::Published, CtlError> {
+    let mut client = connect(args).await?;
+    let first = client.publish(topic, payload, publisher).await;
+    let retried = |result: &Result<_, ClientError>| matches!(result, Err(error) if error.code().is_some_and(|code| RETRIED.contains(&code)));
+    if retry_ms == 0 || !retried(&first) {
+        return Ok(first?);
+    }
+    let again = async {
+        // Each change of the node's status (its slot moves with every
+        // tick) is a moment the refusal may have been lifted.
+        let mut status = connect(args).await?.watch_status().await?;
+        loop {
+            if status.next().await?.is_none() {
+                return Err(CtlError::Client(ClientError::Closed));
+            }
+            let result = client.publish(topic, payload, publisher).await;
+            if !retried(&result) {
+                return Ok(result?);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(retry_ms), again)
+        .await
+        .unwrap_or(Err(CtlError::Timeout(
+            "the node did not take the publication in time",
+        )))
+}

@@ -80,7 +80,10 @@ fn the_help_begins_with_what_the_program_is() {
     let help = stdout(&output);
     assert_eq!(
         help.lines().next(),
-        Some("The pubsub node: run a node, its key files, and the single-process prototype")
+        Some(
+            "The pubsub node: run a node, its key files, a local devnet, a running node's \
+             local interface, and the single-process prototype"
+        )
     );
     assert!(help.contains("Usage: pubsub-node <COMMAND>"), "{help}");
 }
@@ -762,5 +765,446 @@ beacon_bias_bits = 0
         };
         assert_eq!(status.code(), Some(0), "{status:?}");
         assert!(!root.path().join("node/data/control.sock").exists());
+    }
+}
+
+mod devnet {
+    use std::path::Path;
+
+    use super::{run, stderr, stdout};
+
+    fn text(path: &Path) -> &str {
+        path.to_str().expect("UTF-8")
+    }
+
+    /// `devnet init` with `args` in `dir`; the run must succeed.
+    fn init(dir: &Path, args: &[&str]) -> String {
+        let mut all = vec!["devnet", "init", "--dir", text(dir)];
+        all.extend_from_slice(args);
+        let output = run(&all);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        stdout(&output)
+    }
+
+    fn show(dir: &Path) -> serde_json::Value {
+        let output = run(&["devnet", "show", "--dir", text(dir), "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        serde_json::from_str(stdout(&output).trim_end()).expect("one JSON object")
+    }
+
+    fn tx(dir: &Path, args: &[&str]) -> std::process::Output {
+        let mut all = vec!["devnet", "tx", "--dir", text(dir)];
+        all.extend_from_slice(args);
+        run(&all)
+    }
+
+    // `init` prints the devnet and a line per node; a second `init` on the
+    // same directory is exit code 2, and the refusal does not repeat the
+    // path.
+    #[test]
+    fn init_twice_on_one_directory_is_exit_code_2() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("net");
+        let out = init(&dir, &["--nodes", "2", "--seed", "1", "--base-port", "0"]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].starts_with("devnet "), "{out}");
+        assert!(lines[1].starts_with("node 0 pubsub1"), "{out}");
+        assert!(lines[2].starts_with("node 1 pubsub1"), "{out}");
+
+        let again = run(&["devnet", "init", "--dir", text(&dir), "--nodes", "1"]);
+        assert_eq!(again.status.code(), Some(2));
+        assert!(stdout(&again).is_empty());
+        let err = stderr(&again);
+        assert!(err.contains("not empty"), "{err}");
+        assert!(!err.contains(text(&dir)), "{err}");
+    }
+
+    // `show --json` is one object: the manifest, the slot and epoch, and
+    // the registries as the chain holds them.
+    #[test]
+    fn show_json_parses_and_lists_the_genesis() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("net");
+        init(
+            &dir,
+            &[
+                "--nodes",
+                "2",
+                "--ghosts",
+                "1",
+                "--seed",
+                "2",
+                "--clock",
+                "chain-log",
+            ],
+        );
+        let shown = show(&dir);
+        assert_eq!(shown["tip_slot"], 0);
+        assert_eq!(shown["epoch"], 0);
+        assert_eq!(shown["manifest"]["clock"], "chain-log");
+        assert_eq!(shown["topics"].as_array().expect("topics").len(), 1);
+        assert_eq!(shown["topics"][0]["alias"], "t0");
+        let nodes = shown["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 3, "two nodes and a ghost");
+        assert_eq!(
+            nodes.iter().filter(|node| node["index"].is_null()).count(),
+            1,
+            "the ghost has no index"
+        );
+        let text = run(&["devnet", "show", "--dir", text(&dir)]);
+        assert_eq!(text.status.code(), Some(0));
+        assert!(stdout(&text)
+            .lines()
+            .any(|line| line.starts_with("topic t0 ")));
+    }
+
+    // `tick` moves a chain-log devnet's time, and is refused on a devnet
+    // of the system's clock; zero slots is not a tick.
+    #[test]
+    fn tick_moves_a_chain_log_devnet_and_is_refused_on_the_system_clock() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let log = root.path().join("log");
+        init(
+            &log,
+            &["--nodes", "1", "--clock", "chain-log", "--base-port", "0"],
+        );
+        let ticked = run(&["devnet", "tick", "--dir", text(&log), "--slots", "5"]);
+        assert_eq!(ticked.status.code(), Some(0), "{}", stderr(&ticked));
+        assert_eq!(stdout(&ticked).trim_end(), "slot 5");
+        assert_eq!(show(&log)["tip_slot"], 5);
+        let zero = run(&["devnet", "tick", "--dir", text(&log), "--slots", "0"]);
+        assert_eq!(zero.status.code(), Some(2));
+
+        let system = root.path().join("system");
+        init(&system, &["--nodes", "1", "--base-port", "0"]);
+        let refused = run(&["devnet", "tick", "--dir", text(&system), "--slots", "1"]);
+        assert_eq!(refused.status.code(), Some(2));
+        assert!(
+            stderr(&refused).contains("system's clock"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+
+    /// A one-node chain-log devnet in `root`, with a second, open topic
+    /// `news` that `create-topic` made.
+    fn with_news(root: &Path) -> std::path::PathBuf {
+        let dir = root.join("net");
+        init(
+            &dir,
+            &[
+                "--nodes",
+                "1",
+                "--seed",
+                "4",
+                "--clock",
+                "chain-log",
+                "--base-port",
+                "0",
+            ],
+        );
+        // A new topic, in the manifest under its alias.
+        let created = ok(&tx(
+            &dir,
+            &["create-topic", "--alias", "news", "--policy", "open"],
+        ));
+        assert!(created.starts_with("created topic news "), "{created}");
+        let shown = show(&dir);
+        assert_eq!(shown["manifest"]["topic"][1]["alias"], "news");
+        assert_eq!(shown["topics"].as_array().expect("topics").len(), 2);
+
+        dir
+    }
+
+    fn ok(output: &std::process::Output) -> String {
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(output));
+        stdout(output)
+    }
+
+    // A topic's transactions as `show` sees them.
+    #[test]
+    fn the_topic_transactions_change_what_show_lists() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = with_news(root.path());
+        // A restricted policy lists its publisher keys.
+        let publisher = "11".repeat(32);
+        ok(&tx(
+            &dir,
+            &[
+                "set-policy",
+                "--topic",
+                "news",
+                "--policy",
+                "restricted",
+                "--publisher",
+                &publisher,
+            ],
+        ));
+        let topic = show(&dir)["topics"]
+            .as_array()
+            .expect("topics")
+            .iter()
+            .find(|topic| topic["alias"] == "news")
+            .cloned()
+            .expect("news");
+        assert_eq!(topic["policy"], "restricted");
+        assert_eq!(topic["publishers"], serde_json::json!([publisher]));
+
+        // An end, and its withdrawal.
+        ok(&tx(
+            &dir,
+            &["announce-end", "--topic", "news", "--at-epoch", "3"],
+        ));
+        let ends = |shown: serde_json::Value| {
+            shown["topics"]
+                .as_array()
+                .expect("topics")
+                .iter()
+                .find(|topic| topic["alias"] == "news")
+                .expect("news")["ends_at"]
+                .clone()
+        };
+        assert_eq!(ends(show(&dir)), 3);
+        ok(&tx(&dir, &["cancel-end", "--topic", "news"]));
+        assert!(ends(show(&dir)).is_null());
+    }
+
+    // A node's transactions as `show` sees them; a transaction the registry
+    // would refuse is exit code 2 and writes nothing.
+    #[test]
+    fn the_node_transactions_change_what_show_lists() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = with_news(root.path());
+        // A node registered from a key file of its own, on that topic.
+        let key = root.path().join("extra.sk");
+        let generated = run(&["key", "generate", "--out", text(&key)]);
+        assert_eq!(generated.status.code(), Some(0));
+        let bech32 = stdout(&generated).lines().next().expect("a key").to_owned();
+        ok(&tx(
+            &dir,
+            &[
+                "register-node",
+                "--key",
+                text(&key),
+                "--topics",
+                "t0,news",
+                "--endpoint",
+                "127.0.0.1:4999",
+            ],
+        ));
+        let registered = |shown: &serde_json::Value| {
+            shown["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .find(|node| node["bech32"] == bech32.as_str())
+                .cloned()
+                .expect("the new node")
+        };
+        let node = registered(&show(&dir));
+        assert_eq!(node["topics"], serde_json::json!(["t0", "news"]));
+        assert_eq!(node["endpoints"], serde_json::json!(["127.0.0.1:4999"]));
+
+        // Registered twice is refused, and the log does not grow.
+        let log = dir.join("chain/chain.log");
+        let before = std::fs::read(&log).expect("the log");
+        let twice = tx(
+            &dir,
+            &["register-node", "--key", text(&key), "--topics", "t0"],
+        );
+        assert_eq!(twice.status.code(), Some(2));
+        assert_eq!(std::fs::read(&log).expect("the log"), before);
+
+        ok(&tx(
+            &dir,
+            &["update-node", "--node", &bech32, "--topics", "news"],
+        ));
+        assert_eq!(
+            registered(&show(&dir))["topics"],
+            serde_json::json!(["news"])
+        );
+
+        // A withdrawal, and a claim before its epoch, which is refused.
+        ok(&tx(&dir, &["retire-node", "--node", &bech32]));
+        assert!(!registered(&show(&dir))["claimable_from"].is_null());
+        let early = tx(&dir, &["claim-node", "--node", &bech32]);
+        assert_eq!(early.status.code(), Some(2), "{}", stderr(&early));
+    }
+}
+
+mod ctl {
+    use std::io::{BufRead, BufReader};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Stdio};
+
+    use super::{binary, run, stderr, stdout};
+
+    fn text(path: &Path) -> &str {
+        path.to_str().expect("UTF-8")
+    }
+
+    /// A node of a one-node chain-log devnet, run as a process. It stops
+    /// when its input ends, that is, when this is dropped.
+    struct Running {
+        _root: tempfile::TempDir,
+        dir: PathBuf,
+        config: PathBuf,
+        topic: String,
+        child: Child,
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn start() -> Running {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("net");
+        let output = run(&[
+            "devnet",
+            "init",
+            "--dir",
+            text(&dir),
+            "--nodes",
+            "1",
+            "--clock",
+            "chain-log",
+            "--base-port",
+            "0",
+            "--seed",
+            "5",
+        ]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(dir.join("devnet.toml")).expect("manifest"))
+                .expect("TOML");
+        let topic = manifest["topic"][0]["id"]
+            .as_str()
+            .expect("an id")
+            .to_owned();
+        let config = dir.join("node-0/node.toml");
+        let mut child = binary()
+            .args(["run", "--config", text(&config), "--exit-on-stdin-eof"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the node starts");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("its output"))
+            .read_line(&mut line)
+            .expect("the start-up line");
+        assert!(line.starts_with('{'), "{line}");
+        Running {
+            _root: root,
+            dir,
+            config,
+            topic,
+            child,
+        }
+    }
+
+    fn ctl(node: &Running, args: &[&str]) -> std::process::Output {
+        let mut all = vec!["ctl", "--config", text(&node.config)];
+        all.extend_from_slice(args);
+        run(&all)
+    }
+
+    // What `ctl` exits with: 0 done, 3 refused, 4 past its deadline, 1
+    // with no node to talk to, 2 for a command it cannot use.
+    #[test]
+    fn ctl_exit_codes_against_a_running_node() {
+        let node = start();
+
+        let status = ctl(&node, &["status"]);
+        assert_eq!(status.status.code(), Some(0), "{}", stderr(&status));
+        let view: serde_json::Value =
+            serde_json::from_str(stdout(&status).trim_end()).expect("one JSON object");
+        assert!(view.get("phase").is_some(), "{view}");
+
+        // The log stays before the first epoch: the node never runs it.
+        let waited = ctl(
+            &node,
+            &["wait", "--phase", "running", "--timeout-ms", "300"],
+        );
+        assert_eq!(waited.status.code(), Some(4), "{}", stderr(&waited));
+
+        // Before its first epoch the node takes no publication.
+        let refused = ctl(
+            &node,
+            &["publish", "--topic", &node.topic, "--text", "early"],
+        );
+        assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+        assert!(
+            stderr(&refused).contains("the node refused: "),
+            "{}",
+            stderr(&refused)
+        );
+
+        let unusable = ctl(&node, &["publish", "--topic", "zz", "--text", "x"]);
+        assert_eq!(unusable.status.code(), Some(2));
+        let unknown_phase = ctl(&node, &["wait", "--phase", "dancing"]);
+        assert_eq!(unknown_phase.status.code(), Some(2));
+
+        // Past the first epoch's start the node runs it, and publishes.
+        let ticked = run(&["devnet", "tick", "--dir", text(&node.dir), "--slots", "5"]);
+        assert_eq!(ticked.status.code(), Some(0), "{}", stderr(&ticked));
+        let running = ctl(
+            &node,
+            &["wait", "--phase", "running", "--timeout-ms", "60000"],
+        );
+        assert_eq!(running.status.code(), Some(0), "{}", stderr(&running));
+        // A lone node ends its first catch-up round when the round's
+        // time, counted in slots, has passed: the publication waits for
+        // it, and goes out once the log is ticked that far.
+        let retrying = binary()
+            .args([
+                "ctl",
+                "--config",
+                text(&node.config),
+                "publish",
+                "--topic",
+                &node.topic,
+                "--text",
+                "hello",
+                "--retry-ms",
+                "50000",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ctl starts");
+        let ticked = run(&["devnet", "tick", "--dir", text(&node.dir), "--slots", "20"]);
+        assert_eq!(ticked.status.code(), Some(0), "{}", stderr(&ticked));
+        let published = retrying.wait_with_output().expect("ctl ends");
+        assert_eq!(published.status.code(), Some(0), "{}", stderr(&published));
+        let answer: serde_json::Value =
+            serde_json::from_str(stdout(&published).trim_end()).expect("one JSON object");
+        assert_eq!(answer["sequence"], 0, "{answer}");
+
+        let shutdown = ctl(&node, &["shutdown"]);
+        assert_eq!(shutdown.status.code(), Some(0), "{}", stderr(&shutdown));
+    }
+
+    #[test]
+    fn ctl_with_no_node_is_exit_code_1_and_without_an_address_exit_code_2() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let socket = format!("unix:{}", text(&root.path().join("absent.sock")));
+        let absent = run(&["ctl", "--socket", &socket, "status"]);
+        assert_eq!(absent.status.code(), Some(1), "{}", stderr(&absent));
+        assert!(
+            !stderr(&absent).contains("absent.sock"),
+            "{}",
+            stderr(&absent)
+        );
+        let nameless = run(&["ctl", "status"]);
+        assert_eq!(nameless.status.code(), Some(2));
+        let malformed = run(&["ctl", "--socket", "tcp:", "status"]);
+        assert_eq!(malformed.status.code(), Some(2));
     }
 }

@@ -8,15 +8,18 @@
 //! | --- | --- |
 //! | `run` | runs a node of the reference implementation from its configuration file |
 //! | `key` | writes a new key file, prints the public key of one, prints a registration proof |
+//! | `devnet` | writes a local devnet, appends its registry transactions, moves its time, shows it |
+//! | `ctl` | talks to a running node through its local interface |
 //! | `prototype` | the single-process command of the prototype profile, with the flags it always had |
-//!
-//! The commands that prepare a devnet and talk to a running node are added
-//! with the parts they are made of.
 
+pub mod ctl;
+pub mod devnet;
 pub mod key;
 pub mod prototype;
 pub mod run;
 
+pub use ctl::{CtlArgs, CtlCommand};
+pub use devnet::{DevnetCommand, DevnetTxCommand};
 pub use key::KeyCommand;
 pub use prototype::PrototypeArgs;
 pub use run::RunArgs;
@@ -29,7 +32,7 @@ pub use run::RunArgs;
 #[command(
     name = "pubsub-node",
     version,
-    about = "The pubsub node: run a node, its key files, and the single-process prototype",
+    about = "The pubsub node: run a node, its key files, a local devnet, a running node's local interface, and the single-process prototype",
     long_about = None
 )]
 pub struct Cli {
@@ -46,6 +49,11 @@ pub enum Command {
     /// Node and publisher key files.
     #[command(subcommand)]
     Key(KeyCommand),
+    /// A local multi-process network on a file-backed chain.
+    #[command(subcommand)]
+    Devnet(DevnetCommand),
+    /// Talk to a running node's local interface.
+    Ctl(CtlArgs),
     /// The single-process prototype (in-memory network, mock signing).
     Prototype(Box<PrototypeArgs>),
 }
@@ -74,6 +82,16 @@ pub fn run(cli: Cli) -> u8 {
         Command::Run(args) => run::run(&args),
         Command::Key(command) => key::run(
             &command,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        ),
+        Command::Devnet(command) => devnet::run(
+            &command,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        ),
+        Command::Ctl(args) => ctl::run(
+            &args,
             &mut std::io::stdout().lock(),
             &mut std::io::stderr().lock(),
         ),

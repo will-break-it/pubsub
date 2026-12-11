@@ -38,6 +38,7 @@
 pub mod ledger;
 pub mod log_clock;
 pub mod tx;
+pub mod writer;
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
@@ -66,6 +67,7 @@ use crate::{Ed25519Signer, PublicKey};
 pub use ledger::DevnetLedger;
 pub use log_clock::{tick, LogClock};
 pub use tx::TxError;
+pub use writer::Writer;
 
 /// The manifest's name in a devnet's directory.
 pub const MANIFEST_FILE: &str = "devnet.toml";
@@ -167,7 +169,7 @@ impl FromStr for PublisherSpec {
 
 /// An alias is 1 to 32 letters, digits, `-` and `_`, and is not 64
 /// hexadecimal digits, which name a topic by its identifier.
-fn check_alias(alias: &str) -> Result<(), String> {
+pub(crate) fn check_alias(alias: &str) -> Result<(), String> {
     if alias.is_empty()
         || alias.len() > MAX_ALIAS_LEN
         || !alias
@@ -569,8 +571,9 @@ pub enum DevnetError {
 }
 
 impl From<ChainError> for DevnetError {
+    /// The chain's refusal, without the path its message may hold.
     fn from(error: ChainError) -> Self {
-        Self::Chain(error.to_string())
+        Self::Chain(crate::runtime::describe_chain_error(&error))
     }
 }
 
@@ -757,10 +760,48 @@ pub fn init(
         nodes: manifest_nodes,
         publishers: manifest_publishers,
     };
-    let text = toml::to_string(&manifest)
-        .map_err(|_| DevnetError::Manifest("the manifest cannot be written"))?;
-    fs::write(dir.join(MANIFEST_FILE), text).map_err(io("the manifest cannot be written"))?;
+    save_manifest(dir, &manifest)?;
     Ok(manifest)
+}
+
+/// Writes `manifest` as the manifest of the devnet in `dir`: into a
+/// temporary file first, which then takes the manifest's place, so that a
+/// reader finds the old manifest or the new one.
+pub fn save_manifest(dir: &Path, manifest: &Manifest) -> Result<(), DevnetError> {
+    let io = |what: &'static str| move |source| DevnetError::Io { what, source };
+    let text = toml::to_string(manifest)
+        .map_err(|_| DevnetError::Manifest("the manifest cannot be written"))?;
+    let temporary = dir.join(format!("{MANIFEST_FILE}.new"));
+    fs::write(&temporary, text).map_err(io("the manifest cannot be written"))?;
+    fs::rename(&temporary, dir.join(MANIFEST_FILE)).map_err(io("the manifest cannot be written"))
+}
+
+/// An endpoint given as `host:port`: an IPv4 address, an IPv6 address in
+/// brackets, or a host name of letters, digits, `-` and `.`; the port is
+/// not 0.
+#[must_use]
+pub fn parse_endpoint(text: &str) -> Option<Endpoint> {
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (inside, port) = rest.split_once("]:")?;
+        let address: std::net::Ipv6Addr = inside.parse().ok()?;
+        (HostAddr::V6(address.octets()), port)
+    } else {
+        let (host, port) = text.rsplit_once(':')?;
+        let host = if let Ok(address) = host.parse::<std::net::Ipv4Addr>() {
+            HostAddr::V4(address.octets())
+        } else if (1..=255).contains(&host.len())
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+        {
+            HostAddr::Name(host.to_owned())
+        } else {
+            return None;
+        };
+        (host, port)
+    };
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    Some(Endpoint { host, port })
 }
 
 /// The keys of a devnet.

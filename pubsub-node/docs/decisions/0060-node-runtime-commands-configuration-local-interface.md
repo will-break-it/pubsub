@@ -666,6 +666,11 @@ within `recovery/` and no path; and `RuntimeError::StaleRecovery` (exit
 2), for a node with `persistence = "off"` on a data directory where an
 earlier run kept a cursor (W35-8).
 
+*Since WP29*: the chain-log clock is built and no longer refused
+(`chain.devnet_clock = "chain-log"`, ADR 0061): `run` opens the devnet
+with `LogClock`, whose time is the slot of the last record of the chain's
+log. `devnet` and `ctl` are commands of the binary (ADR 0061).
+
 ## Consequences
 
 - An operator's mistake in a file stops the node at start with the key

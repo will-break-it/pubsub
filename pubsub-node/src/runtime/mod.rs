@@ -277,7 +277,7 @@ fn describe_key_error(error: &KeyFileError) -> String {
 }
 
 /// What went wrong with the chain source, without a path.
-fn describe_chain_error(error: &ChainError) -> String {
+pub(crate) fn describe_chain_error(error: &ChainError) -> String {
     match error {
         // The message of an error of the devnet's files names the file,
         // and so may a source's word that its data is not what it should
