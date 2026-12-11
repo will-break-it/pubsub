@@ -149,12 +149,21 @@ beacon_bias_bits = 0
     /// epoch a little after now, an open topic, and the registrations of
     /// `nodes`, each at the address given beside it. Returns the topic.
     fn deploy(&mut self, nodes: &[(u8, SocketAddr)]) -> [u8; 32] {
+        self.deploy_with(nodes, |_| {})
+    }
+
+    /// [`Devnet::deploy`], with the parameters as `change` leaves them.
+    fn deploy_with(
+        &mut self,
+        nodes: &[(u8, SocketAddr)],
+        change: impl FnOnce(&mut ParametersDatum),
+    ) -> [u8; 32] {
         let seed = OutputRef {
             tx_id: [0x01; 32],
             index: 0,
         };
         let topic = topic_id::derive(&seed);
-        let parameters = ParametersDatum {
+        let mut parameters = ParametersDatum {
             node_registry: NODES,
             topic_registry: TOPICS,
             t_epoch: EPOCH_SLOTS,
@@ -171,6 +180,7 @@ beacon_bias_bits = 0
                 lead: 2,
             },
         };
+        change(&mut parameters);
         let entry = TopicDatum {
             topic_id: topic,
             owner: Credential::Key([0x0e; 28]),
@@ -780,6 +790,7 @@ fn each_runtime_error_maps_to_its_exit_code() {
         (StopReason::StdinClosed, 0),
         (StopReason::ControlRequest, 0),
         (StopReason::EventLoopStopped, 1),
+        (StopReason::DeploymentRefused, 2),
     ] {
         assert_eq!(reason.exit_code(), code, "{reason:?}");
     }
@@ -1009,5 +1020,30 @@ async fn a_node_that_keeps_nothing_does_not_start_on_kept_cursors() {
     let node = runtime::start(devnet.config(0))
         .await
         .expect("it starts keeping nothing");
+    node.shutdown().await;
+}
+
+// A deployment whose least notice is below the longest lead of a
+// registration cutoff is refused once the chain reader reads it: the node
+// stops with exit code 2 and says why, naming no path. One whose least
+// notice equals the lead is taken, as every other test here shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deployment_the_node_does_not_take_part_in_stops_it() {
+    let mut devnet = Devnet::new();
+    let mut node = runtime::start(devnet.config(0)).await.expect("it starts");
+    // The beacon's lead is 2 slots and the margin 3: the longest lead of a
+    // cutoff is 5 slots.
+    devnet.deploy_with(&[(0, node.listen_addr())], |parameters| {
+        parameters.min_notice = 4;
+    });
+    let reason = tokio::time::timeout(PATIENCE, node.wait(false))
+        .await
+        .expect("the node stops");
+    assert_eq!(reason, StopReason::DeploymentRefused);
+    assert_eq!(reason.exit_code(), 2);
+    let refusal = node.refusal().expect("a reason");
+    assert!(refusal.contains("least notice of 4 slots"), "{refusal}");
+    assert!(refusal.contains("5 slots"), "{refusal}");
+    assert!(!refusal.contains(&*devnet.node_dir(0).to_string_lossy()));
     node.shutdown().await;
 }

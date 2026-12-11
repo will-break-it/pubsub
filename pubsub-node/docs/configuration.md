@@ -117,6 +117,13 @@ case, and a port that is not written is the port of the scheme (443 for
 The node cannot tell whether two different addresses lead to one server:
 choosing two indexers run by two parties is the operator's part.
 
+With a second indexer the node takes from the chain only what both
+indexers say alike: the blocks, the transactions at the registries, the
+clock and the ledger's epoch nonces. Where they differ the node holds, as
+when an indexer does not answer, and its status says that the sources
+disagree; it goes on once they agree again. It reads as far as the lower
+of the two tips.
+
 `source = "koios"` needs a build with the `indexer` feature. A build
 without it refuses the file and says so; the default build has no TLS
 stack and reads a devnet only.

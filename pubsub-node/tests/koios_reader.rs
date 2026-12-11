@@ -2953,3 +2953,31 @@ proptest! {
         prop_assert_eq!(read.as_ref().ok(), Some(&expected), "{:?}", read);
     }
 }
+
+// The descriptor of the recorded preview network is no mismatch: ledger
+// epochs of 86,400 slots, a window of ⌈4 · 432 / 0.05⌉ = 34,560 slots, and
+// an origin that places the recorded tip in ledger epoch 811 at its slot
+// 199. Another window, or an origin a slot off, is one.
+#[test]
+fn a_ledger_descriptor_is_compared_with_the_genesis_and_the_tip() {
+    let stub = Stub::serve(from_fixtures);
+    let mut client = stub.client();
+    let tip = recorded_tip().slot.0;
+    let descriptor = |zero_slot, stabilisation_window| BeaconSource::LedgerEpochNonce {
+        zero_epoch: 0,
+        zero_slot,
+        epoch_length: 86_400,
+        stabilisation_window,
+    };
+    let origin = tip - 811 * 86_400 - 199;
+    assert_eq!(
+        client
+            .beacon_mismatch(&descriptor(origin, 34_560))
+            .expect("asked"),
+        None
+    );
+    for wrong in [descriptor(origin, 129_600), descriptor(origin + 1, 34_560)] {
+        let mismatch = client.beacon_mismatch(&wrong).expect("asked");
+        assert!(mismatch.is_some(), "{wrong:?}");
+    }
+}

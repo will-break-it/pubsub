@@ -652,3 +652,127 @@ async fn a_node_registered_after_the_cutoff_takes_part_from_the_next_epoch() {
         })
         .await;
 }
+
+// ---- the ledger's beacon ---------------------------------------------------------------
+
+/// The randomness of epoch `epoch` under the ledger's beacon, whose ledger
+/// epoch has the nonce `nonce`, computed apart from any node.
+fn ledger_eta(nonce: [u8; 32], epoch: u64) -> pubsub_node::epoch::EpochRandomness {
+    pubsub_node::epoch::derive_eta_ledger(&common::cip::PARAMS, &nonce, EpochIndex::new(epoch))
+}
+
+// Five nodes on a chain of a Cardano network, whose deployment takes its
+// randomness from the ledger's epoch nonces, with the least notice equal
+// to the longest lead of a cutoff. Epochs 0 and 1 start in ledger epoch
+// 0, whose nonce is had: the nodes run them with randomness of that
+// nonce. Epoch 2 starts in ledger epoch 1, whose nonce the source does
+// not report yet: the beacon says not yet, and the nodes keep epoch 1 a
+// while past its end. Once the nonce is there they install epoch 2, with
+// randomness of it.
+#[tokio::test(start_paused = true)]
+async fn with_the_ledger_beacon_the_nodes_wait_at_a_ledger_epoch_boundary_for_its_nonce() {
+    const FIRST: [u8; 32] = [0x10; 32];
+    const SECOND: [u8; 32] = [0x11; 32];
+    let mut world = World::with_ledger_beacon();
+    world.set_ledger_nonce(0, FIRST);
+    world.advance_to(1).await;
+    world.deploy(DatumPolicy::Open, &FIVE);
+    for n in FIVE {
+        world.start_node(n).await;
+    }
+    world.advance_to(start_of(0) - 1).await;
+    for epoch in [0, 1] {
+        world
+            .until(
+                "the full mesh of an epoch of ledger epoch 0",
+                SOON + EPOCH_SLOTS,
+                |world| world.full_mesh(epoch, &FIVE),
+            )
+            .await;
+        for member in &world.members {
+            let context = member.node.epoch_context().expect("in an epoch");
+            assert_eq!(context.randomness, ledger_eta(FIRST, epoch));
+        }
+    }
+
+    // Ledger epoch 1 begins at slot 50, epoch 2 at slot 60.
+    world.advance_to(start_of(2) + 2).await;
+    for member in &world.members {
+        assert_eq!(member.epoch(), Some(1));
+        assert!(
+            matches!(member.node.epoch_status().phase, EpochPhase::Overrun { .. }),
+            "{:?}",
+            member.node.epoch_status().phase
+        );
+    }
+
+    world.set_ledger_nonce(1, SECOND);
+    world
+        .until("the full mesh of epoch 2", SOON, |world| {
+            world.full_mesh(2, &FIVE)
+        })
+        .await;
+    assert!(world.slot() < start_of(3));
+    for member in &world.members {
+        let context = member.node.epoch_context().expect("in epoch 2");
+        assert_eq!(context.randomness, ledger_eta(SECOND, 2));
+    }
+}
+
+// ---- a rollback deeper than the confirmation depth ----------------------------------------
+
+// The chain loses its last blocks, all of them empty and after the
+// cutoff of the running epoch: the history read again holds the same
+// snapshot, and the nodes go on in their epoch and into the next.
+#[tokio::test(start_paused = true)]
+async fn a_deep_rollback_that_changes_no_snapshot_changes_nothing() {
+    let mut world = meshed(ChainKind::Memory, DatumPolicy::Open).await;
+    world.advance_to(start_of(0) + 4).await;
+    let height = world.chain_height();
+    world.roll_back_to(height - 4);
+    world.advance_to(start_of(0) + 8).await;
+    for member in &world.members {
+        assert_eq!(member.epoch(), Some(0));
+        assert_eq!(member.node.epoch_status().phase, EpochPhase::Running);
+    }
+    world
+        .until("the full mesh of epoch 1", SOON + EPOCH_SLOTS, |world| {
+            world.full_mesh(1, &FIVE)
+        })
+        .await;
+}
+
+// The chain loses the block that registered node 5 before the cutoff of
+// epoch 0, in which the nodes run: the snapshot of epoch 0 read again is
+// another, and every node stops. The next epoch is read from the chain
+// as it is, and the nodes take part in it.
+#[tokio::test(start_paused = true)]
+async fn a_deep_rollback_that_changes_the_running_snapshot_stops_the_node_until_the_next_epoch() {
+    let mut world = world(ChainKind::Memory, DatumPolicy::Open, &FIVE, &FIVE).await;
+    world.advance_to(2).await;
+    let before = world.chain_height();
+    world.register(5);
+    world.advance_to(start_of(0) + 1).await;
+    world
+        .until("every node in epoch 0", SOON, |world| {
+            world.members.iter().all(|member| {
+                member.epoch() == Some(0) && member.node.epoch_status().phase == EpochPhase::Running
+            })
+        })
+        .await;
+    world.roll_back_to(before);
+    world
+        .until("every node stopped", SOON, |world| {
+            world.members.iter().all(|member| {
+                matches!(member.node.epoch_status().phase, EpochPhase::Stopped { .. })
+            })
+        })
+        .await;
+    assert!(world.slot() < start_of(1));
+
+    world
+        .until("the full mesh of epoch 1", SOON + EPOCH_SLOTS, |world| {
+            world.full_mesh(1, &FIVE)
+        })
+        .await;
+}

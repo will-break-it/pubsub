@@ -49,7 +49,8 @@ use pubsub_node::chain::{
 use pubsub_node::cip::registration::sign_proof;
 use pubsub_node::cip::topic_id;
 use pubsub_node::epoch::{
-    derive_eta_deterministic, slot_ticker, EpochRandomness, ManualClock, SlotClock, WallClock,
+    derive_eta_deterministic, slot_ticker, EpochRandomness, LedgerNonceSource, ManualClock,
+    SlotClock, WallClock,
 };
 use pubsub_node::recovery::{Delivery, NoPersistence, RecoveryPersistence, RestoredRecovery};
 use pubsub_node::runtime::NotificationHub;
@@ -126,6 +127,31 @@ pub fn profile() -> Profile {
     })
 }
 
+/// The ledger of [`World::with_ledger_beacon`]: ledger epochs of 40 slots
+/// from slot 10, where ledger epoch 0 starts, and a nonce fixed 4 slots
+/// before its ledger epoch. The epochs 0 and 1 start in ledger epoch 0
+/// (cutoff `10 − 4 − 3 = 3`), the epochs 2 and 3 in ledger epoch 1 (cutoff
+/// 43), the epochs 4 and 5 in ledger epoch 2 (cutoff 83).
+pub const LEDGER_ZERO_SLOT: u64 = 10;
+pub const LEDGER_EPOCH_SLOTS: u64 = 40;
+pub const LEDGER_WINDOW: u64 = 4;
+
+/// The parameters of a deployment with the ledger's beacon, the margin at
+/// its floor, `⌈3 · 4 / 4⌉ = 3`, and the least notice equal to the longest
+/// lead of a cutoff, `39 + 4 + 3 = 46`.
+pub fn ledger_parameters() -> ParametersDatum {
+    ParametersDatum {
+        min_notice: LEDGER_EPOCH_SLOTS - 1 + LEDGER_WINDOW + CUTOFF_MARGIN,
+        beacon: BeaconSource::LedgerEpochNonce {
+            zero_epoch: 0,
+            zero_slot: LEDGER_ZERO_SLOT,
+            epoch_length: LEDGER_EPOCH_SLOTS,
+            stabilisation_window: LEDGER_WINDOW,
+        },
+        ..parameters()
+    }
+}
+
 fn parameters() -> ParametersDatum {
     ParametersDatum {
         node_registry: NODES,
@@ -188,6 +214,12 @@ impl SharedMemory {
     }
 }
 
+impl LedgerNonceSource for SharedMemory {
+    fn ledger_epoch_nonce(&mut self, ledger_epoch: u64) -> Result<Option<[u8; 32]>, ChainError> {
+        self.with(|chain| chain.ledger_epoch_nonce(ledger_epoch))
+    }
+}
+
 impl ChainSource for SharedMemory {
     fn network(&self) -> NetworkKind {
         self.with(|chain| chain.network())
@@ -231,7 +263,7 @@ enum Chain {
 }
 
 impl Chain {
-    fn new(kind: ChainKind, wall: &Arc<ManualClock>) -> Self {
+    fn new(kind: ChainKind, wall: &Arc<ManualClock>, network: NetworkKind) -> Self {
         match kind {
             ChainKind::Devnet => {
                 let dir = tempfile::tempdir().expect("a temporary directory");
@@ -257,8 +289,7 @@ impl Chain {
                     slot_length_ms: SLOT_MS,
                 };
                 Self::Memory(SharedMemory(Arc::new(Mutex::new(MemoryChain::new(
-                    anchor,
-                    NetworkKind::Devnet,
+                    anchor, network,
                 )))))
             }
         }
@@ -272,6 +303,15 @@ impl Chain {
                     .expect("the devnet opens"),
             ),
             Self::Memory(shared) => Box::new(shared.clone()),
+        }
+    }
+
+    /// Where a reader reads the ledger epoch nonces: a chain in memory
+    /// holds them; a devnet has none.
+    fn nonces(&self) -> Option<Box<dyn LedgerNonceSource>> {
+        match self {
+            Self::Devnet { .. } => None,
+            Self::Memory(shared) => Some(Box::new(shared.clone())),
         }
     }
 
@@ -478,12 +518,30 @@ pub struct World {
     topic: Option<[u8; 32]>,
     /// The output that holds the topic's entry now.
     topic_output: Option<OutputRef>,
+    /// The parameters [`World::deploy`] puts on the chain.
+    parameters: ParametersDatum,
 }
 
 impl World {
     /// A world whose chain has no block and whose wall clock reads the
     /// first millisecond of slot 0.
     pub fn new(kind: ChainKind) -> Self {
+        Self::on(kind, NetworkKind::Devnet, parameters())
+    }
+
+    /// A world on a chain in memory of a Cardano network, whose deployment
+    /// has the ledger's beacon ([`ledger_parameters`]). No ledger epoch
+    /// has a nonce until the test sets one
+    /// ([`World::set_ledger_nonce`]).
+    pub fn with_ledger_beacon() -> Self {
+        Self::on(
+            ChainKind::Memory,
+            NetworkKind::Cardano { magic: 2 },
+            ledger_parameters(),
+        )
+    }
+
+    fn on(kind: ChainKind, network: NetworkKind, parameters: ParametersDatum) -> Self {
         let wall = Arc::new(ManualClock::new(SYSTEM_START_MS));
         let clock = SlotClock::new(ClockAnchor {
             slot: Slot(0),
@@ -492,14 +550,42 @@ impl World {
         })
         .expect("slots of a second");
         Self {
-            chain: Chain::new(kind, &wall),
+            chain: Chain::new(kind, &wall, network),
             wall,
             clock,
             network: Arc::new(InMemoryNetwork::new()),
             members: Vec::new(),
             topic: None,
             topic_output: None,
+            parameters,
         }
+    }
+
+    /// The height of the tip of a chain in memory.
+    pub fn chain_height(&self) -> u64 {
+        let Chain::Memory(shared) = &self.chain else {
+            panic!("a devnet is not rolled back by the tests");
+        };
+        shared.with(|chain| chain.tip().expect("a tip").height)
+    }
+
+    /// A chain in memory loses its blocks above `height`; the blocks of
+    /// the slots to come are put on what is left. Every reader finds the
+    /// chain shorter than what it read: a rollback deeper than any
+    /// confirmation depth the world's followers keep.
+    pub fn roll_back_to(&mut self, height: u64) {
+        let Chain::Memory(shared) = &self.chain else {
+            panic!("a devnet is not rolled back by the tests");
+        };
+        shared.with(|chain| chain.rollback_to(height));
+    }
+
+    /// The nonce of ledger epoch `ledger_epoch` is `nonce` from now on.
+    pub fn set_ledger_nonce(&mut self, ledger_epoch: u64, nonce: [u8; 32]) {
+        let Chain::Memory(shared) = &self.chain else {
+            panic!("a devnet has no ledger epochs");
+        };
+        shared.with(|chain| chain.set_ledger_nonce(ledger_epoch, nonce));
     }
 
     /// Where the chain is kept, if it is a devnet's.
@@ -561,7 +647,7 @@ impl World {
         };
         self.topic = Some(topic_id::derive(&seed));
         let mut outputs = vec![
-            pays(PARAMS, 2, encode_parameters(&parameters())),
+            pays(PARAMS, 2, encode_parameters(&self.parameters)),
             self.topic_entry(policy),
         ];
         outputs.extend(nodes.iter().map(|n| self.registration(*n)));
@@ -663,7 +749,7 @@ impl World {
                 prepare_ahead: 1,
             },
             Arc::new(CipRules),
-            None,
+            self.chain.nonces(),
         );
         let book = AddressBook::default();
         let loop_book = book.clone();
