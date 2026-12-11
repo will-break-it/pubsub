@@ -8,11 +8,14 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use common::procnet::{active_links, ProcNet};
 use pubsub_node::chain::DatumPolicy;
 use pubsub_node::config::DevnetClockKind;
-use pubsub_node::control::{ChainView, OriginView, PhaseView, SourceView, StatusView, StreamEvent};
+use pubsub_node::control::{
+    ChainView, OriginView, PhaseView, ReasonView, SourceView, StatusView, StreamEvent,
+};
 use pubsub_node::devnet::{tx, DevnetSpec};
 use pubsub_node::epoch::EpochIndex;
 
@@ -721,4 +724,387 @@ async fn wall_clock_smoke() {
             .all(|status| status.epoch.as_ref().is_some_and(|line| line.index > epoch))
     })
     .await;
+}
+
+// ---- recovery across processes (WP36) -------------------------------------------------
+
+/// A message on `topic` signed by `signer` under the devnet's deployment,
+/// in the CBOR form `publish_signed` takes.
+fn signed(
+    net: &ProcNet,
+    signer: &pubsub_node::Ed25519Signer,
+    topic: [u8; 32],
+    sequence: u64,
+    parent: Option<[u8; 32]>,
+    payload: &[u8],
+) -> Vec<u8> {
+    use pubsub_node::Signer as _;
+    let mut script = [0; 28];
+    hex::decode_to_slice(&net.manifest.parameter_script_hash, &mut script)
+        .expect("the parameter script's hash");
+    let profile = pubsub_node::Profile::Cip(pubsub_node::CipProfile {
+        deployment: pubsub_node::DeploymentId::from_script_hash(script),
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970");
+    let plain = pubsub_node::PlainMessage {
+        topic: pubsub_node::TopicId::from_id(topic),
+        publisher_id: pubsub_node::PublisherId::new(signer.public_key()),
+        parent_hash: parent.map(pubsub_node::MessageHash::new),
+        sequence,
+        timestamp: pubsub_node::Timestamp::from_millis(
+            u64::try_from(now.as_millis()).expect("a time"),
+        ),
+        payload: pubsub_node::MessagePayload::Opaque(Arc::from(payload)),
+    };
+    let message = profile
+        .sign_message(signer, plain)
+        .expect("a message with a CIP form");
+    pubsub_node::control::codec::message_to_cbor(&message).expect("a CBOR form")
+}
+
+/// The sequence numbers of the messages node `i` holds of a stream, read
+/// page after page.
+async fn held(net: &ProcNet, i: usize, topic: [u8; 32], publisher: [u8; 32]) -> Vec<u64> {
+    let mut client = net.client(i).await;
+    let mut held = Vec::new();
+    let mut from = 0;
+    loop {
+        let page = client
+            .messages(topic, publisher, from, u64::MAX)
+            .await
+            .expect("the messages");
+        for cbor in &page.messages {
+            let message = pubsub_node::control::codec::message_from_cbor(&cbor.0)
+                .expect("a message in its CBOR form");
+            held.push(message.plain.sequence);
+        }
+        match page.next {
+            Some(rest) => from = rest,
+            None => return held,
+        }
+    }
+}
+
+// A node that was down while messages were published is told, once
+// restarted, of what it misses, and fills it: the head first, then the
+// gap below it, its messages marked late, and the gap closed. In the end
+// it holds what the others hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crash_and_catch_up() {
+    let mut net = ProcNet::create(spec(4, 60));
+    let topic = net.topic("t0");
+    let publisher = net.id(0);
+    net.start_all().await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1, 2, 3]).await;
+    let mut three = net.stream(3, &[topic]).await;
+    let m0 = net.publish(0, topic, b"m0", None).await;
+    three.message(&mut net, m0.hash.0).await;
+
+    net.kill(3).await;
+    let mut others = vec![net.stream(1, &[topic]).await, net.stream(2, &[topic]).await];
+    let m1 = net.publish(0, topic, b"m1", None).await;
+    let m2 = net.publish(0, topic, b"m2", None).await;
+    for stream in &mut others {
+        stream.message(&mut net, m2.hash.0).await;
+    }
+
+    // Restarted with nothing kept, it misses 0 and 1 below the head.
+    net.start(3).await;
+    let mut three = net.stream(3, &[topic]).await;
+    let head = three.message(&mut net, m2.hash.0).await;
+    assert!(matches!(
+        message(&head).source,
+        SourceView::CatchUp | SourceView::Dissemination
+    ));
+    let detected = three
+        .until(&mut net, "the gap below the head", |event| {
+            matches!(event, StreamEvent::GapDetected { first, last, .. } if *first <= 1 && *last >= 1)
+        })
+        .await;
+    let StreamEvent::GapDetected { first, last, .. } = detected else {
+        unreachable!()
+    };
+    assert_eq!((first, last), (0, 1), "nothing kept: 0 is missing too");
+    let late = three.message(&mut net, m1.hash.0).await;
+    assert!(message(&late).late);
+    three.message(&mut net, m0.hash.0).await;
+    three
+        .until(
+            &mut net,
+            "the gap closed",
+            |event| matches!(event, StreamEvent::GapUpdated { after, .. } if after.is_empty()),
+        )
+        .await;
+    assert_eq!(held(&net, 3, topic, publisher).await, vec![0, 1, 2]);
+    assert_eq!(held(&net, 1, topic, publisher).await, vec![0, 1, 2]);
+    assert!(net
+        .client(3)
+        .await
+        .gaps(topic, publisher)
+        .await
+        .expect("the gaps")
+        .is_empty());
+}
+
+// The last message of a stream, published while a node was down and never
+// followed by another, reaches the node once restarted, by catch-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missed_final_publication() {
+    let mut net = ProcNet::create(spec(4, 61));
+    let topic = net.topic("t0");
+    net.start_all().await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1, 2, 3]).await;
+    net.kill(3).await;
+    let mut one = net.stream(1, &[topic]).await;
+    let last = net.publish(0, topic, b"the last word", None).await;
+    one.message(&mut net, last.hash.0).await;
+    net.start(3).await;
+    let mut three = net.stream(3, &[topic]).await;
+    let got = three.message(&mut net, last.hash.0).await;
+    assert_eq!(message(&got).source, SourceView::CatchUp);
+}
+
+// A publisher killed and restarted on what it kept goes on with its
+// stream at once: the next sequence number, its last message the parent,
+// and no node sees an equivocation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publisher_restart_keeps_sequence() {
+    let mut net = ProcNet::create(spec(3, 62));
+    let topic = net.topic("t0");
+    net.persist(0, "tracker-and-bodies");
+    net.start_all().await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let mut watchers = vec![net.stream(1, &[topic]).await, net.stream(2, &[topic]).await];
+    let mut last = None;
+    for k in 0..3_u64 {
+        let sent = net
+            .publish(0, topic, format!("m{k}").as_bytes(), None)
+            .await;
+        assert_eq!(sent.sequence, k);
+        last = Some(sent);
+    }
+    let last = last.expect("three messages");
+    for stream in &mut watchers {
+        stream.message(&mut net, last.hash.0).await;
+    }
+    net.kill(0).await;
+    net.start(0).await;
+    net.await_status("node 0 runs again", false, |all| {
+        all[0].is_some_and(|status| status.phase == PhaseView::Running)
+    })
+    .await;
+    // Taken at once, with no round to wait for and no slot passing.
+    let resumed = net
+        .client(0)
+        .await
+        .publish(topic, b"m3", None)
+        .await
+        .expect("the publication is taken at once");
+    assert_eq!(resumed.sequence, 3);
+    // Its links re-form; the next message reaches the others, and so does
+    // the one before it, whether by its links or by recovery.
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let after = net.publish(0, topic, b"m4", None).await;
+    assert_eq!(after.sequence, 4);
+    for stream in &mut watchers {
+        let got = stream.message(&mut net, resumed.hash.0).await;
+        assert_eq!(message(&got).parent.0, last.hash.0);
+        stream.message(&mut net, after.hash.0).await;
+        assert!(!stream
+            .seen()
+            .iter()
+            .any(|event| matches!(event, StreamEvent::Equivocation { .. })));
+    }
+}
+
+// Restarted with nothing kept, a publisher numbers nothing until its
+// peers have shown it its stream, and then goes on after its last
+// message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publisher_restart_without_persistence_catches_up_first() {
+    let mut net = ProcNet::create(spec(3, 63));
+    let topic = net.topic("t0");
+    net.start_all().await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let mut one = net.stream(1, &[topic]).await;
+    let mut last = None;
+    for k in 0..3_u64 {
+        last = Some(
+            net.publish(0, topic, format!("m{k}").as_bytes(), None)
+                .await,
+        );
+    }
+    let last = last.expect("three messages");
+    one.message(&mut net, last.hash.0).await;
+    net.kill(0).await;
+    net.start(0).await;
+    let resumed = net.publish(0, topic, b"m3", None).await;
+    assert_eq!(resumed.sequence, 3);
+    let got = one.message(&mut net, resumed.hash.0).await;
+    assert_eq!(message(&got).parent.0, last.hash.0);
+    assert!(!one
+        .seen()
+        .iter()
+        .any(|event| matches!(event, StreamEvent::Equivocation { .. })));
+}
+
+// Two messages signed by one key for one sequence number, handed to two
+// nodes, are both delivered everywhere, the second marked as conflicting,
+// and every node gives both as evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn equivocation_is_delivered_with_its_evidence() {
+    let mut net = ProcNet::create(DevnetSpec {
+        ghosts: 1,
+        ..spec(3, 64)
+    });
+    let topic = net.topic("t0");
+    net.start_all().await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    // A registered identity with no process signs both.
+    let signer =
+        pubsub_node::Ed25519Signer::from_seed(&pubsub_node::devnet::key_seed(64, "ghost", 0));
+    let key = signer.public_key_bytes();
+    let one = signed(&net, &signer, topic, 0, None, b"one");
+    let other = signed(&net, &signer, topic, 0, None, b"the other");
+    let mut streams = Vec::new();
+    for i in 0..3 {
+        streams.push(net.stream(i, &[topic]).await);
+    }
+    let first = net
+        .client(0)
+        .await
+        .publish_signed(&one)
+        .await
+        .expect("taken at node 0");
+    let second = net
+        .client(1)
+        .await
+        .publish_signed(&other)
+        .await
+        .expect("taken at node 1");
+    assert_ne!(first.hash, second.hash);
+    for (i, stream) in streams.iter_mut().enumerate() {
+        stream.message(&mut net, first.hash.0).await;
+        stream.message(&mut net, second.hash.0).await;
+        stream
+            .until(&mut net, "the equivocation", |event| {
+                matches!(event, StreamEvent::Equivocation { sequence: 0, .. })
+            })
+            .await;
+        let evidence = net
+            .client(i)
+            .await
+            .equivocation(topic, key, 0)
+            .await
+            .expect("an answer")
+            .expect("the evidence");
+        let mut pair = [evidence.first_hex.0, evidence.second_hex.0];
+        pair.sort();
+        let mut sent = [one.clone(), other.clone()];
+        sent.sort();
+        assert_eq!(pair, sent, "node {i} gives both messages as signed");
+    }
+}
+
+// `messages` gives a stream's retained range in pages of at most 64, each
+// naming where the next begins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn messages_returns_a_retained_range() {
+    let mut net = ProcNet::create(spec(2, 65));
+    let topic = net.topic("t0");
+    let publisher = net.id(0);
+    net.start_all().await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1]).await;
+    let mut one = net.stream(1, &[topic]).await;
+    let mut last = None;
+    for k in 0..70_u64 {
+        last = Some(
+            net.publish(0, topic, format!("m{k}").as_bytes(), None)
+                .await,
+        );
+    }
+    one.message(&mut net, last.expect("seventy").hash.0).await;
+    let mut client = net.client(1).await;
+    let page = client
+        .messages(topic, publisher, 0, 69)
+        .await
+        .expect("the first page");
+    assert_eq!(page.messages.len(), 64);
+    assert_eq!(page.next, Some(64));
+    assert_eq!(
+        held(&net, 1, topic, publisher).await,
+        (0..70).collect::<Vec<_>>()
+    );
+    let part = client
+        .messages(topic, publisher, 10, 12)
+        .await
+        .expect("a part");
+    assert_eq!((part.messages.len(), part.next), (3, None));
+}
+
+// A node down while a publisher key was revoked at the tip does not
+// recover what the key published before, once restarted; the key the
+// owner lists instead publishes from the next epoch, and its messages
+// reach the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoked_before_the_restart_is_not_recovered() {
+    let mut net = ProcNet::create(DevnetSpec {
+        topics: vec!["news:restricted".parse().expect("a topic")],
+        publishers: vec!["news=0".parse().expect("a publisher")],
+        ..spec(3, 66)
+    });
+    let topic = net.topic("news");
+    let key = publisher_key(&net, 0);
+    let other = net.id(1);
+    net.start_all().await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let mut one = net.stream(1, &[topic]).await;
+    let m0 = net.publish(0, topic, b"m0", Some(key)).await;
+    one.message(&mut net, m0.hash.0).await;
+
+    net.kill(2).await;
+    net.transact(|turn| {
+        let registries = turn.manifest().registries()?;
+        let policy = DatumPolicy::Restricted([other].into());
+        Ok((
+            tx::set_policy(&registries, &turn.ledger, &topic, policy)?,
+            (),
+        ))
+    });
+    net.await_status("nodes 0 and 1 list the key as revoked", true, |all| {
+        all.iter().flatten().all(|status| {
+            status.topics[0]
+                .revoked
+                .iter()
+                .any(|revoked| revoked.0 == key)
+        })
+    })
+    .await;
+    net.start(2).await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let mut two = net.stream(2, &[topic]).await;
+    let granted = net.publish(1, topic, b"by node 1", None).await;
+    two.message(&mut net, granted.hash.0).await;
+    assert!(held(&net, 2, topic, key).await.is_empty());
+    assert!(!two.messages().iter().any(|(_, hash)| *hash == m0.hash.0));
+    // It is not asking for it either.
+    let gaps = net
+        .client(2)
+        .await
+        .gaps(topic, key)
+        .await
+        .expect("the gaps");
+    assert!(gaps
+        .iter()
+        .all(|gap| gap.unrecoverable == Some(ReasonView::PublisherNotAcceptable)));
 }

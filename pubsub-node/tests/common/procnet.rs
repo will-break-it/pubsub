@@ -263,6 +263,21 @@ impl ProcNet {
         self.changed.send_modify(|n| *n += 1);
     }
 
+    /// Sets node `i`'s `recovery.persistence` to `mode` in its
+    /// configuration file, for its next start.
+    pub fn persist(&self, i: usize, mode: &str) {
+        let path = self.node_dir(i).join("node.toml");
+        let text = std::fs::read_to_string(&path).expect("the configuration");
+        let line = format!("persistence = \"{mode}\"\n");
+        let text = if let Some(at) = text.find("\n[recovery]\n") {
+            let after = at + "\n[recovery]\n".len();
+            format!("{}{line}{}", &text[..after], &text[after..])
+        } else {
+            format!("{text}\n[recovery]\n{line}")
+        };
+        std::fs::write(&path, text).expect("the configuration");
+    }
+
     /// Asks node `i` to shut down on its local interface, and waits for it
     /// to exit with status 0.
     pub async fn stop(&mut self, i: usize) {
