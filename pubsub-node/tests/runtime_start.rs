@@ -1,0 +1,772 @@
+//! The runtime (`runtime::start`): a node of the reference implementation
+//! assembled from its configuration file, on a devnet in a temporary
+//! directory, with the system clock and the TCP transport on the loopback
+//! interface.
+//!
+//! Every wait is on the node's state, through `Node::watch_status`, under
+//! a deadline that only a fault reaches; none is a fixed sleep. The
+//! devnet's slots last 100 ms, so an epoch begins within a second or two
+//! of the deployment.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use pubsub_node::chain::{
+    encode_node, encode_parameters, encode_topic, Authority, BeaconSource, BlockRef, ChainError,
+    ChainSource, ChainTx, ClockAnchor, Credential, DatumPolicy, DevnetChain, DevnetGenesis,
+    DevnetOutput, DevnetTx, Durability, Endpoint, Hash28, HostAddr, NetworkKind, NodeDatum,
+    NodeEntryState, OutputRef, ParametersDatum, Slot, TopicDatum, TopicEntryState,
+};
+use pubsub_node::cip::registration::sign_proof;
+use pubsub_node::cip::topic_id;
+use pubsub_node::config::{self, ControlAddr, NodeConfig};
+use pubsub_node::control::{ControlClient, PhaseView, StreamEvent};
+use pubsub_node::crypto::keyfile;
+use pubsub_node::epoch::{SystemClock, WallClock};
+use pubsub_node::runtime::{
+    self, ChainParts, RunningNode, RuntimeError, StartParts, StopReason, DEVNET_TICK_PERIOD,
+};
+use pubsub_node::{
+    AppNotification, CoreStatus, EpochIndex, EpochPhase, LinkState, Node, NotificationSink,
+};
+
+/// The script hash of the parameter output: the deployment's identity.
+const PARAMS: Hash28 = [0x50; 28];
+const NODES: Hash28 = [0x4e; 28];
+const TOPICS: Hash28 = [0x54; 28];
+const OPERATOR: Hash28 = [0xa1; 28];
+const DEPOSIT: u64 = 100;
+/// The length of a slot of the devnet.
+const SLOT_MS: u64 = 100;
+/// How many slots an epoch lasts.
+const EPOCH_SLOTS: u64 = 20;
+/// How many slots after the deployment the first epoch begins.
+const FIRST_EPOCH_AFTER: u64 = 15;
+/// The longest any wait of these tests may take. Reached only by a fault.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The key of the numbered node.
+fn signer(n: u8) -> pubsub_node::Ed25519Signer {
+    pubsub_node::Ed25519Signer::from_seed(&[n.wrapping_add(1); 32])
+}
+
+fn now_ms() -> u64 {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970");
+    u64::try_from(since.as_millis()).expect("a time of this century")
+}
+
+/// A devnet in a temporary directory, and the files of the nodes on it.
+struct Devnet {
+    root: tempfile::TempDir,
+    writer: DevnetChain,
+}
+
+impl Devnet {
+    /// A devnet whose slot 0 began a little before now.
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let chain = root.path().join("chain");
+        DevnetChain::init(
+            &chain,
+            &DevnetGenesis {
+                system_start_unix_ms: now_ms() - 10 * SLOT_MS,
+                slot_length_ms: SLOT_MS,
+            },
+        )
+        .expect("a new devnet");
+        let writer = DevnetChain::open(&chain, Arc::new(SystemClock), Durability::NoSync)
+            .expect("the devnet opens");
+        Self { root, writer }
+    }
+
+    fn chain_dir(&self) -> PathBuf {
+        self.root.path().join("chain")
+    }
+
+    /// The directory of the numbered node, with its key file.
+    fn node_dir(&self, n: u8) -> PathBuf {
+        let dir = self.root.path().join(format!("node{n}"));
+        if !dir.exists() {
+            std::fs::create_dir(&dir).expect("the node's directory");
+            keyfile::write_new_secret(&dir.join("node.sk"), &signer(n)).expect("the key file");
+        }
+        dir
+    }
+
+    /// The configuration of the numbered node.
+    fn config(&self, n: u8) -> NodeConfig {
+        let dir = self.node_dir(n);
+        let text = format!(
+            r#"
+[node]
+key_file = "node.sk"
+data_dir = "data"
+
+[deployment]
+parameter_script_hash = "{params}"
+
+[chain]
+source = "devnet"
+devnet_dir = "{chain}"
+devnet_clock = "system"
+poll_interval_ms = 50
+
+[transport]
+listen = "127.0.0.1:0"
+allow_private_addresses = true
+
+[profile]
+pick_count = 10
+admission_budget = 24
+adversarial_fraction = "1/5"
+failure_target = "1/10000"
+honest_downtime = "0/1"
+adversary_identities = "all"
+confirmation_depth = 0
+population_min = 1
+population_max = 40
+beacon_bias_bits = 0
+"#,
+            params = hex::encode(PARAMS),
+            chain = self.chain_dir().display(),
+        );
+        config::parse(&text, &dir).expect("the configuration is valid")
+    }
+
+    /// The slot the system clock is in.
+    fn slot(&mut self) -> u64 {
+        (now_ms() - self.writer.clock_anchor().expect("the anchor").unix_ms) / SLOT_MS
+    }
+
+    /// Puts the deployment on the chain: the parameters, with the first
+    /// epoch a little after now, an open topic, and the registrations of
+    /// `nodes`, each at the address given beside it. Returns the topic.
+    fn deploy(&mut self, nodes: &[(u8, SocketAddr)]) -> [u8; 32] {
+        let seed = OutputRef {
+            tx_id: [0x01; 32],
+            index: 0,
+        };
+        let topic = topic_id::derive(&seed);
+        let parameters = ParametersDatum {
+            node_registry: NODES,
+            topic_registry: TOPICS,
+            t_epoch: EPOCH_SLOTS,
+            anchor_epoch: EpochIndex::new(0),
+            anchor_slot: Slot(self.slot() + FIRST_EPOCH_AFTER),
+            pending: None,
+            authority: Authority::Authorised(Credential::Key([0xa7; 28])),
+            cutoff_margin: 3,
+            min_notice: 20,
+            deposit: DEPOSIT,
+            withdrawal_delay: 2,
+            beacon: BeaconSource::Deterministic {
+                seed: b"runtime".to_vec(),
+                lead: 2,
+            },
+        };
+        let entry = TopicDatum {
+            topic_id: topic,
+            owner: Credential::Key([0x0e; 28]),
+            policy: DatumPolicy::Open,
+            retention: 3,
+            state: TopicEntryState::Live,
+        };
+        let mut outputs = vec![
+            pays(PARAMS, 2, encode_parameters(&parameters)),
+            pays(TOPICS, 2, encode_topic(&entry)),
+        ];
+        for (n, addr) in nodes {
+            let SocketAddr::V4(addr) = addr else {
+                panic!("the nodes listen on IPv4")
+            };
+            let datum = NodeDatum {
+                node_id: signer(*n).public_key_bytes(),
+                operator: Credential::Key(OPERATOR),
+                topics: BTreeSet::from([topic]),
+                endpoints: vec![Endpoint {
+                    host: HostAddr::V4(addr.ip().octets()),
+                    port: addr.port(),
+                }],
+                deposit: DEPOSIT,
+                registered_epoch: EpochIndex::new(0),
+                state: NodeEntryState::Active,
+                proof: sign_proof(&signer(*n), &OPERATOR).expect("an Ed25519 signer"),
+            };
+            outputs.push(pays(NODES, DEPOSIT, encode_node(&datum)));
+        }
+        let height = self
+            .writer
+            .submit(DevnetTx {
+                inputs: vec![seed],
+                outputs,
+                signers: vec![OPERATOR],
+            })
+            .expect("the deployment is appended");
+        assert!(self.writer.took_effect(height).expect("a height"));
+        topic
+    }
+}
+
+fn pays(payment: Hash28, lovelace: u64, datum: Vec<u8>) -> DevnetOutput {
+    DevnetOutput {
+        payment,
+        lovelace,
+        tokens: Vec::new(),
+        inline_datum: Some(datum),
+    }
+}
+
+/// Waits until the node's status satisfies `reached`.
+async fn until(node: &Node, what: &str, reached: impl Fn(&CoreStatus) -> bool) {
+    let mut status = node.watch_status();
+    let waited = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if reached(&status.borrow_and_update()) {
+                return;
+            }
+            status.changed().await.expect("the node runs");
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "{what}: not reached; the node stands at {:#?}",
+        node.watch_status().borrow()
+    );
+}
+
+/// Whether the status shows an active link with `peer` on some topic.
+fn linked_with(status: &CoreStatus, peer: &pubsub_node::PeerId) -> bool {
+    status.topics.iter().any(|topic| {
+        topic
+            .links
+            .iter()
+            .any(|link| link.peer == *peer && link.state == LinkState::Active)
+    })
+}
+
+/// The local interface of a running node, connected.
+async fn client(node: &RunningNode) -> ControlClient {
+    ControlClient::connect(node.control_addr(), None)
+        .await
+        .expect("the local interface answers")
+}
+
+/// The path of a Unix socket the node listens on.
+fn socket_path(node: &RunningNode) -> PathBuf {
+    match node.control_addr() {
+        ControlAddr::Unix(path) => path.clone(),
+        ControlAddr::Tcp(_) => panic!("the default local interface is a Unix socket"),
+    }
+}
+
+// The node starts on a devnet, says where it listens in one line, and
+// installs the first epoch once the deployment is on the chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_started_on_a_devnet_reaches_phase_running() {
+    let mut devnet = Devnet::new();
+    let node = runtime::start(devnet.config(0))
+        .await
+        .expect("the node starts");
+
+    let line: serde_json::Value =
+        serde_json::from_str(&node.startup_line()).expect("the start-up line is JSON");
+    assert_eq!(
+        line["node_id"],
+        serde_json::Value::from(hex::encode(signer(0).public_key_bytes()))
+    );
+    assert_eq!(
+        line["listen"],
+        serde_json::Value::from(node.listen_addr().to_string())
+    );
+    assert_ne!(node.listen_addr().port(), 0, "the port the system chose");
+    assert_eq!(
+        line["control"],
+        serde_json::Value::from(node.control_addr().to_string())
+    );
+
+    devnet.deploy(&[(0, node.listen_addr())]);
+    until(node.node(), "phase running", |status| {
+        status.phase == EpochPhase::Running && status.registered
+    })
+    .await;
+    let mut client = client(&node).await;
+    let status = client.status().await.expect("a status");
+    assert_eq!(status.phase, PhaseView::Running);
+    assert_eq!(
+        status.listen.as_deref(),
+        Some(node.listen_addr().to_string().as_str())
+    );
+    node.shutdown().await;
+}
+
+/// A devnet's chain whose clock anchor cannot be read until it is let.
+struct Withheld {
+    chain: DevnetChain,
+    let_go: Arc<AtomicBool>,
+    refused: Arc<AtomicU64>,
+}
+
+impl ChainSource for Withheld {
+    fn network(&self) -> NetworkKind {
+        self.chain.network()
+    }
+
+    fn clock_anchor(&mut self) -> Result<ClockAnchor, ChainError> {
+        if self.let_go.load(Ordering::SeqCst) {
+            return self.chain.clock_anchor();
+        }
+        self.refused.fetch_add(1, Ordering::SeqCst);
+        Err(ChainError::Unavailable("withheld by the test".to_owned()))
+    }
+
+    fn tip(&mut self) -> Result<BlockRef, ChainError> {
+        self.chain.tip()
+    }
+
+    fn block_at(&mut self, height: u64) -> Result<BlockRef, ChainError> {
+        self.chain.block_at(height)
+    }
+
+    fn transactions(
+        &mut self,
+        watched: &[Hash28],
+        after: u64,
+        upto: u64,
+    ) -> Result<Vec<ChainTx>, ChainError> {
+        self.chain.transactions(watched, after, upto)
+    }
+
+    fn ensure_block_after(&mut self, slot: Slot) -> Result<(), ChainError> {
+        self.chain.ensure_block_after(slot)
+    }
+}
+
+// While the chain's clock cannot be read the node is up, answers on its
+// local interface, and says that it is starting; once it can be read the
+// node follows the chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn while_the_clock_anchor_is_unavailable_the_node_is_starting_and_answers() {
+    let mut devnet = Devnet::new();
+    let let_go = Arc::new(AtomicBool::new(false));
+    let refused = Arc::new(AtomicU64::new(0));
+    let wall: Arc<dyn WallClock> = Arc::new(SystemClock);
+    let chain = DevnetChain::open(&devnet.chain_dir(), Arc::clone(&wall), Durability::NoSync)
+        .expect("the devnet opens");
+    let node = runtime::start_with(
+        devnet.config(0),
+        StartParts {
+            chain: Some(ChainParts {
+                source: Box::new(Withheld {
+                    chain,
+                    let_go: Arc::clone(&let_go),
+                    refused: Arc::clone(&refused),
+                }),
+                wall,
+                tick_period: DEVNET_TICK_PERIOD,
+            }),
+            also_notify: None,
+        },
+    )
+    .await
+    .expect("the node starts without the anchor");
+
+    // Three refusals at least: the node has asked again, and waits.
+    let asked = tokio::time::timeout(PATIENCE, async {
+        while refused.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(asked.is_ok(), "the node asks for the anchor again");
+    assert!(node.is_starting());
+    let mut client = client(&node).await;
+    let hello = client.hello().await.expect("the interface answers hello");
+    assert_eq!(hello.node_id.0, signer(0).public_key_bytes());
+    assert_eq!(
+        client.status().await.expect("a status").phase,
+        PhaseView::Starting
+    );
+
+    let_go.store(true, Ordering::SeqCst);
+    devnet.deploy(&[(0, node.listen_addr())]);
+    until(node.node(), "phase running", |status| {
+        status.phase == EpochPhase::Running
+    })
+    .await;
+    assert!(!node.is_starting());
+    assert_eq!(
+        client.status().await.expect("a status").phase,
+        PhaseView::Running
+    );
+    node.shutdown().await;
+}
+
+// A second node on the same data directory finds the first through its
+// local interface, and does not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_instance_on_the_same_data_directory_is_already_running() {
+    let devnet = Devnet::new();
+    let first = runtime::start(devnet.config(0))
+        .await
+        .expect("the first starts");
+    let second = runtime::start(devnet.config(0)).await;
+    assert!(
+        matches!(second, Err(RuntimeError::AlreadyRunning)),
+        "{:?}",
+        second.err()
+    );
+    // The first is untouched, and answers.
+    client(&first)
+        .await
+        .hello()
+        .await
+        .expect("the first answers");
+    first.shutdown().await;
+}
+
+// A socket left by a node that was killed answers nobody: it is removed,
+// and the node starts.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_left_by_a_killed_node_is_removed() {
+    let devnet = Devnet::new();
+    let config = devnet.config(0);
+    let data = config.node.data_dir.clone();
+    std::fs::create_dir(&data).expect("the data directory");
+    set_mode(&data, 0o700);
+    let socket = data.join("control.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).expect("a socket"));
+    assert!(
+        socket.exists(),
+        "the socket file stays when its listener goes"
+    );
+
+    let node = runtime::start(config).await.expect("the node starts");
+    client(&node).await.hello().await.expect("the node answers");
+    node.shutdown().await;
+}
+
+// A file at the socket's path that is not a socket is never removed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_at_the_sockets_path_is_left_and_the_node_does_not_start() {
+    let devnet = Devnet::new();
+    let config = devnet.config(0);
+    let data = config.node.data_dir.clone();
+    std::fs::create_dir(&data).expect("the data directory");
+    set_mode(&data, 0o700);
+    let socket = data.join("control.sock");
+    std::fs::write(&socket, b"not a socket").expect("a file");
+
+    let started = runtime::start(config).await;
+    assert!(
+        matches!(started, Err(RuntimeError::Control(_))),
+        "{:?}",
+        started.err()
+    );
+    assert_eq!(std::fs::read(&socket).expect("the file"), b"not a socket");
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("a mode");
+}
+
+// The data directory is created for its owner alone, and one that lets
+// others in is refused, as is a socket's directory that does
+// (`analysis.md`, F352).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_data_directory_and_the_sockets_directory_are_the_owners_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let devnet = Devnet::new();
+    let config = devnet.config(0);
+    let data = config.node.data_dir.clone();
+    let node = runtime::start(config.clone())
+        .await
+        .expect("the node starts");
+    let mode = std::fs::metadata(&data)
+        .expect("created")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+    node.shutdown().await;
+
+    set_mode(&data, 0o750);
+    let refused = runtime::start(config.clone()).await;
+    assert!(
+        matches!(refused, Err(RuntimeError::DataDirOpen { mode: 0o750 })),
+        "{:?}",
+        refused.err()
+    );
+    set_mode(&data, 0o700);
+
+    // A socket elsewhere, in a directory others may enter.
+    let open = devnet.root.path().join("open");
+    std::fs::create_dir(&open).expect("a directory");
+    set_mode(&open, 0o711);
+    let mut elsewhere = config;
+    elsewhere.control.listen = ControlAddr::Unix(open.join("control.sock"));
+    let refused = runtime::start(elsewhere).await;
+    assert!(
+        matches!(
+            refused,
+            Err(RuntimeError::ControlDirectoryOpen { mode: 0o711 })
+        ),
+        "{:?}",
+        refused.err()
+    );
+}
+
+/// Two nodes on a devnet with a link between them, each knowing the
+/// other's address.
+async fn two_linked_nodes(devnet: &mut Devnet) -> (RunningNode, RunningNode) {
+    let a = runtime::start(devnet.config(0)).await.expect("a starts");
+    let b = runtime::start(devnet.config(1)).await.expect("b starts");
+    devnet.deploy(&[(0, a.listen_addr()), (1, b.listen_addr())]);
+    let (a_id, b_id) = (a.node().id().clone(), b.node().id().clone());
+    until(a.node(), "a links with b", |status| {
+        linked_with(status, &b_id)
+    })
+    .await;
+    until(b.node(), "b links with a", |status| {
+        linked_with(status, &a_id)
+    })
+    .await;
+    (a, b)
+}
+
+/// Waits until `node` holds no session with `peer`.
+async fn until_no_session(node: &RunningNode, peer: &pubsub_node::PeerId) {
+    let gone = tokio::time::timeout(PATIENCE, async {
+        while node.connected_peers().contains(peer) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "the session ends");
+}
+
+// Shut down, a node tells every peer it holds a link with that the link
+// ends: the peer is handed a message for it before the session goes.
+// Dropped without a shutdown, the node tells it nothing. And the local
+// interface's socket is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_sends_terminated_on_every_link_and_removes_the_socket() {
+    let mut devnet = Devnet::new();
+    let (a, b) = two_linked_nodes(&mut devnet).await;
+    let a_id = a.node().id().clone();
+    let socket = socket_path(&a);
+    assert!(socket.exists());
+
+    let before = b.transport_stats().frames_in;
+    a.shutdown().await;
+    until_no_session(&b, &a_id).await;
+    until(b.node(), "b no longer links with a", |status| {
+        !linked_with(status, &a_id)
+    })
+    .await;
+    let told = b.transport_stats().frames_in - before;
+    assert!(
+        told >= 1,
+        "b was handed the end of its link: {told} messages"
+    );
+    assert!(!socket.exists(), "the socket is removed");
+    b.shutdown().await;
+
+    // The same, dropped: nothing is handed to the peer.
+    let mut devnet = Devnet::new();
+    let (a, b) = two_linked_nodes(&mut devnet).await;
+    let a_id = a.node().id().clone();
+    let before = b.transport_stats().frames_in;
+    drop(a);
+    until_no_session(&b, &a_id).await;
+    assert_eq!(b.transport_stats().frames_in, before);
+    b.shutdown().await;
+}
+
+/// Waits until `node` has told its application that it caught up on
+/// `topic`: from then on it publishes on it.
+async fn until_caught_up(node: &RunningNode, topic: [u8; 32]) {
+    let mut events = client(node)
+        .await
+        .subscribe(&[topic], Some(0))
+        .await
+        .expect("the node's notifications from the first");
+    let caught_up = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match events.next().await.expect("the stream reads") {
+                Some(StreamEvent::CatchUpCompleted { .. }) => return,
+                Some(_) => {}
+                None => panic!("the stream ended"),
+            }
+        }
+    })
+    .await;
+    assert!(caught_up.is_ok(), "the node catches up");
+}
+
+/// A sink that panics at the first notification, on the node's event
+/// loop.
+struct Panics;
+
+impl NotificationSink for Panics {
+    fn notify(&self, _: AppNotification) {
+        panic!("the test stops the event loop");
+    }
+}
+
+// An event loop that ends by itself is a reason to stop, with exit code
+// 1; the node then shuts down without a notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_event_loop_is_a_reason_to_stop() {
+    let mut devnet = Devnet::new();
+    let mut node = runtime::start_with(
+        devnet.config(0),
+        StartParts {
+            chain: None,
+            also_notify: Some(Arc::new(Panics)),
+        },
+    )
+    .await
+    .expect("the node starts");
+    let topic = devnet.deploy(&[(0, node.listen_addr())]);
+    until(node.node(), "phase running", |status| {
+        status.phase == EpochPhase::Running && status.registered
+    })
+    .await;
+    // The node's first notification, that it caught up on the topic,
+    // or its own publication, stops the loop.
+    let mut client = client(&node).await;
+    let _ = client.publish(topic, b"the last", None).await;
+    let reason = tokio::time::timeout(PATIENCE, node.wait(false))
+        .await
+        .expect("a reason to stop");
+    assert_eq!(reason, StopReason::EventLoopStopped);
+    assert_eq!(reason.exit_code(), 1);
+    node.shutdown().await;
+}
+
+// A `shutdown` request on the local interface is a reason to stop, with
+// exit code 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_request_is_a_reason_to_stop() {
+    let devnet = Devnet::new();
+    let mut node = runtime::start(devnet.config(0))
+        .await
+        .expect("the node starts");
+    let mut client = client(&node).await;
+    let _ = client.shutdown().await;
+    let reason = tokio::time::timeout(PATIENCE, node.wait(false))
+        .await
+        .expect("a reason to stop");
+    assert_eq!(reason, StopReason::ControlRequest);
+    assert_eq!(reason.exit_code(), 0);
+    let socket = socket_path(&node);
+    node.shutdown().await;
+    assert!(!socket.exists());
+}
+
+// The node keeps no list of what it received, whatever its configuration:
+// its application is told through the local interface.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_keeps_no_list_of_received_deliveries() {
+    let mut devnet = Devnet::new();
+    let (a, b) = two_linked_nodes(&mut devnet).await;
+    let topic = a
+        .node()
+        .subscriptions()
+        .into_iter()
+        .next()
+        .expect("a topic");
+    let mut events = client(&b)
+        .await
+        .subscribe(&[], None)
+        .await
+        .expect("b's notifications");
+    let topic_bytes = *topic.id().expect("a topic of the CIP");
+    until_caught_up(&a, topic_bytes).await;
+    client(&a)
+        .await
+        .publish(topic_bytes, b"to b", None)
+        .await
+        .expect("a publishes");
+    let delivered = tokio::time::timeout(PATIENCE, events.next())
+        .await
+        .expect("b is told");
+    assert!(
+        matches!(delivered, Ok(Some(_))),
+        "b is told of the message: {delivered:?}"
+    );
+    assert!(b.node().received_messages().is_empty());
+    assert!(a.node().received_messages().is_empty());
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+// Each refusal of the runtime has its exit code: 2 for what the operator
+// changes in a file, 1 for the rest.
+#[test]
+fn each_runtime_error_maps_to_its_exit_code() {
+    let io = || std::io::Error::from(std::io::ErrorKind::Other);
+    let usage = [
+        RuntimeError::Key {
+            setting: "node.key_file".to_owned(),
+            source: keyfile::read_secret(Path::new("/nonexistent/key")).expect_err("no file"),
+        },
+        RuntimeError::ControlDirectoryOpen { mode: 0o755 },
+        RuntimeError::DataDirOpen { mode: 0o755 },
+        RuntimeError::TokenEnv,
+        RuntimeError::Unsupported("not built"),
+    ];
+    for error in usage {
+        assert_eq!(error.exit_code(), 2, "{error}");
+    }
+    let failure = [
+        RuntimeError::AlreadyRunning,
+        RuntimeError::ControlInUse,
+        RuntimeError::DataDir {
+            what: "cannot be created",
+            source: io(),
+        },
+        RuntimeError::Chain {
+            source: ChainError::Io(io()),
+        },
+    ];
+    for error in failure {
+        assert_eq!(error.exit_code(), 1, "{error}");
+    }
+    assert_eq!(StopReason::Signal.exit_code(), 0);
+    assert_eq!(StopReason::StdinClosed.exit_code(), 0);
+}
+
+// No refusal of the runtime repeats a path of the configuration.
+#[test]
+fn a_refusal_names_the_setting_and_not_its_path() {
+    let path = Path::new("/a/secret/place/node.sk");
+    let error = RuntimeError::Key {
+        setting: "node.key_file".to_owned(),
+        source: keyfile::read_secret(path).expect_err("no file"),
+    };
+    let text = error.to_string();
+    assert!(text.starts_with("node.key_file: "), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+    let chain = RuntimeError::Chain {
+        source: ChainError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "/a/secret/place/chain.log: not found",
+        )),
+    };
+    assert!(!chain.to_string().contains("secret"), "{chain}");
+}

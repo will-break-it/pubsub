@@ -1,23 +1,25 @@
 //! The commands of the `pubsub-node` binary.
 //!
-//! `main` parses a [`Cli`] and hands it to [`run`], which returns the
+//! `main` parses a [`Cli`] and hands it to [`run()`], which returns the
 //! process's exit code. Every command's logic is here, in the library, so
 //! that a test can call it without starting a process.
 //!
 //! | Command | What it does |
 //! | --- | --- |
+//! | `run` | runs a node of the reference implementation from its configuration file |
 //! | `key` | writes a new key file, prints the public key of one, prints a registration proof |
 //! | `prototype` | the single-process command of the prototype profile, with the flags it always had |
 //!
-//! The commands that run the reference implementation's node, prepare a
-//! devnet and talk to a running node are added with the parts they are
-//! made of.
+//! The commands that prepare a devnet and talk to a running node are added
+//! with the parts they are made of.
 
 pub mod key;
 pub mod prototype;
+pub mod run;
 
 pub use key::KeyCommand;
 pub use prototype::PrototypeArgs;
+pub use run::RunArgs;
 
 /// The command line of `pubsub-node`.
 // What `--help` begins with is stated here and not taken from the line
@@ -27,7 +29,7 @@ pub use prototype::PrototypeArgs;
 #[command(
     name = "pubsub-node",
     version,
-    about = "The pubsub node: its key files, and the single-process prototype",
+    about = "The pubsub node: run a node, its key files, and the single-process prototype",
     long_about = None
 )]
 pub struct Cli {
@@ -39,6 +41,8 @@ pub struct Cli {
 /// One command of `pubsub-node`.
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Run a node of the reference implementation.
+    Run(RunArgs),
     /// Node and publisher key files.
     #[command(subcommand)]
     Key(KeyCommand),
@@ -67,6 +71,7 @@ pub const EXIT_TIMEOUT: u8 = 4;
 #[must_use]
 pub fn run(cli: Cli) -> u8 {
     match cli.command {
+        Command::Run(args) => run::run(&args),
         Command::Key(command) => key::run(
             &command,
             &mut std::io::stdout().lock(),

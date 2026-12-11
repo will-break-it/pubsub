@@ -1,10 +1,796 @@
 //! What runs a node of the reference implementation as a process, beside
 //! the node itself.
 //!
-//! One part is here: [`NotificationHub`], where the node's notifications
-//! wait for the applications that read them through the local interface
-//! ([`crate::control`]).
+//! [`start`] assembles a node from its configuration, in the order of
+//! DESIGN 15.3: the keys, the data directory and the check that no other
+//! node runs on it, the chain source, the transport, the hub, the node,
+//! and the local interface. It returns a [`RunningNode`] as soon as the
+//! local interface answers, which is before the node takes any part: the
+//! chain's clock anchor is read after that, again every poll interval
+//! until it is had, and only then are the slot ticker and the chain
+//! follower started. Until the anchor is read the status's phase is
+//! `starting`; a chain that cannot be read keeps the node up and out of
+//! the protocol, never stops it (CIP l.645).
+//!
+//! [`RunningNode::wait`] resolves with the first reason to stop: a signal,
+//! the end of standard input (when asked for), a `shutdown` request on
+//! the local interface, or an event loop that ended by itself.
+//! [`RunningNode::shutdown`] then stops the interface and shuts the node
+//! down, which sends `Terminated` on every link it holds (CIP l.371) and
+//! lets the transport write what waits.
+//!
+//! Two other parts are here: [`NotificationHub`], where the node's
+//! notifications wait for the applications that read them, and
+//! [`signals`].
+//!
+//! No [`RuntimeError`] repeats a value of the configuration file: a path,
+//! an address or a name. The setting is named instead, as the
+//! configuration's own refusals name it (ADR 0060).
 
 pub mod hub;
+pub mod signals;
 
 pub use hub::{NotificationHub, DEFAULT_RING_BYTES};
+
+use std::collections::BTreeSet;
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::chain::{
+    follower_loop, AddressBook, ChainError, ChainSource, CipRules, DeploymentConfig, DevnetChain,
+    Durability, FollowerConfig, FollowerCore,
+};
+use crate::config::{ChainSection, ControlAddr, DevnetClockKind, NodeConfig};
+use crate::control::{
+    ClientError, ControlClient, ControlError, ControlServer, ServerParts, ShellStatus,
+    ShellStatusSource,
+};
+use crate::crypto::keyfile::{self, KeyFileError};
+#[cfg(feature = "indexer")]
+use crate::epoch::DEFAULT_TICK_PERIOD;
+use crate::epoch::{slot_ticker, SlotClock, SystemClock, WallClock};
+use crate::network::tcp::{TcpConfig, TcpNetwork, TransportError};
+use crate::network::TransportStats;
+use crate::recovery::{AppNotification, DeliveryRecord, NotificationSink};
+use crate::strategies::config::{CipStrategyParams, NodeStrategies, StrategyConfigError};
+use crate::strategies::fanout::ForwardToAll;
+use crate::{
+    CipProfile, DeploymentId, Ed25519Signer, Ed25519Verifier, Node, NodeError, NodeParts, PeerId,
+    Signer,
+};
+
+/// How long the check for a node already running on the data directory
+/// waits for whatever answers at the socket to say what it is.
+pub const INSTANCE_CHECK_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The least time the slot ticker waits between two readings of the
+/// clock on a devnet, whose slots may be short.
+pub const DEVNET_TICK_PERIOD: Duration = Duration::from_millis(20);
+
+/// Why a node could not be started.
+///
+/// Each variant names the setting it is about and never its value
+/// (ADR 0060): a path, an address or a name written in the file is not
+/// repeated, since a secret may have been written there by mistake.
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    /// A key file could not be read: `setting` names it, as
+    /// `node.key_file` or `publisher[1].key_file`.
+    #[error("{setting}: {}", describe_key_error(source))]
+    Key {
+        /// The setting that names the file.
+        setting: String,
+        /// What went wrong; its own message names the path.
+        #[source]
+        source: KeyFileError,
+    },
+    /// A node answers on the local interface of this data directory.
+    #[error(
+        "a node is already running on this data directory: its local interface \
+         (`control.listen`) answered"
+    )]
+    AlreadyRunning,
+    /// Something listens at the local interface's socket and is not a node
+    /// of this version. It is left as it is.
+    #[error(
+        "something listens at the local interface's socket (`control.listen`) that \
+         is not a node of this version; it is not removed"
+    )]
+    ControlInUse,
+    /// The directory the local interface's socket is created in lets
+    /// group or other in, who could reach the socket before it is
+    /// narrowed to its owner.
+    #[error(
+        "the directory of the local interface's socket (`control.listen`) grants \
+         access to group or other (mode {mode:o}); restrict it to 0700"
+    )]
+    ControlDirectoryOpen {
+        /// The directory's permission bits.
+        mode: u32,
+    },
+    /// The data directory could not be created or used.
+    #[error("node.data_dir: {what}: {source}")]
+    DataDir {
+        /// What was being done.
+        what: &'static str,
+        /// What the system said.
+        #[source]
+        source: io::Error,
+    },
+    /// The data directory lets group or other in.
+    #[error("node.data_dir grants access to group or other (mode {mode:o}); restrict it to 0700")]
+    DataDirOpen {
+        /// The directory's permission bits.
+        mode: u32,
+    },
+    /// The chain source could not be opened.
+    #[error(
+        "[chain]: the chain source cannot be opened: {}",
+        describe_chain_error(source)
+    )]
+    Chain {
+        /// What the source said; it may name the devnet's directory.
+        #[source]
+        source: ChainError,
+    },
+    /// The indexer client could not be made.
+    #[cfg(feature = "indexer")]
+    #[error("[chain]: {0}")]
+    Indexer(#[from] crate::chain::KoiosConfigError),
+    /// The environment variable `chain.token_env` names is not set, or is
+    /// not text.
+    #[error("chain.token_env names an environment variable that is not set, or not text")]
+    TokenEnv,
+    /// What the configuration asks for is not built in this version.
+    #[error("{0}")]
+    Unsupported(&'static str),
+    /// The transport could not listen.
+    #[error("transport.listen: {}", describe_transport_error(.0))]
+    Transport(#[source] TransportError),
+    /// The link strategies could not be built from the profile.
+    #[error("[profile]: {0}")]
+    Strategy(#[from] StrategyConfigError),
+    /// The node could not be built from its parts.
+    #[error(transparent)]
+    Node(#[from] NodeError),
+    /// The local interface could not be opened.
+    #[error(transparent)]
+    Control(#[from] ControlError),
+}
+
+impl RuntimeError {
+    /// The process's exit code for this error: 2 for what the operator
+    /// has to change in a file (the configuration, a key file), 1 for
+    /// everything else.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Key { .. }
+            | Self::ControlDirectoryOpen { .. }
+            | Self::DataDirOpen { .. }
+            | Self::TokenEnv
+            | Self::Unsupported(_)
+            | Self::Strategy(_) => crate::cli::EXIT_USAGE,
+            #[cfg(feature = "indexer")]
+            Self::Indexer(_) => crate::cli::EXIT_USAGE,
+            Self::AlreadyRunning
+            | Self::ControlInUse
+            | Self::DataDir { .. }
+            | Self::Chain { .. }
+            | Self::Transport(_)
+            | Self::Node(_)
+            | Self::Control(_) => crate::cli::EXIT_FAILURE,
+        }
+    }
+}
+
+/// What went wrong with a key file, without its path.
+fn describe_key_error(error: &KeyFileError) -> String {
+    match error {
+        KeyFileError::Io { source, .. } => format!("the key file cannot be read: {source}"),
+        KeyFileError::Exists { .. } => "the key file already exists".to_owned(),
+        KeyFileError::Permissions { mode, .. } => format!(
+            "the key file is readable by group or other (mode {mode:o}); restrict it to 0600"
+        ),
+        KeyFileError::Encoding { source, .. } => {
+            format!("the key file does not hold a secret key: {source}")
+        }
+    }
+}
+
+/// What went wrong with the chain source, without a path.
+fn describe_chain_error(error: &ChainError) -> String {
+    match error {
+        // The message of an error of the devnet's files names the file.
+        ChainError::Io(source) => format!("its files cannot be read ({})", source.kind()),
+        other => other.to_string(),
+    }
+}
+
+/// What went wrong with the transport, without the address.
+fn describe_transport_error(error: &TransportError) -> String {
+    match error {
+        TransportError::Bind { source, .. } => format!("cannot listen there: {source}"),
+        other @ TransportError::UnsupportedIdentity => other.to_string(),
+    }
+}
+
+/// Why a running node stopped, or is to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// `SIGINT` or `SIGTERM`.
+    Signal,
+    /// Standard input ended, and the node was asked to stop on that.
+    StdinClosed,
+    /// A `shutdown` request on the local interface.
+    ControlRequest,
+    /// The node's event loop ended by itself. No `Terminated` notice can
+    /// be sent: the loop that would send them is gone.
+    EventLoopStopped,
+}
+
+impl StopReason {
+    /// The process's exit code after the node stopped for this reason.
+    #[must_use]
+    pub const fn exit_code(self) -> u8 {
+        match self {
+            Self::Signal | Self::StdinClosed | Self::ControlRequest => crate::cli::EXIT_OK,
+            Self::EventLoopStopped => crate::cli::EXIT_FAILURE,
+        }
+    }
+}
+
+/// What a caller of [`start_with`] puts in place of what the runtime
+/// would build itself.
+#[derive(Default)]
+pub struct StartParts {
+    /// The chain and clock, in place of those `[chain]` names. The rest
+    /// of `[chain]`, the poll interval, is used.
+    pub chain: Option<ChainParts>,
+    /// A sink told every notification the hub is told, after the hub, on
+    /// the node's event loop: it must not wait. A test watches the node
+    /// with it.
+    pub also_notify: Option<Arc<dyn NotificationSink>>,
+}
+
+/// The chain a node reads, and the clock it reads the slot from.
+pub struct ChainParts {
+    /// Where the node reads the chain.
+    pub source: Box<dyn ChainSource>,
+    /// The clock the node reads the slot from.
+    pub wall: Arc<dyn WallClock>,
+    /// The least time between two readings of that clock.
+    pub tick_period: Duration,
+}
+
+/// A node that runs: the node, its transport and its local interface.
+pub struct RunningNode {
+    node: Node,
+    server: ControlServer,
+    network: Arc<TcpNetwork>,
+    listen: SocketAddr,
+    control: ControlAddr,
+    starting: Arc<AtomicBool>,
+}
+
+impl RunningNode {
+    /// The node.
+    #[must_use]
+    pub fn node(&self) -> &Node {
+        &self.node
+    }
+
+    /// Where the local interface listens: the socket's path, or the
+    /// address with the port the system chose.
+    #[must_use]
+    pub fn control_addr(&self) -> &ControlAddr {
+        &self.control
+    }
+
+    /// Where the transport listens, with the port the system chose.
+    #[must_use]
+    pub fn listen_addr(&self) -> SocketAddr {
+        self.listen
+    }
+
+    /// The peers the transport holds a session with.
+    #[must_use]
+    pub fn connected_peers(&self) -> BTreeSet<PeerId> {
+        self.network.connected_peers()
+    }
+
+    /// What the transport has counted.
+    #[must_use]
+    pub fn transport_stats(&self) -> TransportStats {
+        self.network.stats()
+    }
+
+    /// Whether the node still waits for the chain's clock anchor.
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        self.starting.load(Ordering::Acquire)
+    }
+
+    /// The one line `run` writes to standard output once both listeners
+    /// are bound (appendix E, E8): the node's identifier and the two
+    /// addresses, as one JSON object.
+    #[must_use]
+    pub fn startup_line(&self) -> String {
+        let node_id = self
+            .node
+            .id()
+            .as_public_key()
+            .ed25519_bytes()
+            .map(hex::encode)
+            .unwrap_or_default();
+        serde_json::json!({
+            "node_id": node_id,
+            "control": self.control.to_string(),
+            "listen": self.listen.to_string(),
+        })
+        .to_string()
+    }
+
+    /// Resolves with the first reason to stop. Stops nothing.
+    ///
+    /// With `exit_on_stdin_eof`, the end of standard input is one.
+    pub async fn wait(&mut self, exit_on_stdin_eof: bool) -> StopReason {
+        let stdin = async {
+            if exit_on_stdin_eof {
+                signals::stdin_closed().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = signals::terminate() => StopReason::Signal,
+            () = stdin => StopReason::StdinClosed,
+            () = self.server.shutdown_requested() => StopReason::ControlRequest,
+            () = self.node.stopped() => StopReason::EventLoopStopped,
+        }
+    }
+
+    /// Stops the node: the local interface accepts nothing more and
+    /// closes its connections and its socket, then the node sends
+    /// `Terminated` on every link it holds and the transport writes what
+    /// waits on its sessions and closes them. A node whose event loop
+    /// ended sends no notice.
+    pub async fn shutdown(self) {
+        let Self {
+            node,
+            server,
+            network,
+            ..
+        } = self;
+        server.stop().await;
+        node.shutdown().await;
+        drop(network);
+    }
+}
+
+/// Tells two sinks every notification, in order.
+struct Tee(Arc<NotificationHub>, Arc<dyn NotificationSink>);
+
+impl NotificationSink for Tee {
+    fn notify(&self, notification: AppNotification) {
+        self.0.notify(notification.clone());
+        self.1.notify(notification);
+    }
+}
+
+/// What the local interface is told of the process, at every status.
+struct Shell {
+    starting: Arc<AtomicBool>,
+    listen: SocketAddr,
+    network: Arc<TcpNetwork>,
+}
+
+impl ShellStatusSource for Shell {
+    fn shell_status(&self) -> ShellStatus {
+        ShellStatus {
+            starting: self.starting.load(Ordering::Acquire),
+            listen: Some(self.listen),
+            connected_peers: self.network.connected_peers(),
+            // Persistence is not built yet: nothing is given up.
+            persistence_degraded: false,
+        }
+    }
+}
+
+/// Starts a node from its configuration (DESIGN 15.3), reading the chain
+/// `[chain]` names.
+pub async fn start(config: NodeConfig) -> Result<RunningNode, RuntimeError> {
+    start_with(config, StartParts::default()).await
+}
+
+/// The chain source and clock `[chain]` names.
+fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
+    match &config.chain {
+        ChainSection::Devnet { dir, clock, .. } => {
+            if *clock == DevnetClockKind::ChainLog {
+                return Err(RuntimeError::Unsupported(
+                    "chain.devnet_clock = \"chain-log\" is not supported by this version; \
+                     use \"system\"",
+                ));
+            }
+            let wall: Arc<dyn WallClock> = Arc::new(SystemClock);
+            let source = DevnetChain::open(dir, Arc::clone(&wall), Durability::Sync)
+                .map_err(|source| RuntimeError::Chain { source })?;
+            Ok(ChainParts {
+                source: Box::new(source),
+                wall,
+                tick_period: DEVNET_TICK_PERIOD,
+            })
+        }
+        ChainSection::Koios {
+            secondary_url: Some(_),
+            ..
+        } => Err(RuntimeError::Unsupported(
+            "chain.indexer_url_secondary is not supported by this version: the node \
+             reads one indexer; leave the key out",
+        )),
+        #[cfg(feature = "indexer")]
+        ChainSection::Koios { url, token_env, .. } => {
+            let mut koios = crate::chain::KoiosConfig::new(
+                url.clone(),
+                config.deployment.network_magic.unwrap_or_default(),
+            );
+            if let Some(name) = token_env {
+                let token = std::env::var(name).map_err(|_| RuntimeError::TokenEnv)?;
+                koios.bearer_token = Some(token);
+            }
+            let source = crate::chain::KoiosClient::new(koios)?;
+            Ok(ChainParts {
+                source: Box::new(source),
+                wall: Arc::new(SystemClock),
+                tick_period: DEFAULT_TICK_PERIOD,
+            })
+        }
+        #[cfg(not(feature = "indexer"))]
+        ChainSection::Koios { .. } => Err(RuntimeError::Unsupported(
+            "this build has no indexer support; rebuild with the `indexer` feature",
+        )),
+    }
+}
+
+/// As [`start`], with what `parts` holds in place of what the runtime
+/// would build.
+#[allow(clippy::too_many_lines)] // The steps of DESIGN 15.3, in order.
+pub async fn start_with(
+    config: NodeConfig,
+    parts: StartParts,
+) -> Result<RunningNode, RuntimeError> {
+    // 1. The node's key and the publishers' keys.
+    let signer = read_key("node.key_file", &config.node.key_file)?;
+    let mut local_signers: Vec<Arc<dyn Signer>> = Vec::with_capacity(config.publishers.len());
+    for (place, path) in config.publishers.iter().enumerate() {
+        let setting = format!("publisher[{}].key_file", place + 1);
+        local_signers.push(Arc::new(read_key(&setting, path)?));
+    }
+    let self_id = PeerId::new(signer.public_key());
+    let signer = Arc::new(signer);
+
+    // 2. The data directory, and the check that no node runs on it.
+    prepare_data_dir(&config.node.data_dir)?;
+    check_single_instance(&config.control.listen).await?;
+
+    // 3. The deployment.
+    let deployment = DeploymentId::from_script_hash(config.deployment.parameter_script_hash);
+
+    // 4. Recovery: a node on a network keeps no list of what it received
+    // (appendix E, start-up step 4); its application is told through the
+    // hub. Persistence is not built yet.
+    let mut recovery = config.recovery.clone();
+    recovery.delivery_record = DeliveryRecord::NotificationsOnly;
+
+    // 5. The chain source and the clock.
+    let chain = match parts.chain {
+        Some(chain) => chain,
+        None => chain_parts(&config)?,
+    };
+    let poll_interval = match &config.chain {
+        ChainSection::Devnet { poll_interval, .. } | ChainSection::Koios { poll_interval, .. } => {
+            *poll_interval
+        }
+    };
+
+    // 6. The address book and the transport. A session younger than the
+    // chain's poll interval may be about to carry a link the node has not
+    // recorded yet, and is not evicted (DESIGN 13.4; `deviations.md`,
+    // W24-3).
+    let book = AddressBook::default();
+    let mut limits = config.transport.limits.clone();
+    limits.eviction_min_age = poll_interval;
+    let network = TcpNetwork::bind(
+        TcpConfig {
+            listen: config.transport.listen,
+            allow_private_addresses: config.transport.allow_private_addresses,
+            limits,
+            jitter_seed: config.transport.jitter_seed,
+        },
+        deployment,
+        signer.clone(),
+        Arc::new(Ed25519Verifier),
+        Arc::new(book.clone()),
+    )
+    .await
+    .map_err(RuntimeError::Transport)?;
+    let listen = network.local_addr();
+
+    // 7. The hub and the link strategies.
+    let hub = Arc::new(NotificationHub::new(config.control.notification_buffer));
+    let strategies = NodeStrategies::cip(CipStrategyParams {
+        self_id: self_id.clone(),
+        pick_count: config.profile.pick_count.get(),
+        admission_budget: config.profile.admission_budget,
+        selection_secret: signer.selection_secret(),
+    })?;
+
+    // 8. The node. It answers its network about its peers from here
+    // (`Node::from_parts` attaches the session policy).
+    let mut node = Node::from_parts(NodeParts {
+        profile: CipProfile { deployment },
+        self_id,
+        network: Arc::clone(&network),
+        signer,
+        verifier: Arc::new(Ed25519Verifier),
+        strategies,
+        fanout_strategy: Arc::new(ForwardToAll),
+        epoch: config.epoch,
+        recovery,
+        notifications: match parts.also_notify {
+            None => hub.clone(),
+            Some(also) => Arc::new(Tee(hub.clone(), also)),
+        },
+        population: config.profile.population,
+        local_signers,
+    })
+    .await?;
+
+    // 9. The local interface. From here the node answers there, in phase
+    // `starting`.
+    let starting = Arc::new(AtomicBool::new(true));
+    let shell = Arc::new(Shell {
+        starting: Arc::clone(&starting),
+        listen,
+        network: Arc::clone(&network),
+    });
+    let server = ControlServer::bind(
+        &config.control,
+        ServerParts {
+            node: node.handle(),
+            hub,
+            profile_digest: config.profile.digest(),
+            shell,
+        },
+    )
+    .await?;
+    let control = server.local_addr().clone();
+
+    // 10 and 11. The clock anchor, read until it is had, and then the
+    // slot ticker and the chain follower. The node owns the task, which
+    // ends with it.
+    let follower = FollowerConfig {
+        deployment: DeploymentConfig {
+            parameter_script: config.deployment.parameter_script_hash,
+            parameter_token: config.deployment.parameter_token.clone(),
+        },
+        confirmation_depth: config.profile.confirmation_depth,
+        poll_interval,
+        prepare_ahead: 1,
+    };
+    let anchored = Arc::clone(&starting);
+    node.spawn_producer(move |queue| async move {
+        let ChainParts {
+            source,
+            wall,
+            tick_period,
+        } = chain;
+        let Some((source, clock)) = anchor(source, poll_interval).await else {
+            return;
+        };
+        anchored.store(false, Ordering::Release);
+        let core = FollowerCore::new(follower, Arc::new(CipRules), None);
+        tokio::join!(
+            slot_ticker(queue.clone(), clock, Arc::clone(&wall), tick_period),
+            follower_loop(queue, core, source, clock, wall, book),
+        );
+    });
+
+    Ok(RunningNode {
+        node,
+        server,
+        network,
+        listen,
+        control,
+        starting,
+    })
+}
+
+/// Reads a secret key file; `setting` names it in a refusal.
+fn read_key(setting: &str, path: &Path) -> Result<Ed25519Signer, RuntimeError> {
+    keyfile::read_secret(path).map_err(|source| RuntimeError::Key {
+        setting: setting.to_owned(),
+        source,
+    })
+}
+
+/// Creates the data directory with mode 0700 if it is not there, and
+/// refuses one that grants anything to group or other.
+fn prepare_data_dir(dir: &Path) -> Result<(), RuntimeError> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|source| RuntimeError::DataDir {
+            what: "cannot be created",
+            source,
+        })?;
+    let metadata = std::fs::metadata(dir).map_err(|source| RuntimeError::DataDir {
+        what: "cannot be read",
+        source,
+    })?;
+    if !metadata.is_dir() {
+        return Err(RuntimeError::DataDir {
+            what: "is not a directory",
+            source: io::Error::from(io::ErrorKind::InvalidInput),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(RuntimeError::DataDirOpen { mode });
+        }
+    }
+    Ok(())
+}
+
+/// The check of appendix E, E9, before the local interface is bound: a
+/// node that answers `hello` on the socket runs on this data directory; a
+/// socket that refuses connections is what a killed node left, and is
+/// removed. On TCP the bind itself finds a node that listens.
+///
+/// The directory of a Unix socket must let nobody in but its owner: the
+/// server narrows the socket to its owner after it is created, and the
+/// directory is what keeps others out until then (`analysis.md`, F352).
+async fn check_single_instance(listen: &ControlAddr) -> Result<(), RuntimeError> {
+    let ControlAddr::Unix(path) = listen else {
+        return Ok(());
+    };
+    check_socket_directory(path)?;
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        // Nothing is there (or nothing that can be looked at, which the
+        // bind will say).
+        return Ok(());
+    };
+    if !is_socket(&metadata) {
+        // A file that is not a socket is never removed; the bind refuses
+        // it.
+        return Ok(());
+    }
+    let probe = tokio::time::timeout(INSTANCE_CHECK_DEADLINE, async {
+        let mut client = ControlClient::connect(listen, None).await?;
+        client.hello().await
+    })
+    .await;
+    match probe {
+        Ok(Ok(_)) => Err(RuntimeError::AlreadyRunning),
+        Ok(Err(ClientError::Io(error))) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            // Nobody listens: a leftover of a node that was killed.
+            std::fs::remove_file(path).map_err(|source| RuntimeError::DataDir {
+                what: "the leftover socket of an earlier node cannot be removed",
+                source,
+            })?;
+            tracing::info!(
+                target: "pubsub_node::runtime",
+                event = "control_socket_removed",
+                "the local interface's socket was left by a node that no longer runs; removed"
+            );
+            Ok(())
+        }
+        // It answered, and not as a node of this version does; or it took
+        // the connection and said nothing.
+        Ok(Err(_)) | Err(_) => Err(RuntimeError::ControlInUse),
+    }
+}
+
+#[cfg(unix)]
+fn is_socket(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    metadata.file_type().is_socket()
+}
+
+#[cfg(not(unix))]
+fn is_socket(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Refuses a socket path whose directory grants anything to group or
+/// other.
+#[cfg(unix)]
+fn check_socket_directory(path: &Path) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let metadata = std::fs::metadata(directory).map_err(|source| RuntimeError::DataDir {
+        what: "the directory of the local interface's socket cannot be read",
+        source,
+    })?;
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(RuntimeError::ControlDirectoryOpen { mode });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_socket_directory(_: &Path) -> Result<(), RuntimeError> {
+    Ok(())
+}
+
+/// Reads the chain's clock anchor, again every `interval` until it is
+/// had, and returns the source with the clock. Logs the first failure
+/// and the end of them; the node is in phase `starting` meanwhile.
+///
+/// `None` only if the read itself could not be run (its task panicked):
+/// the node then never takes part, and says so.
+async fn anchor(
+    source: Box<dyn ChainSource>,
+    interval: Duration,
+) -> Option<(Box<dyn ChainSource>, SlotClock)> {
+    let mut source = source;
+    let mut failures: u64 = 0;
+    loop {
+        let read = tokio::task::spawn_blocking(move || {
+            let anchor = source.clock_anchor();
+            (source, anchor)
+        })
+        .await;
+        let Ok((returned, anchor)) = read else {
+            tracing::error!(
+                target: "pubsub_node::runtime",
+                event = "chain_anchor_stopped",
+                "the chain's clock could not be read and the reading stopped; \
+                 the node takes no part"
+            );
+            return None;
+        };
+        source = returned;
+        let fault = match anchor.map(SlotClock::new) {
+            Ok(Ok(clock)) => {
+                tracing::info!(
+                    target: "pubsub_node::runtime",
+                    event = "chain_anchor_read",
+                    failures,
+                    "the chain's clock is read; the node follows the chain"
+                );
+                return Some((source, clock));
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => describe_chain_error(&error),
+        };
+        if failures == 0 {
+            tracing::warn!(
+                target: "pubsub_node::runtime",
+                event = "chain_anchor_unavailable",
+                reason = %fault,
+                "the chain's clock cannot be read yet; the node waits and takes no part"
+            );
+        }
+        failures = failures.saturating_add(1);
+        tokio::time::sleep(interval).await;
+    }
+}

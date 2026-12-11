@@ -151,11 +151,15 @@
 //! - [`cli`] — the commands of the `pubsub-node` binary, as functions the
 //!   binary's `main` dispatches to: `key` (`generate`, `show` and
 //!   `registration-proof`: a new secret key file, the public key of one,
-//!   and the proof that binds a key to an operator credential), and
+//!   and the proof that binds a key to an operator credential), `run` (a
+//!   node from its configuration file, until it is asked to stop), and
 //!   `prototype`, the single-process command of the prototype profile
 //!   with the flags it always had.
 //! - [`runtime`] — what the process around a node of the reference
-//!   implementation is assembled from. [`runtime::NotificationHub`] is the
+//!   implementation is assembled from: [`runtime::start`] builds a node
+//!   from its configuration and returns it running, its local interface
+//!   bound, and [`runtime::RunningNode::shutdown`] stops it with a
+//!   `Terminated` notice on every link. [`runtime::NotificationHub`] is the
 //!   [`NotificationSink`] of a node with a local interface: a ring of the
 //!   latest notifications, each with a cursor, that the node's loop never
 //!   waits on.

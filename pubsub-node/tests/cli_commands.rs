@@ -80,7 +80,7 @@ fn the_help_begins_with_what_the_program_is() {
     let help = stdout(&output);
     assert_eq!(
         help.lines().next(),
-        Some("The pubsub node: its key files, and the single-process prototype")
+        Some("The pubsub node: run a node, its key files, and the single-process prototype")
     );
     assert!(help.contains("Usage: pubsub-node <COMMAND>"), "{help}");
 }
@@ -584,5 +584,122 @@ mod key {
         for command in ["generate", "show", "registration-proof"] {
             assert!(help.contains(command), "the help does not name {command}");
         }
+    }
+}
+
+mod run {
+    use std::path::Path;
+
+    use pubsub_node::chain::{DevnetChain, DevnetGenesis};
+    use pubsub_node::crypto::keyfile::write_new_secret;
+    use pubsub_node::Ed25519Signer;
+
+    use super::{run, stderr, stdout};
+
+    /// A devnet in `root` and the configuration file of one node on it,
+    /// whose key file is written if `with_key`. Returns the file's path.
+    fn node_files(root: &Path, with_key: bool) -> String {
+        DevnetChain::init(
+            &root.join("chain"),
+            &DevnetGenesis {
+                system_start_unix_ms: 1_700_000_000_000,
+                slot_length_ms: 1_000,
+            },
+        )
+        .expect("a devnet");
+        let node = root.join("node");
+        std::fs::create_dir(&node).expect("the node's directory");
+        if with_key {
+            write_new_secret(&node.join("node.sk"), &Ed25519Signer::from_seed(&[7; 32]))
+                .expect("the key file");
+        }
+        let text = r#"
+[node]
+key_file = "node.sk"
+data_dir = "data"
+
+[deployment]
+parameter_script_hash = "50505050505050505050505050505050505050505050505050505050"
+
+[chain]
+source = "devnet"
+devnet_dir = "../chain"
+devnet_clock = "system"
+
+[transport]
+listen = "127.0.0.1:0"
+allow_private_addresses = true
+
+[profile]
+pick_count = 10
+admission_budget = 24
+adversarial_fraction = "1/5"
+failure_target = "1/10000"
+honest_downtime = "0/1"
+adversary_identities = "all"
+confirmation_depth = 0
+population_min = 1
+population_max = 40
+beacon_bias_bits = 0
+"#;
+        let path = node.join("node.toml");
+        std::fs::write(&path, text).expect("the configuration file");
+        path.to_str().expect("UTF-8").to_owned()
+    }
+
+    // The node writes one line to standard output, the node's identifier
+    // and its two addresses, and nothing else; at the end of its input it
+    // stops, with code 0.
+    #[test]
+    fn the_node_writes_one_start_up_line_and_stops_at_the_end_of_its_input() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let config = node_files(root.path(), true);
+        let output = run(&["run", "--config", &config, "--exit-on-stdin-eof"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let out = stdout(&output);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 1, "{out}");
+        let line: serde_json::Value = serde_json::from_str(lines[0]).expect("JSON");
+        let keys: Vec<&String> = line.as_object().expect("an object").keys().collect();
+        assert_eq!(keys, ["control", "listen", "node_id"]);
+        assert_eq!(
+            line["node_id"],
+            serde_json::Value::from(hex::encode(
+                Ed25519Signer::from_seed(&[7; 32]).public_key_bytes()
+            ))
+        );
+        let control = line["control"].as_str().expect("text");
+        assert!(control.starts_with("unix:"), "{control}");
+        assert!(control.ends_with("node/data/control.sock"), "{control}");
+        let listen = line["listen"].as_str().expect("text");
+        assert!(
+            listen.starts_with("127.0.0.1:") && !listen.ends_with(":0"),
+            "{listen}"
+        );
+        // The socket went with the node.
+        assert!(!root.path().join("node/data/control.sock").exists());
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_be_read_is_exit_code_2() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let missing = root.path().join("absent.toml");
+        let output = run(&["run", "--config", missing.to_str().expect("UTF-8")]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stdout(&output).is_empty());
+    }
+
+    // A key file that is not there is a refusal of the file, exit code 2,
+    // and the refusal names the setting, not the path.
+    #[test]
+    fn a_missing_key_file_is_exit_code_2_and_names_the_setting() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let config = node_files(root.path(), false);
+        let output = run(&["run", "--config", &config, "--exit-on-stdin-eof"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stdout(&output).is_empty());
+        let err = stderr(&output);
+        assert!(err.contains("node.key_file: "), "{err}");
+        assert!(!err.contains("node.sk"), "{err}");
     }
 }
