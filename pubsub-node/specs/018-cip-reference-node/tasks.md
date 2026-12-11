@@ -3234,7 +3234,7 @@ address, and three variants of the design's `RuntimeError` would
 (`analysis.md`, F338): they are this package's to word under ADR 0060's
 rule that no refusal repeats a value of the file.
 
-- [ ] T101 [US6] Tests first, failing for the right reason before T102:
+- [x] T101 [US6] Tests first, failing for the right reason before T102:
       started on a temporary devnet directory the node reaches phase
       `running`; while the clock anchor is unavailable (a source that fails a
       set number of times) the phase is `starting` and the local interface
@@ -3246,11 +3246,11 @@ rule that no refusal repeats a value of the file.
       runtime starts keeps no list of received deliveries, whatever its
       configuration (`DeliveryRecord::NotificationsOnly`): after a message
       is delivered to it, `Node::received_messages` is empty.
-- [ ] T102 [US6] Implement. Scope: DESIGN 15.3; App E 2.5, E8 (start-up line),
+- [x] T102 [US6] Implement. Scope: DESIGN 15.3; App E 2.5, E8 (start-up line),
       E9 (single instance); signals and end-of-input on standard input. Files:
       `src/runtime/{mod,signals}.rs`, `src/cli/run.rs`, `src/cli/mod.rs`,
       `tests/runtime_start.rs`.
-- [ ] T103 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T103 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: not touched. Record any
@@ -3325,6 +3325,21 @@ cursor to go on from. No error of the client names a path or an
 address (W27-8), so what `ctl` prints of one is `ctl`'s to word under
 the same rule. ADR 0060 names WP30 for `ctl` where the plan names this
 package (`analysis.md`, F337).
+
+**Note (from WP28)**: what `run` finds and what this package lifts
+(`deviations.md`, W28-2, W28-10; `analysis.md`, F365). `runtime::start`
+refuses `chain.devnet_clock = "chain-log"` with
+`RuntimeError::Unsupported` (in `chain_parts`, `src/runtime/mod.rs`);
+this package builds `LogClock` and opens the devnet with it there, and
+the refusal and its sentence in ADR 0060 go. Every node of a devnet on
+one host is one source to every other: the `node.toml` files `devnet
+init` writes state `transport.limits.max_pending_per_source` and
+`accept_rate_per_source` raised for the number of nodes (the note of
+WP24 at WP28), since the runtime cannot tell a stated value from a
+default. `run` writes one start-up line with the absolute socket path
+and the bound port; SIGINT and SIGTERM are the node's from the start.
+`runtime::start_with` takes `StartParts { chain, also_notify }` for an
+in-process node of a test.
 
 - [ ] T104 [US6] Tests first, failing for the right reason before T105: `init`
       with a seed is reproducible byte for byte; every written `node.toml`
@@ -3940,6 +3955,15 @@ its allowance meanwhile.
 **Story**: US7 · **Depends on**: WP28, WP33 · **Size**: M · **ADR**: none
 (0059)
 
+**Note (from WP28)**: `runtime::start_with` refuses
+`recovery.persistence` other than `"off"` with `RuntimeError::Unsupported`
+(`deviations.md`, W28-2; F359); this package opens the persistence at
+start-up step 4, lifts the refusal, adds `RuntimeError::Persistence`, and
+reports `persistence_degraded` through the runtime's `Shell`
+(`src/runtime/mod.rs`), which says `false` until then. `StopReason::EventLoopStopped`
+(exit 1) is what a failed cursor write gives; `RunningNode::shutdown`
+skips nothing the node does not skip itself.
+
 **Note (from WP26)**: the publisher cursor is in memory only, and no
 `Persist` effect precedes the sends of a publication (`deviations.md`,
 W26-4): the acceptance point calls `Recovery::note_publication`, which
@@ -4187,6 +4211,14 @@ were shown to be able to fail").
 
 **Story**: US8 · **Depends on**: WP17, WP28, WP37 · **Size**: M · **ADR**:
 0063
+
+**Note (from WP28)**: `runtime::start_with` refuses
+`chain.indexer_url_secondary` with `RuntimeError::Unsupported`
+(`deviations.md`, W28-2); this package wraps the source in `CrossChecked`
+in `chain_parts` (`src/runtime/mod.rs`) and lifts it. The follower gets
+`None` for its ledger-nonce source there, and the start-up check of
+`min_notice` (T134, T135) belongs in `start_with` after the anchor is
+read, where the parameter output is first known.
 
 **Note (from WP37)**: the values a beacon descriptor is compared with are in
 `chain::koios::KoiosGenesis`, which `KoiosClient::genesis()` answers and

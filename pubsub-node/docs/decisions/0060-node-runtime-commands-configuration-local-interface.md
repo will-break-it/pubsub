@@ -283,6 +283,14 @@ that cannot be written to standard output exits with 1.
    the transport does not act on it yet. Nothing under `src/network/tcp/`
    was changed.
 
+   *Since WP28* (see "As built by WP28" below): every one of these keys
+   but `command_queue` sets the field WP24 gave the transport, and
+   `TransportSection.pending` and `PendingTransportLimits` are gone.
+   `command_queue` is no longer a key of the format: it bounded the
+   manager task of the design, which the transport does not have
+   (`deviations.md`, W23-7), and a file that states it is refused as an
+   unknown key.
+
 4. **Bounds the design does not state.** A file can state any number, and
    a number without a bound is a wait of 584 million years or an
    allocation of the whole address space. What was added, each with a test
@@ -591,6 +599,65 @@ is of the connection's two ends as well since then (W27-19; addendum
 57, F355 to F358). The challenge in place of the token's line, with the
 ends in its proof, is the one change that departs from DESIGN 15.4 in
 what crosses a connection, and is put to the owner there (F351, F355).
+
+## As built by WP28
+
+### What exists
+
+- `src/runtime/mod.rs`: `start(config)` and `start_with(config, parts)`,
+  `RunningNode` (`wait`, `shutdown`, `shutdown_unless_signalled`,
+  `startup_line`), `RuntimeError` and `StopReason`, each with its exit
+  code. `StartParts` lets a test put its own chain source and clock in
+  place of `[chain]`'s, and a second notification sink beside the hub.
+- `src/runtime/signals.rs`: `Terminate`, SIGINT and SIGTERM taken over
+  from their default action, and `stdin_closed`.
+- `src/cli/run.rs`: `pubsub-node run --config <file>
+  [--log-level] [--log-format] [--exit-on-stdin-eof]`.
+- The transport's limits on sessions, on what a session sends and the
+  keep-alive are keys that act (item 3 above); `command_queue` is not a
+  key.
+
+### What an operator can rely on
+
+- `run` writes exactly one line to standard output, once both listeners
+  are bound: `{"control":…,"listen":…,"node_id":…}`, the socket's path
+  absolute and the port the system chose. Everything else goes to
+  standard error.
+- From that line on, the local interface answers, also while the chain
+  cannot be read: the phase is then `starting`, and the node asks the
+  chain for its clock again every poll interval. A chain that cannot be
+  read never stops the node.
+- SIGINT and SIGTERM are the node's from before it binds anything: a
+  signal at any time after start-up began is a graceful stop, with a
+  `Terminated` notice on every link and the socket removed. A second
+  signal while it stops ends it at once, with exit code 1.
+- One node per data directory: a node that answers `hello` at the socket
+  is `AlreadyRunning` (exit 1). A socket nobody listens on is what a
+  killed node left and is removed; a file that is not a socket never is.
+- The data directory is created with mode 0700, and one, or a socket's
+  directory, that grants anything to group or other is refused (exit 2).
+- Exit codes: 0 asked to stop and stopped; 1 a failure while starting or
+  running, an event loop that stopped by itself, or a second signal; 2
+  the configuration, a key file, or what the file asks for and this
+  version does not have.
+- No refusal names a path, an address or a value of the file, in its
+  message, its debug form or its sources.
+
+### Where the design documents differ, and what was built
+
+The differences are recorded in `specs/018-cip-reference-node/deviations.md`,
+W28-1 to W28-9. In short: the anchor is read again until it is had, where
+appendix E 2.5 has `clock_anchor()?` (W28-1, following DESIGN 15.3); what
+this version does not build (persistence, the chain-log clock, a second
+indexer) is refused rather than run without (W28-2); exit code 2 for every
+refusal the operator fixes in a file, where appendix E 2.5 has it for
+`Config` and `Key` only (W28-3); E9's removal of a leftover socket, and
+what is left of its race (W28-4); the socket's directory is held to its
+owner (W28-5, F352); the signals are taken over at start (W28-6); the
+errors (W28-7); a wall clock that jumps (W28-8); the tests (W28-9). The
+review of the package found fifteen things, two of them major; what each
+was and what changed for it is in W28-10 and `analysis.md`, addendum 58
+(F359 to F373).
 
 ## Consequences
 

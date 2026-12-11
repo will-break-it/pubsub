@@ -5571,3 +5571,62 @@ targets and all features; 2,516 tests pass in the library (2,514
 before), 32 in `tests/control_interface.rs` (30 before), the other
 test binaries as they were, and the six of the pin with their recorded
 digests. `Cargo.lock` is unchanged.
+
+## Addendum 58 — 2026-12-11 (the review of WP28: F359–F373)
+
+The review read `42222f4..ba8de5e` (the mapping of the transport's
+limits and the runtime with `run`). It ran the gates, the runtime's tests
+45 times without a failure, and one change in a copy (`node.shutdown()`
+replaced by `drop`), which the Terminated test caught. Every finding was
+checked against the code before anything was changed. What was changed
+is in `deviations.md`, W28-10, and the commit `00a6b6c`.
+
+- **F359 (MAJOR; persistence asked for and silently not had)** —
+  `recovery.persistence` other than `"off"` started a node with no
+  persistence and `persistence_degraded: false`: the node's publication
+  cursor was not kept across a restart (CIP l.418). Resolved: refused
+  with `Unsupported` until WP35, with a test (W28-2).
+- **F360 (MAJOR; the records the notes ask for)** — ADR 0060 still
+  described `PendingTransportLimits` and `command_queue`, and no W28
+  entry recorded the departures from appendix E 2.5. Resolved: ADR 0060
+  item 3 and "As built by WP28"; W28-1 to W28-10.
+- **F361 (MINOR; a SIGTERM before the handler)** — the handlers were
+  installed in `wait`, after the start-up line. Resolved: installed
+  first in `start_with` (W28-6).
+- **F362 (MINOR; the start-up line's path could be relative)** — E8 has
+  an absolute path. Resolved, with a process test from a relative
+  configuration path.
+- **F363 (MINOR; the sources carried paths)** — `Key`, `Chain` and
+  `Transport` exposed the wrapped error as `source()`, and the debug
+  form held it. Resolved: descriptions without paths, no source; a test
+  walks the sources and the debug form (W28-7).
+- **F364 (MINOR; two refusals repeated a stated value)** — the relations
+  of the limits said "which is N" of a stated value, and blamed a key the
+  file might not state. Resolved: the stated key is named, and only a
+  default is given as a value; tested.
+- **F365 (MINOR; the devnet's limits for one host)** — the note of WP24
+  asks the runtime of a devnet on one host to raise
+  `max_pending_per_source` and `accept_rate_per_source`. Not done here:
+  the runtime cannot tell a stated value from a default, and a devnet's
+  `node.toml` is written by `devnet init`, which states them. The note is
+  at WP29 in `tasks.md`.
+- **F366 (MINOR; the leftover socket's race)** — removed only if still
+  the file looked at; `NotFound` is nothing there. What is left of the
+  race is recorded (W28-4).
+- **F367 (MINOR; the Terminated test counts a proxy)** — kept, with the
+  reason (W28-9): the peer has no observable cause of a link's end.
+- **F368 (MINOR; the exit-code test incomplete)** — every variant now.
+- **F369 (MINOR; the socket's failures named `node.data_dir`)** —
+  `ControlSocket`, naming `control.listen`.
+- **F370 (NIT; the start-up error twice on standard error)** — once.
+- **F371 (NIT; a second signal did nothing)** — it ends the stop, exit 1.
+- **F372 (NIT; the anchor test polled)** — it waits on a `Notify`. The
+  tests that call `wait` install the process's signal handlers in the
+  test binary; that is harmless there and left.
+- **F373 (NIT; the chain's detail, and standard output locked)** —
+  standard output is no longer held locked; the devnet's message is
+  reduced to its kind for the reason of F363, which is the rule's price.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,922 tests pass, the six of the pin with
+their recorded digests. `Cargo.lock` is unchanged.

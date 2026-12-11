@@ -10726,3 +10726,172 @@ checkout: eight changes, and each made at least one test fail.
 with their recorded digests, and `Cargo.lock` is as it was. The three
 tests over the loopback interface that this entry adds or changes were
 run 40 times over without a failure.
+
+## WP28 — Runtime assembly and `run`
+
+Starting commit `42222f4`. The package has no decision record of its own;
+ADR 0060 has a section "As built by WP28". It builds the runtime
+(`src/runtime/mod.rs`: `start`, `start_with`, `RunningNode`,
+`RuntimeError`, `StopReason`), the signals (`src/runtime/signals.rs`) and
+the command `run` (`src/cli/run.rs`), and maps onto the transport the
+seventeen limits WP25 kept for it. Beyond the plan's file list it changed
+`src/config/{mod,raw,validate,tests}.rs`, `tests/fixtures/config/every-key.toml`,
+`docs/configuration.md` and `tests/cli_commands.rs` (the note of WP25 at
+this package asks for the mapping, and the commands have their process
+tests there). No dependency changed and `Cargo.lock` is as it was; the
+six pin tests pass with their recorded digests.
+
+### W28-1 — the clock anchor is read again until it is had
+
+Appendix E 2.5 step 5 has `anchor = source.clock_anchor()?`, with a
+remark that a Koios source that cannot answer is not fatal. DESIGN 15.3,
+which is authoritative, binds the local interface first (step 9) and
+then reads the anchor "retried every poll interval until it succeeds or
+a stop is requested" (step 10). Built as DESIGN 15.3: one producer task
+of the node reads the anchor on a blocking thread, logs the first
+failure (`chain_anchor_unavailable`, warn) and the success
+(`chain_anchor_read`, info, with the count of failures), and then runs
+the slot ticker and the follower together. While it reads, the shell
+tells the interface `starting` and the phase shown is `starting`. A
+clock the anchor cannot make (`SlotClock::new` refuses it) is treated as
+an anchor not had: the node stays up and out of the protocol, as CIP
+l.645 asks, rather than exit. The task is the node's and ends with it.
+
+### W28-2 — what this version does not build is refused, not run without
+
+Three things the configuration can ask for are other packages' and are
+refused at start with `RuntimeError::Unsupported` (exit 2), the message
+naming the key:
+- `recovery.persistence` other than `"off"` (WP35). Run without it, a
+  node would come back from a restart with no publication cursor, the
+  sequence-reuse risk of CIP l.418, and say nothing (F359).
+- `chain.devnet_clock = "chain-log"`: `LogClock` is WP29's.
+- `chain.indexer_url_secondary`: `CrossChecked` is WP38's.
+Each of those packages lifts its refusal; `tasks.md` has a note at each.
+The follower gets no ledger-nonce source (`None`) until WP38, and the
+check `min_notice ≥ max_cutoff_lead + cutoff_margin` is WP38's as the
+note at this package says.
+
+### W28-3 — exit code 2 for every refusal the operator fixes in a file
+
+Appendix E 2.5: "exit code 1 unless it is `Config`/`Key`, which are 2".
+Built: 2 also for a data directory or a socket's directory that grants
+anything to group or other, a variable `chain.token_env` names that is
+not set, what this version does not build (W28-2), the indexer's address
+or token that the client refuses, and link strategies the profile cannot
+make. Each is a value the operator changes, as 15.1 defines code 2 ("usage,
+configuration or key file"). 1 stays for what happens to a valid file at
+run time: another node on the directory, a socket something else answers
+on, the chain or the port, the node's parts, the interface. A test holds
+the code of every variant.
+
+### W28-4 — the single-instance check (E9) and what is left of its race
+
+Built as E9, with three things it leaves open. A socket that refuses the
+connection is removed only if it is still the file that was looked at
+(device and inode), so a node that started meanwhile and bound its own
+is not removed. Between that second look and the removal a node started
+at the same moment could still bind; the window is a system call long,
+against the whole start of the other node, and closing it would take a
+lock the design rejects (E9, no `libc`). It is recorded, not closed. A
+file that is not a socket is never removed: the bind refuses it
+(`ControlError::SocketExists`). Something that takes the connection and
+does not answer `hello` within `INSTANCE_CHECK_DEADLINE` (2 s), or
+answers otherwise, is `ControlInUse` and is left. A socket gone between
+the look and the connection is nothing there. On TCP the bind decides, as
+E9 says.
+
+### W28-5 — the socket's directory is held to its owner (F352)
+
+`ControlServer::bind` creates the socket and narrows it to 0600; between
+the two, the directory is what keeps others out. `run` refuses a
+`control.listen` whose directory grants anything to group or other
+(`RuntimeError::ControlDirectoryOpen`, exit 2), and the data directory
+likewise (`DataDirOpen`): it is created with mode 0700 and an existing
+one that is wider is refused rather than narrowed, since changing the
+mode of an operator's directory is not the node's to do. A test holds
+both, and the mode of a directory the node created.
+
+### W28-6 — the signals are taken over at start
+
+`signals::Terminate::install()` is the first thing `start_with` does, so
+a SIGTERM sent as soon as the start-up line is read, as a supervisor
+does, is a graceful stop and not the signal's default action. A second
+signal while the node stops ends `run` at once with exit code 1
+(`RunningNode::shutdown_unless_signalled`), so a stop that hangs on a
+peer is not stuck until SIGKILL. The process test of a SIGTERM right
+after the line holds the graceful stop; it does not catch handlers
+installed late, whose window is microseconds (a copy with them installed
+in `wait` passed it), and is kept as the test of the stop.
+
+### W28-7 — the errors
+
+ADR 0060's rule, that no refusal repeats a value of the file, applied to
+the three variants of the design that would (`analysis.md`, F338) and to
+the errors the runtime wraps: `AlreadyRunning` holds nothing; the data
+directory's and the socket's failures name `node.data_dir` and
+`control.listen` and give the system's error, which for these calls
+holds no path; `Key`, `Chain` and `Transport` hold a description built
+without the path or address, and no source, so neither `{:?}` nor a walk
+of `source()` finds one. What is lost: the devnet's own message for a
+failed read of its files, of which the kind is kept. The start-up error
+is written once, to standard error, outside the log.
+
+### W28-8 — a wall clock that jumps (W18-1, W18-10)
+
+The note of WP18 leaves to this package whether the runtime does more
+than the ticker's `wall_clock_behind` and `wall_clock_caught_up`. It does
+nothing more: a clock that read too far ahead leaves the node at that
+slot until the clock is past it or the node is started again, which the
+operator does. Restarting by itself would lose the node's links and its
+place in the protocol for a fault of the machine's clock, and refusing a
+jump needs a notion of "too far" the design does not give.
+
+### W28-9 — tests
+
+`tests/runtime_start.rs` (14 tests): a node on a devnet in a temporary
+directory, with the system clock and 100 ms slots, reaches `running`
+after the deployment; while a source withholds the anchor the node is
+`starting`, answers `hello` and `status`, and then runs; a second
+instance on the same directory is `AlreadyRunning`; a leftover socket is
+removed and a file is not; the modes; two linked nodes, of which the one
+shut down hands the other at least one message before the session ends
+and the one dropped hands none; an event loop that panics is
+`EventLoopStopped` (exit 1); a `shutdown` request is `ControlRequest`
+(exit 0) and the socket is removed; a node that delivers keeps no list
+of received messages; the exit code of every variant and the redaction;
+the refusal of an unbuilt persistence. `tests/cli_commands.rs` (`mod
+run`, 5): the one start-up line and the stop at the end of input, a
+missing file and a missing key (exit 2, the setting named and not the
+path), the absolute socket path from a relative configuration, SIGTERM
+after the line. Every wait is on the node's state under a deadline;
+none is a fixed sleep. The tests were written beside the code, not
+before it. What was shown: `node.shutdown()` replaced by `drop` fails
+the Terminated test; the single-instance check removed fails its test;
+the `starting` flag never cleared fails the anchor test. Forcing
+`NotificationsOnly` in the runtime is not caught by a test, because a
+file cannot state otherwise (the note of WP25): the test holds the
+property for every node started from a file. The Terminated test counts
+the protocol messages the peer was handed; a late catch-up or recovery
+message would also count, and the dropped half would then flake. It did
+not in 45 runs; the node has no observable "terminated by the peer" of
+its own to assert instead (F367).
+
+### W28-10 — the review of the package, and what was changed for it
+
+The review read `42222f4..ba8de5e` and found fifteen things, two of them
+major (`analysis.md`, addendum 58, F359 to F373). Changed at `00a6b6c`:
+persistence refused (F359); this entry and ADR 0060's section (F360);
+signals at start and a second signal (F361, F371); the absolute path
+(F362); the errors without sources (F363); the relations of the limits
+repeat no stated value and name a stated key (F364); the leftover
+socket's second look and `NotFound` (F366); the exit-code test complete
+(F368); `control.listen` named for the socket's failures (F369); the
+error written once (F370); the anchor test on a `Notify` (F372);
+standard output not held locked (F373). Left, with the reason: the
+devnet's limits for one host (F365) are WP29's to write into the
+`node.toml` files it generates, and `tasks.md` has the note at WP29;
+the proxy of the Terminated test (F367), above.
+
+**Counts.** 2,922 tests where 2,902 were; the six of the pin pass with
+their recorded digests.
