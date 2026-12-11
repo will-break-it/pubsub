@@ -55,6 +55,9 @@ use crate::epoch::DEFAULT_TICK_PERIOD;
 use crate::epoch::{slot_ticker, SlotClock, SystemClock, WallClock};
 use crate::network::tcp::{TcpConfig, TcpNetwork, TransportError};
 use crate::network::TransportStats;
+use crate::recovery::persist::{
+    FilePersistence, NoPersistence, PersistError, RecoveryPersistence, RestoredRecovery,
+};
 use crate::recovery::{AppNotification, DeliveryRecord, NotificationSink, PersistenceMode};
 use crate::strategies::config::{CipStrategyParams, NodeStrategies, StrategyConfigError};
 use crate::strategies::fanout::ForwardToAll;
@@ -62,6 +65,9 @@ use crate::{
     CipProfile, DeploymentId, Ed25519Signer, Ed25519Verifier, Node, NodeError, NodeParts, PeerId,
     Signer,
 };
+
+/// The directory of the data directory the recovery state is kept in.
+pub const RECOVERY_DIR: &str = "recovery";
 
 /// How long the check for a node already running on the data directory
 /// waits for whatever answers at the socket to say what it is.
@@ -142,6 +148,13 @@ pub enum RuntimeError {
         /// What the source said, without a path.
         reason: String,
     },
+    /// The recovery state kept in the data directory could not be opened
+    /// (`recovery.persistence`).
+    #[error("node.data_dir: the recovery state cannot be opened: {reason}")]
+    Persistence {
+        /// What went wrong, without a path.
+        reason: String,
+    },
     /// The indexer client could not be made.
     #[cfg(feature = "indexer")]
     #[error("[chain]: {0}")]
@@ -187,6 +200,7 @@ impl RuntimeError {
             | Self::DataDir { .. }
             | Self::ControlSocket { .. }
             | Self::Chain { .. }
+            | Self::Persistence { .. }
             | Self::Transport(_)
             | Self::Node(_)
             | Self::Control(_) => crate::cli::EXIT_FAILURE,
@@ -210,6 +224,23 @@ impl RuntimeError {
         Self::Chain {
             reason: describe_chain_error(error),
         }
+    }
+
+    /// The refusal of the recovery state, without a path.
+    #[must_use]
+    pub fn persistence(error: &PersistError) -> Self {
+        let reason = match error {
+            PersistError::Io(source) => {
+                format!("its files cannot be read or written ({})", source.kind())
+            }
+            PersistError::Corrupt { file } => {
+                format!("recovery/{file} is not what the node wrote there; move it away to start without it")
+            }
+            other @ (PersistError::WrongDeployment | PersistError::NotEncodable) => {
+                other.to_string()
+            }
+        };
+        Self::Persistence { reason }
     }
 
     /// The refusal of the transport, without its address.
@@ -451,6 +482,7 @@ struct Shell {
     starting: Arc<AtomicBool>,
     listen: SocketAddr,
     network: Arc<TcpNetwork>,
+    persistence_degraded: Arc<AtomicBool>,
 }
 
 impl ShellStatusSource for Shell {
@@ -459,8 +491,7 @@ impl ShellStatusSource for Shell {
             starting: self.starting.load(Ordering::Acquire),
             listen: Some(self.listen),
             connected_peers: self.network.connected_peers(),
-            // Persistence is not built yet: nothing is given up.
-            persistence_degraded: false,
+            persistence_degraded: self.persistence_degraded.load(Ordering::Acquire),
         }
     }
 }
@@ -546,11 +577,6 @@ pub async fn start_with(
     } else {
         signals::Terminate::none()
     };
-    if config.recovery.persistence != PersistenceMode::Off {
-        return Err(RuntimeError::Unsupported(
-            "recovery.persistence is not supported by this version; leave it out or state \"off\"",
-        ));
-    }
     // The start-up line names the socket by an absolute path; the bind
     // and the check use the path as configured, which may be shorter than
     // the system's limit where the absolute one is not.
@@ -584,9 +610,18 @@ pub async fn start_with(
 
     // 4. Recovery: a node on a network keeps no list of what it received
     // (appendix E, start-up step 4); its application is told through the
-    // hub. Persistence is not built yet.
+    // hub. What it keeps across a restart is in the data directory.
     let mut recovery = config.recovery.clone();
     recovery.delivery_record = DeliveryRecord::NotificationsOnly;
+    let (persistence, restored): (Box<dyn RecoveryPersistence>, RestoredRecovery) =
+        if recovery.persistence == PersistenceMode::Off {
+            (Box::new(NoPersistence), RestoredRecovery::default())
+        } else {
+            let dir = config.node.data_dir.join(RECOVERY_DIR);
+            let (files, restored) = FilePersistence::open(&dir, deployment, Durability::Sync)
+                .map_err(|error| RuntimeError::persistence(&error))?;
+            (Box::new(files), restored)
+        };
 
     // 5. The chain source and the clock.
     let chain = match parts.chain {
@@ -649,6 +684,8 @@ pub async fn start_with(
         },
         population: config.profile.population,
         local_signers,
+        persistence,
+        restored,
     })
     .await?;
 
@@ -659,6 +696,7 @@ pub async fn start_with(
         starting: Arc::clone(&starting),
         listen,
         network: Arc::clone(&network),
+        persistence_degraded: node.persistence_flag(),
     });
     let server = ControlServer::bind(
         &config.control,

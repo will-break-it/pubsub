@@ -1281,6 +1281,8 @@ mod tests {
             notifications: Arc::new(NotificationHub::new(16)),
             population: PopulationRange::ANY,
             local_signers: Vec::new(),
+            persistence: Box::new(crate::recovery::NoPersistence),
+            restored: crate::recovery::RestoredRecovery::default(),
         })
         .await
         .expect("the parts make a node")

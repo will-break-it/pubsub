@@ -12,6 +12,7 @@ mod cip_catch_up;
 mod cip_epoch;
 mod cip_link;
 mod cip_message;
+mod cip_persistence;
 mod cip_publish;
 mod cip_queries;
 mod cip_range_recovery;
@@ -204,6 +205,7 @@ fn cip_parts(recovery: RecoveryConfig) -> CipParts {
         recovery,
         population: PopulationRange::ANY,
         local_signers: Vec::new(),
+        restored: crate::recovery::RestoredRecovery::default(),
     }
 }
 
@@ -526,7 +528,10 @@ fn misbehaved(effects: &[Effect]) -> Vec<(PeerId, TopicId, &'static str)> {
             Effect::Misbehaved {
                 peer, topic, cause, ..
             } => Some((peer.clone(), topic.clone(), *cause)),
-            Effect::Send { .. } | Effect::Notify(_) | Effect::PublishOutcome { .. } => None,
+            Effect::Send { .. }
+            | Effect::Notify(_)
+            | Effect::PublishOutcome { .. }
+            | Effect::Persist(_) => None,
         })
         .collect()
 }
@@ -537,7 +542,10 @@ fn severed_kinds(effects: &[Effect]) -> Vec<LinkKind> {
         .iter()
         .filter_map(|effect| match effect {
             Effect::Misbehaved { kind, .. } => Some(*kind),
-            Effect::Send { .. } | Effect::Notify(_) | Effect::PublishOutcome { .. } => None,
+            Effect::Send { .. }
+            | Effect::Notify(_)
+            | Effect::PublishOutcome { .. }
+            | Effect::Persist(_) => None,
         })
         .collect()
 }

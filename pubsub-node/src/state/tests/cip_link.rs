@@ -623,6 +623,7 @@ fn cip_parts() -> CipParts {
         recovery: RecoveryConfig::default(),
         population: PopulationRange::ANY,
         local_signers: Vec::new(),
+        restored: crate::recovery::RestoredRecovery::default(),
     }
 }
 

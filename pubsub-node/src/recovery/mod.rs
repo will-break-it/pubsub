@@ -41,6 +41,7 @@
 
 mod chain;
 pub mod config;
+pub mod persist;
 mod requester;
 mod serve;
 #[cfg_attr(
@@ -55,15 +56,20 @@ mod tracker;
 pub mod types;
 pub mod wire;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cip::message::MAX_ENCODED_LEN;
 use crate::crypto::MessageHash;
 use crate::epoch::EpochIndex;
+use crate::profile::DeploymentId;
 use crate::topic::TopicId;
 
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
+pub use persist::{
+    FilePersistence, MemoryPersistence, NoPersistence, PersistError, PersistOp,
+    RecoveryPersistence, RestoredRecovery, StreamSnapshot, TrackerSnapshot,
+};
 pub(crate) use requester::{
     bound_below, check_heads, check_run, AskLimits, Completed, Gate, Lapse, Neighbours, OwnKeys,
     PageEnd, RangeAsk, RangeOutcome, Requester, Sought,
@@ -72,7 +78,7 @@ pub(crate) use serve::{
     catch_up_response_bytes, range_response_bytes, serve_heads, serve_range, Charge, PeerClass,
     ServeBudget, ServeLimits,
 };
-pub(crate) use store::{accounted_size, MessageStore};
+pub(crate) use store::{accounted_size, MessageStore, SlotVerdict};
 pub(crate) use tracker::{
     Contents, EndedStream, SlotClass, StreamTrack, TrackEvent, TrackLimits, Tracks,
 };
@@ -171,11 +177,11 @@ pub enum PublishBlocked {
 /// the store may not hold the message: a body the store could not keep is
 /// published all the same.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PublisherCursor {
+pub struct PublisherCursor {
     /// The sequence number of the last publication.
-    pub(crate) sequence: u64,
+    pub sequence: u64,
     /// Its hash.
-    pub(crate) hash: MessageHash,
+    pub hash: MessageHash,
 }
 
 /// The recovery state of a node: its settings, the message store they
@@ -207,6 +213,19 @@ pub(crate) struct Recovery {
     /// The node as the one that asks: its catch-up rounds, the requests
     /// it has pending and the peers it asks nothing more in this epoch.
     pub(crate) requester: Requester,
+    /// Whether a message was accepted since the last tracker snapshot was
+    /// asked for.
+    pub(crate) dirty: bool,
+    /// The tick at which the last tracker snapshot was asked for.
+    pub(crate) last_snapshot: Tick,
+    /// The streams whose evidence of two contents was asked to be written
+    /// in an epoch, with the epoch: one record per stream per epoch. Kept
+    /// for the current epoch only.
+    pub(crate) evidence_logged: BTreeSet<(StreamKey, EpochIndex)>,
+    /// What the persistence read back of the tracks and the bodies, until
+    /// the first epoch install puts it in place: only then does the node
+    /// know its subscriptions and who may publish.
+    pub(crate) pending_restore: Option<RestoredRecovery>,
 }
 
 impl Recovery {
@@ -223,6 +242,46 @@ impl Recovery {
             now: 0,
             cursors: BTreeMap::new(),
             requester: Requester::default(),
+            dirty: false,
+            last_snapshot: 0,
+            evidence_logged: BTreeSet::new(),
+            pending_restore: None,
+        }
+    }
+
+    /// The recovery state of a node restarted on what its persistence read
+    /// back. The cursors take effect at once, so that a stream the node
+    /// published on continues where it stood; the tracks and the bodies
+    /// wait for the first epoch install.
+    pub(crate) fn restored(config: RecoveryConfig, restored: RestoredRecovery) -> Self {
+        let mut recovery = Self::new(config);
+        let RestoredRecovery {
+            tracker,
+            bodies,
+            cursors,
+        } = restored;
+        recovery.cursors = cursors.into_iter().collect();
+        if tracker.is_some() || !bodies.is_empty() {
+            recovery.pending_restore = Some(RestoredRecovery {
+                tracker,
+                bodies,
+                cursors: Vec::new(),
+            });
+        }
+        recovery
+    }
+
+    /// What a tracker snapshot keeps of the node's streams, in the
+    /// deployment `deployment` and the epoch `epoch`.
+    pub(crate) fn snapshot(&self, deployment: DeploymentId, epoch: EpochIndex) -> TrackerSnapshot {
+        TrackerSnapshot {
+            deployment,
+            epoch,
+            streams: self
+                .tracks
+                .iter()
+                .map(|(stream, track)| track.snapshot(&stream))
+                .collect(),
         }
     }
 
@@ -356,21 +415,24 @@ impl Recovery {
 
     /// The node published the message with this hash on `stream`, at
     /// `sequence`: the stream's next publication follows it, unless the
-    /// node published at a higher sequence number before.
+    /// node published at a higher sequence number before. Returns the
+    /// stream's new place, if it moved.
     pub(crate) fn note_publication(
         &mut self,
         stream: &StreamKey,
         sequence: u64,
         hash: MessageHash,
-    ) {
+    ) -> Option<PublisherCursor> {
         let behind = self
             .cursors
             .get(stream)
             .is_some_and(|cursor| cursor.sequence >= sequence);
-        if !behind {
-            self.cursors
-                .insert(stream.clone(), PublisherCursor { sequence, hash });
+        if behind {
+            return None;
         }
+        let cursor = PublisherCursor { sequence, hash };
+        self.cursors.insert(stream.clone(), cursor.clone());
+        Some(cursor)
     }
 
     /// At the install of `current`: `topic` has ended for the node
@@ -393,7 +455,7 @@ impl Recovery {
     }
 
     /// Where the stream stands that the node published on, if it did in
-    /// this process.
+    /// this process or before it was restarted.
     #[cfg(test)]
     pub(crate) fn cursor(&self, stream: &StreamKey) -> Option<&PublisherCursor> {
         self.cursors.get(stream)

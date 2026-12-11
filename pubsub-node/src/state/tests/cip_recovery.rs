@@ -49,7 +49,7 @@ pub(super) const START: u64 = EPOCH * CIP_EPOCH_SLOTS;
 
 /// A snapshot that registers the nodes 0 to 7, each active on `topics`,
 /// which are open with a retention of [`RETENTION`] epochs.
-fn snapshot_of(topics: &[TopicId]) -> RegistrySnapshot {
+pub(super) fn snapshot_of(topics: &[TopicId]) -> RegistrySnapshot {
     snapshot_retaining(topics, RETENTION)
 }
 

@@ -313,6 +313,24 @@ fn published_from_wire(message: DecodedMessage) -> Result<SignedMessage, WireErr
     })
 }
 
+/// The CIP's byte form of a published message, as a body segment and the
+/// evidence log of the recovery persistence keep it: its deterministic
+/// CBOR, the bytes a session carries for it. Refused as [`to_wire`]
+/// refuses the message.
+pub(crate) fn published_bytes(signed: &SignedMessage) -> Result<Vec<u8>, WireError> {
+    let message = published_to_wire(signed)?;
+    Ok(crate::cip::message::encode_cbor(
+        &message.fields(),
+        &message.signature,
+    ))
+}
+
+/// The published message `bytes` hold, as [`published_bytes`] wrote it:
+/// refused as [`from_wire`] refuses a message a peer sent.
+pub(crate) fn published_from_bytes(bytes: &[u8]) -> Result<SignedMessage, WireError> {
+    published_from_wire(crate::cip::message::decode_cbor(bytes)?)
+}
+
 fn link_from_wire(link: &LinkControl) -> Result<LinkMessage, WireError> {
     let emitter = PeerId::from_ed25519(&link.emitter)
         .map_err(|_| WireError::BadValue { field: "emitter" })?;

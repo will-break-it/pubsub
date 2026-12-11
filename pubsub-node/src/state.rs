@@ -28,6 +28,7 @@ use crate::message::{
 use crate::peer::PeerId;
 use crate::profile::{CipProfile, Profile, ProfileError};
 use crate::received::{Origin, ReceivedDelivery};
+use crate::recovery::persist::{PersistOp, RestoredRecovery};
 use crate::recovery::{AppNotification, DeliverySource, Recovery, RecoveryConfig};
 use crate::strategies::acceptance::{Admission, ConnectionAcceptanceStrategy};
 use crate::strategies::config::NodeStrategies;
@@ -262,6 +263,9 @@ pub(crate) struct CipParts {
     /// A signer for each publisher key the node publishes under beside
     /// its identity key, which the node's own signer holds.
     pub(crate) local_signers: Vec<Arc<dyn Signer>>,
+    /// What the recovery persistence read back when the node started:
+    /// nothing for a node that keeps nothing or starts afresh.
+    pub(crate) restored: RestoredRecovery,
 }
 
 impl NodeState {
@@ -368,6 +372,7 @@ impl NodeState {
             recovery,
             population,
             local_signers,
+            restored,
         } = parts;
         recovery.validate()?;
         let mut signers = BTreeMap::new();
@@ -392,7 +397,7 @@ impl NodeState {
         self.synced = false;
         self.profile = Profile::Cip(profile);
         self.epoch_state = EpochState::snapshots(epoch);
-        self.recovery = Some(Recovery::new(recovery));
+        self.recovery = Some(Recovery::restored(recovery, restored));
         self.local_signers = signers;
         self.population = population;
         Ok(self)
@@ -881,6 +886,14 @@ pub(crate) enum Effect {
     /// notification sink. Emitted by the acceptance point of the CIP
     /// profile; a node in the prototype profile emits none.
     Notify(AppNotification),
+    /// Make durable what the recovery persistence keeps: the executor
+    /// hands the operation to the node's persistence and waits for it
+    /// before it runs the next effect. Emitted by a node of the CIP
+    /// profile whose persistence is on. A cursor precedes the delivery
+    /// and the sends of the publication it belongs to, and a node that
+    /// cannot write it stops: nothing of the publication goes out. Any
+    /// other operation that fails is reported and the node goes on.
+    Persist(PersistOp),
     /// The answer to a request to publish ([`Event::PublishLocal`],
     /// [`Event::PublishSigned`]): what became of it. Each request is
     /// answered once, and the answer is the last effect of the request's
@@ -1234,6 +1247,9 @@ fn handle_shutdown(state: &mut NodeState) -> Vec<Effect> {
 
     state.upstream.clear();
     state.downstream.clear();
+    // After the notices: the last tracker snapshot, if the node keeps one.
+    let mut effects = effects;
+    effects.extend(recovery::on_shutdown(state));
     effects
 }
 

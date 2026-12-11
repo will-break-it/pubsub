@@ -206,15 +206,18 @@ use crate::crypto::{MessageHash, PublicKey, Signer};
 use crate::epoch::EpochIndex;
 use crate::message::{Message, PublisherId, SignedMessage};
 use crate::peer::PeerId;
+use crate::profile::Profile;
 use crate::received::{Origin, ReceivedDelivery};
+use crate::recovery::persist::{PersistOp, RestoredRecovery};
 use crate::recovery::{
     accounted_size, bound_below, catch_up_response_bytes, check_edges, check_heads, check_run,
     range_response_bytes, serve_heads, serve_range, AppNotification, AskLimits, CatchUpRequest,
     CatchUpResponse, ChainCheck, Charge, Completed, Contents, Delivery, DeliveryRecord,
-    DeliverySource, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd, PeerClass, RangeAsk,
-    RangeOutcome, RangeRequest, RangeResponse, Recovery, RecoveryMessage, ResponseStatus, SeqRange,
-    SlotClass, Sought, StreamKey, StreamTrack, Tick, TrackEvent, TrackLimits, UnrecoverableReason,
-    ACCEPT_BUCKET_CAPACITY, ACCEPT_BUCKET_REFILL, ACCEPT_HEAD_RESERVE,
+    DeliverySource, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd, PeerClass, PersistenceMode,
+    RangeAsk, RangeOutcome, RangeRequest, RangeResponse, Recovery, RecoveryMessage, ResponseStatus,
+    SeqRange, SlotClass, SlotVerdict, Sought, StreamKey, StreamTrack, Tick, TrackEvent,
+    TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY, ACCEPT_BUCKET_REFILL,
+    ACCEPT_HEAD_RESERVE,
 };
 use crate::state::DropCause;
 use crate::topic::TopicId;
@@ -366,15 +369,9 @@ pub(crate) fn accept(
         );
     }
     let retention = recovery.config.retention_for(topic_retention);
-    let events = record(
-        recovery,
-        message,
-        &hash,
-        &decision,
-        source,
-        first_epoch,
-        retention,
-    );
+    let how = Recorded::of(source, first_epoch, retention);
+    let events = record(recovery, message, &hash, &decision, how);
+    recovery.dirty = true;
     let edges = check_edges(&mut recovery.store, message, &hash);
     // A peer that brought a message which left the positions before it
     // missing is the first to be asked for them.
@@ -390,9 +387,14 @@ pub(crate) fn accept(
             recovery.requester.hint(&stream, below, peer, &limits);
         }
     }
-    if own && source == DeliverySource::Publish {
-        recovery.note_publication(&stream, sequence, hash.clone());
-    }
+    let published = own && source == DeliverySource::Publish;
+    effects.extend(persist_acceptance(
+        recovery,
+        message,
+        &hash,
+        first_epoch,
+        published,
+    ));
     let late = matches!(
         decision.class,
         SlotClass::Missing { declared: true } | SlotClass::Abandoned
@@ -431,17 +433,81 @@ pub(crate) fn accept(
             .map(|event| Effect::Notify(gap_notification(&stream, event, edges.check))),
     );
     if let Some(first) = &conflicts_with {
+        let evidence = persist_evidence(recovery, &stream, first_epoch, first, &hash);
         effects.push(Effect::Notify(AppNotification::Equivocation {
             stream,
             sequence,
             first: first.clone(),
             second: hash,
         }));
+        effects.extend(evidence);
     }
     Ok(Accepted::Delivered {
         late,
         conflicts_with,
     })
+}
+
+/// What an acceptance asks to be made durable, in this order, before
+/// anything else of it is done:
+///
+/// - for a publication made at the node under a key it signs with
+///   (`published`), the stream's new place, if it moved and the node
+///   keeps anything: the cursor is written ahead of the delivery and the
+///   sends;
+/// - the body, if the store took it and the node keeps bodies.
+fn persist_acceptance(
+    recovery: &mut Recovery,
+    message: &SignedMessage,
+    hash: &MessageHash,
+    first_epoch: EpochIndex,
+    published: bool,
+) -> Vec<Effect> {
+    let persistence = recovery.config.persistence;
+    let mut effects = Vec::new();
+    if published {
+        let stream = StreamKey::of(message);
+        let moved = recovery.note_publication(&stream, message.plain.sequence, hash.clone());
+        if let (Some(cursor), true) = (moved, persistence != PersistenceMode::Off) {
+            effects.push(Effect::Persist(PersistOp::PublisherCursor {
+                stream,
+                cursor,
+            }));
+        }
+    }
+    if persistence == PersistenceMode::TrackerAndBodies && recovery.store.contains(hash) {
+        effects.push(Effect::Persist(PersistOp::Body {
+            first_epoch,
+            message: message.clone(),
+        }));
+    }
+    effects
+}
+
+/// The evidence of a second content, `second`, beside `first` on
+/// `stream`, accepted in `epoch`: written once per stream and epoch, if
+/// the node keeps anything and the store holds both bodies.
+fn persist_evidence(
+    recovery: &mut Recovery,
+    stream: &StreamKey,
+    epoch: EpochIndex,
+    first: &MessageHash,
+    second: &MessageHash,
+) -> Option<Effect> {
+    let logged = (stream.clone(), epoch);
+    if recovery.config.persistence == PersistenceMode::Off
+        || recovery.evidence_logged.contains(&logged)
+    {
+        return None;
+    }
+    let first = recovery.store.get(first)?.clone();
+    let second = recovery.store.get(second)?.clone();
+    recovery.evidence_logged.insert(logged);
+    Some(Effect::Persist(PersistOp::Equivocation {
+        epoch,
+        first,
+        second,
+    }))
 }
 
 /// Whether `stream` is a stream of the node's own: of its identity key,
@@ -541,6 +607,35 @@ fn decide(
     })
 }
 
+/// How [`record`] takes a message.
+#[derive(Clone, Copy)]
+struct Recorded {
+    /// What the message shows to be missing is declared at once, and not
+    /// suspected first.
+    immediate: bool,
+    /// The message is charged to its stream's allowance.
+    charged: bool,
+    /// The epoch the message is first accepted in.
+    first_epoch: EpochIndex,
+    /// The retention of its topic, clamped.
+    retention: u64,
+}
+
+impl Recorded {
+    /// How the acceptance point records a message `source` brought. A
+    /// message that recovery brought is not waited for: what it shows to
+    /// be missing is declared at once. A publication made at the node is
+    /// exempt from the allowance.
+    fn of(source: DeliverySource, first_epoch: EpochIndex, retention: u64) -> Self {
+        Self {
+            immediate: matches!(source, DeliverySource::CatchUp | DeliverySource::Recovery),
+            charged: source != DeliverySource::Publish,
+            first_epoch,
+            retention,
+        }
+    }
+}
+
 /// Record an accepted message: its body in the store, if it goes there,
 /// and its position in the stream's track, with what the track is to
 /// remember of the contents accepted there. Returns what changed in the
@@ -550,10 +645,14 @@ fn record(
     message: &SignedMessage,
     hash: &MessageHash,
     decision: &Decision,
-    source: DeliverySource,
-    first_epoch: EpochIndex,
-    retention: u64,
+    how: Recorded,
 ) -> Vec<TrackEvent> {
+    let Recorded {
+        immediate,
+        charged,
+        first_epoch,
+        retention,
+    } = how;
     let stream = StreamKey::of(message);
     let sequence = message.plain.sequence;
     let now = recovery.now;
@@ -584,9 +683,6 @@ fn record(
             .map_or(own_expiry, |first| first.get().max(own_expiry)),
     );
 
-    // A message that recovery brought is not waited for: what it shows to
-    // be missing is declared at once.
-    let immediate = matches!(source, DeliverySource::CatchUp | DeliverySource::Recovery);
     let mut events = Vec::new();
     if decision.class == SlotClass::New {
         let (track, revealed) = StreamTrack::begin(sequence, now, immediate, &limits);
@@ -604,7 +700,7 @@ fn record(
             // second content arrives at a position that is taken.
             SlotClass::New | SlotClass::Accepted | SlotClass::Settled => {}
         }
-        if source != DeliverySource::Publish {
+        if charged {
             track.charge(now, accounted_size(message));
         }
         track.accepted_until(EpochIndex::new(own_expiry));
@@ -711,8 +807,171 @@ pub(super) fn on_tick(state: &mut NodeState, now: Tick) -> Vec<Effect> {
         None => recovery.requester.stop(),
     }
     log_lapses(&state.self_id, &mut recovery);
+    let due = recovery.dirty
+        && recovery.now.saturating_sub(recovery.last_snapshot)
+            >= recovery.config.snapshot_interval_ticks;
+    if due {
+        effects.extend(snapshot(state, &mut recovery));
+    }
     state.recovery = Some(recovery);
     effects
+}
+
+/// The tracker snapshot, if the node keeps one: the effect that asks for
+/// it, after which nothing is waiting to be written.
+fn snapshot(state: &NodeState, recovery: &mut Recovery) -> Option<Effect> {
+    if recovery.config.persistence == PersistenceMode::Off {
+        return None;
+    }
+    let Profile::Cip(profile) = &state.profile else {
+        return None;
+    };
+    let epoch = state
+        .epoch_context()
+        .map_or(EpochIndex::ZERO, |context| context.index);
+    recovery.dirty = false;
+    recovery.last_snapshot = recovery.now;
+    Some(Effect::Persist(PersistOp::Tracker(Box::new(
+        recovery.snapshot(profile.deployment, epoch),
+    ))))
+}
+
+/// The node shuts down: the last tracker snapshot, if it keeps one.
+pub(super) fn on_shutdown(state: &mut NodeState) -> Vec<Effect> {
+    let Some(mut recovery) = state.recovery.take() else {
+        return Vec::new();
+    };
+    let effects = snapshot(state, &mut recovery).into_iter().collect();
+    state.recovery = Some(recovery);
+    effects
+}
+
+/// Put in place what the persistence read back of the tracks and the
+/// bodies, at the install of the node's first epoch `current`, when the
+/// node knows its subscriptions, who may publish and the retention of
+/// each topic. Nothing is told, sent or written.
+///
+/// - A track is restored for a stream of a topic the node subscribes to,
+///   from a snapshot of the node's deployment, within the limit of
+///   streams a topic tracks ([`StreamTrack::restore`]). One that is not
+///   sound is left out.
+/// - A body is restored, in the order it was written, if its topic is
+///   subscribed, its publisher may publish there now, it would still be
+///   held in `current`, and its position takes it: a first or a second
+///   content. Its track takes it as a recovered message, without a word:
+///   a position above the head or in a gap is accepted, and what it shows
+///   to be missing is declared.
+fn restore(
+    state: &NodeState,
+    recovery: &mut Recovery,
+    restored: RestoredRecovery,
+    current: EpochIndex,
+) {
+    let limits = TrackLimits::of(&recovery.config);
+    let now = recovery.now;
+    let max_streams = recovery.config.max_streams_per_topic;
+    let mut tracks = 0_usize;
+    let mut left_out = 0_usize;
+    if let Some(tracker) = restored.tracker {
+        let ours = matches!(&state.profile, Profile::Cip(profile) if profile.deployment == tracker.deployment);
+        for snapshot in tracker.streams.iter().filter(|_| ours) {
+            let stream = &snapshot.stream;
+            if !state.subscriptions.contains(&stream.topic) || recovery.tracks.get(stream).is_some()
+            {
+                continue;
+            }
+            let own = is_own(&state.self_id, &state.local_signers, stream);
+            let room = own || recovery.tracks.streams_of(&stream.topic) < max_streams;
+            match StreamTrack::restore(snapshot, now, &limits).filter(|_| room) {
+                Some(track) => {
+                    recovery.tracks.insert(stream, track);
+                    tracks = tracks.saturating_add(1);
+                }
+                None => left_out = left_out.saturating_add(1),
+            }
+        }
+    }
+    let mut bodies = 0_usize;
+    for (first_epoch, message) in restored.bodies {
+        if restore_body(state, recovery, first_epoch, &message, current) {
+            bodies = bodies.saturating_add(1);
+        }
+    }
+    tracing::info!(
+        target: "pubsub_node::recovery",
+        event = "recovery_restored",
+        self_id = %state.self_id,
+        tracks,
+        tracks_left_out = left_out,
+        bodies,
+    );
+}
+
+/// [`restore`], for one body. Returns whether the store took it.
+fn restore_body(
+    state: &NodeState,
+    recovery: &mut Recovery,
+    first_epoch: EpochIndex,
+    message: &SignedMessage,
+    current: EpochIndex,
+) -> bool {
+    let stream = StreamKey::of(message);
+    let sequence = message.plain.sequence;
+    if !state.subscriptions.contains(&stream.topic)
+        || state.publisher_standing(&stream.topic, stream.publisher.as_public_key())
+            != Standing::Authorised
+    {
+        return false;
+    }
+    let Some(hash) = state.profile.message_hash(&message.plain) else {
+        return false;
+    };
+    let retention = recovery
+        .config
+        .retention_for(state.topic_retention(&stream.topic));
+    let expires_at = first_epoch
+        .get()
+        .saturating_add(retention)
+        .saturating_add(1);
+    if expires_at <= current.get() {
+        return false;
+    }
+    let first = match recovery.store.verdict(&stream, sequence, &hash) {
+        SlotVerdict::First => None,
+        SlotVerdict::Conflict { other } => Some(other),
+        SlotVerdict::Duplicate | SlotVerdict::Excess => return false,
+    };
+    let class = StreamTrack::classify(recovery.tracks.get(&stream), sequence);
+    let own = is_own(&state.self_id, &state.local_signers, &stream);
+    if class == SlotClass::New && !own {
+        let max_streams = recovery.config.max_streams_per_topic;
+        if recovery
+            .tracks
+            .make_room(&stream.topic, max_streams)
+            .is_none()
+        {
+            return false;
+        }
+    }
+    let decision = Decision {
+        class,
+        first,
+        stored: true,
+        displaced: Vec::new(),
+    };
+    record(
+        recovery,
+        message,
+        &hash,
+        &decision,
+        Recorded {
+            immediate: true,
+            charged: false,
+            first_epoch,
+            retention,
+        },
+    );
+    recovery.store.contains(&hash)
 }
 
 /// The node's links, as its catch-up rounds read them in the epoch
@@ -1018,6 +1277,9 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
     // An install is made at the slot the clock told, which the recovery
     // state is told after it: the rounds begin at that slot.
     recovery.now = recovery.now.max(state.epoch_status().now.0);
+    if let Some(restored) = recovery.pending_restore.take() {
+        restore(state, &mut recovery, restored, current);
+    }
 
     recovery.store.evict_expired(current);
     recovery.store.set_subscribed_topics(&state.subscriptions);
@@ -1093,6 +1355,15 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
     recovery
         .requester
         .begin_epoch(asked_on, recovery.now, &own_keys(state));
+
+    recovery
+        .evidence_logged
+        .retain(|(_, epoch)| *epoch >= current);
+    effects.extend(snapshot(state, &mut recovery));
+    if recovery.config.persistence == PersistenceMode::TrackerAndBodies {
+        let first_epoch = recovery.store.min_first_epoch().unwrap_or(current);
+        effects.push(Effect::Persist(PersistOp::DropBodiesBefore { first_epoch }));
+    }
 
     state.recovery = Some(recovery);
     effects

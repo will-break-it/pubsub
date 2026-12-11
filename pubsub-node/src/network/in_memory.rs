@@ -107,6 +107,13 @@ impl InMemoryNetwork {
             registry: Arc::new(RwLock::new(HashMap::new())),
         }
     }
+
+    /// Take `id` off the network: messages to it are dropped from here on,
+    /// and the id may be registered again, by a node restarted under it.
+    /// Returns whether it was registered.
+    pub async fn unregister(&self, id: &PeerId) -> bool {
+        self.registry.write().await.remove(id).is_some()
+    }
 }
 
 impl Default for InMemoryNetwork {

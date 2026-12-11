@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{oneshot, watch};
@@ -21,6 +22,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::network::{Inbound, Network, NetworkHandle, NetworkSender, SessionPolicy};
 use crate::peer::PeerId;
 use crate::received::ReceivedDelivery;
+use crate::recovery::persist::{
+    NoPersistence, PersistError, PersistOp, RecoveryPersistence, RestoredRecovery,
+};
 use crate::recovery::{
     AppNotification, EquivocationEvidence, GapEntry, NotificationSink, RecoveryConfig, SeqRange,
     StreamKey,
@@ -99,6 +103,9 @@ pub struct Node {
     // Whether the event loop has stopped by itself. Written once, by the
     // loop's task as it ends.
     stopped: watch::Sender<bool>,
+    // Whether an operation of the recovery persistence other than a
+    // cursor has failed since the node started. Written by the loop.
+    persistence_degraded: Arc<AtomicBool>,
 }
 
 /// A handle on a node for whoever asks it something from a task of its
@@ -143,13 +150,22 @@ struct PublishWaiters {
 ///
 /// The list of waiters is closed then, and every request still waiting
 /// learns that the node stopped. If the task ends because the loop
-/// panicked, the node stopped by itself, and whoever awaits
-/// [`Node::stopped`] is told. A loop that ends because it was asked to
-/// (the shutdown event) or because its task was cancelled (the node was
-/// dropped, or the runtime ended) did not.
+/// panicked, or because it could not write where a stream it publishes on
+/// stands ([`failed`](Self::failed)), the node stopped by itself, and
+/// whoever awaits [`Node::stopped`] is told. A loop that ends because it
+/// was asked to (the shutdown event) or because its task was cancelled
+/// (the node was dropped, or the runtime ended) did not.
 struct EndOfLoop {
     waiters: Arc<Mutex<PublishWaiters>>,
     stopped: watch::Sender<bool>,
+    failed: bool,
+}
+
+impl EndOfLoop {
+    /// The loop ends because an effect it had to execute failed.
+    fn failed(&mut self) {
+        self.failed = true;
+    }
 }
 
 impl Drop for EndOfLoop {
@@ -161,8 +177,9 @@ impl Drop for EndOfLoop {
             waiters.stopped = true;
             waiters.pending.clear();
         }
-        // This runs while the panic unwinds through the loop's task.
-        if std::thread::panicking() {
+        // This runs while the panic unwinds through the loop's task, or
+        // after the loop left for a failed effect.
+        if self.failed || std::thread::panicking() {
             self.stopped.send_replace(true);
         }
     }
@@ -316,7 +333,12 @@ impl Node {
         // the transition emitted it. A node built here is in the prototype
         // profile, which tells nothing: its sink takes a notification and
         // keeps none.
-        let mut node = Self::start(handle, state, Arc::new(DiscardNotifications));
+        let mut node = Self::start(
+            handle,
+            state,
+            Arc::new(DiscardNotifications),
+            Box::new(NoPersistence),
+        );
 
         // The second node-owned producer, a named async fn handed to
         // `spawn_producer` and aborted on drop like the network mailbox:
@@ -401,6 +423,8 @@ impl Node {
             population,
             local_signers,
             notifications,
+            persistence,
+            restored,
         } = parts;
 
         // As in `new`: a signer of another key would make every message the
@@ -441,6 +465,7 @@ impl Node {
             recovery,
             population,
             local_signers: local_signers.clone(),
+            restored,
         })?;
         // The state has checked that the identity is an Ed25519 key. That
         // the signer signs with it, and that the verifier verifies such
@@ -463,18 +488,19 @@ impl Node {
         }
 
         let handle = network.register(self_id).await?;
-        Ok(Self::start(handle, state, notifications))
+        Ok(Self::start(handle, state, notifications, persistence))
     }
 
     /// Start a node over `state`, registered as `handle`: spawn the event
     /// loop, which hands what the node tells its application to
-    /// `notifications`, and the producer that reads the network. Shared by
-    /// the two constructors; a constructor attaches what else feeds its
-    /// node.
+    /// `notifications` and what it makes durable to `persistence`, and the
+    /// producer that reads the network. Shared by the two constructors; a
+    /// constructor attaches what else feeds its node.
     fn start(
         mut handle: NetworkHandle,
         state: NodeState,
         notifications: Arc<dyn NotificationSink>,
+        mut persistence: Box<dyn RecoveryPersistence>,
     ) -> Self {
         let rx = handle.take_receiver();
         // The effect executor needs the network send half and the node's own
@@ -491,6 +517,8 @@ impl Node {
         let status_for_task = Arc::clone(&status);
         let (stopped, _) = watch::channel(false);
         let stopped_for_task = stopped.clone();
+        let persistence_degraded = Arc::new(AtomicBool::new(false));
+        let degraded_for_task = Arc::clone(&persistence_degraded);
 
         let state: Arc<Mutex<NodeState>> = Arc::new(Mutex::new(state));
         let state_for_task = Arc::clone(&state);
@@ -513,9 +541,10 @@ impl Node {
             // Dropped when this task ends, however it ends: from then on
             // nothing answers a request to publish, and the requests that
             // wait are told so.
-            let _end_of_loop = EndOfLoop {
+            let mut end_of_loop = EndOfLoop {
                 waiters: Arc::clone(&waiters_for_task),
                 stopped: stopped_for_task,
+                failed: false,
             };
             while let Some(queued) = event_rx.recv().await {
                 // A resource of the shell, read off the queue's own mark
@@ -559,15 +588,30 @@ impl Node {
                         window.release_one();
                     }
                 }
+                let mut failed = false;
                 for effect in effects {
-                    execute_effect(
-                        &sender,
-                        &loop_self_id,
-                        notifications.as_ref(),
-                        &waiters_for_task,
+                    let flow = execute_effect(
+                        &Executor {
+                            sender: &sender,
+                            self_id: &loop_self_id,
+                            notifications: notifications.as_ref(),
+                            publish_waiters: &waiters_for_task,
+                            persistence_degraded: &degraded_for_task,
+                        },
+                        persistence.as_mut(),
                         effect,
                     )
                     .await;
+                    // The rest of the batch is not executed: nothing of a
+                    // publication whose cursor is not durable goes out.
+                    if flow.is_break() {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed {
+                    end_of_loop.failed();
+                    break;
                 }
                 if is_shutdown {
                     break;
@@ -591,6 +635,7 @@ impl Node {
             producers: Vec::new(),
             requests,
             stopped,
+            persistence_degraded,
         };
         // The first node-owned producer, a named async fn handed to
         // `spawn_producer` and aborted on drop: the network mailbox.
@@ -788,6 +833,23 @@ impl Node {
                 std::future::pending::<()>().await;
             }
         }
+    }
+
+    /// Whether a write of the recovery persistence other than the place
+    /// of a stream the node publishes on has failed since the node
+    /// started: a snapshot of its tracks, a body, the removal of old
+    /// bodies or the evidence of two contents. The node went on; what it
+    /// keeps may be older than what it knows. It stays so until the node
+    /// is restarted.
+    #[must_use]
+    pub fn persistence_degraded(&self) -> bool {
+        self.persistence_degraded.load(Ordering::Acquire)
+    }
+
+    /// The flag [`persistence_degraded`](Self::persistence_degraded)
+    /// reads, for the shell's status.
+    pub(crate) fn persistence_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.persistence_degraded)
     }
 
     /// Return this node's identifier.
@@ -1225,6 +1287,20 @@ pub struct NodeParts<N: Network> {
     /// of a valid key. A signer of the identity key itself adds nothing,
     /// and of two signers of one key the first is kept.
     pub local_signers: Vec<Arc<dyn Signer>>,
+    /// Where the node makes durable what its recovery settings keep
+    /// (`recovery.persistence`): [`NoPersistence`] for a node that keeps
+    /// nothing. The event loop owns it, and runs each write before the
+    /// effect that follows it. A node that cannot write the place of a
+    /// stream it publishes on stops ([`Node::stopped`]); a failure of any
+    /// other write is reported by [`Node::persistence_degraded`].
+    pub persistence: Box<dyn RecoveryPersistence>,
+    /// What that persistence read back when it was opened
+    /// ([`FilePersistence::open`](crate::recovery::FilePersistence::open)),
+    /// or [`RestoredRecovery::default`] for a node that starts afresh. The
+    /// node continues every stream it published on where it stood at
+    /// once, and puts the tracks and the bodies in place at its first
+    /// epoch install.
+    pub restored: RestoredRecovery,
 }
 
 /// Whether `signer` signs with the Ed25519 key `self_id` is.
@@ -1337,16 +1413,32 @@ fn verifies_ed25519(verifier: &dyn Verifier) -> bool {
 /// learns that its message was accepted after the message was handed to
 /// the network. An answer nobody waits for, the request's future having
 /// been dropped or the request not being one the node made, is let go.
+///
+/// `Persist` hands its operation to `persistence` and returns when it is
+/// done: on a runtime with several worker threads the write runs in place
+/// of the loop's task, which the runtime moves off its thread
+/// (`block_in_place`), so that the other tasks go on. A cursor that cannot
+/// be written is logged (`persistence_failed`, error) and returns
+/// [`ControlFlow::Break`]: the loop executes nothing more and stops. Any
+/// other operation that fails is logged (`persistence_failed`, warn) and
+/// marks the persistence degraded, which the node's shell reports; the
+/// node goes on. Every other effect returns [`ControlFlow::Continue`].
 async fn execute_effect(
-    sender: &NetworkSender,
-    self_id: &PeerId,
-    notifications: &dyn NotificationSink,
-    publish_waiters: &Mutex<PublishWaiters>,
+    executor: &Executor<'_>,
+    persistence: &mut dyn RecoveryPersistence,
     effect: Effect,
-) {
+) -> ControlFlow<()> {
+    let Executor {
+        sender,
+        self_id,
+        notifications,
+        publish_waiters,
+        persistence_degraded,
+    } = *executor;
     let handshake_violation = effect.is_handshake_violation();
     let response_violation = effect.is_response_violation();
     match effect {
+        Effect::Persist(op) => return persist(persistence, persistence_degraded, op),
         Effect::Notify(notification) => notifications.notify(notification),
         Effect::PublishOutcome {
             request_id,
@@ -1410,6 +1502,69 @@ async fn execute_effect(
                 "connection severed",
             );
         }
+    }
+    ControlFlow::Continue(())
+}
+
+/// What the event loop executes its effects with.
+#[derive(Clone, Copy)]
+struct Executor<'a> {
+    sender: &'a NetworkSender,
+    self_id: &'a PeerId,
+    notifications: &'a dyn NotificationSink,
+    publish_waiters: &'a Mutex<PublishWaiters>,
+    persistence_degraded: &'a AtomicBool,
+}
+
+/// Execute one [`Effect::Persist`]: see [`execute_effect`].
+fn persist(
+    persistence: &mut dyn RecoveryPersistence,
+    degraded: &AtomicBool,
+    op: PersistOp,
+) -> ControlFlow<()> {
+    let kind = persist_kind(&op);
+    let cursor = matches!(op, PersistOp::PublisherCursor { .. });
+    let write = || persistence.apply(op);
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let result: Result<(), PersistError> = if multi_thread {
+        tokio::task::block_in_place(write)
+    } else {
+        write()
+    };
+    let Err(error) = result else {
+        return ControlFlow::Continue(());
+    };
+    if cursor {
+        tracing::error!(
+            target: "pubsub_node::node",
+            event = "persistence_failed",
+            op = kind,
+            %error,
+            "the place of a stream the node publishes on could not be written; the node stops \
+             and sends nothing of the publication",
+        );
+        return ControlFlow::Break(());
+    }
+    tracing::warn!(
+        target: "pubsub_node::node",
+        event = "persistence_failed",
+        op = kind,
+        %error,
+        "recovery state could not be written; the node goes on",
+    );
+    degraded.store(true, Ordering::Release);
+    ControlFlow::Continue(())
+}
+
+/// The name of a persistence operation in the operator's log.
+const fn persist_kind(op: &PersistOp) -> &'static str {
+    match op {
+        PersistOp::PublisherCursor { .. } => "publisher_cursor",
+        PersistOp::Body { .. } => "body",
+        PersistOp::Tracker(_) => "tracker",
+        PersistOp::DropBodiesBefore { .. } => "drop_bodies",
+        PersistOp::Equivocation { .. } => "equivocation",
     }
 }
 
@@ -1549,16 +1704,23 @@ mod tests {
 
     use tokio::sync::mpsc::unbounded_channel;
 
-    use super::{execute_effect, network_mailbox_loop, DiscardNotifications, PublishWaiters};
+    use std::ops::ControlFlow;
+    use std::sync::atomic::AtomicBool;
+
+    use super::{
+        execute_effect, network_mailbox_loop, DiscardNotifications, Executor, PublishWaiters,
+    };
     use crate::connection_state::LinkKind;
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
     use crate::event::{Event, EventQueue};
     use crate::message::{Message, MessagePayload, PlainMessage, PublisherId, SignedMessage};
     use crate::network::probe::ProbeNetwork;
+    use crate::network::NetworkSender;
     use crate::network::{InMemoryNetwork, Inbound, Network, RoutingFrame};
     use crate::peer::PeerId;
     use crate::received::Origin;
+    use crate::recovery::NoPersistence;
     use crate::recovery::{AppNotification, Delivery, DeliverySource, NotificationSink, StreamKey};
     use crate::state::{DropCause, Effect};
     use crate::topic::TopicId;
@@ -1580,6 +1742,31 @@ mod tests {
     /// The list of requests to publish of a node on which nobody waits.
     fn no_waiters() -> Mutex<PublishWaiters> {
         Mutex::new(PublishWaiters::default())
+    }
+
+    /// Execute `effect` as the loop does, on a node that keeps nothing:
+    /// the loop goes on after it.
+    async fn execute(
+        sender: &NetworkSender,
+        self_id: &PeerId,
+        notifications: &dyn NotificationSink,
+        publish_waiters: &Mutex<PublishWaiters>,
+        effect: Effect,
+    ) {
+        let degraded = AtomicBool::new(false);
+        let flow = execute_effect(
+            &Executor {
+                sender,
+                self_id,
+                notifications,
+                publish_waiters,
+                persistence_degraded: &degraded,
+            },
+            &mut NoPersistence,
+            effect,
+        )
+        .await;
+        assert_eq!(flow, ControlFlow::Continue(()));
     }
 
     fn message(sequence: u64) -> SignedMessage {
@@ -1649,7 +1836,7 @@ mod tests {
         ];
         let mut seen_at_each_step = Vec::new();
         for effect in batch {
-            execute_effect(&sender, node.id(), &sink, &no_waiters(), effect).await;
+            execute(&sender, node.id(), &sink, &no_waiters(), effect).await;
             let notified = sink.0.lock().expect("not poisoned").len();
             seen_at_each_step.push((notified, mailbox.try_recv().is_ok()));
         }
@@ -1674,7 +1861,7 @@ mod tests {
         let mut mailbox = other.take_receiver();
         let sender = node.sender();
 
-        execute_effect(
+        execute(
             &sender,
             node.id(),
             &DiscardNotifications,
@@ -1684,7 +1871,7 @@ mod tests {
         .await;
         assert!(mailbox.try_recv().is_err(), "a notification sends nothing");
 
-        execute_effect(
+        execute(
             &sender,
             node.id(),
             &DiscardNotifications,
@@ -1748,7 +1935,7 @@ mod tests {
             ),
         ];
         for (effect, reported) in batch {
-            execute_effect(&sender, &peer(1), &sink, &no_waiters(), effect).await;
+            execute(&sender, &peer(1), &sink, &no_waiters(), effect).await;
             let reported: Vec<PeerId> = reported.into_iter().map(peer).collect();
             assert_eq!(probe.reported(), reported);
         }
@@ -1770,7 +1957,7 @@ mod tests {
         let sender = node.sender();
 
         let violation = report(2, DropCause::EmitterNotSender);
-        execute_effect(
+        execute(
             &sender,
             node.id(),
             &DiscardNotifications,
@@ -1783,7 +1970,7 @@ mod tests {
             to: peer(2),
             message: Message::Dissemination(message(1)),
         };
-        execute_effect(
+        execute(
             &sender,
             node.id(),
             &DiscardNotifications,
@@ -1961,6 +2148,8 @@ mod tests {
                 notifications: Arc::new(Collected::default()),
                 population: PopulationRange::ANY,
                 local_signers: Vec::new(),
+                persistence: Box::new(crate::recovery::NoPersistence),
+                restored: crate::recovery::RestoredRecovery::default(),
             }
         }
 

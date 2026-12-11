@@ -68,6 +68,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::config::RecoveryConfig;
+use super::persist::{ContentsSnapshot, StreamSnapshot};
 use super::types::{GapEntry, SeqRange, StreamKey, Tick, UnrecoverableReason};
 use super::{ACCEPT_BUCKET_CAPACITY, ACCEPT_BUCKET_REFILL};
 use crate::crypto::MessageHash;
@@ -758,6 +759,152 @@ impl StreamTrack {
     pub(crate) fn head(&self) -> u64 {
         self.head
     }
+
+    /// What a snapshot keeps of the track of `stream`: everything but the
+    /// acceptance allowance, which a restarted node gives in full, and
+    /// what the node is doing about each missing range, which it begins
+    /// anew.
+    pub(crate) fn snapshot(&self, stream: &StreamKey) -> StreamSnapshot {
+        let ranges = |ranges: &mut dyn Iterator<Item = (u64, u64)>| {
+            ranges
+                .filter_map(|(first, last)| SeqRange::new(first, last))
+                .collect()
+        };
+        StreamSnapshot {
+            stream: stream.clone(),
+            floor: self.floor,
+            head: self.head,
+            missing: ranges(
+                &mut self
+                    .missing
+                    .iter()
+                    .map(|(first, range)| (*first, range.last)),
+            ),
+            epoch_heads: self.epoch_heads.iter().copied().collect(),
+            abandoned: ranges(&mut self.abandoned.iter().map(|(first, last)| (*first, *last))),
+            contents: self
+                .contents
+                .iter()
+                .map(|(sequence, contents)| ContentsSnapshot {
+                    sequence: *sequence,
+                    first: contents.first.clone(),
+                    second: contents.second.clone(),
+                    expires_at: contents.expires_at,
+                })
+                .collect(),
+            held_until: self.held_until,
+        }
+    }
+
+    /// The track a snapshot kept, at `now`, held to `limits`: `None` if
+    /// the snapshot is not one a track could have written.
+    ///
+    /// Every missing range is declared, the application of the node that
+    /// wrote the snapshot having been told of it or about to be, and
+    /// asked for as one nobody was asked for: what a pass of requests
+    /// found was said of the links of a process that has ended. The
+    /// allowance is full. Settings that are narrower than those the
+    /// snapshot was written under are applied at once, as they would be
+    /// at the next message: the window and the count give positions up,
+    /// and nobody is told.
+    pub(crate) fn restore(
+        snapshot: &StreamSnapshot,
+        now: Tick,
+        limits: &TrackLimits,
+    ) -> Option<Self> {
+        let StreamSnapshot {
+            floor,
+            head,
+            missing,
+            epoch_heads,
+            abandoned,
+            contents,
+            held_until,
+            ..
+        } = snapshot;
+        let (floor, head) = (*floor, *head);
+        if floor > head.saturating_add(1) {
+            return None;
+        }
+        // Ascending and apart: between two missing ranges at least one
+        // accepted position, between two given-up ranges at least none.
+        let apart = |ranges: &[SeqRange], gap: u64| {
+            ranges.windows(2).all(|pair| {
+                pair[0]
+                    .last()
+                    .checked_add(gap)
+                    .is_some_and(|after| after < pair[1].first())
+            })
+        };
+        let missing_sound = apart(missing, 1)
+            && missing
+                .iter()
+                .all(|range| range.first() >= floor && range.last() < head);
+        let abandoned_sound =
+            apart(abandoned, 0) && abandoned.iter().all(|range| range.last() < floor);
+        let contents_sound = contents
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+            && contents.iter().all(|contents| contents.sequence >= floor);
+        let heads_sound = epoch_heads.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        if !(missing_sound && abandoned_sound && contents_sound && heads_sound) {
+            return None;
+        }
+        let mut track = Self {
+            floor,
+            head,
+            missing: missing
+                .iter()
+                .map(|range| {
+                    (
+                        range.first(),
+                        MissingRange {
+                            last: range.last(),
+                            declared: Declared::Declared,
+                            parked: None,
+                        },
+                    )
+                })
+                .collect(),
+            abandoned: abandoned
+                .iter()
+                .map(|range| (range.first(), range.last()))
+                .collect(),
+            epoch_heads: epoch_heads.iter().copied().collect(),
+            contents: contents
+                .iter()
+                .map(|contents| {
+                    (
+                        contents.sequence,
+                        Contents {
+                            first: contents.first.clone(),
+                            second: contents.second.clone(),
+                            expires_at: contents.expires_at,
+                        },
+                    )
+                })
+                .collect(),
+            bucket: RateBucket::full(now),
+            held_until: *held_until,
+        };
+        let mut untold = Vec::new();
+        let window = track.head.saturating_sub(limits.backfill_window);
+        track.raise_floor(
+            window,
+            UnrecoverableReason::BeyondBackfillWindow,
+            limits,
+            &mut untold,
+        );
+        track.hold_gap_count(limits, &mut untold);
+        track.hold_abandoned_count(limits);
+        while track.contents.len() > MAX_CONTENTS_PER_STREAM {
+            track.contents.pop_first();
+        }
+        while track.epoch_heads.len() > MAX_EPOCH_HEADS {
+            track.epoch_heads.pop_front();
+        }
+        Some(track)
+    }
 }
 
 /// The entry of `ranges` that holds `sequence`: the one with the greatest
@@ -848,7 +995,6 @@ impl Tracks {
     }
 
     /// How many streams of `topic` are tracked.
-    #[cfg(test)]
     pub(crate) fn streams_of(&self, topic: &TopicId) -> usize {
         self.topics
             .get(topic)
@@ -975,6 +1121,21 @@ impl Tracks {
             });
         }
         events
+    }
+
+    /// Every track, in the order of the streams.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (StreamKey, &StreamTrack)> {
+        self.topics.iter().flat_map(|(topic, tracks)| {
+            tracks.streams.iter().map(move |(publisher, track)| {
+                (
+                    StreamKey {
+                        topic: topic.clone(),
+                        publisher: publisher.clone(),
+                    },
+                    track,
+                )
+            })
+        })
     }
 
     /// The topics that have a track.

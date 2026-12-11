@@ -51,7 +51,7 @@ use pubsub_node::cip::topic_id;
 use pubsub_node::epoch::{
     derive_eta_deterministic, slot_ticker, EpochRandomness, ManualClock, SlotClock, WallClock,
 };
-use pubsub_node::recovery::Delivery;
+use pubsub_node::recovery::{Delivery, NoPersistence, RecoveryPersistence, RestoredRecovery};
 use pubsub_node::runtime::NotificationHub;
 use pubsub_node::{
     AppNotification, CipProfile, CipStrategyParams, DeploymentId, Ed25519Signer, Ed25519Verifier,
@@ -362,6 +362,21 @@ impl Told {
             .collect()
     }
 
+    /// Whether a catch-up round on `topic` ended with an answer.
+    pub fn caught_up(&self, topic: &TopicId) -> bool {
+        self.0
+            .lock()
+            .expect("not poisoned")
+            .iter()
+            .any(|notification| {
+                matches!(
+                    notification,
+                    AppNotification::CatchUpCompleted { topic: on, answered, .. }
+                        if on == topic && *answered > 0
+                )
+            })
+    }
+
     /// The hashes of those messages, in order.
     pub fn delivered_hashes(&self) -> Vec<MessageHash> {
         self.deliveries()
@@ -385,6 +400,23 @@ impl NotificationSink for Both {
 pub const HUB_CAPACITY: usize = 4096;
 
 // ---- the world ----------------------------------------------------------------------
+
+/// What a node of the world is started with beyond its key.
+pub struct NodeOptions {
+    pub recovery: RecoveryConfig,
+    pub persistence: Box<dyn RecoveryPersistence>,
+    pub restored: RestoredRecovery,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            recovery: RecoveryConfig::default(),
+            persistence: Box::new(NoPersistence),
+            restored: RestoredRecovery::default(),
+        }
+    }
+}
 
 /// One node of a world, with what the test reads of it.
 pub struct Member {
@@ -569,6 +601,17 @@ impl World {
     /// follower of the world's chain. Returns its place in
     /// [`members`](Self::members).
     pub async fn start_node(&mut self, n: u8) -> usize {
+        self.start_node_with(n, NodeOptions::default()).await
+    }
+
+    /// [`start_node`](Self::start_node), with the recovery settings and
+    /// the persistence `options` give.
+    pub async fn start_node_with(&mut self, n: u8, options: NodeOptions) -> usize {
+        let NodeOptions {
+            recovery,
+            persistence,
+            restored,
+        } = options;
         let signer = Arc::new(signer(n));
         let id = identity(n);
         let told = Arc::new(Told::default());
@@ -591,10 +634,12 @@ impl World {
             strategies,
             fanout_strategy: Arc::new(ForwardToAll),
             epoch: EpochConfig::default(),
-            recovery: RecoveryConfig::default(),
+            recovery,
             notifications: Arc::new(Both(told.clone(), hub.clone())),
             population: PopulationRange::ANY,
             local_signers: Vec::new(),
+            persistence,
+            restored,
         })
         .await
         .expect("the parts make a node of the CIP profile");
@@ -635,6 +680,19 @@ impl World {
             book,
         });
         self.members.len() - 1
+    }
+
+    /// Shuts the numbered node down and takes it off the world and its
+    /// network: it can be started again under its key.
+    pub async fn stop_node(&mut self, n: u8) {
+        let at = self
+            .members
+            .iter()
+            .position(|member| member.n == n)
+            .expect("a node of the world");
+        let member = self.members.remove(at);
+        member.node.shutdown().await;
+        assert!(self.network.unregister(&member.id).await);
     }
 
     /// The member that is the numbered node.

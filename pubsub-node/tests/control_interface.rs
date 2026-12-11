@@ -737,6 +737,8 @@ async fn idle_node() -> (Node, Arc<NotificationHub>) {
         notifications: hub.clone(),
         population: PopulationRange::ANY,
         local_signers: Vec::new(),
+        persistence: Box::new(pubsub_node::recovery::NoPersistence),
+        restored: pubsub_node::recovery::RestoredRecovery::default(),
     })
     .await
     .expect("the parts make a node of the CIP profile");

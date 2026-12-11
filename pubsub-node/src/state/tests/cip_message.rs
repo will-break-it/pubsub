@@ -623,6 +623,7 @@ pub(super) fn kinds(effects: &[Effect]) -> Vec<&'static str> {
             Effect::Misbehaved { .. } => "misbehaved",
             Effect::Notify(_) => "notify",
             Effect::PublishOutcome { .. } => "outcome",
+            Effect::Persist(_) => "persist",
         })
         .collect()
 }
@@ -716,6 +717,7 @@ fn into_cip_refuses_recovery_settings_that_are_out_of_bounds() {
         recovery,
         population: PopulationRange::ANY,
         local_signers: Vec::new(),
+        restored: crate::recovery::RestoredRecovery::default(),
     };
 
     let no_retention = RecoveryConfig {

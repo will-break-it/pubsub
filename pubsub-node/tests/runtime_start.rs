@@ -27,6 +27,7 @@ use pubsub_node::config::{self, ControlAddr, NodeConfig};
 use pubsub_node::control::{ControlClient, PhaseView, StreamEvent};
 use pubsub_node::crypto::keyfile;
 use pubsub_node::epoch::{SystemClock, WallClock};
+use pubsub_node::recovery::{persist, PersistError};
 use pubsub_node::runtime::{
     self, ChainParts, RunningNode, RuntimeError, StartParts, StopReason, DEVNET_TICK_PERIOD,
 };
@@ -764,6 +765,10 @@ fn each_runtime_error_maps_to_its_exit_code() {
         RuntimeError::transport(&pubsub_node::TransportError::UnsupportedIdentity),
         RuntimeError::Node(pubsub_node::NodeError::VerifierNotEd25519),
         RuntimeError::Control(pubsub_node::control::ControlError::SocketExists),
+        RuntimeError::persistence(&PersistError::WrongDeployment),
+        RuntimeError::persistence(&PersistError::Corrupt {
+            file: "tracker.snapshot".to_owned(),
+        }),
     ];
     for error in failure {
         assert_eq!(error.exit_code(), 1, "{error}");
@@ -811,6 +816,10 @@ fn a_refusal_names_the_setting_and_not_its_path() {
         RuntimeError::chain(&malformed),
         RuntimeError::chain(&ChainError::Unavailable("http://10.9.8.7/".to_owned())),
         RuntimeError::transport(&bind),
+        RuntimeError::persistence(&PersistError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/a/secret/place/recovery: permission denied",
+        ))),
     ];
     for error in errors {
         let mut shown = vec![error.to_string(), format!("{error:?}")];
@@ -833,17 +842,126 @@ fn a_refusal_names_the_setting_and_not_its_path() {
     assert!(key.to_string().starts_with("node.key_file: "), "{key}");
 }
 
-// A recovery that keeps state on disk is not built in this version: a
-// file that asks for one is refused, rather than run without it.
+/// The configuration of the numbered node, keeping its tracker and the
+/// bodies it holds in its data directory.
+fn keeping(devnet: &Devnet, n: u8) -> NodeConfig {
+    let mut config = devnet.config(n);
+    config.recovery.persistence = pubsub_node::PersistenceMode::TrackerAndBodies;
+    config
+}
+
+// A node that keeps its recovery state opens it in its data directory,
+// writes its place in each stream it publishes on there, and leaves its
+// tracker there at shutdown; restarted on that directory, it goes on
+// with the next sequence number of its stream. (Here its peer could have
+// told it that as well: that the node itself remembers is shown in
+// `tests/recovery_persistence.rs`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_persistence_the_version_does_not_have_is_refused() {
-    let devnet = Devnet::new();
-    let mut config = devnet.config(0);
-    config.recovery.persistence = pubsub_node::PersistenceMode::TrackerOnly;
-    let refused = runtime::start(config).await;
-    assert!(
-        matches!(refused, Err(RuntimeError::Unsupported(_))),
-        "{:?}",
-        refused.err()
+async fn a_node_restarted_on_its_data_directory_goes_on_with_its_stream() {
+    let mut devnet = Devnet::new();
+    let a = runtime::start(keeping(&devnet, 0)).await.expect("a starts");
+    let b = runtime::start(keeping(&devnet, 1)).await.expect("b starts");
+    let recovery = devnet.node_dir(0).join("data").join(runtime::RECOVERY_DIR);
+    assert!(recovery.join("deployment").is_file(), "the state is opened");
+    let topic = devnet.deploy(&[(0, a.listen_addr()), (1, b.listen_addr())]);
+    until_caught_up(&a, topic).await;
+    let first = client(&a)
+        .await
+        .publish(topic, b"before", None)
+        .await
+        .expect("a publishes");
+    let cursors: Vec<_> = std::fs::read_dir(recovery.join("publisher"))
+        .expect("the publisher directory")
+        .map(|entry| entry.expect("an entry").path())
+        .collect();
+    let [cursor] = cursors.as_slice() else {
+        panic!("one cursor file: {cursors:?}");
+    };
+    let cursor = persist::decode_cursor(&std::fs::read(cursor).expect("the cursor file"))
+        .expect("a sound cursor");
+    assert_eq!(
+        (cursor.sequence, *cursor.hash.as_bytes()),
+        (first.sequence, first.hash.0)
     );
+    a.shutdown().await;
+    assert!(
+        recovery.join("tracker.snapshot").is_file(),
+        "the tracker is kept"
+    );
+    let a = runtime::start(keeping(&devnet, 0))
+        .await
+        .expect("a starts again");
+    until_caught_up(&a, topic).await;
+    let next = client(&a)
+        .await
+        .publish(topic, b"after", None)
+        .await
+        .expect("a publishes again");
+    assert_eq!(next.sequence, first.sequence + 1);
+    assert!(!a.node().persistence_degraded());
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// The start of a node on `config`, which is refused for its recovery
+/// state: the refusal, checked to name no path of the node's directory.
+async fn refused_for_its_state(config: NodeConfig, dir: &Path) -> RuntimeError {
+    let Err(refused) = runtime::start(config).await else {
+        panic!("the start is refused");
+    };
+    assert!(
+        matches!(refused, RuntimeError::Persistence { .. }),
+        "{refused:?}"
+    );
+    assert_eq!(refused.exit_code(), 1);
+    let shown = format!("{refused} {refused:?}");
+    assert!(!shown.contains(&*dir.to_string_lossy()), "{shown}");
+    refused
+}
+
+// A cursor file that is not what the node wrote refuses the start, and
+// the refusal names the file within the recovery directory, not the
+// directory's path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cursor_file_that_is_not_sound_refuses_the_start() {
+    let devnet = Devnet::new();
+    let node = runtime::start(keeping(&devnet, 0))
+        .await
+        .expect("it starts");
+    node.shutdown().await;
+    let dir = devnet.node_dir(0);
+    let name = format!("{}.{}.cursor", "77".repeat(32), "ab".repeat(32));
+    std::fs::write(
+        dir.join("data")
+            .join(runtime::RECOVERY_DIR)
+            .join("publisher")
+            .join(&name),
+        b"not a cursor",
+    )
+    .expect("a file");
+    let refused = refused_for_its_state(keeping(&devnet, 0), &dir).await;
+    assert!(refused.to_string().contains(&name), "{refused}");
+}
+
+// A data directory that holds another deployment's state refuses the
+// start; a node that keeps nothing starts on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_state_of_another_deployment_refuses_the_start() {
+    let devnet = Devnet::new();
+    let node = runtime::start(keeping(&devnet, 0))
+        .await
+        .expect("it starts");
+    node.shutdown().await;
+    let mut other = keeping(&devnet, 0);
+    other.deployment.parameter_script_hash = [0x51; 28];
+    let refused = refused_for_its_state(other.clone(), &devnet.node_dir(0)).await;
+    assert!(
+        refused.to_string().contains("another deployment"),
+        "{refused}"
+    );
+    other.recovery.persistence = pubsub_node::PersistenceMode::Off;
+    let node = runtime::start(other)
+        .await
+        .expect("it starts keeping nothing");
+    node.shutdown().await;
 }
