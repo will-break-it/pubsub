@@ -6099,3 +6099,71 @@ without schemes (**not caught**). What changed is in `50c2aee`.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 3,063 tests pass, the six of the pin with their
 recorded digests.
+
+## Addendum 72 — 2026-12-11 (the review of WP41: F484–F492)
+
+The package's first commit (`1ca901d`) was reviewed against T145 to T148,
+PLAN WP41 and Appendix F F.1.3 and F.3. The review found no bug in the
+version 2 encoding, the decoder's dispatch by array length, or the order
+of the path's checks. What changed is in `c792e1c`.
+
+- **F484 (GAP; range timing for version 1)** — `pursue_ranges` waited for
+  room for the largest message of any scheme, so a version 1 stream was
+  recovered later than before. Resolved: the room needed is per the
+  stream's publisher's scheme (W41-3); a test holds both sides of the
+  threshold for each scheme.
+- **F485 (GAP; `SchemeNotBuilt` on recovery)** — no test held that a node
+  without the verifier drops a recovered version 2 head as a plain drop
+  and keeps the peer. Resolved with one.
+- **F486 (GAP; `permits_under` in the state)** — no test held that a key
+  restated under another scheme at the tip is refused. Resolved with one.
+- **F487 (GAP; local publication)** — `publish_signed` with a version 2
+  message, accepted and refused for each cause, was untested. Resolved.
+- **F488 (GAP; properties and allocation built version 1 only)** — the
+  wire round-trip properties and `tests/wire_allocation.rs` generated no
+  version 2 message. Resolved: the generators produce both versions, and
+  the allocation cases include the largest version 2 frame.
+- **F489 (DOC; changes to version 1 behaviour)** — the larger bounds
+  change the cause given for a version 1-shaped input of 65,729 to 73,522
+  bytes, and `MIN_STREAM_MAX_BYTES` refuses some configurations that were
+  valid. Resolved: recorded (W41-2, W41-3); the older documents that give
+  the old values are named and not edited.
+- **F490 (NIT; tests that claimed more than they held)** — the test that
+  signatures do not carry over between versions checked one direction,
+  and the round-trip property never reached the largest payload.
+  Resolved: both directions, and payloads up to the maximum.
+- **F491 (NIT; leftovers)** — `SchemeVerifiers::has` was unused, a doc
+  line was repeated, and `docs/local-interface.md`'s refusal table lacked
+  the three new causes. Resolved.
+- **F492 (GAP for WP42; the message event)** — an application's message
+  event does not state the scheme. Carried to WP42 (W41-8).
+
+## Addendum 73 — 2026-12-11 (the check of the fixes of the WP41 review: F493–F499)
+
+The fixes (`c792e1c`) were checked. Mutations tried: the range threshold
+moved by one byte either way, `SchemeNotBuilt` counted as forged on
+recovery, `permits` in place of `permits_under`; each was caught. What
+changed is in `0b702f3`.
+
+- **F493 (BUG; a range request's publisher)** — the wire form parsed the
+  publisher of a range request as an Ed25519 point, so a range request
+  for an SLH-DSA publisher whose key is not a point had no encoding, and a
+  received one was refused. Resolved: any 32 bytes in both directions
+  (W41-5); with the old parse, three tests fail.
+- **F494 (GAP; the conversion generators)** — `src/wire/convert.rs`'s
+  generators built version 1 messages only, so the encodability property
+  never met a version 2 one. Resolved.
+- **F495 (GAP; the over-limit allocation test)** — it ran for version 1
+  only. Resolved: it runs for both schemes.
+- **F496 (DOC; drop causes)** — not every cause said whether it is
+  reached before or after the verifier. Resolved (W41-6).
+- **F497 (GAP; the publication test)** — it did not check that the
+  Ed25519 verifier was not called for a refused version 2 publication.
+  Resolved.
+- **F498 (DOC; stale text)** — module and function docs in the wire and
+  recovery modules still described version 1 only. Resolved.
+- **F499 (NIT; wrapping)** — uneven doc wraps. Resolved.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 3,101 tests pass, the six of the pin with their
+recorded digests.

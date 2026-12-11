@@ -98,3 +98,26 @@ not say which scheme they belong to.
   other integer field (W40-2).
 - `TopicRecord::schemes` holds the non-Ed25519 publishers only, and
   `TopicRecord::scheme_of` gives Ed25519 for any other key (W40-3).
+
+## As built by WP41
+
+- Version 2 messages are built, decoded, relayed, stored and recovered
+  (`src/cip/message_v2.rs`); the decoder tells the versions apart by the
+  array's length, and every version 1 vector is unchanged.
+- `MAX_ENCODED_LEN_V2` is 73,522 bytes and every bound derived from the
+  encoded length is stated in it. A version 1-shaped input between the two
+  bounds is now refused for its payload rather than as malformed (W41-2).
+- The store charges a signature's length beyond 64 bytes
+  (`payload + 256 + (signature − 64)`), so the least stream budget is
+  147,168 bytes; a range is asked for once the stream has room for the
+  largest message of its publisher's scheme (W41-3).
+- The local interface's request line is 160,000 bytes (W41-4), and a range
+  request names any 32-byte publisher (W41-5).
+- The path's new drops (`VersionNotAllowed`, `SchemeMismatch`,
+  `SchemeNotBuilt`) are all plain drops, reached before any verifier is
+  asked; only a bad signature under the listed scheme severs a link or
+  counts as forged on recovery (W41-6).
+- `SchemeVerifiers` and `State::install_verifier` are the seam; the
+  runtime installs no SLH-DSA verifier yet and local publication signs
+  Ed25519 only, both WP42's (W41-7). An application's message event does
+  not yet state the scheme (W41-8).

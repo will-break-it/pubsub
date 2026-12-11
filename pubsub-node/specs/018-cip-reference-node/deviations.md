@@ -11690,3 +11690,135 @@ and a stale module doc. The check found the fixes correct and two paths
 no test held: the narrowings of an epoch given after the change, and any
 property over schemes. What each point was and what changed is in
 `analysis.md`, addenda 70 (F470 to F477) and 71 (F478 to F483).
+
+## WP41 — Message version 2 and the scheme-aware message path
+
+Starting commit `ff724e6`. App F sections F.1.3 (the `SchemeVerifiers`
+seam, without SLH-DSA) and F.3. No dependency changed: verification under
+SLH-DSA is exercised with a test-only verifier installed for that scheme.
+The experiments pin passes unedited with its recorded digests; the
+prototype profile never builds a version 2 message.
+
+### W41-1 — the signature as bytes in the core and on the wire
+
+`DecodedMessage` and `PlainMessage` hold the scheme and the signature as
+bytes of the scheme's length (`Vec<u8>`); version 1's `[u8; 64]` forms
+stay at the call sites that are Ed25519 by construction (links, local
+publication). Decoding a message now allocates once more, for the
+signature, so the allocation bounds of `tests/wire_allocation.rs` were
+stated again: `MOST_REQUESTS` 5 and `HELD` 168. The wire codec still
+carries a message as its CBOR, so neither `Publish` nor the recovery
+bodies got a new kind; a signature of another scheme's length has no
+encoding in the prototype profile.
+
+### W41-2 — the bounds stated in the version 2 value
+
+`MAX_ENCODED_LEN_V2` is 73,522 bytes: the version 1 bound, 65,728, plus
+the 7,794 bytes a 7,856-byte signature with its three-byte head and the
+identifier's one byte add. Every bound derived from the encoded length is stated in it:
+the wire frame's compile-time check, the recovery codec's embedded sizes,
+the persistence record bound, the local interface's line (W41-4) and the
+configuration's least frame. A side effect: a version 1-shaped input of
+65,729 to 73,522 bytes is now read, and refused for its payload
+(`PayloadTooLarge`, `payload_too_large` on the local interface) where it
+was refused as malformed (`bad_request`) before. Anything over 73,522 is
+malformed, as before for anything over 65,728.
+
+DESIGN (section 8, `decode_cbor` at most 65,728), `design/recovery.md`,
+and ADRs 0049, 0055 and 0060 still give 65,728 bytes, and ADR 0060 a line
+of 140,000. They are not edited; the values in force are the ones here
+and in `docs/local-interface.md`.
+
+While restating the recovery codec, `embedded_size` and `embedded_len`
+were found computing version 1 lengths for every message. They take the
+scheme now; a version 2 message in a range or catch-up body was otherwise
+counted short.
+
+### W41-3 — the store counts the signature beyond 64 bytes
+
+The store and tracker budgets charge a message its payload plus 256 bytes
+(DESIGN 7.3). A 7,856-byte signature would have ridden inside that
+overhead, so `accounted_size` adds the signature's length beyond 64:
+`payload + 256 + (signature − 64)`. `LARGEST_ACCOUNTED_BYTES` is 73,584
+and `largest_accounted(scheme)` gives 65,792 for Ed25519 and 73,584 for
+SLH-DSA. `MIN_STREAM_MAX_BYTES`, two of the largest, goes from 131,584 to
+147,168, so a configuration with a stream budget between the two, valid
+before, is now refused at startup. The accept bucket's refill
+(`ACCEPT_BUCKET_REFILL`, 65,792) is unchanged: it bounds the rate of
+version 1 traffic as before, and a version 2 message waits longer for its
+tokens.
+
+A range request is sent once the stream has room for the reserve and the
+largest message **of the stream's publisher's scheme**
+(`ACCEPT_HEAD_RESERVE + largest_accounted(scheme)`, the scheme from the
+topic's list, Ed25519 for an unlisted key), so version 1 streams are
+recovered at the same moment as before.
+
+### W41-4 — the local interface's request line
+
+`MAX_REQUEST_LINE` goes from 140,000 to 160,000 bytes, so that a
+`publish_signed` request carrying the largest version 2 message as hex
+still fits (a compile-time check: the message's hex and 4,096 bytes
+within it). The refusal of a longer line names the new value.
+
+### W41-5 — a range request names any 32-byte publisher
+
+The wire form of a range request parsed its publisher as an Ed25519 point,
+so a range request for an SLH-DSA publisher had no encoding and a
+received one was refused. It is now any 32 bytes in both directions; a
+field of another length is still not encodable ("the publisher is not 32
+bytes"). Found by the check of the review's fixes (F493).
+
+### W41-6 — the order of the message path and the causes
+
+The path, in order: received on a link; subscribed; registered;
+**version 2 on an open topic** → `VersionNotAllowed`; the publisher's
+standing, now `permits_under(key, node_keys, scheme_of(key))` (F480);
+**the stated scheme not the listed one** → `SchemeMismatch`; malformed
+for the profile; the duplicate fast path; the signature under the listed
+scheme through `SchemeVerifiers`, where **no verifier built** →
+`SchemeNotBuilt`. Notes:
+
+- `VersionNotAllowed` comes before the publisher check, as App F orders
+  it, so a key unregistered on an open topic is told
+  `version_not_allowed`, not `not_authorized`.
+- `SchemeMismatch` and `VersionNotAllowed` are always reached before the
+  verifier, so both are plain drops; App F's case of a mismatch found
+  after the signature does not arise, since the version 2 signature input
+  includes the identifier.
+- `SchemeNotBuilt` is a plain drop and never a strike, on the link path
+  and on recovery: on the recovery path only `InvalidSignature` counts as
+  forged.
+- Each drop cause's documentation says whether it is reached before or
+  after the verifier.
+
+### W41-7 — the seam the runtime does not use yet
+
+`State::install_verifier` installs a verifier for a scheme; the runtime
+installs none, so a node built today drops every version 2 message as
+`SchemeNotBuilt`. Local publication signs with the node's Ed25519 key, so
+a local publication on a topic that lists the node's key under SLH-DSA is
+refused with `scheme_mismatch`. App F's "`run` logs once per topic" whose
+scheme it cannot verify is not built. All three are WP42's (notes at WP42
+in `tasks.md`).
+
+### W41-8 — the application's message event
+
+The message events the local interface sends to an application do not
+state the scheme. The publisher key alone no longer says how the message
+was signed; WP42 adds the scheme to the event.
+
+### W41-9 — the review
+
+The review found no bug in the encoding, the decoder or the path's order;
+it found range timing changed for version 1 streams (W41-3), and paths no
+test held: `SchemeNotBuilt` on recovery, `permits_under` in the state,
+local publication, and properties and allocation tests that built only
+version 1. The check found the range request's publisher parsed as an
+Ed25519 point (W41-5), the conversion generators and the over-limit
+allocation test still version 1 only, and documentation left partial.
+Mutations tried after the fixes, each caught: the range threshold moved
+either way, `SchemeNotBuilt` counted as forged, `permits` in place of
+`permits_under`, and the range publisher parsed as a point. What each
+point was and what changed is in `analysis.md`, addenda 72 (F484 to F492)
+and 73 (F493 to F499).
