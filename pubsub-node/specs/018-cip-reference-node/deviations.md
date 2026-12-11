@@ -10768,6 +10768,8 @@ naming the key:
 - `chain.devnet_clock = "chain-log"`: `LogClock` is WP29's.
 - `chain.indexer_url_secondary`: `CrossChecked` is WP38's.
 Each of those packages lifts its refusal; `tasks.md` has a note at each.
+*Since WP35*: persistence is built and the first refusal is lifted
+(W35-9).
 The follower gets no ledger-nonce source (`None`) until WP38, and the
 check `min_notice ≥ max_cutoff_lead + cutoff_margin` is WP38's as the
 note at this package says.
@@ -10914,3 +10916,176 @@ reason at once the signal is taken and not left to cut the stop short;
 a SIGINT and a SIGTERM both sent still do, which is the operator's
 second word (F376); `start_with` takes the signals over only when asked,
 and `start` asks (F377); the count of tests above (F378).
+
+## WP35 — Recovery persistence
+
+Starting commit `c7778bd`. The package has no decision record of its
+own; ADR 0059 has a section "Persistence (built by WP35)". It builds the
+files of the recovery state (`src/recovery/persist.rs`), the
+`Effect::Persist` operations of the core and when they are asked for
+(`src/state/recovery.rs`), the shell that writes them and stops on a
+failed cursor (`src/node.rs`), the restore at the first install, and the
+runtime's opening of `<data_dir>/recovery` (`src/runtime/mod.rs`). Beyond
+the plan's file list it changed `src/recovery/{mod,tracker}.rs`,
+`src/wire/convert.rs` (the bytes of a message and back),
+`src/network/in_memory.rs` (`InMemoryNetwork::unregister`, so that a test
+can stop a node and start another with its identity),
+`docs/configuration.md` and the tests of other packages named in W35-12.
+No dependency changed and `Cargo.lock` is as it was; the six pin tests
+pass with their recorded digests.
+
+### W35-1 — the snapshot keeps more of a track than 2.10 lists
+
+App D 2.10's `stream_track` has the floor, the head, the missing ranges
+and the epoch heads. Built with three more items: the abandoned ranges,
+what the track remembers of each position it holds (`contents`: the
+sequence number, the first and the second hash, when it expires) and
+`held_until`. Without them a restored track takes a message at an
+abandoned position as new, cannot tell a second content from a
+duplicate at a position it accepted, and lets go of a stream it still
+holds. A stream is an array of 9 items (the CDDL is in the module's
+documentation); `TrackerSnapshot.deployment` is a `DeploymentId`, not an
+`Option`, since a node of the CIP profile is always in one and the
+prototype writes no snapshot.
+
+### W35-2 — a `deployment` file names whose state the directory is
+
+2.10 has the deployment in the snapshot only, so a directory with
+cursors and no snapshot would be taken by any deployment. Built: a
+`deployment` file (`"PSD1"` ‖ the 28 bytes ‖ check) is written at the
+first open and compared at every later one; another deployment's
+directory refuses the start (`PersistError::WrongDeployment`), as does a
+snapshot of another deployment.
+
+### W35-3 — the cursor
+
+2.10's `PublisherCursor { next_sequence, last_hash }` is built as the
+cursor the node already held (`sequence`, `hash`, both public), and the
+file carries `next_sequence` as `sequence + 1`, wrapping at `u64::MAX`,
+with the pinned vector of 2.10. A zero hash is not a sound cursor.
+Cursors are installed when the state is built, not at the first install:
+the gate of the node's numbering reads them (W33-11), and a node that
+published on a stream goes on from its cursor at once.
+
+### W35-4 — the restore
+
+Built as 3.11, with these readings. Every missing range of a restored
+track is declared and none is parked: what the requester knew of it is
+in memory only (W34-2), and a range is asked for as one nobody was
+asked for. A restored track is held to the node's present limits
+(`backfill_window`, `max_gaps_per_stream`, `max_streams_per_topic`)
+without a word. A body is restored if its topic is subscribed, its
+publisher may publish there now, its retention has not passed, its
+position takes it (a first or a second content) and its fill fits the
+gap limit as an acceptance's would; it is recorded as a recovered
+message, nobody is told and nothing is charged to an allowance. Bodies
+are taken only by a node that keeps them (`"tracker-and-bodies"`); a
+node that keeps the tracker only takes none an earlier run left and
+asks at its first install that their files be removed
+(`DropBodiesBefore` at `u64::MAX`). A body of a publisher whose standing
+was revoked stays in the store as R16 has it for a running node.
+
+### W35-5 — what is asked for, and when
+
+- The cursor is asked for at the acceptance of a publication, ahead of
+  its delivery, its sends and the answer to the request, whenever it
+  moved. The body follows it with `"tracker-and-bodies"`.
+- The evidence of two contents is asked for once per stream and epoch
+  while the node runs. Which pairs were written is not kept across a
+  restart, so a node restarted within the epoch of a pair can write it
+  a second time; DESIGN 14.9 says at most one, and a reader of the log
+  takes the first.
+- The snapshot is asked for on the interval while something changed, at
+  every install and at shutdown. Not while a restore waits for the first
+  install: the snapshot of the tracks held until then would write over
+  the ones read back with nothing. A node that stopped (`Stopped`) still
+  writes, at the epoch it installed last.
+- `DropBodiesBefore` is asked for at every install with
+  `"tracker-and-bodies"`, at the first epoch a held body has or, if the
+  store holds none, at the current one. 3.8 has it only where a body is
+  held; with none held, the older segments hold nothing the node takes
+  and are removed rather than left.
+
+### W35-6 — the shell
+
+`Effect::Persist` runs in order inside the loop, under `block_in_place`
+on a multi-thread runtime and directly on a current-thread one. A failed
+cursor write ends the loop (`ControlFlow::Break`); the rest of the batch
+is not run and `Node::stopped` resolves. Any other failure is logged
+(`persistence_failed`, warn) and sets `persistence_degraded`, which
+stays set for the life of the node. `PersistError::NotEncodable` is
+what a message of the prototype profile gives; the prototype asks for
+nothing, so it is never seen.
+
+### W35-7 — the files, and a crash
+
+Every file but the segments and the evidence log is written whole or not
+at all (a file beside it, flushed, renamed, the directory flushed); the
+recovery directory's entry in the data directory is flushed when it is
+made. A segment and the evidence log are cut at their first record that
+is not whole and sound when they are next opened. A `.tmp` left beside
+a cursor, the snapshot or the `deployment` file is removed at open. A
+cursor or `deployment` file that is not sound refuses the start, naming
+the file within `recovery/` (`RuntimeError::Persistence`, exit 1); an
+unsound snapshot is set aside as `tracker.snapshot.corrupt`. With
+`Durability::NoSync` (the tests) nothing is flushed.
+
+### W35-8 — a node that keeps nothing, on a directory that kept cursors
+
+Not in the design. A node with `persistence = "off"` leaves the files
+as they stand; a later run that keeps its state would read a cursor from
+before this run and number its next publication at a position this run
+may have published at. Built: such a node does not start where
+`recovery/publisher` holds a cursor (`RuntimeError::StaleRecovery`, exit
+2, as the operator resolves it by moving the directory away or by
+keeping the state; W28-3). State without a cursor is not in the way.
+
+### W35-9 — the runtime
+
+The refusal of W28-2 is lifted for persistence. Start-up step 4 opens
+`FilePersistence` on `<data_dir>/recovery` with `Durability::Sync`, from
+`pubsub_node::chain::Durability` (the note of WP16), unless persistence
+is off. `RuntimeError::Persistence` carries a reason without a path: the
+kind of an I/O error, or the file within `recovery/`.
+
+### W35-10 — tests
+
+Library: `src/recovery/persist/tests.rs` (the cursor vector, the record
+of m1, a segment cut at every offset, an unsound record, a torn evidence
+record, the corrupt and foreign files, `DropBodiesBefore`, the evidence
+log's cap; P16 with a grace before a gap is declared; a snapshot walked
+by a generic CBOR reader) and `src/state/tests/cip_persistence.rs` (the
+order of the operations, the evidence once per stream and epoch, the
+snapshot's moments, a restart in each mode, the bodies held to the
+subscriptions, the publishers, the retention and the gap limit, the
+bodies a tracker-only node removes, a shutdown before the first install,
+a stopped node's snapshot). Integration: `tests/recovery_persistence.rs`
+(a restart on memory and on files in each mode; a failed cursor stops
+the node and nothing is sent; a failed snapshot leaves it degraded) and
+`tests/runtime_start.rs` (a restart on a data directory, a corrupt
+cursor, another deployment, a node that keeps nothing on kept cursors).
+`tests/recovery_persistence.rs` runs on a current-thread runtime with
+paused time; the `block_in_place` path is held by `runtime_start`, whose
+restart test reads the cursor file the node wrote.
+
+Shown to fail: restoring the cursors without the tracker made the
+restart test report a message told again; each fix of the review and
+of its check was reverted in turn and its test failed (W35-11).
+
+### W35-11 — the review, its check, and what was changed
+
+The review (`analysis.md`, addendum 60, F379 to F389) found an empty
+snapshot written at a shutdown before the first install (F379), the
+stale cursors of W35-8 (F380), a snapshot whose streams said 10 items
+and held 9 (F381), a restored body at a position its track kept missing
+(F382), bodies taken by a tracker-only node (F383), records not written
+(F384), the evidence log's torn tail (F385), two gaps of flushing
+(F386) and tests that could not fail (F387); two departures it named are
+kept and recorded (F388, F389; W35-5). The rest were changed in
+`cb13ba8`. The check (addendum 61, F390 to F392) found that the
+snapshot's guard also silenced a stopped node (F390), the refusal of
+W35-8 broader than its risk (F391) and `docs/configuration.md` saying
+more than the code does (F392); changed in `dc7d398`.
+
+**Counts.** 2,957 tests where 2,922 were after WP28; the six of the pin
+pass with their recorded digests.

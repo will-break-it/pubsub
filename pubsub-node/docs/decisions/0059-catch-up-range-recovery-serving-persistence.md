@@ -673,7 +673,7 @@ of parts after a request that came back late (`analysis.md`, addendum
   may have streams by default; a look is a tick while no request is
   pending.
 
-### Persistence (WP35 builds it)
+### Persistence (built by WP35)
 
 The node's record of its own streams is written ahead of sending: the
 effect that persists a publisher's cursor precedes the sends of the
@@ -684,6 +684,20 @@ runs. The other operations (the tracker's snapshot, the bodies, the
 evidence of equivocations) report a failure in the status and do not stop
 the node. With `PersistenceMode::Off` nothing is written and the gate above
 is what keeps a restarted node from numbering over itself.
+
+*As built by WP35* (`specs/018-cip-reference-node/deviations.md`, W35-1
+to W35-11). The state is in `<data_dir>/recovery`, with a `deployment`
+file that names whose it is; another deployment's refuses the start. The
+snapshot keeps the abandoned ranges, what the track remembers of each
+position and how long it holds the stream, beside what 2.10 lists. A
+cursor read back is used at once, as above; the tracks and the bodies
+wait for the first install and are held there to the node's present
+subscriptions, publishers, retention and limits, and nobody is told of
+them. No snapshot is written while they wait. Bodies are taken only by a
+node that keeps them. A node that keeps nothing does not start where an
+earlier run kept a cursor, since a later run keeping it would number
+from a stale place. The review and its check are `analysis.md`, addenda
+60 and 61 (F379 to F392).
 
 ## Consequences
 

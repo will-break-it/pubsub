@@ -5654,3 +5654,77 @@ changed is in `deviations.md`, W28-11.
 
 Gates after the change: formatting clean; clippy clean with all
 targets and all features; the tests as below.
+
+## Addendum 60 — 2026-12-11 (the review of WP35: F379–F389)
+
+The review read `bfdd162` (recovery persistence) against App D (R15,
+R16, R17, 2.10, 3.8, 3.10, 3.11), DESIGN 14.9 and the notes at WP35. It
+confirmed F379 and F381 with tests in a copy before anything was
+changed. What was changed is in `deviations.md`, W35-11, and the commit
+`cb13ba8`.
+
+- **F379 (MAJOR; a shutdown wrote an empty snapshot)** — the restored
+  tracks wait for the first install; a shutdown before it wrote the
+  tracks held until then, none, over the snapshot on disk, and the next
+  start told the application again of all it had. Resolved: no snapshot
+  while a restore waits, with a test.
+- **F380 (MAJOR; a stale cursor signs twice)** — a run with persistence
+  off left the cursors as they stood; a later run keeping them numbered
+  from a position the run between may have used. Resolved: refused at
+  start (W35-8), with a test.
+- **F381 (MINOR; the snapshot's streams said 10 items)** — 9 were
+  written; the module's decoder ignored the count. Resolved: 9, and a
+  test walks the file with a generic reader.
+- **F382 (MINOR; a body kept at a missing position)** — a restored body
+  whose fill does not fit the gap limit was stored while its track kept
+  the position missing, and every answer for it was then a duplicate.
+  Resolved: left out as an acceptance would leave it, with a test.
+- **F383 (MINOR; a tracker-only node took bodies)** — segments left by
+  an earlier run were taken and served, and never removed. Resolved
+  (W35-4), with a test.
+- **F384 (MINOR; the records)** — no W35 entries, the tasks not ticked,
+  and the module said the `deployment` file's check covers 32 bytes
+  where it covers 28. Resolved: W35-1 to W35-11, the ticks, the comment.
+- **F385 (NIT; the evidence log's torn tail)** — appended after.
+  Resolved: cut at open, with a test.
+- **F386 (NIT; flushing)** — the recovery directory's entry was not
+  flushed in its parent; a `deployment.tmp` was left. Resolved.
+- **F387 (MINOR; tests that could not fail)** — no unauthorised
+  publisher among the restored bodies; a gap report that was empty
+  whatever the code did; P16 with no grace, so its check of declared
+  ranges held by construction. Resolved.
+- **F388 (NIT; the evidence after a restart)** — which pairs were
+  written is not kept, so a restart within the epoch can write one
+  again. Kept and recorded (W35-5).
+- **F389 (NIT; `DropBodiesBefore` with an empty store)** — 3.8 has it
+  only where a body is held. Kept and recorded (W35-5).
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,956 tests pass, the six of the pin with
+their recorded digests. `Cargo.lock` is unchanged.
+
+## Addendum 61 — 2026-12-11 (the check of the fixes of the WP35 review: F390–F392)
+
+The fixes (`cb13ba8`) were checked; each of their tests was shown to
+fail with its fix reverted, in a copy. F379 to F387 hold as recorded.
+What was changed is in `deviations.md`, W35-5, W35-8 and W35-11, and
+the commit `dc7d398`.
+
+- **F390 (MINOR; a stopped node wrote no snapshot)** — the guard of F379
+  also asked for an epoch context, which a node in `Stopped` has not:
+  a stopped node shut down lost what it had tracked since its last
+  snapshot. Resolved: only a waiting restore holds the snapshot back,
+  and its epoch is the one installed last, with a test.
+- **F391 (NIT; the refusal of F380 too broad)** — it refused any
+  `recovery` directory, though only a cursor can make the node sign
+  twice. Resolved: only where `recovery/publisher` holds a cursor, with
+  a test of both.
+- **F392 (MINOR; the operator's document said more than the code)** —
+  every unsound file was said to be named in a refusal, and moving a
+  cursor file away was offered. Resolved: `docs/configuration.md` says
+  which files refuse the start and which are set aside or cut, and that
+  a cursor file is not simply moved away.
+
+Gates after the change: formatting clean; clippy clean with all
+targets and all features; 2,957 tests pass, the six of the pin with
+their recorded digests.

@@ -4014,7 +4014,7 @@ that is restored with a missing range is named when it is put in
 name them, or their ranges are not asked for until something else
 changes them.
 
-- [ ] T124 [US7] Tests first, failing for the right reason before T125: the
+- [x] T124 [US7] Tests first, failing for the right reason before T125: the
       48-byte cursor vector; a torn segment tail is truncated; a corrupt
       tracker file is set aside, a corrupt cursor file is an error; another
       deployment's state is refused; the cursor write precedes the sends in
@@ -4022,17 +4022,20 @@ changes them.
       nothing is sent; property: snapshot then restore yields the same tracker
       and cursors; `DropBodiesBefore`; the evidence log rotates at its cap and
       holds one record per stream per epoch.
-- [ ] T125 [US7] Implement. Scope: DESIGN 14.9, 6.3 (`Effect::Persist`),
+- [x] T125 [US7] Implement. Scope: DESIGN 14.9, 6.3 (`Effect::Persist`),
       `CipParts.restored`, `NodeParts.persistence`; App D 2.10 and the restore
       algorithm. Files: `src/recovery/persist.rs`, `src/state/recovery.rs`,
       `src/state.rs`, `src/node.rs`, `src/runtime/mod.rs`,
       `src/experiments/driver.rs`, `tests/recovery_persistence.rs`.
-- [ ] T126 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T126 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: one `Effect` variant with a
       no-op driver arm. Record any correction to the design in this package's
       ADR, or in `deviations.md` if it has none; `git status` clean.
+      Done (`deviations.md`, WP35; `analysis.md`, addenda 60 and 61):
+      all three pass at each commit of the package; 2,957 tests, the six
+      pin tests with their recorded digests.
 
 ---
 
@@ -4085,6 +4088,23 @@ rest. They are held by tests in one process
 (`src/state/tests/cip_queries.rs`, `tests/control_interface.rs`). What
 this package adds is its scenarios across processes and whatever they
 show to be missing; a scenario that reads a long range follows `next`.
+
+**Note (from WP35)**: persistence is built (`deviations.md`, WP35). A
+node with `persistence` other than `"off"` keeps its state in
+`<data_dir>/recovery` and, restarted on it, goes on from its cursor at
+once, without waiting for a round (W33-11); a restarted node that keeps
+nothing waits for a round to suffice. A node with `persistence = "off"`
+does not start where an earlier run kept a cursor
+(`RuntimeError::StaleRecovery`, exit 2; W35-8), so a scenario that
+restarts a node without persistence after one with it gives it a fresh
+data directory or moves `recovery` away. The tracker is written every
+`snapshot_interval_ticks` (30), at each install and at shutdown: a node
+killed rather than stopped can be told again of what it accepted since
+the last snapshot, and a scenario that kills a node asserts no more than
+that. `tests/runtime_start.rs` has a restart on one host in one process
+(`a_node_restarted_on_its_data_directory_goes_on_with_its_stream`), whose
+peer could also have told the node its place; the process scenario of
+T127 is where a publisher restarts with no peer that holds its head.
 
 - [ ] T127 [US7] Tests first (separate processes), failing for the right
       reason before T128: a node that was down during publications reports the
@@ -4425,6 +4445,14 @@ passes unedited. `Freeze` carries a parameter value forward, which CIP-0201
 forbids; the ADR and the operator documents say that it is outside the CIP.
 The case of an attacker who chooses when the chain stops is not analysed
 (F-D5) and the ADR says so.
+
+**Note (from WP35)**: the recovery state is in `<data_dir>/recovery`
+(`src/recovery/persist.rs`), with a `deployment` file that names whose
+state it is (W35-2) and files written whole or not at all (a file
+beside it, flushed, renamed, the directory flushed; W35-7). Persisted
+epoch inputs are not recovery state and go beside it, not in it; the
+same way of writing, and `pubsub_node::chain::Durability`, serve them.
+A refusal names the file within its directory and no path (ADR 0060).
 
 - [ ] T153 [US11] Tests first: the derived randomness vector; the frozen
   install, the late freezer, the return to the chain, the interleaving

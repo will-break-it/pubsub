@@ -659,6 +659,13 @@ review of the package found fifteen things, two of them major; what each
 was and what changed for it is in W28-10 and `analysis.md`, addendum 58
 (F359 to F373).
 
+*Since WP35*: persistence is built and no longer refused (W35-9). Two
+refusals were added with it: `RuntimeError::Persistence` (exit 1), for
+recovery state the node cannot read or did not write, naming the file
+within `recovery/` and no path; and `RuntimeError::StaleRecovery` (exit
+2), for a node with `persistence = "off"` on a data directory where an
+earlier run kept a cursor (W35-8).
+
 ## Consequences
 
 - An operator's mistake in a file stops the node at start with the key
