@@ -74,7 +74,7 @@ use super::scheme::{key_text, parse_key_text, KeyTextError, SignatureScheme};
 #[cfg(feature = "pq-signatures")]
 use super::slh_dsa::{self, SlhDsaSigner};
 use super::{PublicKey, Signer};
-use crate::cip::bech32::{self, Bech32Error, MAX_TEXT_LEN, NODE_HRP};
+use crate::cip::bech32::{self, Bech32Error, MAX_TEXT_LEN};
 
 /// The human-readable prefix of a secret seed.
 pub const SECRET_HRP: &str = "pubsub_sk";
@@ -437,9 +437,7 @@ fn refuse_open_to_others(metadata: &fs::Metadata, path: &Path) -> Result<(), Key
 /// key of the other kind.
 fn without_content(error: Bech32Error) -> Bech32Error {
     match error {
-        Bech32Error::WrongPrefix { found, .. } if found != NODE_HRP && found != SECRET_HRP => {
-            Bech32Error::Invalid
-        }
+        Bech32Error::WrongPrefix { found: None, .. } => Bech32Error::Invalid,
         other => other,
     }
 }
@@ -1154,7 +1152,7 @@ mod tests {
             encoding_error(read_secret(&public)),
             Bech32Error::WrongPrefix {
                 expected: "pubsub_sk",
-                found: "pubsub".to_owned(),
+                found: Some(crate::cip::bech32::NODE_HRP),
             },
         );
         let secret = dir.path().join("node.sk");
@@ -1163,7 +1161,7 @@ mod tests {
             encoding_error(read_public(&secret)),
             Bech32Error::WrongPrefix {
                 expected: "pubsub",
-                found: "pubsub_sk".to_owned(),
+                found: Some(SECRET_HRP),
             },
         );
     }
@@ -1219,7 +1217,7 @@ mod tests {
             bech32::decode(SECRET_HRP, &text),
             Err(Bech32Error::WrongPrefix {
                 expected: SECRET_HRP,
-                found: SEED_1_TEXT.to_owned(),
+                found: None,
             }),
             "the text decoder names the prefix it found",
         );

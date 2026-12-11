@@ -373,7 +373,7 @@ mod tests {
             ),
             Err(Bech32Error::WrongPrefix {
                 expected: "pubsub",
-                found: "pubsub_sk".to_owned(),
+                found: Some("pubsub_sk"),
             }),
         );
         let mut identity = [0_u8; 32];

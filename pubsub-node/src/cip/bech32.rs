@@ -45,13 +45,18 @@ pub enum Bech32Error {
     /// them), mixed case, too long, or not the canonical text of its data.
     #[error("not a valid Bech32 string")]
     Invalid,
-    /// Valid Bech32 under another prefix.
-    #[error("expected prefix '{expected}', found '{found}'")]
+    /// Valid Bech32 under another prefix. The prefix found is named only
+    /// if it is the crate's other one: the prefix of a string is all of it
+    /// before its last `1`, so another can be most of the input, which no
+    /// refusal repeats.
+    #[error("expected prefix '{expected}', found {}", describe_found(*found))]
     WrongPrefix {
         /// The prefix that was asked for.
         expected: &'static str,
-        /// The prefix of the string, in lowercase.
-        found: String,
+        /// The prefix of the string if it is one of the crate's two,
+        /// [`NODE_HRP`] or [`SECRET_HRP`](crate::crypto::keyfile::SECRET_HRP);
+        /// `None` for any other.
+        found: Option<&'static str>,
     },
     /// Valid Bech32 under the right prefix, holding another number of bytes.
     #[error("expected {expected} bytes of data, found {found}")]
@@ -85,6 +90,14 @@ pub(crate) fn encode(hrp: &'static str, data: &[u8; DATA_LEN]) -> String {
     out
 }
 
+/// The words a refusal uses for the prefix it found.
+fn describe_found(found: Option<&'static str>) -> String {
+    match found {
+        Some(prefix) => format!("'{prefix}'"),
+        None => "another".to_owned(),
+    }
+}
+
 /// Reads the 32 bytes that `text` carries under the prefix `expected_hrp`.
 ///
 /// The rules are those of the module documentation, applied in this order:
@@ -108,7 +121,9 @@ pub(crate) fn decode(
     if found != expected_hrp {
         return Err(Bech32Error::WrongPrefix {
             expected: expected_hrp,
-            found,
+            found: [NODE_HRP, crate::crypto::keyfile::SECRET_HRP]
+                .into_iter()
+                .find(|known| *known == found),
         });
     }
     // The bytes may be a secret seed, so every copy made here is overwritten
@@ -268,10 +283,15 @@ mod tests {
             decode_public_key(KEY_1_OTHER_PREFIX),
             Err(Bech32Error::WrongPrefix {
                 expected: "pubsub",
-                found: "pubsuc".to_owned(),
+                found: None,
             }),
         );
         assert_eq!(KEY_1_OTHER_PREFIX, library_text("pubsuc", &key_1()));
+        // The prefix found is the input's own, and no refusal repeats it.
+        let shown = decode_public_key(KEY_1_OTHER_PREFIX)
+            .expect_err("refused")
+            .to_string();
+        assert_eq!(shown, "expected prefix 'pubsub', found another");
     }
 
     #[test]
@@ -280,14 +300,14 @@ mod tests {
             decode_public_key(SEED_1_TEXT),
             Err(Bech32Error::WrongPrefix {
                 expected: "pubsub",
-                found: "pubsub_sk".to_owned(),
+                found: Some(SECRET_HRP),
             }),
         );
         assert_eq!(
             decode(SECRET_HRP, KEY_1_TEXT),
             Err(Bech32Error::WrongPrefix {
                 expected: "pubsub_sk",
-                found: "pubsub".to_owned(),
+                found: Some(NODE_HRP),
             }),
         );
     }
@@ -519,11 +539,11 @@ mod tests {
         fn text_under_one_prefix_is_not_read_under_the_other(data in any::<[u8; 32]>()) {
             prop_assert_eq!(
                 decode(SECRET_HRP, &encode(NODE_HRP, &data)),
-                Err(Bech32Error::WrongPrefix { expected: SECRET_HRP, found: NODE_HRP.to_owned() }),
+                Err(Bech32Error::WrongPrefix { expected: SECRET_HRP, found: Some(NODE_HRP) }),
             );
             prop_assert_eq!(
                 decode(NODE_HRP, &encode(SECRET_HRP, &data)),
-                Err(Bech32Error::WrongPrefix { expected: NODE_HRP, found: SECRET_HRP.to_owned() }),
+                Err(Bech32Error::WrongPrefix { expected: NODE_HRP, found: Some(SECRET_HRP) }),
             );
         }
 

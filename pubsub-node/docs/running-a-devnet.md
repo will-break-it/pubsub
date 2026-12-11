@@ -102,6 +102,7 @@ pubsub-node ctl --config ./net/node-0/node.toml shutdown
 | `messages --topic T --publisher K [--first N] [--last M]` | the stream's messages the node holds, at most 64 at a time, and where the rest begins |
 | `equivocation --topic T --publisher K --sequence N` | the two messages the node holds at `N`, if it holds two |
 | `shutdown` | nothing: the node stops |
+| `snapshot export --out F [--epoch N]` | needs `--config`, and reads the node's data directory rather than the node: writes a kept epoch (the greatest, or `N`) to `F` and prints the epoch and its snapshot's digest. Only a node under `degraded_policy = "freeze"` keeps epochs; see [Frozen epochs](configuration.md#frozen-epochs) |
 
 A node that has not yet asked its peers what they hold of its own
 streams refuses a publication (`catch_up_pending`); `--retry-ms` tries

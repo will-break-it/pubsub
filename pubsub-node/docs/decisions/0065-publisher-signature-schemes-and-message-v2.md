@@ -62,9 +62,12 @@ not say which scheme they belong to.
   that holds one; the devnet tooling and every fixture write the new form.
 - Every recorded snapshot digest changed with the layout and was recorded
   again. The experiments pin is not a snapshot digest and did not move.
-- The narrowings of an epoch (a publisher removed after the cutoff) are by
-  key bytes. A key listed again under another scheme after the cutoff keeps
-  the snapshot's scheme until the next epoch.
+- The narrowings of an epoch (a publisher removed after the cutoff) record
+  the schemes each confirmed state lists its keys under. A key listed again
+  under another scheme after the cutoff is refused until the next epoch: a
+  change of scheme is a revocation and a grant, and the grant waits for the
+  next snapshot (`deviations.md`, W40-4; this item said before that the key
+  kept the snapshot's scheme, which is not what was built).
 - No validator can check an SLH-DSA key until the network has the builtins
   CIP-0206 proposes, so the list is the owner's statement and nothing
   proves possession (`docs/contract-requirements.md`, T7 and the note after

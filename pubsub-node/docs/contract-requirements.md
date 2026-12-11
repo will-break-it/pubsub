@@ -16,8 +16,9 @@ implementation was built, so nothing here has been run against a
 validator. Where a requirement comes from the CIP the section is named;
 the rest follows from how the reader works (ADR 0054).
 
-This is the first version, written with the reader. It is completed with
-the rest of the node's documentation.
+It was written with the reader and completed with the rest of the node's
+documentation; `docs/cip-feedback.md` carries the points of it that the
+CIP should settle.
 
 ## 1. The reader's view of the chain
 

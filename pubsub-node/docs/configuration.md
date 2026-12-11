@@ -126,6 +126,14 @@ on once they agree again. While they differ on the clock the node is
 starting; once it reads the chain, its status says that the sources
 disagree. It reads as far as the lower of the two tips.
 
+The node trusts its indexers for confirmed history: what an indexer
+gives as confirmed is taken as the chain's, as a node that reads a chain
+through another's node trusts that node. A second indexer turns one
+indexer's error into a hold, not into a wrong epoch, so long as the two
+do not err alike. The reader has been tested against answers written from
+the indexer interface's published shapes, not against a running indexer:
+that check comes before a node runs on a public network.
+
 `source = "koios"` needs a build with the `indexer` feature. A build
 without it refuses the file and says so; the default build has no TLS
 stack and reads a devnet only.
@@ -362,7 +370,7 @@ complete epochs.
 | `catchup_peers` | 3 | How many peers a catch-up round asks. 1 to 255. |
 | `catchup_peers_max` | 6 | How many it asks at most when answers are missing. Not below `catchup_peers`; at most 255. |
 | `catchup_fallback_ticks` | 5 | How long a catch-up round asks only the peers the node picked itself. |
-| `catchup_refresh_ticks` | 600 | How long after a catch-up round the next begins. 0: never. |
+| `catchup_refresh_ticks` | 600 | How long after a catch-up round the next begins. 0: never. A message published while its publisher holds no link is sent to nobody when links form: its peers read it with the stream's next message, or at their next catch-up round, up to this long later. The publication's `forwarded_to: 0` says so. |
 | `catchup_max_pages` | 256 | How many further pages of a catch-up answer are asked of one peer. At most 65,535. |
 | `max_inflight_total` | 8 | Requests for missing ranges unanswered at once. 1 to 255. |
 | `max_inflight_per_peer` | 2 | Requests to one peer unanswered at once. 1 to 255. |

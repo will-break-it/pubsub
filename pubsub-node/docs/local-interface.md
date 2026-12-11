@@ -8,6 +8,10 @@ whoever writes such an application. The values are in `src/control/mod.rs`;
 the node's side is `control::ControlServer`, and `control::ControlClient`
 is a client in Rust.
 
+`pubsub-node ctl` speaks this interface from the command line: each of
+its commands is one request or the stream, and prints the answer as JSON
+([Talk to a node](running-a-devnet.md#talk-to-a-node) lists them).
+
 The interface is for the node's own machine. Whoever can use it can make
 the node sign messages with its identity key, so it is reachable through a
 Unix socket that only the node's user can open, or through a TCP socket on
