@@ -3419,6 +3419,14 @@ several threads is ordered by it. `src/cli/devnet.rs` has a
 `DevnetCommand` without `Up`; `run_at` takes the wall clock `init` writes
 at.
 
+**As built** (`deviations.md`, WP30; ADR 0061, "As built by WP30"): the
+harness writes through `devnet::tick` and `devnet::transact`, and a node
+counts once its first status is read (W30-1); thirteen scenarios, the
+three recovery ones left to WP36 and `koios_configuration` not built
+(W30-2); the gate scenario publishes through a node that can number its
+stream (W30-3); two devnets differ only in their deployment (W30-4);
+`devnet up` as W30-5; the file runs in about 9 s (W30-6).
+
 **Note (from WP16)**: for `degraded_hold`. While `chain.log` is renamed
 away every question to the chain is `ChainError::Io` of kind `NotFound`, and
 no append creates a new log (`deviations.md`, W16-7). A reader that finds
@@ -3426,7 +3434,7 @@ the log shorter than it last read it answers `ChainError::Malformed` for as
 long as it is, so the harness puts back the file it took away and not a
 shorter copy made earlier.
 
-- [ ] T108 [US6] Tests first (separate processes, chain-log clock, no sleeps),
+- [x] T108 [US6] Tests first (separate processes, chain-log clock, no sleeps),
       failing for the right reason before T109: five processes form the full
       mesh; a message published through one node's local interface is
       delivered by all with a verified signature; epoch rotation; a late
@@ -3435,12 +3443,12 @@ shorter copy made earlier.
       re-added; topic end; a killed and restarted node re-forms its links and
       receives new messages; two devnets on one machine form no session with
       each other. Acceptance: the suite completes within 40 s.
-- [ ] T109 [US6] Implement. Scope: DESIGN 16.4; App E 2.9 and the non-recovery
+- [x] T109 [US6] Implement. Scope: DESIGN 16.4; App E 2.9 and the non-recovery
       scenarios of its section 4; `src/devnet/supervisor.rs`. Adds the tokio
       feature `process`. Files: `Cargo.toml`, `tests/common/procnet.rs`,
       `tests/devnet_process.rs`, `src/devnet/supervisor.rs`,
       `src/cli/devnet.rs`.
-- [ ] T110 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T110 [US6] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: not touched. Record any
@@ -4089,6 +4097,20 @@ none
 **Note**: the 40 s bound is measured again and recorded, as in WP30
 (`analysis.md`, C1).
 
+**Note (from WP30)**: the harness the recovery scenarios run on
+(`tests/common/procnet.rs`; `deviations.md`, W30-1 to W30-4). `kill(i)`
+SIGKILLs and reaps a node and leaves its data directory; `start(i)`
+starts it again on a new port and registers that endpoint; within the
+same epoch the restarted node's links re-form (`kill_and_restart`),
+which does not tell whether its peers dialled the new address or it
+dialled them. `publish` and `Recorder::until`/`message` move the chain-log
+clock a slot after 100 ms of nothing changing; `message_in_place` and
+`await_status(.., false, ..)` move none. A node none of whose own picks
+answered stays `catch_up_pending` (W30-3): with few nodes and no ghosts
+every pick is a running node. `revocation_at_tip`'s part with node 2
+killed before the revocation and restarted after it is this package's
+(W30-2). The 40 s bound was 8.6 to 8.9 s for thirteen scenarios.
+
 **Note (from WP34)**: three things the scenarios of T127 meet
 (`deviations.md`, WP34). A gap is asked for at the tick after it is
 declared, and a gap revealed by a live message is declared after
@@ -4529,6 +4551,14 @@ deployment ends the follower's loop, and the runtime stops the node
 
 **Story**: US9 · **Depends on**: WP36, WP38, WP42, WP43 · **Size**: M ·
 **ADR**: none
+
+**Note (from WP30)**: one scenario of Appendix E 4.4 is not built,
+`koios_configuration` (`deviations.md`, W30-2): it needs a Koios
+stand-in that serves a devnet's chain from its log
+(`/genesis`, `/tip`, `/blocks`, `/credential_txs`, `/tx_info`,
+`/tx_cbor`, `/epoch_params`). The final review decides whether it is
+built or the correspondence names it as open. `docs/running-a-devnet.md`
+has a section on `devnet up`.
 
 **Note (from WP38)**: the operator documents say that the indexer is
 trusted for confirmed history (ADR 0063), what a second indexer checks and

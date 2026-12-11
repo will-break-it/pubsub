@@ -11383,3 +11383,133 @@ The review found three major points (the claim's epoch, the genesis's
 slots, two operators at once) and the check of the fixes none; what each
 point was and what changed is in `analysis.md`, addenda 64 (F412 to F428)
 and 65 (F429 to F435).
+
+## WP30 — Process harness, devnet scenarios, `devnet up`
+
+Starting commit `1893cf4`. ADR 0061 is the package's decision record,
+with a section "As built by WP30". It adds the process harness
+(`tests/common/procnet.rs`), thirteen scenarios (`tests/devnet_process.rs`),
+`devnet up` (`src/devnet/supervisor.rs`, `src/cli/devnet.rs`, a variant
+`DevnetError::Nodes` in `src/devnet/mod.rs`), its tests
+(`tests/cli_commands.rs`, module `up`, and unit tests in the supervisor)
+and a section of `docs/running-a-devnet.md`. The tokio dev-dependency
+gains the feature `process`; `Cargo.lock` is as it was; the six pin tests
+pass with their recorded digests.
+
+### W30-1 — the harness's shape
+
+Appendix E 2.9 gives `ProcNet` a `ManualClock` and a `DevnetChain` of its
+own, and `submit(tx)`. Built: the harness writes to the chain only
+through WP29's library, so that it is ordered with any other writer by
+the chain's lock: `advance` is `devnet::tick`, `transact(build)` is
+`devnet::transact` (the transaction is built while the lock is held, at
+the slot it is written at), and `refused(build)` gives a builder's
+refusal. Besides:
+- `create` is synchronous; `create_on(spec)` keeps the clock the spec
+  names, for the system clock, where `advance` moves nothing;
+- a started node counts once its first status is read (`follow`), so a
+  wait over every running node never passes over one that has said
+  nothing yet; `statuses()` is `None` only for a node that does not run;
+- `publish_through(candidates, …)` publishes through the first node that
+  takes the publication (W30-3); `refusal(i, …)` gives one refusal's
+  code; `Recorder::message_in_place` waits with no slot passing (for
+  `degraded_hold`, where a tick cannot be appended);
+- the nodes are declared before the directory and are killed and reaped
+  when the harness is dropped, before the directory is removed.
+
+### W30-2 — the scenarios
+
+Appendix E 4.4 lists twelve process scenarios; three of them are
+recovery's and WP36's (`crash_and_catch_up`, `missed_final_publication`,
+`publisher_restart_keeps_sequence`). Built here, beside the other eight:
+`kill_and_restart` (T108's "a killed and restarted node re-forms its
+links and receives new messages") and `two_devnets_do_not_mix` (T108's
+last item). Where they differ from the table:
+- `publish_and_receive` runs five nodes, as T108 asks, and every other
+  node receives both messages. A node hands its application only a
+  message whose signature it verified; a delivery is the test of it.
+- `rotation` does not assert `admissions_granted` back to 0: the count
+  is of the epoch, and admissions are granted again as soon as the links
+  of the new epoch form, so no status after the rotation is certain to
+  show 0. Delivery after each rotation is to node 4.
+- `restricted_topic` does not assert that node 1's refused publication
+  "never appears on node 2": a publication refused by the local
+  interface is never signed nor sent.
+- `revocation_at_tip`: the publisher key is held by node 0 only, which
+  refuses to sign with a revoked key, so the receive side (a node
+  dropping a message under a key revoked at its tip) is not reachable
+  through a local interface; it is tested in process (`src/state/tests/cip_epoch.rs`). The part
+  where node 2 is killed before the revocation and does not recover m0
+  after it is recovery's, and WP36's.
+- `late_joiner` takes the cutoff from the schedule
+  (`epoch::schedule::cutoff_slot`) and asserts that the late node has no
+  topic through epoch 1 and that no node names it in a link or a
+  session.
+- `koios_configuration` is not built: it needs a Koios stand-in that
+  serves a devnet's chain (`/genesis`, `/tip`, `/blocks`,
+  `/credential_txs`, `/tx_info`, `/tx_cbor`, `/epoch_params`) from its
+  log, which is more than `tests/common/koios_stub.rs` is. It is left to
+  WP39's review, as an open item (`tasks.md`, the note at WP39).
+
+### W30-3 — the gate scenario
+
+E13 asserts links sound, not complete: of 41 registered identities 7
+run, and a node's picks fall on ghosts as often as on running nodes. A
+link to a ghost stays `awaiting_accept`; a dial to a running node that
+failed (its endpoint read before it was registered, or before it
+listened) is tried again at a slot tick once its real-time back-off is
+over. So the scenario waits, with slots passing, until no link between
+running nodes is half made. A node none of whose own picks answered
+cannot tell whether it published before (DESIGN 14.6: the catch-up gate
+opens on a round its own selections stand behind) and answers
+`catch_up_pending` for as long as that lasts: the scenario publishes
+through the first node that takes the publication, and asserts delivery
+to every node of that node's component, which has at least one other
+node (a pick that answered).
+
+### W30-4 — two devnets
+
+The first devnet's node 2 has no process; its registered endpoint is the
+address of a node of the second devnet that has the same identity, and
+the first devnet's nodes 0 and 1 are registered in the second too. So
+only the deployment tells the sessions apart (the handshake's deployment
+binding, DESIGN 17). The scenario asserts what the status shows: each
+node of the first devnet asked node 2 for a link, which stays
+`awaiting_accept` over twenty slots, and no node of either devnet holds
+a session with a node of the other. The status cannot show that the
+dial reached the twin (a link is `awaiting_accept` from the moment its
+request is queued, reached or not); the node's log says so
+(`handshake.refused`), and logs are not a test surface.
+
+### W30-5 — `devnet up`
+
+As in Appendix E 2.8, with:
+- the children run in a process group of their own, so that a Ctrl-C at
+  a terminal reaches `devnet up` only and the stop is the one it makes
+  (close every standard input, wait 10 s, kill);
+- a second signal kills at once; a signal while a node has not written
+  its start-up line stops the nodes started;
+- a node that does not start is reported with its exit code (or as
+  killed after 30 s), and the nodes started before it are stopped;
+- once every node has stopped by itself `devnet up` ends with 1; a stop
+  as asked ends with 0, and with 1 if a node had to be killed; `--only`
+  naming a node the devnet does not have is a usage error (2);
+- `--only` takes indices, repeated or comma-separated.
+Not tested: the kill after the 10 s patience (a test of ten seconds), and
+`SIGTERM` at the command line (the handler is `runtime::signals::
+Terminate`, the one `run` uses, whose `SIGTERM` has a test).
+
+### W30-6 — the time
+
+`tests/devnet_process.rs` runs its thirteen scenarios in 8.6 to 8.9 s
+with the default parallelism on this machine (40 s asked); the longest
+alone is under 3 s. The measure is recorded, not asserted (`analysis.md`,
+C1).
+
+### W30-7 — the review
+
+The review found no major point; the check of the fixes found that the
+two-devnet scenario did not yet set only the deployment apart, and an
+assertion of `late_joiner` that held whatever the node did. What each
+point was and what changed is in `analysis.md`, addenda 66 (F436 to
+F448) and 67 (F449 to F456).

@@ -83,7 +83,7 @@ is slow: what it asserts is a race.
 `deviations.md`, W29-1 to W29-10, records where the build differs from
 the design documents; in short:
 
-- `devnet up` is WP30's, with the process harness it serves.
+- `devnet up` is WP30's, with the process harness it serves (below).
 - A retirement makes the deposit claimable from `max(e_wait + delay,
   e_last + 1)`: after the next epoch to start plus the delay, and after
   every epoch whose snapshot may already hold the node active, as the CIP
@@ -103,6 +103,29 @@ the design documents; in short:
   32 letters, digits, `-` and `_` (W29-5).
 - The chain-log clock, refused by `run` until this package (ADR 0060,
   W28-2), is built (W29-9).
+
+## As built by WP30
+
+`deviations.md`, W30-1 to W30-7, records where the build differs from
+the design documents; in short:
+
+- The harness writes to the chain only through WP29's library
+  (`devnet::tick`, `devnet::transact`), under the chain's lock, and a
+  started node counts once its first status is read (W30-1).
+- Thirteen scenarios: the nine of Appendix E 4.4 that are not recovery's,
+  `kill_and_restart` and `two_devnets_do_not_mix`; the three recovery
+  scenarios are WP36's, and `koios_configuration` is not built (W30-2).
+- The gate scenario asserts links sound, and delivery within the
+  component of a node that can number its stream: a node whose own picks
+  are all ghosts cannot (W30-3).
+- Two devnets: a node of one is reached at the address of the other's
+  node of the same identity, with both devnets registering the dialling
+  nodes, so that only the deployment sets them apart (W30-4).
+- `devnet up` runs its children in a process group of their own; a second
+  signal kills at once; it ends with 1 once every node has stopped by
+  itself (W30-5).
+- `tests/devnet_process.rs` runs in 8.6 to 8.9 s on this machine with the
+  default parallelism (40 s asked); no scenario takes 3 s alone (W30-6).
 
 ## Consequences
 

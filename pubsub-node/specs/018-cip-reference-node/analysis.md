@@ -5890,3 +5890,78 @@ what changed after the check is in `966e266`.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 3,019 tests pass, the six of the pin with their
 recorded digests.
+
+## Addendum 66 — 2026-12-11 (the review of WP30: F436–F448)
+
+The package's first two commits (`0ac9433`, `ca228cc`) were reviewed
+against T108 to T110, Appendix E 2.8, 2.9 and 4.4, and ADR 0061. The
+thirteen scenarios ran in 8.6 s; clippy and formatting were clean. What
+changed is in `946ae85`.
+
+- **F436 (MINOR; two devnets)** — node 2 of the first devnet was pointed
+  at a node of another identity, refused for its identity alone; the
+  deployment binding was never reached. Resolved: the second devnet runs
+  a node with node 2's identity (completed by F449).
+- **F437 (MINOR; a node with no status yet)** — a wait over every running
+  node passed over one that had not reported. Resolved: a node counts as
+  started once its first status is read.
+- **F438 (MINOR; a node's exit code hidden)** — `devnet up` killed a node
+  whose output had ended and reported it as late. Resolved: the end of
+  the output is told from the deadline, and the exit code is waited for.
+- **F439 (MINOR; `devnet up`'s untested paths)** — Resolved in part: unit
+  tests of a failed start (the nodes before it stopped), a second signal,
+  and a signal during start-up, with stand-in scripts. The kill after 10
+  s and `SIGTERM` at the command line are not tested (W30-5).
+- **F440 (MINOR; five processes, delivered by all)** — Resolved:
+  `publish_and_receive` runs five nodes and checks delivery on each.
+- **F441 (NIT; a signal during start-up)** — waited up to 30 s.
+  Resolved.
+- **F442 (NIT; a read of standard error without a deadline)** — Resolved.
+- **F443 (NIT; the directory removed before the nodes)** — Resolved: the
+  nodes are declared first (and reaped, F456).
+- **F444 (NIT; a retirement "changes nothing", read too early)** —
+  Resolved: asserted once every node has read the slot after it.
+- **F445 (NIT; a refused publication "never reaches node 2")** — cannot
+  happen: the refusal is local. Resolved: the assertion is gone (W30-2).
+- **F446 (NIT; the cutoff written as a number)** — Resolved: from the
+  schedule.
+- **F447 (NIT; comments)** — four untrue or unclear. Resolved.
+- **F448 (NIT; the scenario list and the harness's shape not recorded)**
+  — Resolved: W30-1 and W30-2.
+
+Gates after the fixes: formatting clean; clippy clean with all targets
+and all features; 3,038 tests pass, the six of the pin with their
+recorded digests.
+
+## Addendum 67 — 2026-12-11 (the check of the fixes of the WP30 review: F449–F456)
+
+The fixes (`946ae85`) were checked; the scenarios ran three times, the
+supervisor's tests fifteen, with no failure and no process left. F437,
+F438, F441 to F446 hold as fixed; what changed after the check is in
+`6a25b6b`.
+
+- **F449 (MINOR; two devnets, again)** — the first devnet's nodes were not
+  registered in the second, which refused them for that before the
+  deployment mattered. Resolved: they are registered there, so only the
+  deployment differs. Kept: the status cannot show that the twin was
+  reached (W30-4).
+- **F450 (MINOR; a late node "with no links", vacuously)** — a node not
+  in the snapshot has no topic, so no topic of it had links. Resolved: it
+  has no topic, and no other node names it in a link or a session.
+- **F451 (NIT; `graceful_stop`'s comment)** — the goodbye and the closed
+  session cannot be told apart. Resolved: reworded.
+- **F452 (NIT; a signal while a node's output has ended)** — was left
+  queued and taken as a second signal. Resolved.
+- **F453 (NIT; a reader thread not started)** — was reported as an ended
+  output. Resolved: said as it is.
+- **F454 (NIT; a signal during start-up, one node)** — Resolved: two
+  nodes, the first running.
+- **F455 (NIT; a script executed while held open)** — another test's
+  child could inherit the write handle (`ETXTBSY`). Resolved: the scripts
+  are written by a process of their own.
+- **F456 (NIT; nodes not reaped)** — Resolved: the harness kills and reaps
+  them when dropped.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 3,038 tests pass, the six of the pin with their
+recorded digests.
