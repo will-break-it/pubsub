@@ -38,6 +38,12 @@ const ED: u16 = 4;
 /// The publisher whose key the topic lists under SLH-DSA.
 const PQ: u16 = 6;
 
+/// Node [`PQ`]'s post-quantum key: 32 bytes that are not an Ed25519
+/// point, as an SLH-DSA key need not be.
+fn pq_key() -> PublicKey {
+    PublicKey::new(vec![0x0d; 32])
+}
+
 // ---- fixtures --------------------------------------------------------------
 
 /// A verifier that counts what it is asked and hands the question on.
@@ -95,10 +101,10 @@ fn snapshot_v2() -> RegistrySnapshot {
         [(
             topic_t(),
             TopicRecord {
-                policy: PublicationPolicy::Restricted([key(ED), key(PQ)].into()),
+                policy: PublicationPolicy::Restricted([key(ED), pq_key()].into()),
                 retention: RETENTION,
                 ends_at: None,
-                schemes: [(key(PQ), SLH)].into(),
+                schemes: [(pq_key(), SLH)].into(),
             },
         )],
     )
@@ -162,8 +168,15 @@ fn node() -> (NodeState, Verifiers) {
 /// `plain` as a message of node `publisher`'s key under SLH-DSA, signed by
 /// the stand-in.
 fn slh_signed(plain: PlainMessage) -> SignedMessage {
+    // Node PQ publishes under its post-quantum key.
+    let publisher_id = if plain.publisher_id.as_public_key() == &key(PQ) {
+        pq_key().into()
+    } else {
+        plain.publisher_id
+    };
     let plain = PlainMessage {
         scheme: SLH,
+        publisher_id,
         ..plain
     };
     let signed = profile()
@@ -230,7 +243,7 @@ fn a_version_2_message_of_a_listed_key_is_verified_under_its_scheme_and_relayed(
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].message, m);
     // The hash is version 2's, which signs the scheme.
-    let publisher = key(PQ);
+    let publisher = pq_key();
     let fields = crate::cip::message::MessageFields {
         topic: m.plain.topic.as_bytes().try_into().expect("32 bytes"),
         publisher: publisher.as_bytes().try_into().expect("32 bytes"),
@@ -309,9 +322,15 @@ fn a_version_2_message_on_an_open_topic_is_not_allowed() {
 #[test]
 fn a_message_under_another_scheme_than_the_list_states_is_not_verified() {
     let (mut state, verifiers) = node();
-    // The SLH-DSA key, under Ed25519 and validly signed by the node that
-    // holds it as an Ed25519 key.
-    let as_ed25519 = sign(PQ, plain(PQ, topic_t(), 0, b"mismatch"));
+    // The SLH-DSA key, under Ed25519. It is no Ed25519 key, and the
+    // signature is filler: neither is looked at.
+    let as_ed25519 = SignedMessage {
+        plain: PlainMessage {
+            publisher_id: pq_key().into(),
+            ..plain(PQ, topic_t(), 0, b"mismatch")
+        },
+        signature: Signature::new(vec![0; 64]),
+    };
     assert_dropped(&mut state, 1, &as_ed25519, DropCause::SchemeMismatch);
     // The Ed25519 key, under SLH-DSA.
     let as_slh = slh_message(ED, 0, b"mismatch");
@@ -500,6 +519,7 @@ fn a_version_2_stream_chains_reports_its_gap_and_is_recovered_by_range() {
     }
     // Each of the six verified once, by the SLH-DSA verifier.
     assert_eq!((verifiers.slh.asked(), verifiers.ed25519.asked()), (6, 0));
+    assert_the_exchange_crosses_the_wire(&mesh);
 }
 
 // A node that has just entered its epoch asks a peer for the heads of the
@@ -531,6 +551,30 @@ fn a_version_2_head_is_recovered_by_catch_up() {
         assert!(store(mesh.node(NODE)).contains(&hash_of(message)));
     }
     assert_eq!((verifiers.slh.asked(), verifiers.ed25519.asked()), (3, 0));
+    assert_the_exchange_crosses_the_wire(&mesh);
+}
+
+/// Every message of the recovery exchange of `mesh`, requests and
+/// responses, is encoded for the wire and read back as itself: the
+/// exchange about a stream whose key is no Ed25519 point goes through the
+/// codec as it went between the states.
+fn assert_the_exchange_crosses_the_wire(mesh: &Mesh) {
+    use crate::wire::convert::{from_wire, to_wire};
+    use crate::wire::{decode, encode, Decoded};
+    assert!(!mesh.exchanged.is_empty());
+    for (_, _, recovery) in &mesh.exchanged {
+        let message = Message::Recovery(recovery.clone());
+        let wire = to_wire(&message).expect("the exchange has an encoding");
+        let Ok(Decoded::Message(read)) = decode(&encode(&wire)) else {
+            panic!("the exchange reads back");
+        };
+        assert_eq!(from_wire(read), Ok(message));
+    }
+}
+
+#[test]
+fn the_post_quantum_key_of_these_tests_is_no_ed25519_point() {
+    assert!(crate::crypto::ed25519::parse_public_key_bytes(pq_key().as_bytes()).is_err());
 }
 
 // ---- when a range of a version 2 stream is asked for ------------------------
@@ -582,7 +626,7 @@ fn a_range_is_asked_for_once_the_allowance_covers_the_largest_message_of_the_sch
     let first = range_asks(&apply(&mut state, tick(START + 1)));
     assert_eq!(first, [PublisherId::new(key(ED))]);
     let second = range_asks(&apply(&mut state, tick(START + 2)));
-    assert_eq!(second, [PublisherId::new(key(PQ))]);
+    assert_eq!(second, [PublisherId::new(pq_key())]);
 }
 
 // A node built without the SLH-DSA verifier asks a peer for the heads of
@@ -621,7 +665,7 @@ fn a_node_without_the_schemes_verifier_drops_a_recovered_version_2_head_and_keep
 fn restated(schemes: &BTreeMap<PublicKey, SignatureScheme>) -> Event {
     let mut narrowing = TipNarrowing::default();
     narrowing.observe_stated(
-        &PublicationPolicy::Restricted([key(ED), key(PQ)].into()),
+        &PublicationPolicy::Restricted([key(ED), pq_key()].into()),
         schemes,
     );
     Event::TipView(Box::new(TipView {
@@ -644,7 +688,7 @@ fn restated(schemes: &BTreeMap<PublicKey, SignatureScheme>) -> Event {
 #[test]
 fn a_key_restated_under_another_scheme_at_the_tip_is_revoked() {
     let (mut state, verifiers) = node();
-    assert!(apply(&mut state, restated(&[(key(PQ), SLH)].into())).is_empty());
+    assert!(apply(&mut state, restated(&[(pq_key(), SLH)].into())).is_empty());
     let m = slh_message(PQ, 0, b"kept");
     assert_eq!(receive_message(&mut state, id(1), m).0, Ok(()));
     assert_eq!(verifiers.slh.asked(), 1);
@@ -748,7 +792,11 @@ fn a_signed_version_2_message_the_path_drops_is_answered_with_its_cause() {
     let mut forged = slh_message(PQ, 0, b"forged");
     forged.signature = Signature::new(vec![0x5a; 7_856]);
     refused(&mut state, &forged, PublishRejection::InvalidSignature);
-    assert_eq!(verifiers.slh.asked(), 1, "the forged message alone");
+    assert_eq!(
+        (verifiers.slh.asked(), verifiers.ed25519.asked()),
+        (1, 0),
+        "the forged message alone"
+    );
     assert_eq!(state.upstream.len(), 3);
 
     let (mut open, verifiers) = node_of(
@@ -764,7 +812,7 @@ fn a_signed_version_2_message_the_path_drops_is_answered_with_its_cause() {
         &slh_message(PQ, 0, b"open"),
         PublishRejection::Check(DropCause::VersionNotAllowed),
     );
-    assert_eq!(verifiers.slh.asked(), 0);
+    assert_eq!((verifiers.slh.asked(), verifiers.ed25519.asked()), (0, 0));
 
     let (mut unbuilt, verifiers) = node_of(
         NODE,

@@ -145,8 +145,8 @@ pub const LARGEST_ACCOUNTED_BYTES: u64 = MAX_PAYLOAD_LEN as u64
 
 /// The most bytes of messages one publisher can have accepted on one topic
 /// in a burst: the capacity of the stream's acceptance allowance. A message
-/// counts as it does in the store (see [`LARGEST_ACCOUNTED_BYTES`]). A constant of the implementation, not a
-/// setting.
+/// counts as it does in the store (see [`LARGEST_ACCOUNTED_BYTES`]). A
+/// constant of the implementation, not a setting.
 pub const ACCEPT_BUCKET_CAPACITY: u64 = 1_048_576;
 
 /// The bytes a stream's acceptance allowance regains per tick: one message

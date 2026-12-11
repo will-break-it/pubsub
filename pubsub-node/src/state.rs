@@ -1752,9 +1752,11 @@ fn accept_and_fanout(
 /// Transition for a locally-originated publish (`Event::Publish`).
 ///
 /// The receive-path checks **minus** the connection gate and severance: the
-/// topic must be subscribed, registered, and the publisher authorized (proxy
-/// allowed — `publisher_id` need not be the node itself), the message must
-/// have a form in the node's profile, and the signature must verify. A
+/// topic must be subscribed and registered, a message of version 2 on a
+/// restricted topic, and the publisher authorized under the scheme the
+/// message states (proxy allowed — `publisher_id` need not be the node
+/// itself), the message must have a form in the node's profile, and the
+/// signature must verify under its scheme. A
 /// failing check is a plain `message_dropped` and **never** a severance
 /// (there is no upstream to sever). A passing message goes to the record
 /// point with [`Origin::Local`] and is fanned out to every downstream on the
@@ -1792,15 +1794,17 @@ fn publish_message(state: &mut NodeState, signed: SignedMessage) -> (MessageOutc
 ///
 /// Records the delivery when the delivering peer holds an **admitting link**
 /// for the message's topic — any `Active` upstream entry, either kind — its
-/// topic is subscribed **and** a registered (legitimate) topic, its publisher
-/// is authorized, it has a form in the node's profile, and its signature
-/// verifies; otherwise the message is dropped (with an info-level
+/// topic is subscribed **and** a registered (legitimate) topic, a message of
+/// version 2 is on a restricted topic, its publisher is authorized under
+/// the scheme the message states, it has a form in the node's profile, and
+/// its signature verifies under that scheme; otherwise the message is dropped (with an info-level
 /// `message_dropped` event carrying the cause). A recorded message is then
 /// fanned out per the fan-out strategy, excluding the deliverer
 /// (split-horizon) — the same record-and-forward tail the publish path uses.
 // The link gate is the FIRST check (keyed on the delivering peer — a payload
 // carries a publisher identity, not the sender's); the pre-existing chain
-// runs unchanged after it — subscribed?, registered?, authorized?, signature?
+// runs after it — subscribed?, registered?, version?, authorized?, scheme?,
+// signature?
 // (ADR 0016/0032). A signature failure past every earlier check severs the
 // ADMITTING link (ADR 0032 §5); the fan-out happens only past the record
 // point.
@@ -1839,7 +1843,8 @@ fn receive_message(
         return (Err(cause), Vec::new());
     };
 
-    // The shared subscribed → registered → authorized chain (R9), then the
+    // The shared subscribed → registered → version → authorized → scheme
+    // chain (R9), then the
     // message's form and signature; a failure is logged with the
     // receive-path `from=` field. The connection gate above and the
     // signature-failure severance below stay path-specific.

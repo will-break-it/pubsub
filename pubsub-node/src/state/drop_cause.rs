@@ -10,17 +10,22 @@
 /// The first group is the message path, in the order of its checks: the
 /// link the message arrived on, the topic, the message's version, the
 /// publisher's standing and scheme, the signature and whether the node can
-/// check it, then what the node already holds. The second group is the
+/// check it, then what the node already holds. Of a published message,
+/// every cause up to [`SchemeNotBuilt`](Self::SchemeNotBuilt) is met
+/// before any verifier is asked, and so is a [`Duplicate`](Self::Duplicate)
+/// whose signature is the one the node verified; the causes from
+/// [`InvalidSignature`](Self::InvalidSignature) on are met after it. The
+/// second group is the
 /// link handshake of the CIP profile. Then a node that is in no
 /// dissemination epoch, and last the recovery exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropCause {
     /// The peer that delivered the message holds no active link with the
-    /// node on the message's topic.
+    /// node on the message's topic. Before the signature.
     NotLinked,
-    /// The node does not subscribe to the topic.
+    /// The node does not subscribe to the topic. Before the signature.
     TopicNotSubscribed,
-    /// The topic is not registered.
+    /// The topic is not registered. Before the signature.
     TopicNotRegistered,
     /// A message of version 2, which a publisher whose scheme is not
     /// Ed25519 sends, on an open topic. Only a restricted topic says which
@@ -28,16 +33,17 @@ pub enum DropCause {
     /// signature is not checked.
     VersionNotAllowed,
     /// The publisher's key is not permitted by the topic's publication
-    /// policy in the epoch's snapshot.
+    /// policy in the epoch's snapshot. Before the signature.
     PublisherNotAuthorized,
-    /// The publisher's key was revoked at the chain tip.
+    /// The publisher's key was revoked at the chain tip, or listed there
+    /// under another scheme. Before the signature.
     PublisherRevoked,
     /// The message states another signature scheme than the one the
     /// topic's list gives its key. Its signature is not checked, so this
     /// says nothing of the peer that delivered it.
     SchemeMismatch,
     /// The message has no form in the node's profile, so there are no bytes
-    /// its signature could cover.
+    /// its signature could cover. Before the signature.
     MalformedForProfile,
     /// The node was built without a verifier for the message's scheme. Its
     /// signature is not checked, so this says nothing of the peer that
@@ -45,10 +51,13 @@ pub enum DropCause {
     SchemeNotBuilt,
     /// The signature does not verify.
     InvalidSignature,
-    /// The node already accepted this content.
+    /// The node already accepted this content. Before the signature when
+    /// the message carries the very signature the node verified, after it
+    /// when another.
     Duplicate,
     /// The node already accepted two different contents for the message's
-    /// topic, publisher and sequence number.
+    /// topic, publisher and sequence number. After the signature, as are
+    /// the causes of the acceptance point that follow.
     SequenceConflict,
     /// The message's position is settled: the node accepted a content
     /// there that it no longer knows by its hash, or gave the position up

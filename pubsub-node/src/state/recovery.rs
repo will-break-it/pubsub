@@ -1091,8 +1091,8 @@ fn survey_ranges(recovery: &mut Recovery) {
 /// acceptance point takes it only while the reserve of its stream's
 /// allowance is left after it. A stream is ready to be asked about when
 /// its allowance covers the reserve and the largest message its
-/// publisher's scheme can send: the first message of an answer is then accepted, whatever its
-/// size.
+/// publisher's scheme can send: the first message of an answer is then
+/// accepted, whatever its size.
 fn pursue_ranges(state: &NodeState, recovery: &mut Recovery, epoch: EpochIndex) -> Vec<Effect> {
     survey_ranges(recovery);
     let limits = AskLimits::of(&recovery.config);

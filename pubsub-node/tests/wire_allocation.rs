@@ -975,44 +975,52 @@ fn an_embedded_length_the_input_announces_is_not_allocated() {
 #[test]
 fn a_message_that_takes_a_response_over_its_limit_is_not_read() {
     // Three of the longest message and a fourth: the fourth is refused
-    // for the limit before anything is asked for it.
-    let longest = || DecodedMessage {
-        sequence: u64::MAX,
-        timestamp_ms: u64::MAX,
-        ..message(MAX_MESSAGE_PAYLOAD)
-    };
-    let within = encode(&heads(vec![longest(), longest(), longest()]));
-    let over = encode(&heads(vec![longest(), longest(), longest(), longest()]));
-    let (result, usage) = measured(|| decode(&over));
-    assert_eq!(
-        result,
-        Err(WireError::TooLarge {
-            field: "embedded messages",
-            limit: MAX_RESPONSE_BYTES,
-            got: 4 * MAX_ENCODED_LEN,
-        }),
-    );
-    let (_, usage_within) = measured(|| decode(&within));
-    // What the three cost when they are read, without the comparison that
-    // follows an accepted body, and room for one more.
-    let read = usage_of_response(
-        within.len(),
-        &[&[
-            MAX_MESSAGE_PAYLOAD,
-            MAX_MESSAGE_PAYLOAD,
-            MAX_MESSAGE_PAYLOAD,
-        ]],
-    );
-    assert_eq!(usage_within, read);
-    let compared = within.len() - 2 + 3 * MAX_ENCODED_LEN;
-    assert_eq!(
-        usage,
-        Usage {
-            requests: read.requests - 4,
-            largest: MAX_ENCODED_LEN,
-            total: read.total - compared + HELD,
-        },
-    );
+    // for the limit before anything is asked for it. Of either version,
+    // whose longest messages are of their own lengths.
+    for (scheme, longest_len) in [
+        (SignatureScheme::Ed25519, MAX_ENCODED_LEN),
+        (SignatureScheme::SlhDsaSha2_128s, MAX_ENCODED_LEN_V2),
+    ] {
+        let longest = || {
+            let base = message(MAX_MESSAGE_PAYLOAD);
+            let base = if scheme == SignatureScheme::Ed25519 {
+                base
+            } else {
+                slh_message(base)
+            };
+            DecodedMessage {
+                sequence: u64::MAX,
+                timestamp_ms: u64::MAX,
+                ..base
+            }
+        };
+        let within = encode(&heads(vec![longest(), longest(), longest()]));
+        let over = encode(&heads(vec![longest(), longest(), longest(), longest()]));
+        let (result, usage) = measured(|| decode(&over));
+        assert_eq!(
+            result,
+            Err(WireError::TooLarge {
+                field: "embedded messages",
+                limit: MAX_RESPONSE_BYTES,
+                got: 4 * longest_len,
+            }),
+        );
+        let (_, usage_within) = measured(|| decode(&within));
+        // What the three cost when they are read, without the comparison
+        // that follows an accepted body, and room for one more.
+        let read = usage_of_response_as(within.len(), &[vec![(MAX_MESSAGE_PAYLOAD, scheme); 3]]);
+        assert_eq!(usage_within, read, "{scheme:?}");
+        let compared = within.len() - 2 + 3 * longest_len;
+        assert_eq!(
+            usage,
+            Usage {
+                requests: read.requests - 4,
+                largest: longest_len,
+                total: read.total - compared + HELD,
+            },
+            "{scheme:?}",
+        );
+    }
 }
 
 // ---- any bytes ----

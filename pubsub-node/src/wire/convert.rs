@@ -2,16 +2,19 @@
 //!
 //! Only values of the CIP profile have an encoding: a message on a topic
 //! that is a 32-byte identifier, published under a 32-byte key, with an
-//! opaque payload and a 64-byte signature; and the link handshake message
+//! opaque payload and a signature of its scheme's length (64 bytes for
+//! Ed25519, version 1; 7,856 for SLH-DSA, version 2); and the link
+//! handshake message
 //! of that profile, whose emitter is a valid Ed25519 key. What the
 //! prototype profile alone can hold (a named topic, a ping payload, a mock
 //! signature, a mock identity, its three connection messages) is refused
 //! with [`WireError::NotEncodable`].
 //!
-//! In the other direction the bytes came from a peer. An identity or a
-//! publisher key becomes a value of the core only through the parser of
-//! public keys, and a message whose key that parser refuses is refused
-//! here.
+//! In the other direction the bytes came from a peer. An identity or an
+//! Ed25519 publisher key becomes a value of the core only through the
+//! parser of public keys, and a message whose key that parser refuses is
+//! refused here. A key of another scheme, and the publisher a range
+//! request names, are 32 bytes and nothing more.
 //!
 //! The four messages of the recovery exchange have an encoding under the
 //! same conditions: a topic that is a 32-byte identifier, and for each
@@ -167,10 +170,13 @@ fn recovery_to_wire(message: &RecoveryMessage) -> Result<WireMessage, WireError>
             Ok(WireMessage::CatchUpResponse(body))
         }
         RecoveryMessage::RangeRequest(request) => {
-            // Parsed, as `from_wire` parses it, so that what is sent is
-            // accepted.
-            let publisher = parse_public_key_bytes(request.publisher.as_public_key().as_bytes())
-                .map_err(|_| WireError::NotEncodable("the publisher is not a valid Ed25519 key"))?;
+            // 32 bytes, which need not be an Ed25519 point: the stream may
+            // be of a publisher of another scheme, whose key is not one.
+            let publisher = *request
+                .publisher
+                .as_public_key()
+                .ed25519_bytes()
+                .ok_or(WireError::NotEncodable("the publisher is not 32 bytes"))?;
             let body = RangeRequestBody {
                 request_id: request.request_id,
                 epoch: request.epoch.get(),
@@ -267,8 +273,8 @@ pub(crate) fn from_wire(message: WireMessage) -> Result<Message, WireError> {
         }
         WireMessage::RangeRequest(body) => {
             body.validate()?;
-            let publisher = parse_public_key(&body.publisher)
-                .map_err(|_| WireError::BadValue { field: "publisher" })?;
+            // Any 32 bytes, as `to_wire` sends them.
+            let publisher = PublicKey::new(body.publisher.to_vec());
             Ok(recovery(RecoveryMessage::RangeRequest(RangeRequest {
                 request_id: body.request_id,
                 epoch: EpochIndex::new(body.epoch),
@@ -371,7 +377,6 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{from_wire, to_wire};
-    use crate::cip;
     use crate::cip::link::Action;
     use crate::cip::message::DecodedMessage;
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
@@ -1143,37 +1148,31 @@ mod tests {
         }
     }
 
+    // The publisher of a range request is any 32 bytes, in both
+    // directions: the key of a publisher of another scheme than Ed25519
+    // need not be an Ed25519 point, and its stream is asked for like any
+    // other. A key of another length has no encoding.
     #[test]
-    fn the_publisher_of_a_range_request_is_a_valid_key_in_both_directions() {
-        for not_a_key in NOT_KEYS {
+    fn the_publisher_of_a_range_request_is_32_bytes_in_both_directions() {
+        for not_a_point in NOT_KEYS {
             let mut request = core_range_request(9, 12, 1, 2);
-            request.publisher = PublisherId::new(PublicKey::new(unhex(not_a_key)));
+            request.publisher = PublisherId::new(PublicKey::new(unhex(not_a_point)));
+            let message = Message::Recovery(RecoveryMessage::RangeRequest(request));
             assert_eq!(
-                not_encodable(&Message::Recovery(RecoveryMessage::RangeRequest(request))),
-                "the publisher is not a valid Ed25519 key",
-                "{not_a_key}",
-            );
-            let wire = WireMessage::RangeRequest(RangeRequestBody {
-                request_id: 9,
-                epoch: 12,
-                topic: vector_topic(),
-                publisher: array(not_a_key),
-                first: 1,
-                last: 2,
-            });
-            assert_eq!(
-                from_bytes(&encode(&wire)),
-                Err(WireError::BadValue { field: "publisher" }),
-                "{not_a_key}",
+                from_bytes(&as_wire(&message).expect("encodable")),
+                Ok(message),
+                "{not_a_point}",
             );
         }
-        // A mock key of 32 bytes is not one either.
-        let mut request = core_range_request(9, 12, 1, 2);
-        request.publisher = PublisherId::new(mock_peer(ALIAS_OF_32_BYTES).as_public_key().clone());
-        assert_eq!(
-            not_encodable(&Message::Recovery(RecoveryMessage::RangeRequest(request))),
-            "the publisher is not a valid Ed25519 key",
-        );
+        for len in [0, 31, 33, 64] {
+            let mut request = core_range_request(9, 12, 1, 2);
+            request.publisher = PublisherId::new(PublicKey::new(vec![0x0a; len]));
+            assert_eq!(
+                not_encodable(&Message::Recovery(RecoveryMessage::RangeRequest(request))),
+                "the publisher is not 32 bytes",
+                "{len}",
+            );
+        }
     }
 
     #[test]
@@ -1565,11 +1564,18 @@ mod tests {
     }
 
     /// A published message under one of two valid keys: deriving a key
-    /// for each would cost more than everything else a case does.
+    /// for each would cost more than everything else a case does. Now and
+    /// then one of an SLH-DSA publisher, whose key is any 32 bytes and
+    /// whose signature is the Ed25519 one repeated to its length.
     fn any_published() -> impl Strategy<Value = SignedMessage> {
         (
             any::<[u8; 32]>(),
-            prop_oneof![Just(KEY_1), Just(KEY_2)],
+            prop_oneof![
+                3 => prop_oneof![Just(KEY_1), Just(KEY_2)]
+                    .prop_map(|key| (SignatureScheme::Ed25519, unhex(key))),
+                1 => any::<[u8; 32]>()
+                    .prop_map(|key| (SignatureScheme::SlhDsaSha2_128s, key.to_vec())),
+            ],
             proptest::option::of(any::<[u8; 32]>().prop_filter("not zero", |p| *p != [0; 32])),
             any_integer(),
             any_integer(),
@@ -1577,18 +1583,24 @@ mod tests {
             any_signature(),
         )
             .prop_map(
-                |(topic, publisher, parent, sequence, timestamp, payload, signature)| {
+                |(topic, (scheme, publisher), parent, sequence, timestamp, payload, signature)| {
+                    let signature = signature
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(scheme.signature_len())
+                        .collect();
                     SignedMessage {
                         plain: PlainMessage {
-                            scheme: crate::SignatureScheme::Ed25519,
+                            scheme,
                             topic: TopicId::from_id(topic),
-                            publisher_id: PublisherId::new(PublicKey::new(unhex(publisher))),
+                            publisher_id: PublisherId::new(PublicKey::new(publisher)),
                             parent_hash: parent.map(MessageHash::new),
                             sequence,
                             timestamp: Timestamp::from_millis(timestamp),
                             payload: MessagePayload::Opaque(Arc::from(payload)),
                         },
-                        signature: Signature::new(signature.to_vec()),
+                        signature: Signature::new(signature),
                     }
                 },
             )
@@ -1701,11 +1713,13 @@ mod tests {
         ]
     }
 
-    /// Signature bytes of any length, half of them 64 long.
+    /// Signature bytes of any length, many of them 64 long and some of
+    /// SLH-DSA's length or a byte off it.
     fn any_signature_bytes() -> impl Strategy<Value = Vec<u8>> {
         prop_oneof![
-            proptest::collection::vec(any::<u8>(), 0..80),
-            proptest::collection::vec(any::<u8>(), 64..=64),
+            2 => proptest::collection::vec(any::<u8>(), 0..80),
+            2 => proptest::collection::vec(any::<u8>(), 64..=64),
+            1 => (7_855_usize..=7_857, any::<u8>()).prop_map(|(len, fill)| vec![fill; len]),
         ]
     }
 
@@ -1722,19 +1736,22 @@ mod tests {
                 any_payload().prop_map(|bytes| MessagePayload::Opaque(Arc::from(bytes))),
             ],
             any_signature_bytes(),
+            proptest::sample::select(&SignatureScheme::ALL[..]),
         )
             .prop_map(
-                |(topic, key, parent, sequence, timestamp, payload, signature)| SignedMessage {
-                    plain: PlainMessage {
-                        scheme: crate::SignatureScheme::Ed25519,
-                        topic,
-                        publisher_id: PublisherId::new(PublicKey::new(key)),
-                        parent_hash: parent.map(MessageHash::new),
-                        sequence,
-                        timestamp: Timestamp::from_millis(timestamp),
-                        payload,
-                    },
-                    signature: Signature::new(signature),
+                |(topic, key, parent, sequence, timestamp, payload, signature, scheme)| {
+                    SignedMessage {
+                        plain: PlainMessage {
+                            scheme,
+                            topic,
+                            publisher_id: PublisherId::new(PublicKey::new(key)),
+                            parent_hash: parent.map(MessageHash::new),
+                            sequence,
+                            timestamp: Timestamp::from_millis(timestamp),
+                            payload,
+                        },
+                        signature: Signature::new(signature),
+                    }
                 },
             )
     }
@@ -1774,7 +1791,19 @@ mod tests {
                 epoch,
                 signature,
             });
-            for wire in [published, handshake] {
+            // Version 2, under the same key bytes, which need be no point.
+            let scheme = SignatureScheme::SlhDsaSha2_128s;
+            let published_v2 = WireMessage::Dissemination(DecodedMessage {
+                topic,
+                scheme,
+                publisher: parent,
+                parent: key,
+                sequence,
+                timestamp_ms,
+                payload: vec![0x5a; 3],
+                signature: vec![0x33; scheme.signature_len()],
+            });
+            for wire in [published, handshake, published_v2] {
                 let core = from_wire(wire.clone());
                 prop_assert!(core.is_ok());
                 prop_assert_eq!(to_wire(&core.expect("checked")), Ok(wire));
@@ -1783,14 +1812,15 @@ mod tests {
 
         /// A message of the core has an encoding exactly when it has the
         /// form the CIP profile gives a message, and is not a ping. Of the
-        /// publisher key the form is the length: 32 bytes.
+        /// publisher key the form is the length, 32 bytes; of the
+        /// signature, its scheme's length.
         #[test]
         fn a_message_is_encodable_exactly_when_it_is_a_cip_value(signed in any_core_message()) {
             let plain = &signed.plain;
             let cip_value = plain.topic.id().is_some()
                 && plain.publisher_id.as_public_key().as_bytes().len() == 32
                 && matches!(plain.payload, MessagePayload::Opaque(_))
-                && signed.signature.as_bytes().len() == 64;
+                && signed.signature.as_bytes().len() == plain.scheme.signature_len();
             let wire = to_wire(&Message::Dissemination(signed.clone()));
             prop_assert_eq!(wire.is_ok(), cip_value, "{:?}", wire);
             match wire {
@@ -1800,10 +1830,8 @@ mod tests {
                     let profile = Profile::Cip(CipProfile {
                         deployment: DeploymentId::from_script_hash([0; DeploymentId::LEN]),
                     });
-                    prop_assert_eq!(
-                        profile.message_preimage(plain),
-                        Some(cip::message::preimage(&wire.fields())),
-                    );
+                    prop_assert_eq!(profile.message_preimage(plain), Some(wire.preimage()));
+                    prop_assert_eq!(wire.scheme, plain.scheme);
                     prop_assert_eq!(wire.signature.as_slice(), signed.signature.as_bytes());
                 }
                 other => prop_assert!(matches!(other, Err(WireError::NotEncodable(_)))),

@@ -24,8 +24,9 @@
 //! 4. the node signs with the key asked for, which is its identity key
 //!    unless the request names another ([`PublishRejection::NoLocalKey`]);
 //! 5. the checks of the message path that need no signature: the node
-//!    subscribes to the topic, the topic is registered, the key may
-//!    publish on it ([`PublishRejection::Check`]);
+//!    subscribes to the topic, the topic is registered, a message of
+//!    version 2 is on a restricted topic, the key may publish on it, under
+//!    the scheme the message states ([`PublishRejection::Check`]);
 //! 6. the node can number the publication
 //!    ([`PublishRejection::Blocked`]): it published on the stream in this
 //!    process, or a catch-up round on the topic has sufficed, so that it
@@ -123,8 +124,9 @@ pub enum PublishRejection {
     /// The request names a publisher key the node has no signer for.
     NoLocalKey,
     /// The message path dropped the message, for this cause: the topic is
-    /// not one the node subscribes to, the key may not publish on it, and
-    /// so on. Never one of the causes that have a variant of their own.
+    /// not one the node subscribes to, the key may not publish on it, the
+    /// message states another scheme than the topic lists the key under,
+    /// and so on. Never one of the causes that have a variant of their own.
     Check(DropCause),
     /// The node cannot number the publication.
     Blocked(PublishBlocked),
