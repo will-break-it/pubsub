@@ -9,10 +9,10 @@
 //! the values a field may not take. A datum that fails any of these is
 //! refused whole, with two exceptions: a malformed endpoint is left out,
 //! and a publisher entry the node cannot use (a scheme it does not know, a
-//! key of another length than its scheme's) is kept as written and skipped
-//! by [`DatumPolicy::publishers`]. What a decoded datum says is still only a claim: whether the entry
-//! counts is for the reader's rules, which look at the transaction around
-//! it.
+//! key of another length than its scheme's, a key an earlier entry lists)
+//! is kept as written and skipped by [`DatumPolicy::publishers`]. What a
+//! decoded datum says is still only a claim: whether the entry counts is
+//! for the reader's rules, which look at the transaction around it.
 //!
 //! The layouts. `C i [..]` is constructor `i` with those fields, `B n` a
 //! byte string of exactly `n` bytes, `I` an integer in `0 ..= u64::MAX`:

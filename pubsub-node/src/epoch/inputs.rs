@@ -268,9 +268,10 @@ impl TipNarrowing {
     /// key.
     ///
     /// A key the chain lists again under another scheme after the cutoff
-    /// is therefore not permitted for the rest of the epoch, under either
-    /// scheme: a change of scheme is a revocation and a grant, and the
-    /// grant waits for the next snapshot.
+    /// is therefore not permitted under the snapshot's scheme for the rest
+    /// of the epoch, and the new scheme, which is not the snapshot's, is
+    /// not the one a caller asks about: a change of scheme is a revocation
+    /// and a grant, and the grant waits for the next snapshot.
     #[must_use]
     pub fn permits_under(
         &self,
@@ -807,8 +808,69 @@ mod tests {
             .prop_flat_map(|policies| (Just(policies.clone()), Just(policies).prop_shuffle()))
     }
 
+    /// A policy state with a scheme for some of the keys it lists.
+    fn any_stated(
+    ) -> impl Strategy<Value = (PublicationPolicy, BTreeMap<PublicKey, SignatureScheme>)> {
+        (any_policy(), any_keys()).prop_map(|(policy, slh_dsa)| {
+            let schemes = match &policy {
+                PublicationPolicy::Open => BTreeMap::new(),
+                PublicationPolicy::Restricted(listed) => slh_dsa
+                    .intersection(listed)
+                    .map(|key| (key.clone(), SignatureScheme::SlhDsaSha2_128s))
+                    .collect(),
+            };
+            (policy, schemes)
+        })
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// A key is permitted under a scheme exactly when every observed
+        /// state permits it and every restricted one lists it under that
+        /// scheme; and the order of the states, or their division between
+        /// two narrowings absorbed, does not matter.
+        #[test]
+        fn a_key_is_permitted_under_a_scheme_exactly_when_every_state_lists_it_so(
+            states in prop::collection::vec(any_stated(), 0..10),
+            node_keys in any_keys(),
+            split in any::<prop::sample::Index>(),
+        ) {
+            let mut narrowing = TipNarrowing::default();
+            for (policy, schemes) in &states {
+                narrowing.observe_stated(policy, schemes);
+            }
+            for byte in 0..UNIVERSE {
+                for scheme in SignatureScheme::ALL {
+                    let expected = states.iter().all(|(policy, schemes)| match policy {
+                        PublicationPolicy::Open => node_keys.contains(&key(byte)),
+                        PublicationPolicy::Restricted(listed) => {
+                            listed.contains(&key(byte))
+                                && schemes
+                                    .get(&key(byte))
+                                    .copied()
+                                    .unwrap_or(SignatureScheme::Ed25519)
+                                    == scheme
+                        }
+                    });
+                    prop_assert_eq!(
+                        narrowing.permits_under(&key(byte), &node_keys, scheme),
+                        expected,
+                        "key {} under {:?}", byte, scheme
+                    );
+                }
+            }
+            let at = split.index(states.len() + 1);
+            let (mut first, mut second) = (TipNarrowing::default(), TipNarrowing::default());
+            for (policy, schemes) in states[at..].iter().rev() {
+                first.observe_stated(policy, schemes);
+            }
+            for (policy, schemes) in &states[..at] {
+                second.observe_stated(policy, schemes);
+            }
+            first.absorb(&second);
+            prop_assert_eq!(first, narrowing);
+        }
 
         /// Along any sequence of observed states a key that is refused once
         /// is refused ever after, and a key the state just observed leaves

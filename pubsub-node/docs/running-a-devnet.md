@@ -171,9 +171,11 @@ pubsub-node devnet show --dir ./net --json
 ```
 
 prints the manifest, the slot of the chain's last record and its epoch,
-and the topics and nodes as the chain holds them. On a devnet of the
-system's clock the last record can be long past: the nodes' own slot is
-in their status.
+and the topics and nodes as the chain holds them. A restricted topic's
+publishers are the ones a node reads from its list, each with its key
+and its signature scheme (`ed25519` or `slh-dsa-sha2-128s`); an entry a
+node would skip is not shown. On a devnet of the system's clock the last
+record can be long past: the nodes' own slot is in their status.
 
 ## What a devnet is not
 

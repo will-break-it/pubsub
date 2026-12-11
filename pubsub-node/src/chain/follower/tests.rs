@@ -2638,6 +2638,48 @@ fn a_change_of_scheme_after_the_cutoff_narrows_the_key_away() {
     assert!(expected.permits_under(&key(2), &node_keys, SignatureScheme::Ed25519));
     // By key bytes alone, node 1 is still listed.
     assert!(expected.permits(&key(1), &node_keys));
+
+    // After the cutoff of epoch 4, whose snapshot lists node 1 under
+    // SLH-DSA and node 2 as an Ed25519 key, both are listed under SLH-DSA.
+    // Epoch 4 is given in this poll, its narrowings made from what was
+    // confirmed after its cutoff.
+    let both_slh_dsa = DatumPolicy::Restricted(vec![
+        PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, node_id(1)),
+        PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, node_id(2)),
+    ]);
+    world.block(
+        1090,
+        vec![tx(0x41)
+            .spends(0x40, 0)
+            .topic(&topic_datum(topic_one(), both_slh_dsa))],
+    );
+    let outputs = world.poll();
+    let given: Vec<&Narrowings> = outputs
+        .iter()
+        .filter_map(|seen| match seen {
+            Seen::Inputs {
+                epoch: 4,
+                narrowings,
+                ..
+            } => Some(narrowings),
+            _ => None,
+        })
+        .collect();
+    let [given] = given[..] else {
+        panic!("epoch 4 is given once: {outputs:?}");
+    };
+    let mut both = TipNarrowing::default();
+    both.observe_stated(
+        &restricted_to(&[1, 2]),
+        &BTreeMap::from([
+            (key(1), SignatureScheme::SlhDsaSha2_128s),
+            (key(2), SignatureScheme::SlhDsaSha2_128s),
+        ]),
+    );
+    assert_eq!(given.get(&t), Some(&both));
+    let slh_dsa = SignatureScheme::SlhDsaSha2_128s;
+    assert!(both.permits_under(&key(1), &node_keys, slh_dsa));
+    assert!(!both.permits_under(&key(2), &node_keys, SignatureScheme::Ed25519));
 }
 
 #[test]
