@@ -8,10 +8,12 @@
 //! ([`Signing`]): that one is answered in the transition its signature
 //! comes back in, which may also answer, and hand out to be signed, the
 //! publications that waited behind it on the stream. A request that is
-//! refused changes nothing in the state and has no other effect. The operator's log has one record of it: the
-//! message path's `message_dropped` for a message it dropped, and
-//! `publish_refused` for a request refused before it got there, each with
-//! the cause, the topic and the publisher.
+//! refused changes nothing in the state and has no other effect. The
+//! operator's log has one record of it: the message path's
+//! `message_dropped` for a message it dropped, and `publish_refused` for a
+//! request refused before it got there, each with the cause, the topic
+//! and the publisher. A signer that failed off the core is also logged,
+//! by the shell, as `signing_failed` with the request's id.
 //!
 //! # A publication the node signs ([`handle_publish_local`])
 //!
@@ -479,10 +481,27 @@ pub(super) fn handle_publication_signed(
             let hash = state.profile.message_hash(&signed.plain);
             publish_and_answer(state, request_id, signed, hash)
         }
+        // The stream moved on while the message was signed. The message
+        // is checked again as a new request would be, numbered after what
+        // came, and signed again; the signature over the old number goes
+        // nowhere.
         (Some(_), Ok((sequence, parent))) => {
             plain.sequence = sequence;
             plain.parent_hash = parent;
-            hand_out(state, request_id, stream.clone(), plain)
+            let checked = admit(state, plain.payload.opaque_bytes().len()).and_then(|()| {
+                super::validate_dissemination(state, &plain)
+                    .map_or(Ok(()), |cause| Err(cause.into()))
+            });
+            match checked {
+                Ok(()) => hand_out(state, request_id, stream.clone(), plain),
+                Err(rejection) => rejected(
+                    state,
+                    request_id,
+                    &stream.topic,
+                    &stream.publisher,
+                    rejection,
+                ),
+            }
         }
     };
     while !state.signing.busy(&stream) {

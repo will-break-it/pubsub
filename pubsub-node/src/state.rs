@@ -966,8 +966,8 @@ pub(crate) enum Effect {
     /// answered once, after the delivery and the sends of an accepted
     /// publication, as the last effect of the request's transition; a
     /// publication signed off the core is answered in the transition its
-    /// signature comes back in ([`publish::Signing`]). The executor hands it to whoever waits for the
-    /// request's answer.
+    /// signature comes back in ([`publish::Signing`]). The executor hands
+    /// it to whoever waits for the request's answer.
     PublishOutcome {
         /// The id the request carried.
         request_id: u64,
@@ -1051,10 +1051,10 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
             _,
         ) => publish::handle_publish_signed(state, request_id, message),
         (
-            Event::PublicationSigned {
+            Event::PublicationSigned(crate::event::SignedBack {
                 request_id,
                 signature,
-            },
+            }),
             _,
         ) => publish::handle_publication_signed(state, request_id, signature),
         (Event::Heartbeat, _) => handle_heartbeat(state),

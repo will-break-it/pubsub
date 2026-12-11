@@ -143,8 +143,10 @@ pub enum Event {
     /// A node of the CIP profile chooses the sequence number and the
     /// parent, signs the message with the key asked for and publishes it
     /// as it publishes any message. It answers the request once, with what
-    /// became of it, as the last effect of the transition; a request it
-    /// refuses changes nothing. A node of the prototype profile refuses
+    /// became of it, as the last effect of the transition; under a key
+    /// whose signatures take long to make, in the transition its signature
+    /// comes back in ([`PublicationSigned`](Event::PublicationSigned)). A
+    /// request it refuses changes nothing. A node of the prototype profile refuses
     /// every such request: its way to publish is [`Publish`](Event::Publish),
     /// which takes a signed message and gives no answer.
     PublishLocal {
@@ -164,19 +166,13 @@ pub enum Event {
     },
     /// The signature of a local publication the shell signed off the
     /// core's task ([`PublishLocal`](Event::PublishLocal) under a key whose
-    /// signatures take long to make), pushed by the node's own shell and
-    /// by nothing else. The node publishes the message it numbered for the
-    /// request with it, verified as every message is, and answers the
-    /// request; `None` says that signing failed, and the request is
-    /// refused. A signature for a request the node is not signing for is
-    /// let go.
-    #[doc(hidden)]
-    PublicationSigned {
-        /// The request the publication is.
-        request_id: u64,
-        /// The signature, or `None` if signing failed.
-        signature: Option<Signature>,
-    },
+    /// signatures take long to make), pushed by the node's own shell. Code
+    /// outside the crate cannot make one. The node publishes the message
+    /// it numbered for the request with it, verified as every message is,
+    /// and answers the request; no signature says that signing failed,
+    /// and the request is refused. A signature for a request the node is
+    /// not signing for is let go.
+    PublicationSigned(SignedBack),
     /// The node's application hands the node a message that is signed
     /// already, pushed by
     /// [`Node::publish_signed`](crate::Node::publish_signed): what
@@ -297,4 +293,14 @@ impl EventReceiver {
     pub(crate) fn try_recv(&mut self) -> Result<Event, tokio::sync::mpsc::error::TryRecvError> {
         self.0.try_recv().map(Queued::into_event)
     }
+}
+
+/// The signature of a local publication, as the node's shell hands it
+/// back ([`Event::PublicationSigned`]). Made inside the crate only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedBack {
+    /// The request the publication is.
+    pub(crate) request_id: u64,
+    /// The signature, or `None` if signing failed.
+    pub(crate) signature: Option<Signature>,
 }

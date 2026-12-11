@@ -166,13 +166,10 @@ pub fn parse_key_text(text: &str) -> Result<(SignatureScheme, PublicKey), KeyTex
         && text.is_char_boundary(crate::cip::bech32::NODE_HRP.len() + 1)
         && text[..=crate::cip::bech32::NODE_HRP.len()].eq_ignore_ascii_case("pubsub1")
     {
-        // A prefix the node does not know is the text's own: it is not
-        // repeated.
+        // The text begins `pubsub1`, so a prefix that is not the node's is
+        // longer and is the text's own: it is not repeated.
         let key = crate::cip::bech32::decode_public_key(text).map_err(|error| match error {
-            crate::cip::bech32::Bech32Error::WrongPrefix { found, .. }
-                if found != crate::cip::bech32::NODE_HRP
-                    && found != crate::crypto::keyfile::SECRET_HRP =>
-            {
+            crate::cip::bech32::Bech32Error::WrongPrefix { .. } => {
                 crate::cip::bech32::Bech32Error::Invalid
             }
             other => other,
@@ -403,8 +400,7 @@ mod tests {
             parse_key_text("pubsub1qqqq"),
             Err(KeyTextError::Ed25519(_))
         ));
-        // A prefix the node does not know is not repeated; one it knows
-        // is named.
+        // A longer prefix is the text's own, and is not repeated.
         let hrp = bech32::Hrp::parse("pubsub1secretname").expect("a prefix");
         let other = bech32::encode::<bech32::Bech32>(hrp, &[7; 32]).expect("short enough");
         let refused = parse_key_text(&other).expect_err("another prefix");

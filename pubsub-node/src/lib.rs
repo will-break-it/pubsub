@@ -208,7 +208,7 @@ pub use crypto::{
 };
 pub use epoch::{EpochContext, EpochIndex, EpochRandomness};
 pub use error::{ConfigError, NetworkError, NodeError};
-pub use event::{Event, EventQueue};
+pub use event::{Event, EventQueue, SignedBack};
 pub use message::{
     ConnectionAction, ConnectionMessage, HandshakeKind, LinkMessage, Message, MessagePayload,
     PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,

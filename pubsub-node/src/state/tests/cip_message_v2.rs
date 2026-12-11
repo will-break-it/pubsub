@@ -922,10 +922,10 @@ fn handed_out_last(
 fn signed_back(state: &mut NodeState, request: u64, preimage: &[u8]) -> Vec<Effect> {
     apply(
         state,
-        Event::PublicationSigned {
+        Event::PublicationSigned(crate::event::SignedBack {
             request_id: request,
             signature: Some(StubSigner.sign(preimage)),
-        },
+        }),
     )
 }
 
@@ -933,10 +933,10 @@ fn signed_back(state: &mut NodeState, request: u64, preimage: &[u8]) -> Vec<Effe
 fn not_signed(state: &mut NodeState, request: u64) -> Vec<Effect> {
     apply(
         state,
-        Event::PublicationSigned {
+        Event::PublicationSigned(crate::event::SignedBack {
             request_id: request,
             signature: None,
-        },
+        }),
     )
 }
 
@@ -1229,4 +1229,113 @@ fn a_key_revoked_while_its_message_was_signed_is_refused_when_the_signature_come
     );
     assert_eq!(kinds(&effects), ["outcome"]);
     assert_eq!(verifiers.slh.asked(), 0);
+}
+
+// A publication renumbered while another waits behind it: the one behind
+// stays waiting, unanswered, until the first is published at its new
+// number, and then follows it.
+#[test]
+fn a_publication_waiting_behind_one_renumbered_follows_it_at_its_new_number() {
+    let (mut state, _) = signing_node();
+    let effects = publish_pq(&mut state, 1, b"first");
+    let (_, _, preimage) = to_sign(&state, effects);
+    assert!(publish_pq(&mut state, 2, b"second").is_empty());
+    let handed_in = slh_message(PQ, 0, b"handed in");
+    let (outcome, _) = publish_signed(&mut state, &handed_in);
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Accepted { sequence: 0, .. }
+    ));
+
+    let effects = signed_back(&mut state, 1, &preimage);
+    let (again, renumbered, preimage) = to_sign(&state, effects);
+    assert_eq!((again, renumbered.sequence), (1, 1));
+
+    let mut effects = signed_back(&mut state, 1, &preimage);
+    assert!(matches!(
+        answer_to(&effects, 1),
+        PublishOutcome::Accepted { sequence: 1, .. }
+    ));
+    let (second, _) = handed_out_last(&state, &mut effects, 2);
+    assert_eq!(second.sequence, 2);
+    assert_eq!(
+        second.parent_hash,
+        Some(hash_of(&signed_as_handed_out(renumbered, &preimage)))
+    );
+}
+
+// A node that has not published on the stream in this process follows
+// the stream's head, as it would for a publication asked for then: a
+// message under its key from elsewhere took the number, and the
+// publication is numbered after it.
+#[test]
+fn a_stream_the_node_had_not_published_on_is_followed_past_a_message_from_elsewhere() {
+    let (mut state, _) = signing_node();
+    let effects = publish_pq(&mut state, 1, b"here");
+    let (_, plain, preimage) = to_sign(&state, effects);
+    assert_eq!(plain.sequence, 0);
+    let elsewhere = slh_message(PQ, 0, b"elsewhere");
+    assert_eq!(
+        receive_message(&mut state, id(1), elsewhere.clone()).0,
+        Ok(())
+    );
+
+    let effects = signed_back(&mut state, 1, &preimage);
+    let (_, renumbered, _) = to_sign(&state, effects);
+    assert_eq!(renumbered.sequence, 1);
+    assert_eq!(renumbered.parent_hash, Some(hash_of(&elsewhere)));
+}
+
+// A stream that can no longer be continued refuses the publication whose
+// signature came back and each that waited behind it, in turn.
+#[test]
+fn the_publications_waiting_on_a_stream_that_cannot_be_continued_are_each_refused() {
+    let (mut state, _) = signing_node();
+    let effects = publish_pq(&mut state, 1, b"zero");
+    let (_, zero, preimage) = to_sign(&state, effects);
+    let _ = signed_back(&mut state, 1, &preimage);
+    let zero = signed_as_handed_out(zero, &preimage);
+
+    let effects = publish_pq(&mut state, 2, b"one, here");
+    let (_, _, preimage) = to_sign(&state, effects);
+    assert!(publish_pq(&mut state, 3, b"two, here").is_empty());
+    assert!(publish_pq(&mut state, 4, b"three, here").is_empty());
+    let elsewhere = slh_signed(PlainMessage {
+        parent_hash: Some(hash_of(&zero)),
+        ..plain(PQ, topic_t(), 1, b"one, elsewhere")
+    });
+    assert_eq!(receive_message(&mut state, id(1), elsewhere).0, Ok(()));
+
+    let effects = signed_back(&mut state, 2, &preimage);
+    let blocked =
+        PublishOutcome::Rejected(PublishRejection::Blocked(PublishBlocked::OwnEquivocation));
+    for request in [2, 3, 4] {
+        assert_eq!(answer_to(&effects, request), blocked, "request {request}");
+    }
+    assert_eq!(kinds(&effects), ["outcome", "outcome", "outcome"]);
+    assert!(
+        publish_pq(&mut state, 5, b"later").len() == 1,
+        "nothing waits"
+    );
+}
+
+// A publication whose stream moved on and whose key was revoked
+// meanwhile is refused, not signed again.
+#[test]
+fn a_publication_to_be_renumbered_is_checked_again_before_it_is_signed_again() {
+    let (mut state, _) = signing_node();
+    let effects = publish_pq(&mut state, 1, b"signed slowly");
+    let (_, _, preimage) = to_sign(&state, effects);
+    let (outcome, _) = publish_signed(&mut state, &slh_message(PQ, 0, b"handed in"));
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Accepted { sequence: 0, .. }
+    ));
+    assert!(apply(&mut state, restated(&BTreeMap::new())).is_empty());
+    let effects = signed_back(&mut state, 1, &preimage);
+    assert_eq!(
+        answer_to(&effects, 1),
+        PublishOutcome::Rejected(PublishRejection::Check(DropCause::PublisherRevoked))
+    );
+    assert_eq!(kinds(&effects), ["outcome"]);
 }

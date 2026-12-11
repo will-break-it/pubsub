@@ -763,7 +763,9 @@ impl Node {
     ///
     /// The request is made when this is called, not when the future is
     /// first polled, and requests are answered in the order they were
-    /// made. A request the event loop no longer takes, because the node
+    /// made, except that a publication under a key whose signatures take
+    /// long to make is answered once its signature is made: requests made
+    /// after it may be answered first. A request the event loop no longer takes, because the node
     /// shut down, resolves with [`PublishRejection::NodeStopped`].
     pub fn publish_local(
         &self,
@@ -1434,14 +1436,15 @@ fn sign_off_core(
                 tracing::warn!(
                     target: "pubsub_node::node",
                     event = "signing_failed",
+                    request_id,
                     "a publisher key's signer failed; the publication is refused",
                 );
             })
             .ok();
-        events.push(Event::PublicationSigned {
+        events.push(Event::PublicationSigned(crate::event::SignedBack {
             request_id,
             signature,
-        });
+        }));
     });
 }
 
@@ -1480,9 +1483,10 @@ fn sign_off_core(
 /// receives a delivery before the forwards of the same message are sent.
 ///
 /// `PublishOutcome` resolves the request that waits under its id in
-/// `publish_waiters`. It is the last effect of its batch, so a request
-/// learns that its message was accepted after the message was handed to
-/// the network. An answer nobody waits for, the request's future having
+/// `publish_waiters`. It comes after the delivery and the sends of its
+/// message in the batch (only the publications that waited behind it,
+/// handed out to be signed, may follow it), so a request learns that its
+/// message was accepted after the message was handed to the network. An answer nobody waits for, the request's future having
 /// been dropped or the request not being one the node made, is let go.
 ///
 /// `Persist` hands its operation to `persistence` and returns when it is
