@@ -238,6 +238,16 @@ fn write_layout(snapshot: &RegistrySnapshot, out: &mut impl Sink) -> Option<()> 
 
     out.put(&count(snapshot.topics.len())?);
     for (topic, record) in &snapshot.topics {
+        // A scheme is written for the keys the policy names, so a scheme
+        // stated for any other key would be in the snapshot and not in its
+        // digest. The reader never states one.
+        debug_assert!(
+            record.schemes.keys().all(|key| match &record.policy {
+                PublicationPolicy::Open => false,
+                PublicationPolicy::Restricted(publishers) => publishers.contains(key),
+            }),
+            "a scheme stated for a key the policy does not name",
+        );
         out.put(topic.id()?);
         match &record.policy {
             PublicationPolicy::Open => out.put(&[FIRST]),
@@ -291,12 +301,23 @@ impl NarrowingAccumulator {
     /// publication policy of `topic`: a transaction after the epoch's
     /// cutoff created the topic entry that counts, with this policy.
     pub fn observe(&mut self, topic: &TopicId, policy: &PublicationPolicy) {
+        self.observe_stated(topic, policy, &BTreeMap::new());
+    }
+
+    /// As [`observe`](Self::observe), with the scheme of each listed key
+    /// that is not Ed25519 ([`publisher_schemes`]).
+    pub fn observe_stated(
+        &mut self,
+        topic: &TopicId,
+        policy: &PublicationPolicy,
+        schemes: &BTreeMap<PublicKey, SignatureScheme>,
+    ) {
         // A map handed out by `current` and still held elsewhere is left as
         // it was: the change is made to a copy.
         Arc::make_mut(&mut self.narrowings)
             .entry(topic.clone())
             .or_default()
-            .observe(policy);
+            .observe_stated(policy, schemes);
     }
 
     /// The narrowings of everything observed so far. A later observation
@@ -2096,6 +2117,10 @@ mod tests {
             TipNarrowing {
                 node_keys_only: false,
                 listed_only: Some([small_key(2)].into_iter().collect()),
+                stated: BTreeMap::from([(
+                    small_key(2),
+                    BTreeSet::from([SignatureScheme::Ed25519]),
+                )]),
             },
         );
         expected.insert(
@@ -2103,6 +2128,7 @@ mod tests {
             TipNarrowing {
                 node_keys_only: true,
                 listed_only: None,
+                stated: BTreeMap::new(),
             },
         );
         assert_eq!(*accumulator.current(), expected);
@@ -2148,6 +2174,7 @@ mod tests {
             Some(&TipNarrowing {
                 node_keys_only: true,
                 listed_only: None,
+                stated: BTreeMap::new(),
             })
         );
         // The latest map has everything observed, before and after the
@@ -2158,6 +2185,7 @@ mod tests {
             Some(&TipNarrowing {
                 node_keys_only: true,
                 listed_only: Some(BTreeSet::new()),
+                stated: BTreeMap::new(),
             })
         );
     }

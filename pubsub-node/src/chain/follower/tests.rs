@@ -15,12 +15,13 @@ use crate::chain::{
     build_snapshot, encode_node, encode_parameters, encode_topic, Authority, BeaconSource,
     BlockRef, ChainError, ChainSource, ChainTx, CipRules, ClockAnchor, Credential, DatumPolicy,
     DeploymentConfig, Endpoint, Hash28, HostAddr, MemoryChain, MemoryOutput, MemoryTx, NetworkKind,
-    NodeDatum, NodeEntryState, OutputRef, ParametersDatum, PendingChange, RegistryIndex,
-    RegistryRules, Slot, SnapshotError, TopicDatum, TopicEntryState, ViewError,
+    NodeDatum, NodeEntryState, OutputRef, ParametersDatum, PendingChange, PublisherEntry,
+    RegistryIndex, RegistryRules, Slot, SnapshotError, TopicDatum, TopicEntryState, ViewError,
 };
 use crate::cip::registration::sign_proof;
 use crate::cip::topic_id;
 use crate::crypto::ed25519::{parse_public_key, Ed25519Signer};
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::PublicKey;
 use crate::epoch::{
     derive_eta_deterministic, derive_eta_ledger, BeaconError, ChainStatus, EpochIndex,
@@ -2597,6 +2598,48 @@ fn a_policy_confirmed_after_the_cutoff_narrows_the_epoch() {
     );
 }
 
+// A key listed again under another scheme after the cutoff is narrowed
+// away for the epoch, under either scheme.
+#[test]
+fn a_change_of_scheme_after_the_cutoff_narrows_the_key_away() {
+    let mut world = World::deployed();
+    world.block(986, Vec::new());
+    assert_eq!(epochs_given(&world.poll_at(1050)), vec![3]);
+    let t = topic(topic_one());
+    let slh_dsa_one = DatumPolicy::Restricted(vec![
+        PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, node_id(1)),
+        PublisherEntry::ed25519(node_id(2)),
+    ]);
+    let b = world.block(
+        1020,
+        vec![tx(0x40)
+            .spends(0xd0, 1)
+            .topic(&topic_datum(topic_one(), slh_dsa_one))],
+    );
+    let mut expected = TipNarrowing::default();
+    expected.observe_stated(
+        &restricted_to(&[1, 2]),
+        &BTreeMap::from([(key(1), SignatureScheme::SlhDsaSha2_128s)]),
+    );
+    assert_eq!(
+        world.poll(),
+        vec![
+            healthy(b),
+            Seen::Tip {
+                horizon: b,
+                narrowings: vec![(3, Narrowings::from([(t.clone(), expected.clone())]))],
+            },
+        ],
+    );
+    let node_keys = keys(&[1, 2]);
+    // The snapshot listed node 1 as an Ed25519 key.
+    assert!(!expected.permits_under(&key(1), &node_keys, SignatureScheme::Ed25519));
+    assert!(expected.permits_under(&key(1), &node_keys, SignatureScheme::SlhDsaSha2_128s));
+    assert!(expected.permits_under(&key(2), &node_keys, SignatureScheme::Ed25519));
+    // By key bytes alone, node 1 is still listed.
+    assert!(expected.permits(&key(1), &node_keys));
+}
+
 #[test]
 fn a_policy_confirmed_up_to_the_cutoff_is_the_snapshot_s_and_narrows_nothing() {
     let mut world = World::deployed();
@@ -2636,6 +2679,7 @@ fn a_topic_left_without_an_entry_is_narrowed_to_nobody() {
     let nobody = TipNarrowing {
         node_keys_only: false,
         listed_only: Some(BTreeSet::new()),
+        stated: BTreeMap::new(),
     };
     assert_eq!(
         outputs,

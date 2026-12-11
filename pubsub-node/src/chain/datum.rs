@@ -7,8 +7,10 @@
 //! value to the layout below, field by field: the constructor, the number of
 //! fields, the length of every hash and key, the range of every integer, and
 //! the values a field may not take. A datum that fails any of these is
-//! refused whole; the one exception is a malformed endpoint, which is left
-//! out. What a decoded datum says is still only a claim: whether the entry
+//! refused whole, with two exceptions: a malformed endpoint is left out,
+//! and a publisher entry the node cannot use (a scheme it does not know, a
+//! key of another length than its scheme's) is kept as written and skipped
+//! by [`DatumPolicy::publishers`]. What a decoded datum says is still only a claim: whether the entry
 //! counts is for the reader's rules, which look at the transaction around
 //! it.
 //!
@@ -42,8 +44,11 @@
 //!                        , C0 []  |  C1 [ claimable_from: I ]                      ; active | withdrawing
 //!                        , proof: B64 ]
 //!
+//! PublisherEntry    = C0 [ alg_id: I, key: Bytes ]
+//!                     ; alg_id 0 Ed25519, 4 SLH-DSA-SHA2-128s; a key of 32 bytes for both
+//!
 //! TopicRegistration = C0 [ topic_id: B32, owner: Credential
-//!                        , C0 []  |  C1 [ List<B32> ]                              ; open | restricted
+//!                        , C0 []  |  C1 [ List<PublisherEntry> ]                   ; open | restricted
 //!                        , retention: I          ; at least 1
 //!                        , C0 []  |  C1 [ ends_at: I ] ]                           ; live | ending
 //! ```

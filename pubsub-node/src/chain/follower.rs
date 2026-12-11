@@ -161,10 +161,13 @@ use super::datum::{BeaconSource, Endpoint, ParametersDatum};
 use super::index::{
     Applied, DeploymentConfig, RegistryIndex, RegistryRules, RegistryView, ViewError,
 };
-use super::snapshot::{build_snapshot, publication_policy, NarrowingAccumulator, SnapshotError};
+use super::snapshot::{
+    build_snapshot, publication_policy, publisher_schemes, NarrowingAccumulator, SnapshotError,
+};
 use super::source::{ChainError, ChainSource};
 use super::types::{BlockRef, ChainTx, NetworkKind, Slot};
 use crate::crypto::ed25519::parse_public_key;
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::PublicKey;
 use crate::epoch::{
     beacon_for, check_cutoff_margin, cutoff_slot, max_cutoff_lead, Beacon, BeaconError,
@@ -324,8 +327,16 @@ struct AtCutoff {
 /// A transaction read, with the policy states it confirmed.
 struct Ingested {
     tx: ChainTx,
-    observed: Vec<(TopicId, PublicationPolicy)>,
+    observed: Vec<Observed>,
 }
+
+/// One policy state a transaction confirmed: the topic, its policy, and
+/// the scheme of each listed publisher that is not Ed25519.
+type Observed = (
+    TopicId,
+    PublicationPolicy,
+    BTreeMap<PublicKey, SignatureScheme>,
+);
 
 /// An epoch whose inputs were given.
 struct Followed {
@@ -794,8 +805,8 @@ impl FollowerCore {
         // the horizon's.
         for followed in self.epochs.values_mut() {
             if let Some(live) = &mut followed.live {
-                for (topic, policy) in ingested.iter().flat_map(|read| &read.observed) {
-                    live.observe(topic, policy);
+                for (topic, policy, schemes) in ingested.iter().flat_map(|read| &read.observed) {
+                    live.observe_stated(topic, policy, schemes);
                 }
             }
         }
@@ -1140,8 +1151,8 @@ impl FollowerCore {
         // The cursor stands at the epoch's cutoff, so the transactions it
         // has not applied are those confirmed after the cutoff.
         let mut accumulator = NarrowingAccumulator::new();
-        for (topic, policy) in self.pending.iter().flat_map(|read| &read.observed) {
-            accumulator.observe(topic, policy);
+        for (topic, policy, schemes) in self.pending.iter().flat_map(|read| &read.observed) {
+            accumulator.observe_stated(topic, policy, schemes);
         }
         let narrowings = accumulator.current();
         let before = self.epochs.remove(&epoch);
@@ -1248,16 +1259,21 @@ fn check_range(
 /// could permit anyone. It is observed as a policy restricted to nobody,
 /// after which the narrowing permits no key: an epoch does not keep the
 /// publishers of its snapshot on a topic whose entry went away.
-fn observed(applied: Applied) -> Vec<(TopicId, PublicationPolicy)> {
+fn observed(applied: Applied) -> Vec<Observed> {
     applied
         .policies
         .into_iter()
         .map(|(id, policy)| {
-            let policy = policy.map_or_else(
-                || PublicationPolicy::Restricted(BTreeSet::new()),
-                |policy| publication_policy(&policy),
+            let (policy, schemes) = policy.map_or_else(
+                || {
+                    (
+                        PublicationPolicy::Restricted(BTreeSet::new()),
+                        BTreeMap::new(),
+                    )
+                },
+                |policy| (publication_policy(&policy), publisher_schemes(&policy)),
             );
-            (TopicId::from_id(id), policy)
+            (TopicId::from_id(id), policy, schemes)
         })
         .collect()
 }

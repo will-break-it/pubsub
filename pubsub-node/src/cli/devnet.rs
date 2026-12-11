@@ -504,9 +504,17 @@ struct ShownTopic {
     id: String,
     alias: Option<String>,
     policy: PolicyKind,
-    publishers: Vec<String>,
+    /// The publishers the reader reads from the list: an entry it skips is
+    /// not shown.
+    publishers: Vec<ShownPublisher>,
     retention: u64,
     ends_at: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ShownPublisher {
+    key: String,
+    scheme: &'static str,
 }
 
 #[derive(Serialize)]
@@ -545,13 +553,20 @@ fn show(dir: &Path, json: bool, out: &mut dyn Write) -> Result<(), DevnetError> 
         .topics()
         .iter()
         .map(|(id, (_, _, datum))| {
-            let (policy, publishers) = match &datum.policy {
-                DatumPolicy::Open => (PolicyKind::Open, Vec::new()),
-                DatumPolicy::Restricted(keys) => (
-                    PolicyKind::Restricted,
-                    keys.iter().map(|entry| hex::encode(&entry.key)).collect(),
-                ),
+            let policy = match &datum.policy {
+                DatumPolicy::Open => PolicyKind::Open,
+                DatumPolicy::Restricted(_) => PolicyKind::Restricted,
             };
+            let publishers = datum
+                .policy
+                .publishers()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, scheme)| ShownPublisher {
+                    key: hex::encode(key),
+                    scheme: scheme.name(),
+                })
+                .collect();
             ShownTopic {
                 id: hex::encode(id),
                 alias: alias_of(id),

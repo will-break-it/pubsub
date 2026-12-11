@@ -949,7 +949,10 @@ mod devnet {
             .cloned()
             .expect("news");
         assert_eq!(topic["policy"], "restricted");
-        assert_eq!(topic["publishers"], serde_json::json!([publisher]));
+        assert_eq!(
+            topic["publishers"],
+            serde_json::json!([{ "key": publisher, "scheme": "ed25519" }])
+        );
 
         // An end, and its withdrawal.
         ok(&tx(

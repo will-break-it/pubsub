@@ -87,6 +87,9 @@ pub struct TopicRecord {
     /// scheme is not Ed25519. A key not here signs with Ed25519: every
     /// publisher of an open topic, every node identity, and every publisher
     /// the prototype profile names. See [`TopicRecord::scheme_of`].
+    ///
+    /// Every key here is one the restricted policy names: the snapshot's
+    /// digest covers the scheme of those keys only.
     pub schemes: BTreeMap<PublicKey, SignatureScheme>,
 }
 
@@ -167,21 +170,65 @@ pub struct TipNarrowing {
     /// restricted state lists: only these are still permitted. `None` if no
     /// observed state was restricted.
     pub listed_only: Option<BTreeSet<PublicKey>>,
+    /// For each key of `listed_only`, every signature scheme an observed
+    /// restricted state listed it under. Empty when `listed_only` is
+    /// `None`. See [`permits_under`](Self::permits_under).
+    pub stated: BTreeMap<PublicKey, BTreeSet<SignatureScheme>>,
 }
 
 impl TipNarrowing {
-    /// Takes one confirmed policy state of the topic into account.
+    /// Takes one confirmed policy state of the topic into account, every
+    /// key it lists as an Ed25519 key.
     ///
     /// The order in which states are observed does not matter, and neither
     /// does observing one twice.
     pub fn observe(&mut self, policy: &PublicationPolicy) {
+        self.observe_stated(policy, &BTreeMap::new());
+    }
+
+    /// Takes one confirmed policy state of the topic into account, each key
+    /// it lists under the scheme `schemes` gives it, and Ed25519 if none
+    /// ([`TopicRecord::schemes`]).
+    pub fn observe_stated(
+        &mut self,
+        policy: &PublicationPolicy,
+        schemes: &BTreeMap<PublicKey, SignatureScheme>,
+    ) {
         match policy {
             PublicationPolicy::Open => self.node_keys_only = true,
-            PublicationPolicy::Restricted(listed) => match &mut self.listed_only {
-                Some(kept) => kept.retain(|key| listed.contains(key)),
-                None => self.listed_only = Some(listed.clone()),
-            },
+            PublicationPolicy::Restricted(listed) => {
+                let stated = listed
+                    .iter()
+                    .map(|key| {
+                        let scheme = schemes
+                            .get(key)
+                            .copied()
+                            .unwrap_or(SignatureScheme::Ed25519);
+                        (key.clone(), BTreeSet::from([scheme]))
+                    })
+                    .collect();
+                self.narrow_to(listed, stated);
+            }
         }
+    }
+
+    /// Keeps of `listed_only` the keys `listed` holds, and adds the schemes
+    /// of `stated` to those kept.
+    fn narrow_to(
+        &mut self,
+        listed: &BTreeSet<PublicKey>,
+        stated: BTreeMap<PublicKey, BTreeSet<SignatureScheme>>,
+    ) {
+        match &mut self.listed_only {
+            Some(kept) => kept.retain(|key| listed.contains(key)),
+            None => self.listed_only = Some(listed.clone()),
+        }
+        for (key, schemes) in stated {
+            self.stated.entry(key).or_default().extend(schemes);
+        }
+        let kept = self.listed_only.as_ref();
+        self.stated
+            .retain(|key, _| kept.is_some_and(|kept| kept.contains(key)));
     }
 
     /// Takes into account every state `other` observed, as if each had
@@ -191,10 +238,7 @@ impl TipNarrowing {
     pub fn absorb(&mut self, other: &Self) {
         self.node_keys_only |= other.node_keys_only;
         if let Some(listed) = &other.listed_only {
-            match &mut self.listed_only {
-                Some(kept) => kept.retain(|key| listed.contains(key)),
-                None => self.listed_only = Some(listed.clone()),
-            }
+            self.narrow_to(listed, other.stated.clone());
         }
     }
 
@@ -216,6 +260,29 @@ impl TipNarrowing {
                 .listed_only
                 .as_ref()
                 .is_none_or(|listed| listed.contains(key))
+    }
+
+    /// Whether every observed state permits `key` as
+    /// [`permits`](Self::permits) says, and lists it, if it lists it at
+    /// all, under `scheme` alone: the scheme the epoch's snapshot gives the
+    /// key.
+    ///
+    /// A key the chain lists again under another scheme after the cutoff
+    /// is therefore not permitted for the rest of the epoch, under either
+    /// scheme: a change of scheme is a revocation and a grant, and the
+    /// grant waits for the next snapshot.
+    #[must_use]
+    pub fn permits_under(
+        &self,
+        key: &PublicKey,
+        node_keys: &BTreeSet<PublicKey>,
+        scheme: SignatureScheme,
+    ) -> bool {
+        self.permits(key, node_keys)
+            && self
+                .stated
+                .get(key)
+                .is_none_or(|stated| stated.iter().all(|listed| *listed == scheme))
     }
 }
 
@@ -313,6 +380,7 @@ mod tests {
 
     use super::{NodeRecord, RegistrySnapshot, TipNarrowing, TopicRecord};
     use crate::chain::Slot;
+    use crate::crypto::scheme::SignatureScheme;
     use crate::crypto::PublicKey;
     use crate::epoch::{EpochIndex, EpochSchedule};
     use crate::profile::DeploymentId;
@@ -520,6 +588,70 @@ mod tests {
 
     // ---- TipNarrowing: examples ---------------------------------------------
 
+    fn stating(bytes: &[u8], scheme: SignatureScheme) -> BTreeMap<PublicKey, SignatureScheme> {
+        bytes.iter().map(|byte| (key(*byte), scheme)).collect()
+    }
+
+    #[test]
+    fn a_key_listed_under_one_scheme_throughout_is_permitted_under_that_one() {
+        let node_keys = keys(&[1]);
+        let slh_dsa = SignatureScheme::SlhDsaSha2_128s;
+        let mut narrowing = TipNarrowing::default();
+        narrowing.observe_stated(&restricted(&[1, 2]), &stating(&[2], slh_dsa));
+        narrowing.observe_stated(&restricted(&[2]), &stating(&[2], slh_dsa));
+        assert!(narrowing.permits_under(&key(2), &node_keys, slh_dsa));
+        assert!(!narrowing.permits_under(&key(2), &node_keys, SignatureScheme::Ed25519));
+        // Key 1 was dropped by the second state, under any scheme.
+        assert!(!narrowing.permits_under(&key(1), &node_keys, SignatureScheme::Ed25519));
+        assert_eq!(narrowing.stated.keys().collect::<Vec<_>>(), vec![&key(2)]);
+        // On a topic no restricted state was observed for, it is as
+        // `permits` says.
+        let mut open = TipNarrowing::default();
+        open.observe(&PublicationPolicy::Open);
+        assert!(open.permits_under(&key(1), &node_keys, SignatureScheme::Ed25519));
+        assert!(open.permits_under(&key(1), &node_keys, slh_dsa));
+        assert!(!open.permits_under(&key(3), &node_keys, SignatureScheme::Ed25519));
+    }
+
+    #[test]
+    fn a_key_listed_under_two_schemes_is_permitted_under_neither() {
+        let node_keys = keys(&[]);
+        let slh_dsa = SignatureScheme::SlhDsaSha2_128s;
+        let as_slh_dsa = (restricted(&[1, 2]), stating(&[1], slh_dsa));
+        let as_ed25519 = (restricted(&[1, 2]), BTreeMap::new());
+        for order in [[&as_slh_dsa, &as_ed25519], [&as_ed25519, &as_slh_dsa]] {
+            let mut narrowing = TipNarrowing::default();
+            for (policy, schemes) in order {
+                narrowing.observe_stated(policy, schemes);
+            }
+            for scheme in SignatureScheme::ALL {
+                assert!(!narrowing.permits_under(&key(1), &node_keys, scheme));
+            }
+            assert!(narrowing.permits_under(&key(2), &node_keys, SignatureScheme::Ed25519));
+            assert!(narrowing.permits(&key(1), &node_keys));
+
+            // The same, through two narrowings absorbed.
+            let (mut first, mut second) = (TipNarrowing::default(), TipNarrowing::default());
+            first.observe_stated(&order[0].0, &order[0].1);
+            second.observe_stated(&order[1].0, &order[1].1);
+            first.absorb(&second);
+            assert_eq!(first, narrowing);
+        }
+    }
+
+    #[test]
+    fn a_topic_restricted_after_the_cutoff_to_a_node_key_under_slh_dsa_permits_it_not() {
+        // The snapshot's topic is open: node 1's key is a publisher, as an
+        // Ed25519 key.
+        let node_keys = keys(&[1]);
+        let mut narrowing = TipNarrowing::default();
+        narrowing.observe_stated(
+            &restricted(&[1]),
+            &stating(&[1], SignatureScheme::SlhDsaSha2_128s),
+        );
+        assert!(!narrowing.permits_under(&key(1), &node_keys, SignatureScheme::Ed25519));
+    }
+
     #[test]
     fn with_nothing_observed_every_key_is_permitted() {
         let narrowing = TipNarrowing::default();
@@ -528,6 +660,7 @@ mod tests {
             TipNarrowing {
                 node_keys_only: false,
                 listed_only: None,
+                stated: BTreeMap::new(),
             }
         );
         assert!(narrowing.permits(&key(1), &keys(&[1])));
@@ -543,6 +676,7 @@ mod tests {
             TipNarrowing {
                 node_keys_only: true,
                 listed_only: None,
+                stated: BTreeMap::new(),
             }
         );
         assert!(narrowing.permits(&key(1), &keys(&[1, 2])));
@@ -558,6 +692,10 @@ mod tests {
             TipNarrowing {
                 node_keys_only: false,
                 listed_only: Some(keys(&[1, 9])),
+                stated: keys(&[1, 9])
+                    .into_iter()
+                    .map(|key| (key, BTreeSet::from([SignatureScheme::Ed25519])))
+                    .collect(),
             }
         );
         // Key 9 is listed and is not a node key; key 2 is a node key and is
@@ -613,6 +751,10 @@ mod tests {
             TipNarrowing {
                 node_keys_only: true,
                 listed_only: Some(keys(&[1, 9])),
+                stated: keys(&[1, 9])
+                    .into_iter()
+                    .map(|key| (key, BTreeSet::from([SignatureScheme::Ed25519])))
+                    .collect(),
             }
         );
         assert!(narrowing.permits(&key(1), &node_keys));
