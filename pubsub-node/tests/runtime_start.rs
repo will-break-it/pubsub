@@ -740,6 +740,7 @@ fn each_runtime_error_maps_to_its_exit_code() {
         RuntimeError::ControlDirectoryOpen { mode: 0o755 },
         RuntimeError::DataDirOpen { mode: 0o755 },
         RuntimeError::TokenEnv,
+        RuntimeError::StaleRecovery,
         RuntimeError::Unsupported("not built"),
         RuntimeError::Strategy(strategy),
     ];
@@ -944,7 +945,7 @@ async fn a_cursor_file_that_is_not_sound_refuses_the_start() {
 }
 
 // A data directory that holds another deployment's state refuses the
-// start; a node that keeps nothing starts on it.
+// start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_state_of_another_deployment_refuses_the_start() {
     let devnet = Devnet::new();
@@ -954,13 +955,41 @@ async fn the_state_of_another_deployment_refuses_the_start() {
     node.shutdown().await;
     let mut other = keeping(&devnet, 0);
     other.deployment.parameter_script_hash = [0x51; 28];
-    let refused = refused_for_its_state(other.clone(), &devnet.node_dir(0)).await;
+    let refused = refused_for_its_state(other, &devnet.node_dir(0)).await;
     assert!(
         refused.to_string().contains("another deployment"),
         "{refused}"
     );
-    other.recovery.persistence = pubsub_node::PersistenceMode::Off;
-    let node = runtime::start(other)
+}
+
+// A node that keeps nothing does not start on a data directory that
+// holds an earlier run's state: it would leave the cursors there as they
+// stand, and a later run keeping them would number its next publication
+// at a position this run may have published at. Moved away, the state
+// is not in the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_keeps_nothing_does_not_start_on_kept_state() {
+    let devnet = Devnet::new();
+    let node = runtime::start(keeping(&devnet, 0))
+        .await
+        .expect("it starts");
+    node.shutdown().await;
+    let Err(refused) = runtime::start(devnet.config(0)).await else {
+        panic!("the start is refused");
+    };
+    assert!(
+        matches!(refused, RuntimeError::StaleRecovery),
+        "{refused:?}"
+    );
+    assert_eq!(refused.exit_code(), 2);
+    let data = devnet.node_dir(0).join("data");
+    assert!(!format!("{refused} {refused:?}").contains(&*data.to_string_lossy()));
+    std::fs::rename(
+        data.join(runtime::RECOVERY_DIR),
+        devnet.node_dir(0).join("set-aside"),
+    )
+    .expect("moved away");
+    let node = runtime::start(devnet.config(0))
         .await
         .expect("it starts keeping nothing");
     node.shutdown().await;

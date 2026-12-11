@@ -53,6 +53,26 @@ pub(super) fn snapshot_of(topics: &[TopicId]) -> RegistrySnapshot {
     snapshot_retaining(topics, RETENTION)
 }
 
+/// [`snapshot_of`] without the node `absent`: a key it may not publish
+/// with on an open topic.
+pub(super) fn snapshot_without(topics: &[TopicId], absent: u16) -> RegistrySnapshot {
+    cip_snapshot(
+        (0..CAST)
+            .filter(|n| *n != absent)
+            .map(|n| (id(n), cip_active(topics.iter().cloned()))),
+        topics.iter().map(|topic| {
+            (
+                topic.clone(),
+                TopicRecord {
+                    policy: PublicationPolicy::Open,
+                    retention: RETENTION,
+                    ends_at: None,
+                },
+            )
+        }),
+    )
+}
+
 /// [`snapshot_of`] with topics that state a retention of `retention`
 /// epochs.
 fn snapshot_retaining(topics: &[TopicId], retention: u64) -> RegistrySnapshot {
@@ -126,6 +146,16 @@ pub(super) fn install_as(
     snapshot: RegistrySnapshot,
     linked: &[u16],
 ) -> Vec<AppNotification> {
+    notifications(&install_effects(state, index, snapshot, linked))
+}
+
+/// [`install_as`], returning every effect of the install.
+pub(super) fn install_effects(
+    state: &mut NodeState,
+    index: u64,
+    snapshot: RegistrySnapshot,
+    linked: &[u16],
+) -> Vec<Effect> {
     let effects = cip_install(state, index, snapshot);
     for topic in state.subscriptions.clone() {
         for peer in linked {
@@ -136,7 +166,7 @@ pub(super) fn install_as(
         // node asks nobody (`cip_catch_up` has the rounds).
         caught_up(state, &topic);
     }
-    notifications(&effects)
+    effects
 }
 
 /// [`install_as`] for the one topic of these tests and links with the

@@ -523,7 +523,72 @@ fn the_evidence_log_is_set_aside_at_its_cap() {
     assert_eq!(new, vec![(count, first, second)]);
 }
 
+// A record of the evidence log that a crash tore is cut at the next
+// open: what is appended after it reads back after the whole ones.
+#[test]
+fn a_torn_evidence_record_is_cut_at_the_next_open() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let pair = |sequence: u64| {
+        let (_, first) = message(sequence, None, b"one");
+        let (_, second) = message(sequence, None, b"two");
+        (first, second)
+    };
+    let evidence = |epoch: u64| {
+        let (first, second) = pair(epoch);
+        PersistOp::Equivocation {
+            epoch: EpochIndex::new(epoch),
+            first,
+            second,
+        }
+    };
+    let (mut store, _) = open(dir.path());
+    store.apply(evidence(1)).expect("appended");
+    drop(store);
+    let path = dir.path().join(EVIDENCE_FILE);
+    let whole = fs::read(&path).expect("the log");
+    let mut torn = whole.clone();
+    torn.extend_from_slice(&whole[..whole.len() / 2]);
+    fs::write(&path, &torn).expect("a torn log");
+
+    let (mut store, _) = open(dir.path());
+    assert_eq!(fs::read(&path).expect("the log"), whole);
+    store.apply(evidence(2)).expect("appended");
+    drop(store);
+    let records = evidence_records(&fs::read(&path).expect("the log"));
+    assert_eq!(
+        records
+            .iter()
+            .map(|(epoch, _, _)| *epoch)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+}
+
 // ---- the snapshot ---------------------------------------------------------------------------
+
+/// Walks the CBOR of a snapshot file as any CBOR reader would, item by
+/// item and without this module's decoder: the snapshot is an array of 4
+/// items, each stream in it one of 9, and the CBOR ends where the file's
+/// length says. Returns the number of streams.
+fn walk_snapshot_cbor(file: &[u8]) -> usize {
+    let len = usize::try_from(u32::from_be_bytes(file[4..8].try_into().expect("4 bytes")))
+        .expect("a length");
+    let cbor = &file[8..8 + len];
+    let mut d = Decoder::new(cbor);
+    assert_eq!(d.array().expect("the snapshot"), Some(4));
+    for _ in 0..3 {
+        d.skip().expect("an item");
+    }
+    let streams = d.array().expect("the streams").expect("a definite length");
+    for _ in 0..streams {
+        assert_eq!(d.array().expect("a stream"), Some(9));
+        for _ in 0..9 {
+            d.skip().expect("an item");
+        }
+    }
+    assert_eq!(d.position(), cbor.len());
+    usize::try_from(streams).expect("a count")
+}
 
 prop_compose! {
     fn arb_stream()(
@@ -584,7 +649,8 @@ proptest! {
             streams,
         };
         let mut file = encode_tracker_file(&snapshot);
-        prop_assert_eq!(decode_tracker_file(&file), Some(snapshot));
+        prop_assert_eq!(decode_tracker_file(&file), Some(snapshot.clone()));
+        prop_assert_eq!(walk_snapshot_cbor(&file), snapshot.streams.len());
         let at = at.index(file.len());
         file[at] ^= flip;
         prop_assert_eq!(decode_tracker_file(&file), None);
@@ -615,10 +681,12 @@ proptest! {
     // (P16).
     #[test]
     fn a_track_restored_from_its_snapshot_is_the_same_track(steps in arb_steps()) {
+        // With a grace before a gap is declared: what the track had not
+        // declared yet, the restored one declares.
         let limits = TrackLimits {
             backfill_window: 200,
             max_gaps: 4,
-            gap_grace_ticks: 0,
+            gap_grace_ticks: 5,
         };
         let mut epoch = 10_u64;
         let mut track: Option<StreamTrack> = None;
@@ -656,11 +724,13 @@ proptest! {
         let snapshot = track.snapshot(&stream());
         let restored = StreamTrack::restore(&snapshot, 0, &limits).expect("a sound snapshot");
         prop_assert_eq!(restored.snapshot(&stream()), snapshot);
+        // Declared or not, a missing position is missing.
+        let class = |track: &StreamTrack, sequence| match StreamTrack::classify(Some(track), sequence) {
+            SlotClass::Missing { .. } => SlotClass::Missing { declared: true },
+            other => other,
+        };
         for sequence in 0..320 {
-            prop_assert_eq!(
-                StreamTrack::classify(Some(&restored), sequence),
-                StreamTrack::classify(Some(&track), sequence),
-            );
+            prop_assert_eq!(class(&restored, sequence), class(&track, sequence));
         }
         prop_assert_eq!(restored.report().iter().filter(|gap| !gap.declared).count(), 0);
     }

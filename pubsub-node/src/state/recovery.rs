@@ -819,8 +819,15 @@ pub(super) fn on_tick(state: &mut NodeState, now: Tick) -> Vec<Effect> {
 
 /// The tracker snapshot, if the node keeps one: the effect that asks for
 /// it, after which nothing is waiting to be written.
+///
+/// None either before the node's first epoch install after a restart:
+/// the tracks read back wait for it, and a snapshot of the tracks the
+/// node holds until then would write over them with nothing.
 fn snapshot(state: &NodeState, recovery: &mut Recovery) -> Option<Effect> {
-    if recovery.config.persistence == PersistenceMode::Off {
+    if recovery.config.persistence == PersistenceMode::Off
+        || recovery.pending_restore.is_some()
+        || state.epoch_context().is_none()
+    {
         return None;
     }
     let Profile::Cip(profile) = &state.profile else {
@@ -942,6 +949,17 @@ fn restore_body(
         SlotVerdict::Duplicate | SlotVerdict::Excess => return false,
     };
     let class = StreamTrack::classify(recovery.tracks.get(&stream), sequence);
+    // As at an acceptance: a body whose fill would make one range more
+    // than the stream tracks is not taken, or the store would hold a body
+    // at a position the track keeps missing.
+    let limits = TrackLimits::of(&recovery.config);
+    if !recovery
+        .tracks
+        .get(&stream)
+        .is_none_or(|track| track.fill_fits(sequence, &limits))
+    {
+        return false;
+    }
     let own = is_own(&state.self_id, &state.local_signers, &stream);
     if class == SlotClass::New && !own {
         let max_streams = recovery.config.max_streams_per_topic;
@@ -1363,6 +1381,12 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
     if recovery.config.persistence == PersistenceMode::TrackerAndBodies {
         let first_epoch = recovery.store.min_first_epoch().unwrap_or(current);
         effects.push(Effect::Persist(PersistOp::DropBodiesBefore { first_epoch }));
+    } else if std::mem::take(&mut recovery.stale_bodies) {
+        // Bodies an earlier run kept, which a node that keeps none
+        // neither takes nor leaves behind.
+        effects.push(Effect::Persist(PersistOp::DropBodiesBefore {
+            first_epoch: EpochIndex::new(u64::MAX),
+        }));
     }
 
     state.recovery = Some(recovery);

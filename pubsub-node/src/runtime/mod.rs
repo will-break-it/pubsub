@@ -155,6 +155,16 @@ pub enum RuntimeError {
         /// What went wrong, without a path.
         reason: String,
     },
+    /// `recovery.persistence` is off, and the data directory holds the
+    /// recovery state of an earlier run that kept it: a later run keeping
+    /// it would number its next publication from where that run stood,
+    /// at a position this run may have published at.
+    #[error(
+        "recovery.persistence: the node keeps no recovery state, and the data directory holds \
+         an earlier run's, which a later run keeping it would go on from as if this run had \
+         published nothing; move recovery away to start without it"
+    )]
+    StaleRecovery,
     /// The indexer client could not be made.
     #[cfg(feature = "indexer")]
     #[error("[chain]: {0}")]
@@ -191,6 +201,7 @@ impl RuntimeError {
             | Self::ControlDirectoryOpen { .. }
             | Self::DataDirOpen { .. }
             | Self::TokenEnv
+            | Self::StaleRecovery
             | Self::Unsupported(_)
             | Self::Strategy(_) => crate::cli::EXIT_USAGE,
             #[cfg(feature = "indexer")]
@@ -615,6 +626,14 @@ pub async fn start_with(
     recovery.delivery_record = DeliveryRecord::NotificationsOnly;
     let (persistence, restored): (Box<dyn RecoveryPersistence>, RestoredRecovery) =
         if recovery.persistence == PersistenceMode::Off {
+            // A node that keeps nothing would leave an earlier run's
+            // cursors behind as they stand: a later run that keeps them
+            // would number its next publication from there, at a position
+            // this run may have published at, and sign a second message
+            // for it. The operator moves the state away, or keeps it.
+            if config.node.data_dir.join(RECOVERY_DIR).exists() {
+                return Err(RuntimeError::StaleRecovery);
+            }
             (Box::new(NoPersistence), RestoredRecovery::default())
         } else {
             let dir = config.node.data_dir.join(RECOVERY_DIR);

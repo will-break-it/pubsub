@@ -25,7 +25,7 @@
 //!
 //! A check is the first four bytes of the SHA-256 of what it follows: of
 //! the CBOR in a record and in the snapshot, of the 44 bytes before it in
-//! a cursor file, of the 32 in the deployment file. A message's CBOR is
+//! a cursor file, of the deployment's 28 bytes in the deployment file. A message's CBOR is
 //! the CIP's, the bytes a session carries for it.
 //!
 //! ```cddl
@@ -113,7 +113,7 @@ const EVIDENCE_ROTATED: &str = "equivocations.log.1";
 const SNAPSHOT_FORMAT: u64 = 1;
 /// The items of a snapshot, and of each stream in it.
 const SNAPSHOT_ITEMS: u64 = 4;
-const STREAM_ITEMS: u64 = 10;
+const STREAM_ITEMS: u64 = 9;
 /// The length of a check, and of the head of a record.
 const CHECK_LEN: usize = 4;
 const LENGTH_LEN: usize = 4;
@@ -391,6 +391,7 @@ impl FilePersistence {
         deployment: DeploymentId,
         durability: Durability,
     ) -> Result<(Self, RestoredRecovery), PersistError> {
+        let new = !dir.exists();
         create_private_dir(dir)?;
         create_private_dir(&dir.join(BODIES_DIR))?;
         create_private_dir(&dir.join(PUBLISHER_DIR))?;
@@ -400,7 +401,16 @@ impl FilePersistence {
             segment: None,
             evidence: None,
         };
+        if new {
+            // The directory's entry in its parent, and the entries in it.
+            if let Some(parent) = dir.parent() {
+                store.sync_dir(parent)?;
+            }
+            store.sync_dir(dir)?;
+        }
+        remove_if_present(&dir.join(format!("{DEPLOYMENT_FILE}{TEMP_SUFFIX}")))?;
         store.claim(deployment)?;
+        repair_log(&dir.join(EVIDENCE_FILE))?;
         let tracker = store.read_tracker(deployment)?;
         let cursors = store.read_cursors()?;
         let bodies = store.read_bodies()?;
@@ -992,6 +1002,34 @@ fn repair_segment(path: &Path) -> Result<Vec<SignedMessage>, PersistError> {
         file.sync_all()?;
     }
     Ok(messages)
+}
+
+/// Cut the evidence log after its last whole and sound record: a record
+/// torn by a crash would hide every record appended after it from a
+/// reader that reads the log from its start.
+fn repair_log(path: &Path) -> Result<(), PersistError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut rest = bytes.as_slice();
+    while let Some((_, after)) = read_record(rest) {
+        rest = after;
+    }
+    if !rest.is_empty() {
+        tracing::warn!(
+            target: "pubsub_node::recovery",
+            event = "evidence_tail_cut",
+            kept = bytes.len() - rest.len(),
+            cut = rest.len(),
+            "the evidence log ended in a record that is not whole; it is cut there",
+        );
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len((bytes.len() - rest.len()) as u64)?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The messages of a segment's bytes, up to the first record that is not

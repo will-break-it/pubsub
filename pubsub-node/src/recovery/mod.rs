@@ -226,6 +226,9 @@ pub(crate) struct Recovery {
     /// the first epoch install puts it in place: only then does the node
     /// know its subscriptions and who may publish.
     pub(crate) pending_restore: Option<RestoredRecovery>,
+    /// The persistence read back bodies that a node keeping none does not
+    /// take: their files are removed at the first install.
+    pub(crate) stale_bodies: bool,
 }
 
 impl Recovery {
@@ -246,21 +249,28 @@ impl Recovery {
             last_snapshot: 0,
             evidence_logged: BTreeSet::new(),
             pending_restore: None,
+            stale_bodies: false,
         }
     }
 
     /// The recovery state of a node restarted on what its persistence read
     /// back. The cursors take effect at once, so that a stream the node
     /// published on continues where it stood; the tracks and the bodies
-    /// wait for the first epoch install.
+    /// wait for the first epoch install. Bodies are taken only by a node
+    /// that keeps them (`TrackerAndBodies`): another node's store holds
+    /// only what it accepted in this process, as R15 states.
     pub(crate) fn restored(config: RecoveryConfig, restored: RestoredRecovery) -> Self {
         let mut recovery = Self::new(config);
         let RestoredRecovery {
             tracker,
-            bodies,
+            mut bodies,
             cursors,
         } = restored;
         recovery.cursors = cursors.into_iter().collect();
+        if recovery.config.persistence != PersistenceMode::TrackerAndBodies && !bodies.is_empty() {
+            bodies.clear();
+            recovery.stale_bodies = true;
+        }
         if tracker.is_some() || !bodies.is_empty() {
             recovery.pending_restore = Some(RestoredRecovery {
                 tracker,

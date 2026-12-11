@@ -6,7 +6,9 @@
 use super::cip_message::{
     hash_of, kinds, message, notifications, receive, sign, store, topic_t, NODE,
 };
-use super::cip_recovery::{install, node, tick_to, START};
+use super::cip_recovery::{
+    install, install_effects, node, snapshot_of, snapshot_without, tick_to, START,
+};
 use super::*;
 use crate::recovery::persist::{
     MemoryPersistence, PersistOp, RecoveryPersistence, RestoredRecovery, TrackerSnapshot,
@@ -345,38 +347,154 @@ fn a_node_restarted_on_what_it_kept_knows_its_streams_and_says_nothing() {
     }
 }
 
+/// The node under test, built on what `restored` holds and moved into
+/// the epoch [`EPOCH`](super::cip_message::EPOCH) on the registry
+/// `snapshot`, with links with the nodes 1, 2 and 3. Returns every effect
+/// of the install.
+fn restarted_on(
+    settings: RecoveryConfig,
+    restored: RestoredRecovery,
+    snapshot: RegistrySnapshot,
+) -> (NodeState, Vec<Effect>) {
+    let mut state = cip_state_of(
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(NODE)),
+        super::cip_message::strategies_of(NODE),
+        CipParts {
+            restored,
+            ..cip_parts(settings)
+        },
+    );
+    let effects = install_effects(&mut state, super::cip_message::EPOCH, snapshot, &[1, 2, 3]);
+    (state, effects)
+}
+
 // The bodies are held to what the node knows at its first install: a
-// body of a topic it no longer subscribes to and one whose retention has
-// passed are left out.
+// body of a topic it no longer subscribes to, one of a publisher that may
+// no longer publish and one whose retention has passed are left out. The
+// one it takes it takes as a recovered message: what that shows to be
+// missing is declared, and nobody is told of it.
 #[test]
-fn a_restored_body_is_held_to_the_subscriptions_and_the_retention() {
+fn a_restored_body_is_held_to_the_subscriptions_the_publishers_and_the_retention() {
     let epoch = super::cip_message::EPOCH;
-    let kept = message(4, 0, b"kept");
+    let kept = message(4, 3, b"kept");
     let expired = message(4, 1, b"expired");
     let elsewhere = sign(
         4,
         super::cip_message::plain(4, cip_topic(0x78), 0, b"elsewhere"),
     );
+    let unregistered = message(5, 0, b"unregistered");
     let restored = RestoredRecovery {
         tracker: None,
         bodies: vec![
             (EpochIndex::new(epoch - 3), expired.clone()),
             (EpochIndex::new(epoch - 1), kept.clone()),
             (EpochIndex::new(epoch), elsewhere.clone()),
+            (EpochIndex::new(epoch), unregistered.clone()),
         ],
         cursors: Vec::new(),
     };
-    let (state, told) = restarted(settings(PersistenceMode::TrackerAndBodies), restored);
-    assert!(told
-        .iter()
-        .all(|n| !matches!(n, AppNotification::Delivered(_))));
+    let (state, effects) = restarted_on(
+        settings(PersistenceMode::TrackerAndBodies),
+        restored,
+        snapshot_without(&[topic_t()], 5),
+    );
+    assert_eq!(notifications(&effects), Vec::new());
     let store = store(&state);
     assert!(store.contains(&hash_of(&kept)));
     assert!(!store.contains(&hash_of(&expired)));
     assert!(!store.contains(&hash_of(&elsewhere)));
-    // The track took the body as a recovered message: what it shows to be
-    // missing is declared, and nobody was told.
-    assert_eq!(state.gap_report(&stream_of(4)), Vec::new());
+    assert!(!store.contains(&hash_of(&unregistered)));
+    assert_eq!(
+        state
+            .gap_report(&stream_of(4))
+            .iter()
+            .map(|gap| (gap.range, gap.declared))
+            .collect::<Vec<_>>(),
+        [(SeqRange::new(0, 2).expect("a range"), true)]
+    );
+    assert_eq!(state.gap_report(&stream_of(5)), Vec::new());
+}
+
+// A body whose fill would make one range more than the stream may track
+// is not taken: the store does not hold a body at a position its track
+// keeps missing.
+#[test]
+fn a_restored_body_that_would_split_a_range_past_the_limit_is_left_out() {
+    let narrow = RecoveryConfig {
+        max_gaps_per_stream: 1,
+        ..settings(PersistenceMode::TrackerAndBodies)
+    };
+    let mut kept = MemoryPersistence::new();
+    let mut state = node(narrow.clone());
+    for sequence in [0, 4] {
+        apply_keeping(
+            &mut state,
+            &mut kept,
+            super::cip_message::delivery(1, &message(4, sequence, b"m")),
+        );
+    }
+    apply_keeping(&mut state, &mut kept, Event::Shutdown);
+    let inside = message(4, 2, b"m");
+    let mut restored = kept.restored();
+    restored
+        .bodies
+        .push((EpochIndex::new(super::cip_message::EPOCH), inside.clone()));
+    let (after, _) = restarted(narrow, restored);
+    assert!(!store(&after).contains(&hash_of(&inside)));
+    assert_eq!(
+        after
+            .gap_report(&stream_of(4))
+            .iter()
+            .map(|gap| gap.range)
+            .collect::<Vec<_>>(),
+        [SeqRange::new(1, 3).expect("a range")]
+    );
+}
+
+// A node that keeps no bodies takes none an earlier run kept, and asks at
+// its first install that their files be removed; at the next install it
+// asks nothing more of them.
+#[test]
+fn a_node_that_keeps_no_bodies_takes_none_and_removes_them() {
+    let (_, kept) = before_a_restart(PersistenceMode::TrackerAndBodies);
+    let restored = kept.restored();
+    assert!(!restored.bodies.is_empty());
+    let (mut state, effects) = restarted_on(
+        settings(PersistenceMode::TrackerOnly),
+        restored,
+        snapshot_of(&[topic_t()]),
+    );
+    assert!(!store(&state).contains(&hash_of(&message(4, 4, b"m"))));
+    assert!(persisted(&effects).contains(&PersistOp::DropBodiesBefore {
+        first_epoch: EpochIndex::new(u64::MAX),
+    }));
+    let next = install_effects(
+        &mut state,
+        super::cip_message::EPOCH + 1,
+        snapshot_of(&[topic_t()]),
+        &[1, 2, 3],
+    );
+    assert_eq!(persisted_kinds(&next), ["tracker"]);
+}
+
+// A node shut down before its first install after a restart writes no
+// snapshot: the tracks it read back wait for that install, and the one
+// it holds until then would write over them with nothing.
+#[test]
+fn a_shutdown_before_the_first_install_keeps_the_snapshot_there() {
+    let (_, kept) = before_a_restart(PersistenceMode::TrackerOnly);
+    let mut state = cip_state_of(
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(NODE)),
+        super::cip_message::strategies_of(NODE),
+        CipParts {
+            restored: kept.restored(),
+            ..cip_parts(settings(PersistenceMode::TrackerOnly))
+        },
+    );
+    let effects = apply(&mut state, Event::Shutdown);
+    assert_eq!(persisted(&effects), Vec::new());
 }
 
 // A snapshot of another deployment restores no track.

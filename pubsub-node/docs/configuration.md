@@ -311,6 +311,21 @@ complete epochs.
 A setting below its minimum, or one of the two relations not held, is
 reported under the key `recovery` with the name of the setting.
 
+With `persistence` other than `"off"` the node keeps its recovery state
+in `<data_dir>/recovery`: where each of its own streams stands (written
+before a publication leaves the node), the sequence tracking of every
+stream, the evidence of two contents and, with `"tracker-and-bodies"`, the
+messages it holds. After a restart on the same data directory it is not
+told again of what it accepted before, and it continues its own streams
+without waiting for its peers. What it keeps belongs to one deployment: a
+node of another deployment does not start on it. A file there that is not
+what the node wrote is named in the refusal, and the node starts without
+it once it is moved away. A node with `persistence = "off"` does not start
+on a data directory that holds this state, because a later run that keeps
+it would go on from where it stood then; move `recovery` away first. A
+node that can no longer write where its stream stands stops; one that
+cannot write the rest goes on and reports `persistence_degraded`.
+
 Whether a node keeps a list of everything it received is not a setting: a
 node started from a file never keeps one, because nothing would bound it.
 A file that states `delivery_record` is refused like any unknown key.
