@@ -271,7 +271,7 @@ impl ProcNet {
         let mut kept = String::new();
         for line in text
             .lines()
-            .filter(|line| !line.starts_with("persistence ="))
+            .filter(|line| !line.trim_start().starts_with("persistence"))
         {
             kept.push_str(line);
             kept.push('\n');

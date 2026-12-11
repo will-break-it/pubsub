@@ -856,9 +856,10 @@ async fn crash_and_catch_up() {
         .is_empty());
 }
 
-// A node that holds a stream's head, down while the stream's last message
-// was published and never followed by another, learns of that message once
-// restarted by catch-up: no gap reveals it.
+// A node that holds a stream's head (it kept it, stopped gracefully), down
+// while the stream's last message was published and never followed by
+// another, learns of that message once restarted by catch-up: no gap
+// reveals it, and it misses nothing below it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn missed_final_publication() {
     let mut net = ProcNet::create(spec(4, 61));
@@ -870,7 +871,8 @@ async fn missed_final_publication() {
     let mut three = net.stream(3, &[topic]).await;
     let m0 = net.publish(0, topic, b"m0", None).await;
     three.message(&mut net, m0.hash.0).await;
-    net.kill(3).await;
+    // Stopped, it writes down what it holds.
+    net.stop(3).await;
     let mut one = net.stream(1, &[topic]).await;
     let last = net.publish(0, topic, b"the last word", None).await;
     assert_eq!(last.sequence, 1);
@@ -879,6 +881,20 @@ async fn missed_final_publication() {
     let mut three = net.stream(3, &[topic]).await;
     let got = three.message(&mut net, last.hash.0).await;
     assert_eq!(message(&got).source, SourceView::CatchUp);
+    // Once its round has ended, it misses nothing below the head.
+    three
+        .until(&mut net, "node 3's round", |event| {
+            matches!(event, StreamEvent::CatchUpCompleted { answered, .. } if *answered > 0)
+        })
+        .await;
+    let publisher = net.id(0);
+    assert!(net
+        .client(3)
+        .await
+        .gaps(topic, publisher)
+        .await
+        .expect("the gaps")
+        .is_empty());
     assert!(!three
         .seen()
         .iter()
@@ -964,17 +980,18 @@ async fn publisher_restart_without_persistence_catches_up_first() {
     let mut zero = net.stream(0, &[topic]).await;
     let resumed = net.publish(0, topic, b"m3", None).await;
     assert_eq!(resumed.sequence, 3);
-    // Its stream says a round ended before the publication was taken.
+    // Its stream shows the head of its own stream, learnt from its peers
+    // by catch-up, before the publication numbered after it.
     zero.message(&mut net, resumed.hash.0).await;
-    let round = zero
-        .seen()
-        .iter()
-        .position(|event| matches!(event, StreamEvent::CatchUpCompleted { .. }));
+    let head = zero.seen().iter().position(|event| {
+        matches!(event, StreamEvent::Message(message)
+            if message.hash.0 == last.hash.0 && message.source == SourceView::CatchUp)
+    });
     let taken = zero
         .seen()
         .iter()
         .position(|event| is_message_of(event, resumed.hash.0));
-    assert!(round.is_some() && round < taken, "{:?}", zero.seen());
+    assert!(head.is_some() && head < taken, "{:?}", zero.seen());
     let got = one.message(&mut net, resumed.hash.0).await;
     assert_eq!(message(&got).parent.0, last.hash.0);
     assert!(!one
