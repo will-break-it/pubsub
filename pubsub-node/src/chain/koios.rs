@@ -105,6 +105,7 @@ use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::datum::BeaconSource;
 use super::source::{ChainError, ChainSource};
 use super::types::{
     BlockRef, ChainTx, ClockAnchor, Hash28, Hash32, NetworkKind, OutputRef, Slot, Token, TxOutput,
@@ -951,6 +952,15 @@ impl ChainSource for KoiosClient {
         }
     }
 
+    fn beacon_mismatch(&mut self, beacon: &BeaconSource) -> Result<Option<String>, ChainError> {
+        if !matches!(beacon, BeaconSource::LedgerEpochNonce { .. }) {
+            return Ok(None);
+        }
+        let genesis = self.genesis()?;
+        let tip = self.ledger_tip()?;
+        Ok(descriptor_mismatch(beacon, &genesis, &tip))
+    }
+
     /// The tip's slot and the time it began, with the network's slot
     /// length. A block's time is the start of its slot, so the anchor
     /// needs no table of the eras before it.
@@ -1139,6 +1149,61 @@ pub struct KoiosTip {
     pub ledger_epoch: u64,
     /// The block's slot, counted from the first slot of its ledger epoch.
     pub slot_in_ledger_epoch: u64,
+}
+
+/// What differs between the descriptor of a ledger beacon and the network
+/// a Koios instance serves, if anything (epochs-chain 2.8): the length of
+/// a ledger epoch, the stabilisation window, `⌈4·k / f⌉` for the
+/// security parameter `k` and the active slot coefficient `f`, and where
+/// the descriptor places the tip, which has to be in the ledger epoch the
+/// instance says, at the slot of it that the instance says. A
+/// deterministic descriptor names no ledger and has nothing to differ.
+#[must_use]
+pub fn descriptor_mismatch(
+    beacon: &BeaconSource,
+    genesis: &KoiosGenesis,
+    tip: &KoiosTip,
+) -> Option<String> {
+    let BeaconSource::LedgerEpochNonce {
+        zero_epoch,
+        zero_slot,
+        epoch_length,
+        stabilisation_window,
+    } = *beacon
+    else {
+        return None;
+    };
+    if epoch_length != genesis.epoch_length.get() {
+        return Some(format!(
+            "a ledger epoch of {epoch_length} slots, where the network's is {}",
+            genesis.epoch_length
+        ));
+    }
+    let coefficient = genesis.active_slot_coefficient;
+    let window =
+        (4 * u128::from(genesis.security_parameter) * u128::from(coefficient.denominator.get()))
+            .div_ceil(u128::from(coefficient.numerator));
+    if u128::from(stabilisation_window) != window {
+        return Some(format!(
+            "a stabilisation window of {stabilisation_window} slots, where the network's is {window}"
+        ));
+    }
+    let slot = tip.block.slot.0;
+    let placed = slot.checked_sub(zero_slot).map(|since| {
+        let epochs = since / epoch_length;
+        (zero_epoch.saturating_add(epochs), since % epoch_length)
+    });
+    if placed != Some((tip.ledger_epoch, tip.slot_in_ledger_epoch)) {
+        return Some(format!(
+            "slot {slot} placed in ledger epoch {} at its slot {}, where the network has it in \
+             ledger epoch {} at its slot {}",
+            placed.map_or_else(|| "none".to_owned(), |(epoch, _)| epoch.to_string()),
+            placed.map_or_else(|| "none".to_owned(), |(_, at)| at.to_string()),
+            tip.ledger_epoch,
+            tip.slot_in_ledger_epoch
+        ));
+    }
+    None
 }
 
 fn parse_tip(answer: &[u8]) -> Result<KoiosTip, ChainError> {
@@ -2959,5 +3024,103 @@ mod tests {
 
         let error = read(&format!("{},{}", output(1), output(1))).expect_err("one index twice");
         assert!(matches!(error, ChainError::Malformed(_)), "{error}");
+    }
+
+    // ---- the descriptor of a ledger beacon against the network ----------------------------
+
+    use super::{descriptor_mismatch, KoiosGenesis, KoiosTip};
+    use crate::chain::{BeaconSource, BlockRef, Slot};
+    use std::num::NonZeroU64;
+
+    /// The preview network's genesis: ledger epochs of 86,400 slots, k =
+    /// 432 and f = 1/20, so a window of 34,560 slots.
+    fn preview() -> KoiosGenesis {
+        KoiosGenesis {
+            network_magic: 2,
+            system_start: 1_666_656_000,
+            slot_length_ms: NonZeroU64::new(1_000).expect("not zero"),
+            epoch_length: NonZeroU64::new(86_400).expect("not zero"),
+            security_parameter: 432,
+            active_slot_coefficient: Fraction::from_decimal("0.05").expect("a fraction"),
+        }
+    }
+
+    fn descriptor() -> BeaconSource {
+        BeaconSource::LedgerEpochNonce {
+            zero_epoch: 0,
+            zero_slot: 0,
+            epoch_length: 86_400,
+            stabilisation_window: 34_560,
+        }
+    }
+
+    /// A tip in slot `slot`, which the instance places in `ledger_epoch`
+    /// at its slot `at`.
+    fn tip_at(slot: u64, ledger_epoch: u64, at: u64) -> KoiosTip {
+        KoiosTip {
+            block: BlockRef {
+                height: 1,
+                slot: Slot(slot),
+                hash: [0; 32],
+            },
+            unix_ms: 0,
+            ledger_epoch,
+            slot_in_ledger_epoch: at,
+        }
+    }
+
+    // A descriptor of the network's ledger epochs and window, which places
+    // the tip where the instance does, is the network's.
+    #[test]
+    fn the_networks_descriptor_is_no_mismatch() {
+        let tip = tip_at(86_400 * 700 + 123, 700, 123);
+        assert_eq!(descriptor_mismatch(&descriptor(), &preview(), &tip), None);
+        let deterministic = BeaconSource::Deterministic {
+            seed: Vec::new(),
+            lead: 1,
+        };
+        assert_eq!(descriptor_mismatch(&deterministic, &preview(), &tip), None);
+        // Another origin that places the epochs alike.
+        let later = BeaconSource::LedgerEpochNonce {
+            zero_epoch: 600,
+            zero_slot: 86_400 * 600,
+            epoch_length: 86_400,
+            stabilisation_window: 34_560,
+        };
+        assert_eq!(descriptor_mismatch(&later, &preview(), &tip), None);
+    }
+
+    // Another epoch length, another window, or an origin that places the
+    // tip in another ledger epoch or at another slot of it is a mismatch.
+    #[test]
+    fn a_descriptor_that_differs_from_the_network_is_a_mismatch() {
+        let tip = tip_at(86_400 * 700 + 123, 700, 123);
+        let with = |zero_epoch, zero_slot, epoch_length, stabilisation_window| {
+            BeaconSource::LedgerEpochNonce {
+                zero_epoch,
+                zero_slot,
+                epoch_length,
+                stabilisation_window,
+            }
+        };
+        for beacon in [
+            with(0, 0, 432_000, 34_560),
+            with(0, 0, 86_400, 129_600),
+            with(0, 0, 86_400, 34_559),
+            with(1, 0, 86_400, 34_560),
+            with(0, 1, 86_400, 34_560),
+            with(0, 86_400 * 800, 86_400, 34_560),
+        ] {
+            let mismatch = descriptor_mismatch(&beacon, &preview(), &tip);
+            assert!(mismatch.is_some(), "{beacon:?}");
+        }
+        // The window is rounded up: k = 432 and f = 0.07 is 24,685.71…
+        let mut genesis = preview();
+        genesis.active_slot_coefficient = Fraction::from_decimal("0.07").expect("a fraction");
+        assert_eq!(
+            descriptor_mismatch(&with(0, 0, 86_400, 24_686), &genesis, &tip),
+            None
+        );
+        assert!(descriptor_mismatch(&with(0, 0, 86_400, 24_685), &genesis, &tip).is_some());
     }
 }

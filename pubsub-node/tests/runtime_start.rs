@@ -375,6 +375,7 @@ async fn while_the_clock_anchor_is_unavailable_the_node_is_starting_and_answers(
                 }),
                 wall,
                 tick_period: DEVNET_TICK_PERIOD,
+                nonces: None,
             }),
             also_notify: None,
             take_signals: false,

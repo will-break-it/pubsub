@@ -40,6 +40,7 @@
 //! waits: [`follower_loop`], which a node runs as one of its producers.
 
 pub mod address_book;
+pub mod cross_check;
 pub mod datum;
 pub mod devnet;
 pub mod follower;
@@ -53,6 +54,7 @@ pub mod source;
 pub mod types;
 
 pub use address_book::AddressBook;
+pub use cross_check::CrossChecked;
 pub use datum::{
     decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
     Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,

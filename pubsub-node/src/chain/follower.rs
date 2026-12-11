@@ -167,9 +167,9 @@ use super::types::{BlockRef, ChainTx, NetworkKind, Slot};
 use crate::crypto::ed25519::parse_public_key;
 use crate::crypto::PublicKey;
 use crate::epoch::{
-    beacon_for, cutoff_slot, Beacon, BeaconError, BeaconValue, ChainStatus, EpochIndex,
-    EpochInputs, EpochRandomness, EpochSchedule, LedgerNonceSource, Narrowings, RegistrySnapshot,
-    ScheduleError, SlotClock, TipView, WallClock,
+    beacon_for, check_cutoff_margin, cutoff_slot, max_cutoff_lead, Beacon, BeaconError,
+    BeaconValue, ChainStatus, EpochIndex, EpochInputs, EpochRandomness, EpochSchedule,
+    LedgerNonceSource, Narrowings, RegistrySnapshot, ScheduleError, SlotClock, TipView, WallClock,
 };
 use crate::event::{Event, EventQueue};
 use crate::profile::DeploymentId;
@@ -233,6 +233,11 @@ pub enum FollowerOutput {
     /// Given before the inputs that change them, so that whoever asks
     /// knows a snapshot's keys by the time the node can act on it.
     SnapshotKeys(Arc<BTreeSet<PublicKey>>),
+    /// The deployment's parameters break a rule of its beacon, or name
+    /// a ledger the source's network is not ([`deployment_refusal`]); the
+    /// reason. The follower follows the deployment no further, and the
+    /// node is not to take part in it. Given once, last.
+    Refused(String),
 }
 
 /// What makes the snapshot of the registries at a cutoff:
@@ -258,6 +263,17 @@ pub struct FollowerCore {
     /// The last confirmed block read. `None` before the first poll and
     /// while the chain is read again from its start.
     horizon: Option<BlockRef>,
+    /// How many blocks one range of transactions spans at most: `None`
+    /// until the source refused a range as too large, and from then the
+    /// width it last answered, halved at each refusal. Kept for good, also
+    /// across a deep rollback: the source that refused a width refuses it
+    /// again.
+    window: Option<u64>,
+    /// The beacon, the cutoff margin and the least notice of the
+    /// parameters last found to keep the rules of the beacon.
+    checked: Option<(BeaconSource, u64, u64)>,
+    /// Whether the deployment was refused: nothing is asked any more.
+    refused: bool,
     /// The registries at the horizon.
     index: RegistryIndex,
     /// The parameters at the horizon.
@@ -364,15 +380,75 @@ enum Interrupted {
     /// The source says that history it gave as confirmed is no longer on
     /// its chain, from this height.
     RolledBack(u64),
+    /// The source does not answer a range of transactions this wide at
+    /// once ([`ChainError::RangeTooLarge`]); what it said of it.
+    TooLarge(String),
 }
 
 impl From<ChainError> for Interrupted {
     fn from(error: ChainError) -> Self {
         match error {
             ChainError::DeepRollback { height } => Self::RolledBack(height),
+            too_large @ ChainError::RangeTooLarge { .. } => Self::TooLarge(too_large.to_string()),
             other => Self::Unavailable(other.to_string()),
         }
     }
+}
+
+/// The block at `height`, which the follower is about to take as
+/// confirmed above the block at `after` in slot `floor`: the source
+/// has to give the height asked for, in a slot not before `floor`.
+fn confirmed_block(
+    source: &mut dyn ChainSource,
+    height: u64,
+    after: u64,
+    floor: Slot,
+) -> Result<BlockRef, Interrupted> {
+    let block = source.block_at(height)?;
+    if block.height != height {
+        return Err(malformed(format!(
+            "asked for the block at height {height} and given one at height {}",
+            block.height
+        )));
+    }
+    if block.slot < floor {
+        return Err(malformed(format!(
+            "the block at height {height} is in slot {}, before slot {} of the block at height {after}",
+            block.slot.0, floor.0
+        )));
+    }
+    Ok(block)
+}
+
+/// Why a deployment with `parameters` is not one a node on `network`
+/// takes part in, if it is not (DESIGN 10.3; appendix B, R-B3):
+///
+/// - the deterministic beacon off a devnet;
+/// - a cutoff margin below the floor of the beacon
+///   ([`check_cutoff_margin`]);
+/// - a least notice below the longest lead of a cutoff
+///   ([`max_cutoff_lead`]): a change announced with that notice could
+///   fall after the cutoff of an epoch it changes.
+///
+/// Whether the descriptor of a ledger beacon is the network's is the
+/// source's to say ([`ChainSource::beacon_mismatch`]).
+#[must_use]
+pub fn deployment_refusal(parameters: &ParametersDatum, network: NetworkKind) -> Option<String> {
+    let beacon = &parameters.beacon;
+    if matches!(beacon, BeaconSource::Deterministic { .. }) && network != NetworkKind::Devnet {
+        return Some(BeaconError::TestBeaconOffDevnet.to_string());
+    }
+    if let Err(error) = check_cutoff_margin(beacon, parameters.cutoff_margin) {
+        return Some(error.to_string());
+    }
+    let lead = max_cutoff_lead(beacon, parameters.cutoff_margin);
+    (parameters.min_notice < lead).then(|| {
+        format!(
+            "the least notice of {} slots is below the longest lead of a registration cutoff \
+             before its epoch, {lead} slots",
+            parameters.min_notice
+        )
+    })
 }
 
 /// An answer of the source that cannot be the chain.
@@ -427,6 +503,9 @@ impl FollowerCore {
             nonces: nonces.map(|nonces| SharedNonces(Arc::new(Mutex::new(nonces)))),
             beacon: None,
             horizon: None,
+            window: None,
+            checked: None,
+            refused: false,
             index: RegistryIndex::new(config.deployment.clone(), Arc::clone(&rules)),
             parameters: Err(ViewError::ParameterAbsent),
             cursor: Cursor::new(&config, &rules),
@@ -448,9 +527,12 @@ impl FollowerCore {
     /// wait and keeps no time of its own.
     pub fn step(&mut self, source: &mut dyn ChainSource, wall_slot: Slot) -> Vec<FollowerOutput> {
         let mut out = Vec::new();
+        if self.refused {
+            return out;
+        }
         match self.poll(source, wall_slot, &mut out) {
             Ok(()) => {}
-            Err(Interrupted::Unavailable(reason)) => {
+            Err(Interrupted::Unavailable(reason) | Interrupted::TooLarge(reason)) => {
                 out.push(FollowerOutput::Status(ChainStatus::Unavailable { reason }));
             }
             Err(Interrupted::RolledBack(height)) => {
@@ -489,6 +571,11 @@ impl FollowerCore {
         }
 
         let horizon = self.ingest(source, target, out)?;
+        if let Some(reason) = self.check_deployment(source)? {
+            self.refused = true;
+            out.push(FollowerOutput::Refused(reason));
+            return Ok(());
+        }
         out.push(FollowerOutput::Status(ChainStatus::Healthy { horizon }));
         self.give_tip_view(horizon, out);
         let prepared = self.prepare(source, wall_slot, horizon, out);
@@ -498,6 +585,36 @@ impl FollowerCore {
         // view of the tip, after the inputs and whatever ended the pass.
         self.give_tip_view(horizon, out);
         prepared
+    }
+
+    /// Checks the parameters at the horizon against the rules of their
+    /// beacon and the source's network, when they are not those last
+    /// found to keep them. `Some` is why the deployment is refused.
+    fn check_deployment(
+        &mut self,
+        source: &mut dyn ChainSource,
+    ) -> Result<Option<String>, Interrupted> {
+        let Ok(parameters) = &self.parameters else {
+            return Ok(None);
+        };
+        let key = (
+            parameters.beacon.clone(),
+            parameters.cutoff_margin,
+            parameters.min_notice,
+        );
+        if self.checked.as_ref() == Some(&key) {
+            return Ok(None);
+        }
+        let refusal = match deployment_refusal(parameters, source.network()) {
+            Some(reason) => Some(reason),
+            None => source
+                .beacon_mismatch(&parameters.beacon)?
+                .map(|detail| BeaconError::DescriptorMismatch(detail).to_string()),
+        };
+        if refusal.is_none() {
+            self.checked = Some(key);
+        }
+        Ok(refusal)
     }
 
     /// Forgets everything read from the chain, to read it again from its
@@ -531,27 +648,59 @@ impl FollowerCore {
             Some(read) => (read.height, read.slot),
             None => (0, Slot(0)),
         };
-        let block = source.block_at(target)?;
-        if block.height != target {
-            return Err(malformed(format!(
-                "asked for the block at height {target} and given one at height {}",
-                block.height
-            )));
+        // The range is read in windows of heights: as one, until the
+        // source refuses a range as too large, and from then in windows
+        // that halve at each refusal down to one block. The horizon moves
+        // with each window read, so what was read stays read whatever the
+        // next window meets.
+        let mut took_in = false;
+        let read = self.ingest_windows(source, (after, floor), target, &mut took_in);
+        if took_in {
+            self.take_view(out);
         }
-        if block.slot < floor {
-            return Err(malformed(format!(
-                "the block at height {target} is in slot {}, before slot {} of the block at height {after}",
-                block.slot.0, floor.0
-            )));
-        }
-        if target > after {
-            if let Some((index, ingested)) = self.fetch(source, after, target, floor, block.slot)? {
-                self.index = index;
-                self.take_in(ingested, out);
+        read
+    }
+
+    /// [`ingest`](Self::ingest), window by window, from the block at the
+    /// height `after.0` in the slot `after.1`; `took_in` says whether a
+    /// window held a transaction for the index.
+    fn ingest_windows(
+        &mut self,
+        source: &mut dyn ChainSource,
+        (after, floor): (u64, Slot),
+        target: u64,
+        took_in: &mut bool,
+    ) -> Result<BlockRef, Interrupted> {
+        let mut from = after;
+        let mut floor = floor;
+        loop {
+            let width = self
+                .window
+                .map_or(target - from, |window| window.min(target - from));
+            let upto = from + width;
+            let block = confirmed_block(source, upto, from, floor)?;
+            if upto > from {
+                match self.fetch(source, from, upto, floor, block.slot) {
+                    Ok(Some((index, ingested))) => {
+                        self.index = index;
+                        self.take_in(ingested);
+                        *took_in = true;
+                    }
+                    Ok(None) => {}
+                    Err(Interrupted::TooLarge(_)) if width > 1 => {
+                        self.window = Some(width / 2);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
+            self.horizon = Some(block);
+            if upto == target {
+                return Ok(block);
+            }
+            from = upto;
+            floor = block.slot;
         }
-        self.horizon = Some(block);
-        Ok(block)
     }
 
     /// Fetches the transactions of the blocks above `after` up to `upto`
@@ -608,7 +757,7 @@ impl FollowerCore {
 
     /// Takes transactions that were applied to the index into everything
     /// else the follower holds.
-    fn take_in(&mut self, ingested: Vec<Ingested>, out: &mut Vec<FollowerOutput>) {
+    fn take_in(&mut self, ingested: Vec<Ingested>) {
         // Every transaction read from here on lies after the cutoff of
         // every epoch given: an epoch is given only once the horizon's slot
         // is after its cutoff, and no transaction is taken in a slot before
@@ -621,7 +770,11 @@ impl FollowerCore {
             }
         }
         self.pending.extend(ingested);
+    }
 
+    /// Takes the registries at the horizon as they are now: the addresses,
+    /// if they changed, and the parameters.
+    fn take_view(&mut self, out: &mut Vec<FollowerOutput>) {
         match self.index.view() {
             Ok(view) => {
                 let addresses = addresses(&view);
@@ -1166,13 +1319,16 @@ pub const READER_STOPPED: &str = "the chain reader stopped";
 /// once: a status that holds over many polls is pushed at every one of
 /// them, and a node takes a status it holds already as that one.
 ///
-/// The future completes only if a poll panics. The follower and its
-/// source are lost then; the loop pushes
+/// The future completes if a poll panics, with `None`. The follower and
+/// its source are lost then; the loop pushes
 /// [`ChainStatus::Unavailable`] with the reason [`READER_STOPPED`], once,
 /// and ends, so that the node holds its epoch and then stops as it does
-/// with any reader that is away. Otherwise the loop is a producer of a
-/// node ([`Node::spawn_producer`](crate::Node::spawn_producer)), which
-/// ends it when the node goes.
+/// with any reader that is away. It completes as well when the follower
+/// refuses the deployment ([`FollowerOutput::Refused`]), with the reason,
+/// after it handed over what came before; whoever runs the node stops it
+/// then. Otherwise the loop is a producer of a node
+/// ([`Node::spawn_producer`](crate::Node::spawn_producer)), which ends it
+/// when the node goes.
 pub async fn follower_loop(
     queue: EventQueue,
     core: FollowerCore,
@@ -1180,7 +1336,7 @@ pub async fn follower_loop(
     clock: SlotClock,
     wall: Arc<dyn WallClock>,
     book: AddressBook,
-) {
+) -> Option<String> {
     let interval = core.config.poll_interval.max(SHORTEST_POLL_INTERVAL);
     let mut reader = (core, source);
     let mut told = Told::default();
@@ -1211,11 +1367,18 @@ pub async fn follower_loop(
                         reason: READER_STOPPED.to_owned(),
                     }));
                 }
-                return;
+                return None;
             }
         };
         told.log(&outputs);
+        let refused = outputs.iter().find_map(|output| match output {
+            FollowerOutput::Refused(reason) => Some(reason.clone()),
+            _ => None,
+        });
         hand_over(outputs, &book, |event| queue.push(event));
+        if refused.is_some() {
+            return refused;
+        }
         tokio::time::sleep(interval).await;
     }
 }
@@ -1233,6 +1396,8 @@ fn hand_over(outputs: Vec<FollowerOutput>, book: &AddressBook, mut push: impl Fn
             FollowerOutput::Status(status) => push(Event::ChainStatus(status)),
             FollowerOutput::Addresses(addresses) => book.replace_horizon(addresses),
             FollowerOutput::SnapshotKeys(keys) => book.set_snapshot_keys(keys),
+            // The loop ends on it before it hands anything over.
+            FollowerOutput::Refused(_) => {}
         }
     }
 }
@@ -1300,6 +1465,13 @@ impl Told {
                     nodes = inputs.snapshot.nodes.len(),
                     topics = inputs.snapshot.topics.len(),
                     "the inputs of an epoch were read from the chain",
+                ),
+                FollowerOutput::Refused(reason) => tracing::error!(
+                    target: "pubsub_node::chain",
+                    event = "deployment_refused",
+                    reason = %reason,
+                    "the deployment's parameters are not ones this node takes part under; \
+                     the node stops",
                 ),
                 FollowerOutput::Tip(_)
                 | FollowerOutput::Addresses(_)

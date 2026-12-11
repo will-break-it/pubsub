@@ -41,8 +41,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::chain::{
-    follower_loop, AddressBook, ChainError, ChainSource, CipRules, DeploymentConfig, DevnetChain,
-    Durability, FollowerConfig, FollowerCore,
+    follower_loop, AddressBook, ChainError, ChainSource, CipRules, CrossChecked, DeploymentConfig,
+    DevnetChain, Durability, FollowerConfig, FollowerCore,
 };
 use crate::config::{ChainSection, ControlAddr, DevnetClockKind, NodeConfig};
 use crate::control::{
@@ -52,7 +52,7 @@ use crate::control::{
 use crate::crypto::keyfile::{self, KeyFileError};
 #[cfg(feature = "indexer")]
 use crate::epoch::DEFAULT_TICK_PERIOD;
-use crate::epoch::{slot_ticker, SlotClock, SystemClock, WallClock};
+use crate::epoch::{slot_ticker, LedgerNonceSource, SlotClock, SystemClock, WallClock};
 use crate::network::tcp::{TcpConfig, TcpNetwork, TransportError};
 use crate::network::TransportStats;
 use crate::recovery::persist::{
@@ -314,6 +314,11 @@ pub enum StopReason {
     /// The node's event loop ended by itself. No `Terminated` notice can
     /// be sent: the loop that would send them is gone.
     EventLoopStopped,
+    /// The deployment's parameters, as the chain reader found them, are
+    /// not ones the node takes part under
+    /// ([`RunningNode::refusal`]): the operator runs it on another
+    /// deployment or another network.
+    DeploymentRefused,
 }
 
 impl StopReason {
@@ -323,6 +328,7 @@ impl StopReason {
         match self {
             Self::Signal | Self::StdinClosed | Self::ControlRequest => crate::cli::EXIT_OK,
             Self::EventLoopStopped => crate::cli::EXIT_FAILURE,
+            Self::DeploymentRefused => crate::cli::EXIT_USAGE,
         }
     }
 }
@@ -352,6 +358,10 @@ pub struct ChainParts {
     pub wall: Arc<dyn WallClock>,
     /// The least time between two readings of that clock.
     pub tick_period: Duration,
+    /// Where the ledger epoch nonces are read, for a deployment whose
+    /// beacon is the ledger's: the indexer, or both of two. `None` for a
+    /// devnet, which has no ledger epochs.
+    pub nonces: Option<Box<dyn LedgerNonceSource>>,
 }
 
 /// A node that runs: the node, its transport and its local interface.
@@ -363,6 +373,8 @@ pub struct RunningNode {
     control: ControlAddr,
     starting: Arc<AtomicBool>,
     terminate: signals::Terminate,
+    /// Why the chain reader refused the deployment, once it did.
+    refused: tokio::sync::watch::Receiver<Option<String>>,
 }
 
 impl RunningNode {
@@ -441,7 +453,16 @@ impl RunningNode {
             () = stdin => StopReason::StdinClosed,
             () = self.server.shutdown_requested() => StopReason::ControlRequest,
             () = self.node.stopped() => StopReason::EventLoopStopped,
+            () = refused(&mut self.refused) => StopReason::DeploymentRefused,
         }
+    }
+
+    /// Why the chain reader refused the deployment, if it did
+    /// ([`StopReason::DeploymentRefused`]). The reason names no path and
+    /// no value of the configuration.
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        self.refused.borrow().clone()
     }
 
     /// Stops the node: the local interface accepts nothing more and
@@ -541,30 +562,46 @@ fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
                 source: Box::new(source),
                 wall,
                 tick_period: DEVNET_TICK_PERIOD,
+                nonces: None,
             })
         }
-        ChainSection::Koios {
-            secondary_url: Some(_),
-            ..
-        } => Err(RuntimeError::Unsupported(
-            "chain.indexer_url_secondary is not supported by this version: the node \
-             reads one indexer; leave the key out",
-        )),
         #[cfg(feature = "indexer")]
-        ChainSection::Koios { url, token_env, .. } => {
-            let mut koios = crate::chain::KoiosConfig::new(
-                url.clone(),
-                config.deployment.network_magic.unwrap_or_default(),
-            );
-            if let Some(name) = token_env {
-                let token = std::env::var(name).map_err(|_| RuntimeError::TokenEnv)?;
-                koios.bearer_token = Some(token);
-            }
-            let source = crate::chain::KoiosClient::new(koios)?;
+        ChainSection::Koios {
+            url,
+            secondary_url,
+            token_env,
+            ..
+        } => {
+            let client = |url: &String| {
+                let mut koios = crate::chain::KoiosConfig::new(
+                    url.clone(),
+                    config.deployment.network_magic.unwrap_or_default(),
+                );
+                if let Some(name) = token_env {
+                    let token = std::env::var(name).map_err(|_| RuntimeError::TokenEnv)?;
+                    koios.bearer_token = Some(token);
+                }
+                Ok::<_, RuntimeError>(crate::chain::KoiosClient::new(koios)?)
+            };
+            let first = client(url)?;
+            // A clone shares the genesis it read: one answers for the
+            // chain, the other for the nonces.
+            let (source, nonces): (Box<dyn ChainSource>, Box<dyn LedgerNonceSource>) =
+                match secondary_url {
+                    Some(secondary) => {
+                        let second = client(secondary)?;
+                        (
+                            Box::new(CrossChecked::new(first.clone(), second.clone())),
+                            Box::new(CrossChecked::new(first, second)),
+                        )
+                    }
+                    None => (Box::new(first.clone()), Box::new(first)),
+                };
             Ok(ChainParts {
-                source: Box::new(source),
+                source,
                 wall: Arc::new(SystemClock),
                 tick_period: DEFAULT_TICK_PERIOD,
+                nonces: Some(nonces),
             })
         }
         #[cfg(not(feature = "indexer"))]
@@ -742,21 +779,28 @@ pub async fn start_with(
         prepare_ahead: 1,
     };
     let anchored = Arc::clone(&starting);
+    let (refusal, refused) = tokio::sync::watch::channel(None);
     node.spawn_producer(move |queue| async move {
         let ChainParts {
             source,
             wall,
             tick_period,
+            nonces,
         } = chain;
         let Some((source, clock)) = anchor(source, poll_interval).await else {
             return;
         };
         anchored.store(false, Ordering::Release);
-        let core = FollowerCore::new(follower, Arc::new(CipRules), None);
-        tokio::join!(
-            slot_ticker(queue.clone(), clock, Arc::clone(&wall), tick_period),
-            follower_loop(queue, core, source, clock, wall, book),
-        );
+        let core = FollowerCore::new(follower, Arc::new(CipRules), nonces);
+        // A reader that refused the deployment tells whoever waits on the
+        // node, which stops it; the ticker goes on until then.
+        let ticker = slot_ticker(queue.clone(), clock, Arc::clone(&wall), tick_period);
+        let follow = async move {
+            if let Some(reason) = follower_loop(queue, core, source, clock, wall, book).await {
+                refusal.send_replace(Some(reason));
+            }
+        };
+        tokio::join!(ticker, follow);
     });
 
     Ok(RunningNode {
@@ -767,7 +811,16 @@ pub async fn start_with(
         control,
         starting,
         terminate,
+        refused,
     })
+}
+
+/// Waits until the chain reader refused the deployment; forever if it
+/// never does, or if the sender went without a word.
+async fn refused(watch: &mut tokio::sync::watch::Receiver<Option<String>>) {
+    if watch.wait_for(Option::is_some).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Reads a secret key file; `setting` names it in a refusal.

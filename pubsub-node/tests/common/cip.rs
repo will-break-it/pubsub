@@ -667,8 +667,11 @@ impl World {
         );
         let book = AddressBook::default();
         let loop_book = book.clone();
-        node.spawn_producer(move |queue| {
-            pubsub_node::chain::follower_loop(queue, core, source, clock, wall, loop_book)
+        node.spawn_producer(move |queue| async move {
+            let refused =
+                pubsub_node::chain::follower_loop(queue, core, source, clock, wall, loop_book)
+                    .await;
+            assert_eq!(refused, None, "the deployment of these tests is refused");
         });
 
         self.members.push(Member {

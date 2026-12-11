@@ -79,11 +79,13 @@ fn cutoff_of(epoch: u64) -> u64 {
 /// determined 100 slots before its ledger epoch. Epoch 3 starts at slot
 /// 2000 and epochs last 100 slots, so epochs 3 to 12 start in ledger
 /// epoch 12 and share the cutoff `2000 − 100 − 80 = 1820`; epoch 13 starts
-/// in ledger epoch 13 and has the cutoff 2820.
+/// in ledger epoch 13 and has the cutoff 2820. The least notice is the
+/// longest lead of a cutoff, `999 + 100 + 80`.
 fn ledger_parameters() -> ParametersDatum {
     ParametersDatum {
         anchor_slot: Slot(2000),
         cutoff_margin: 80,
+        min_notice: 1179,
         beacon: BeaconSource::LedgerEpochNonce {
             zero_epoch: 10,
             zero_slot: 0,
@@ -303,6 +305,14 @@ struct Script {
     /// Changes the block of an answer.
     rewrite_block: Option<RewriteBlock>,
     answers: usize,
+    /// A range of transactions with more than this many is refused as
+    /// too large, as the indexer reader refuses one.
+    most_txs: Option<usize>,
+    /// The ranges refused as too large, `(after, upto)`.
+    too_large: Vec<(u64, u64)>,
+    /// What the source finds a beacon's descriptor to differ in from its
+    /// network.
+    mismatch: Option<String>,
 }
 
 const AWAY: &str = "the source is away";
@@ -413,12 +423,20 @@ impl ChainSource for Source {
         self.ask(asked, Question::Transactions)?;
         let txs = self.chain().transactions(watched, after, upto)?;
         let mut script = self.script();
+        if script.most_txs.is_some_and(|most| txs.len() > most) {
+            script.too_large.push((after, upto));
+            return Err(ChainError::RangeTooLarge { after, upto });
+        }
         let before = script.answers;
         script.answers += 1;
         Ok(match &mut script.rewrite_txs {
             Some(rewrite) => rewrite(before, txs),
             None => txs,
         })
+    }
+
+    fn beacon_mismatch(&mut self, _beacon: &BeaconSource) -> Result<Option<String>, ChainError> {
+        Ok(self.script().mismatch.clone())
     }
 
     fn ensure_block_after(&mut self, slot: Slot) -> Result<(), ChainError> {
@@ -454,6 +472,7 @@ enum Seen {
     Status(ChainStatus),
     Addresses(BTreeMap<PublicKey, Vec<Endpoint>>),
     Keys(BTreeSet<PublicKey>),
+    Refused(String),
 }
 
 fn seen(outputs: &[FollowerOutput]) -> Vec<Seen> {
@@ -479,6 +498,7 @@ fn seen(outputs: &[FollowerOutput]) -> Vec<Seen> {
             FollowerOutput::Status(status) => Seen::Status(status.clone()),
             FollowerOutput::Addresses(addresses) => Seen::Addresses(addresses.clone()),
             FollowerOutput::SnapshotKeys(keys) => Seen::Keys((**keys).clone()),
+            FollowerOutput::Refused(reason) => Seen::Refused(reason.clone()),
         })
         .collect()
 }
@@ -706,6 +726,219 @@ impl World {
     fn poll_told(&mut self, slot: u64) -> Vec<Seen> {
         seen(&self.core.step(&mut self.source, Slot(slot)))
     }
+}
+
+// ---- a deployment the node does not take part in -------------------------------------
+
+/// A follower on `network` of a chain whose first block deploys with
+/// `parameters`, polled once in slot 950.
+fn first_poll(network: NetworkKind, parameters: &ParametersDatum) -> (World, Vec<Seen>) {
+    let mut world = World::with(Source::new(network), config(0, 1), Arc::new(CipRules));
+    world.block(900, vec![genesis_with(parameters)]);
+    let seen = world.poll_at(950);
+    (world, seen)
+}
+
+fn refused(seen: &[Seen]) -> Option<&str> {
+    match seen.last() {
+        Some(Seen::Refused(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
+// The deployments of these tests are taken: the deterministic beacon on
+// a devnet, and the ledger's with a margin at its floor's side and a
+// least notice equal to the longest lead of a cutoff.
+#[test]
+fn the_deployments_of_these_tests_are_taken() {
+    let cardano = NetworkKind::Cardano { magic: 2 };
+    for (network, parameters) in [
+        (NetworkKind::Devnet, parameters()),
+        (cardano, ledger_parameters()),
+        (
+            NetworkKind::Devnet,
+            ParametersDatum {
+                min_notice: 15,
+                ..parameters()
+            },
+        ),
+    ] {
+        let (_, seen) = first_poll(network, &parameters);
+        assert_eq!(refused(&seen), None, "{parameters:?}");
+    }
+}
+
+// A deployment whose parameters break a rule of the beacon, or whose
+// descriptor is not the network's, is refused at the first poll that
+// reads them: last, after what came before, and nothing is asked again.
+#[test]
+fn a_deployment_that_breaks_a_rule_of_its_beacon_is_refused() {
+    let cardano = NetworkKind::Cardano { magic: 2 };
+    let cases = [
+        // The deterministic beacon on a Cardano network.
+        (cardano, parameters(), "devnet only"),
+        // A margin below ⌈3 · 100 / 4⌉ = 75.
+        (
+            cardano,
+            ParametersDatum {
+                cutoff_margin: 74,
+                min_notice: 1173,
+                ..ledger_parameters()
+            },
+            "below the least this beacon allows, 75",
+        ),
+        // A least notice below the longest lead, under either source.
+        (
+            cardano,
+            ParametersDatum {
+                min_notice: 1178,
+                ..ledger_parameters()
+            },
+            "1179 slots",
+        ),
+        (
+            NetworkKind::Devnet,
+            ParametersDatum {
+                min_notice: 14,
+                ..parameters()
+            },
+            "15 slots",
+        ),
+    ];
+    for (network, parameters, says) in cases {
+        let (mut world, seen) = first_poll(network, &parameters);
+        let reason = refused(&seen).unwrap_or_else(|| panic!("{parameters:?}: {seen:?}"));
+        assert!(reason.contains(says), "{reason}");
+        assert!(!seen.iter().any(|seen| matches!(seen, Seen::Inputs { .. })));
+        world.source.asked();
+        assert_eq!(world.poll_at(1_500), Vec::new());
+        assert_eq!(world.source.asked(), Vec::new());
+    }
+
+    // A descriptor the source finds is not its network's.
+    let world = World::with(Source::new(cardano), config(0, 1), Arc::new(CipRules));
+    world.source.script().mismatch = Some("a ledger epoch of 1000 slots".to_owned());
+    let mut world = world;
+    world.block(900, vec![genesis_with(&ledger_parameters())]);
+    let seen = world.poll_at(950);
+    let reason = refused(&seen).expect("refused");
+    assert!(reason.contains("inconsistent with the network"), "{reason}");
+    assert!(reason.contains("a ledger epoch of 1000 slots"), "{reason}");
+}
+
+// ---- ranges the source refuses as too large -----------------------------------------
+
+/// A deployed chain with a registration in each of the blocks 2 to 9.
+fn dense_world() -> World {
+    let world = World::deployed();
+    for n in 2..10_u8 {
+        world.block(
+            900 + 10 * u64::from(n),
+            vec![tx(0x30 + n)
+                .signed()
+                .node(&registration(n, vec![endpoint(n, 3000)]))],
+        );
+    }
+    world
+}
+
+/// The ranges of transactions asked for since the last call, `(after,
+/// upto)`.
+fn ranges(source: &Source) -> Vec<(u64, u64)> {
+    source
+        .fetches()
+        .into_iter()
+        .filter_map(|asked| match asked {
+            Asked::Transactions { after, upto, .. } => Some((after, upto)),
+            _ => None,
+        })
+        .collect()
+}
+
+// A source that answers no range with more than two transactions has the
+// whole history read in windows that halve at each refusal, from height
+// 0: what the follower makes of it is what it makes of the same chain
+// read at once. On the next poll no window is wider than the one last
+// answered, so no range is asked for again that the source refused.
+#[test]
+fn a_range_the_source_refuses_as_too_large_is_read_in_halved_windows() {
+    let mut reference = dense_world();
+    let whole = reference.poll_at(1_000);
+    let mut world = reference.second(0, 1);
+    world.source.asked();
+    world.source.script().most_txs = Some(2);
+
+    assert_eq!(world.poll_told(1_000), whole);
+    let asked = ranges(&world.source);
+    let refused = std::mem::take(&mut world.source.script().too_large);
+    assert_eq!(
+        refused.first(),
+        Some(&(0, 9)),
+        "the first range is the whole"
+    );
+    assert!(refused.iter().all(|range| asked.contains(range)));
+    // What was answered covers the history once, in order.
+    let answered: Vec<(u64, u64)> = asked
+        .iter()
+        .filter(|range| !refused.contains(range))
+        .copied()
+        .collect();
+    // A range is asked for twice where its answer named the registries
+    // (`the_range_that_names_the_registries_is_fetched_again_with_them`).
+    let mut from = 0;
+    let mut last = None;
+    for range in &answered {
+        assert!(range.0 == from || Some(range) == last, "{answered:?}");
+        from = range.1;
+        last = Some(range);
+    }
+    assert_eq!(from, 9);
+    assert_eq!(
+        addresses_of(world.core.registries()),
+        addresses_of(reference.core.registries())
+    );
+
+    // The next blocks are read in windows no wider than half the last
+    // refused.
+    let (after, upto) = *refused.last().expect("a refusal");
+    let width = (upto - after) / 2;
+    for n in 10..14_u8 {
+        world.block(
+            900 + 10 * u64::from(n),
+            vec![tx(0x30 + n)
+                .signed()
+                .node(&registration(n, vec![endpoint(n, 3000)]))],
+        );
+    }
+    world.poll_told(1_100);
+    assert!(world.source.script().too_large.is_empty());
+    assert!(ranges(&world.source)
+        .iter()
+        .all(|(after, upto)| upto - after <= width));
+}
+
+// After a deep rollback the chain is read again from height 0, in the
+// windows the source answers.
+#[test]
+fn after_a_deep_rollback_the_history_is_read_again_in_windows() {
+    let mut world = dense_world();
+    world.source.script().most_txs = Some(2);
+    world.poll_at(1_000);
+    let read = addresses_of(world.core.registries());
+    world.source.chain().rollback_to(8);
+    let b9 = world.block(995, Vec::new());
+    world.source.asked();
+    world.source.script().too_large.clear();
+
+    let seen = world.poll();
+    assert_eq!(seen.first(), Some(&rolled_back(9)));
+    assert!(seen.contains(&healthy(b9)));
+    let asked = ranges(&world.source);
+    assert_eq!(asked.first().map(|(after, _)| *after), Some(0));
+    assert!(world.source.script().too_large.is_empty());
+    let mut without_nine = read;
+    without_nine.remove(&key(9));
+    assert_eq!(addresses_of(world.core.registries()), without_nine);
 }
 
 // ---- the horizon and the confirmation depth ---------------------------------------
@@ -1653,24 +1886,26 @@ fn a_nonce_source_that_does_not_answer_is_the_chain_being_unavailable() {
     assert_eq!(epochs_given(&world.poll()), vec![3, 4]);
 }
 
+// Since WP38 the deployment is refused, where it had no epoch before
+// (`deviations.md`, W38-3): the follower says why, last, and asks
+// nothing more.
 #[test]
-fn a_deployment_with_the_test_beacon_off_a_devnet_has_no_epoch() {
+fn a_deployment_with_the_test_beacon_off_a_devnet_is_refused() {
     let mut world = World::with(
         Source::new(NetworkKind::Cardano { magic: 2 }),
         config(0, 1),
         Arc::new(CipRules),
     );
     world.block(900, vec![genesis()]);
-    let b2 = world.block(986, Vec::new());
+    world.block(986, Vec::new());
     assert_eq!(
         world.poll_at(1050),
         vec![
             Seen::Addresses(genesis_addresses()),
-            healthy(b2),
-            unreadable(3)
+            Seen::Refused(BeaconError::TestBeaconOffDevnet.to_string()),
         ],
     );
-    assert_eq!(world.poll(), vec![healthy(b2), unreadable(3)]);
+    assert_eq!(world.poll(), Vec::new());
 }
 
 #[test]
@@ -2611,6 +2846,7 @@ proptest! {
                         prop_assert_eq!(epoch.get(), 0);
                     }
                     Seen::Status(other) => prop_assert!(false, "{other:?}"),
+                    Seen::Refused(reason) => prop_assert!(false, "{reason}"),
                     Seen::Addresses(addresses) => book = addresses.clone(),
                     Seen::Inputs { epoch, snapshot, eta, .. } => {
                         prop_assert!(given.insert(*epoch), "epoch {} given twice", epoch);
@@ -3431,6 +3667,7 @@ proptest! {
                     | Seen::Addresses(_)
                     | Seen::Keys(_) => {}
                     Seen::Status(other) => prop_assert!(false, "{other:?}"),
+                    Seen::Refused(reason) => prop_assert!(false, "{reason}"),
                 }
             }
             Ok(())

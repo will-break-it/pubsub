@@ -113,6 +113,9 @@ pub async fn serve(config: NodeConfig, exit_on_stdin_eof: bool, out: &mut impl W
         "the node runs; it takes part once the chain's clock is read"
     );
     let reason = node.wait(exit_on_stdin_eof).await;
+    if let Some(refusal) = node.refusal() {
+        eprintln!("pubsub-node: the deployment is refused: {refusal}");
+    }
     match reason {
         StopReason::EventLoopStopped => tracing::error!(
             target: "pubsub_node::runtime",
@@ -146,6 +149,7 @@ const fn reason_name(reason: StopReason) -> &'static str {
         StopReason::StdinClosed => "stdin_closed",
         StopReason::ControlRequest => "control_request",
         StopReason::EventLoopStopped => "event_loop_stopped",
+        StopReason::DeploymentRefused => "deployment_refused",
     }
 }
 

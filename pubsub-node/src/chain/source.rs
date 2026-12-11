@@ -15,6 +15,7 @@
 //!
 //! [`RegistryIndex`]: super::index::RegistryIndex
 
+use super::datum::BeaconSource;
 use super::types::{BlockRef, ChainTx, ClockAnchor, Hash28, NetworkKind, Slot};
 
 /// Why a chain source could not answer.
@@ -83,6 +84,16 @@ pub trait ChainSource: Send + 'static {
         after: u64,
         upto: u64,
     ) -> Result<Vec<ChainTx>, ChainError>;
+
+    /// Whether the descriptor of a beacon does not describe the network
+    /// this source reads: `Some` with what differs. A source that knows
+    /// nothing of the network's ledger epochs, a devnet or a chain in
+    /// memory, finds nothing ([`BeaconError::DescriptorMismatch`]).
+    ///
+    /// [`BeaconError::DescriptorMismatch`]: crate::epoch::BeaconError::DescriptorMismatch
+    fn beacon_mismatch(&mut self, _beacon: &BeaconSource) -> Result<Option<String>, ChainError> {
+        Ok(None)
+    }
 
     /// Asks the source to bring about a block with a slot after `slot`, if
     /// it can do so itself, so that everything up to `slot` is final. A

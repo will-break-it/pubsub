@@ -35,7 +35,7 @@ struct Driven {
     reference: World,
     book: AddressBook,
     rx: EventReceiver,
-    task: JoinHandle<()>,
+    task: JoinHandle<Option<String>>,
 }
 
 /// Starts the loop over a follower that has read nothing, on the chain
@@ -419,4 +419,24 @@ async fn a_poll_that_panics_is_said_once_and_ends_the_loop() {
     // Nothing after it, and the loop has let go of the queue.
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     assert!(task.is_finished());
+}
+
+// A follower that refuses the deployment ends the loop with the reason,
+// after it handed over what came before: the addresses are in the book.
+#[tokio::test(start_paused = true)]
+async fn a_refused_deployment_ends_the_loop_with_the_reason() {
+    let world = World::with(
+        Source::new(NetworkKind::Cardano { magic: 2 }),
+        config(0, 1),
+        Arc::new(CipRules),
+    );
+    world.block(900, vec![genesis()]);
+    world.wall_to(950);
+    let mut driven = drive(world, config(0, 1));
+    let refused = tokio::time::timeout(Duration::from_secs(60), &mut driven.task)
+        .await
+        .expect("the loop ends")
+        .expect("without a panic");
+    assert_eq!(refused, Some(BeaconError::TestBeaconOffDevnet.to_string()));
+    assert!(driven.book.is_registered(&peer(1)));
 }
