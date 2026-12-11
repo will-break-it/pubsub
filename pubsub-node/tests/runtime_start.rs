@@ -311,6 +311,7 @@ struct Withheld {
     chain: DevnetChain,
     let_go: Arc<AtomicBool>,
     refused: Arc<AtomicU64>,
+    asked: Arc<tokio::sync::Notify>,
 }
 
 impl ChainSource for Withheld {
@@ -323,6 +324,7 @@ impl ChainSource for Withheld {
             return self.chain.clock_anchor();
         }
         self.refused.fetch_add(1, Ordering::SeqCst);
+        self.asked.notify_one();
         Err(ChainError::Unavailable("withheld by the test".to_owned()))
     }
 
@@ -356,6 +358,7 @@ async fn while_the_clock_anchor_is_unavailable_the_node_is_starting_and_answers(
     let mut devnet = Devnet::new();
     let let_go = Arc::new(AtomicBool::new(false));
     let refused = Arc::new(AtomicU64::new(0));
+    let asked = Arc::new(tokio::sync::Notify::new());
     let wall: Arc<dyn WallClock> = Arc::new(SystemClock);
     let chain = DevnetChain::open(&devnet.chain_dir(), Arc::clone(&wall), Durability::NoSync)
         .expect("the devnet opens");
@@ -367,6 +370,7 @@ async fn while_the_clock_anchor_is_unavailable_the_node_is_starting_and_answers(
                     chain,
                     let_go: Arc::clone(&let_go),
                     refused: Arc::clone(&refused),
+                    asked: Arc::clone(&asked),
                 }),
                 wall,
                 tick_period: DEVNET_TICK_PERIOD,
@@ -378,14 +382,13 @@ async fn while_the_clock_anchor_is_unavailable_the_node_is_starting_and_answers(
     .expect("the node starts without the anchor");
 
     // Three refusals at least: the node has asked again, and waits.
-    let asked = tokio::time::timeout(PATIENCE, async {
+    let again = tokio::time::timeout(PATIENCE, async {
         while refused.load(Ordering::SeqCst) < 3 {
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            asked.notified().await;
         }
     })
     .await;
-    assert!(asked.is_ok(), "the node asks for the anchor again");
+    assert!(again.is_ok(), "the node asks for the anchor again");
     assert!(node.is_starting());
     let mut client = client(&node).await;
     let hello = client.hello().await.expect("the interface answers hello");
@@ -720,16 +723,27 @@ async fn the_node_keeps_no_list_of_received_deliveries() {
 #[test]
 fn each_runtime_error_maps_to_its_exit_code() {
     let io = || std::io::Error::from(std::io::ErrorKind::Other);
-    let usage = [
-        RuntimeError::Key {
-            setting: "node.key_file".to_owned(),
-            source: keyfile::read_secret(Path::new("/nonexistent/key")).expect_err("no file"),
-        },
+    let no_key = keyfile::read_secret(Path::new("/nonexistent/key")).expect_err("no file");
+    let strategy = pubsub_node::NodeStrategies::cip(pubsub_node::CipStrategyParams {
+        self_id: pubsub_node::PeerId::new(pubsub_node::Signer::public_key(&signer(0))),
+        pick_count: 0,
+        admission_budget: 1,
+        selection_secret: [0; 32],
+    })
+    .err()
+    .expect("a pick count of 0 is refused");
+    let mut usage = vec![
+        RuntimeError::key("node.key_file", &no_key),
         RuntimeError::ControlDirectoryOpen { mode: 0o755 },
         RuntimeError::DataDirOpen { mode: 0o755 },
         RuntimeError::TokenEnv,
         RuntimeError::Unsupported("not built"),
+        RuntimeError::Strategy(strategy),
     ];
+    #[cfg(feature = "indexer")]
+    usage.push(RuntimeError::Indexer(
+        pubsub_node::chain::KoiosConfigError::Scheme,
+    ));
     for error in usage {
         assert_eq!(error.exit_code(), 2, "{error}");
     }
@@ -740,33 +754,81 @@ fn each_runtime_error_maps_to_its_exit_code() {
             what: "cannot be created",
             source: io(),
         },
-        RuntimeError::Chain {
-            source: ChainError::Io(io()),
+        RuntimeError::ControlSocket {
+            what: "cannot be removed",
+            source: io(),
         },
+        RuntimeError::chain(&ChainError::Io(io())),
+        RuntimeError::transport(&pubsub_node::TransportError::UnsupportedIdentity),
+        RuntimeError::Node(pubsub_node::NodeError::VerifierNotEd25519),
+        RuntimeError::Control(pubsub_node::control::ControlError::SocketExists),
     ];
     for error in failure {
         assert_eq!(error.exit_code(), 1, "{error}");
     }
-    assert_eq!(StopReason::Signal.exit_code(), 0);
-    assert_eq!(StopReason::StdinClosed.exit_code(), 0);
+    for (reason, code) in [
+        (StopReason::Signal, 0),
+        (StopReason::StdinClosed, 0),
+        (StopReason::ControlRequest, 0),
+        (StopReason::EventLoopStopped, 1),
+    ] {
+        assert_eq!(reason.exit_code(), code, "{reason:?}");
+    }
 }
 
-// No refusal of the runtime repeats a path of the configuration.
+// No refusal of the runtime repeats a path or an address of the
+// configuration, in its message, its debug form or its sources.
 #[test]
 fn a_refusal_names_the_setting_and_not_its_path() {
     let path = Path::new("/a/secret/place/node.sk");
-    let error = RuntimeError::Key {
-        setting: "node.key_file".to_owned(),
-        source: keyfile::read_secret(path).expect_err("no file"),
+    let chain = ChainError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "/a/secret/place/chain.log: not found",
+    ));
+    let bind = pubsub_node::TransportError::Bind {
+        addr: "10.9.8.7:6543".parse().expect("an address"),
+        source: std::io::Error::from(std::io::ErrorKind::AddrInUse),
     };
-    let text = error.to_string();
-    assert!(text.starts_with("node.key_file: "), "{text}");
-    assert!(!text.contains("secret"), "{text}");
-    let chain = RuntimeError::Chain {
-        source: ChainError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "/a/secret/place/chain.log: not found",
-        )),
-    };
-    assert!(!chain.to_string().contains("secret"), "{chain}");
+    let errors = [
+        RuntimeError::key(
+            "node.key_file",
+            &keyfile::read_secret(path).expect_err("no file"),
+        ),
+        RuntimeError::chain(&chain),
+        RuntimeError::transport(&bind),
+    ];
+    for error in errors {
+        let mut shown = vec![error.to_string(), format!("{error:?}")];
+        let mut source = std::error::Error::source(&error);
+        while let Some(inner) = source {
+            shown.push(inner.to_string());
+            source = inner.source();
+        }
+        for text in shown {
+            assert!(
+                !text.contains("secret") && !text.contains("10.9.8.7"),
+                "{text}"
+            );
+        }
+    }
+    let key = RuntimeError::key(
+        "node.key_file",
+        &keyfile::read_secret(path).expect_err("no file"),
+    );
+    assert!(key.to_string().starts_with("node.key_file: "), "{key}");
+}
+
+// A recovery that keeps state on disk is not built in this version: a
+// file that asks for one is refused, rather than run without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persistence_the_version_does_not_have_is_refused() {
+    let devnet = Devnet::new();
+    let mut config = devnet.config(0);
+    config.recovery.persistence = pubsub_node::PersistenceMode::TrackerOnly;
+    let refused = runtime::start(config).await;
+    assert!(
+        matches!(refused, Err(RuntimeError::Unsupported(_))),
+        "{:?}",
+        refused.err()
+    );
 }

@@ -594,7 +594,7 @@ mod run {
     use pubsub_node::crypto::keyfile::write_new_secret;
     use pubsub_node::Ed25519Signer;
 
-    use super::{run, stderr, stdout};
+    use super::{binary, run, run_in, stderr, stdout, PATIENCE};
 
     /// A devnet in `root` and the configuration file of one node on it,
     /// whose key file is written if `with_key`. Returns the file's path.
@@ -701,5 +701,66 @@ beacon_bias_bits = 0
         let err = stderr(&output);
         assert!(err.contains("node.key_file: "), "{err}");
         assert!(!err.contains("node.sk"), "{err}");
+    }
+
+    // A configuration named by a relative path makes relative paths of
+    // the node; the start-up line names the socket by an absolute one.
+    #[test]
+    fn the_start_up_line_names_the_socket_by_an_absolute_path() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        node_files(root.path(), true);
+        let output = run_in(
+            &root.path().join("node"),
+            &["run", "--config", "node.toml", "--exit-on-stdin-eof"],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let line: serde_json::Value =
+            serde_json::from_str(stdout(&output).trim_end()).expect("JSON");
+        let control = line["control"].as_str().expect("text");
+        let path = control.strip_prefix("unix:").expect("a Unix socket");
+        assert!(Path::new(path).is_absolute(), "{control}");
+    }
+
+    // A SIGTERM sent as soon as the start-up line is read is a graceful
+    // stop: exit code 0, and the socket is removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_sigterm_right_after_the_start_up_line_stops_the_node_gracefully() {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let config = node_files(root.path(), true);
+        let mut child = binary()
+            .args(["run", "--config", &config])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the node starts");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("its output"))
+            .read_line(&mut line)
+            .expect("the start-up line");
+        assert!(line.starts_with('{'), "{line}");
+        let killed = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(killed.success());
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("the child can be waited for") {
+                break status;
+            }
+            if started.elapsed() > PATIENCE {
+                child.kill().expect("the child is stopped");
+                panic!("the node did not stop on SIGTERM");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(status.code(), Some(0), "{status:?}");
+        assert!(!root.path().join("node/data/control.sock").exists());
     }
 }

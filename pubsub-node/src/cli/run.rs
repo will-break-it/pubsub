@@ -11,12 +11,13 @@
 //!
 //! Logs go to standard error. The node stops gracefully on `SIGINT`,
 //! `SIGTERM`, a `shutdown` request on its local interface, and, with
-//! `--exit-on-stdin-eof`, the end of standard input.
+//! `--exit-on-stdin-eof`, the end of standard input. A second signal while
+//! it stops ends it at once, with exit code 1.
 //!
 //! | Exit code | When |
 //! | --- | --- |
 //! | 0 | the node was asked to stop, and stopped |
-//! | 1 | the node could not be started, or its event loop stopped by itself |
+//! | 1 | the node could not be started, its event loop stopped by itself, or a second signal cut its stop short |
 //! | 2 | the configuration or a key file cannot be used |
 
 use std::io::Write;
@@ -74,7 +75,7 @@ pub fn run(args: &RunArgs) -> u8 {
     let code = runtime.block_on(serve(
         config,
         args.exit_on_stdin_eof,
-        &mut std::io::stdout().lock(),
+        &mut std::io::stdout(),
     ));
     // A task that does not end by itself (a read of the chain under way)
     // does not hold the process.
@@ -88,11 +89,7 @@ pub async fn serve(config: NodeConfig, exit_on_stdin_eof: bool, out: &mut impl W
     let mut node = match runtime::start(config).await {
         Ok(node) => node,
         Err(error) => {
-            tracing::error!(
-                target: "pubsub_node::runtime",
-                event = "start_failed",
-                "the node could not be started: {error}"
-            );
+            // Said once, on standard error, whatever the log's level.
             eprintln!("pubsub-node: {error}");
             return error.exit_code();
         }
@@ -130,7 +127,14 @@ pub async fn serve(config: NodeConfig, exit_on_stdin_eof: bool, out: &mut impl W
             "the node stops"
         ),
     }
-    node.shutdown().await;
+    if !node.shutdown_unless_signalled().await {
+        tracing::warn!(
+            target: "pubsub_node::runtime",
+            event = "node_stopped_abruptly",
+            "a second signal came while the node stopped; it stops at once"
+        );
+        return EXIT_FAILURE;
+    }
     tracing::info!(target: "pubsub_node::runtime", event = "node_stopped", "the node stopped");
     reason.exit_code()
 }

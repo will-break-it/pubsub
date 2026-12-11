@@ -652,27 +652,77 @@ fn transport_limits(raw: &RawLimits) -> Result<TransportLimits, ConfigError> {
     rated!(recovery_response_in_bytes);
     rated!(recovery_out_rate);
 
-    // The two relations, now against the value the transport will use,
-    // stated or its default.
+    // The two relations, against the value the transport will use, stated
+    // or its default. The refusal names a key the file states, and no
+    // value the file states: only a default, which is the software's.
     if limits.max_inbound_sessions > limits.max_sessions {
-        return Err(invalid(
-            limit_key!(max_inbound_sessions),
-            format!(
-                "must not be above transport.limits.max_sessions, which is {}",
-                limits.max_sessions
+        return Err(out_of_order(
+            (
+                limit_key!(max_inbound_sessions),
+                raw.max_inbound_sessions.is_some(),
+                limits.max_inbound_sessions,
             ),
+            (
+                limit_key!(max_sessions),
+                raw.max_sessions.is_some(),
+                limits.max_sessions,
+            ),
+            ("must not be above", "must not be below"),
+            "",
         ));
     }
     if limits.dead_after <= limits.ping_after {
-        return Err(invalid(
-            limit_key!(dead_after_ms),
-            format!(
-                "must be above transport.limits.ping_after_ms, which is {}: a session is pinged before it is given up",
-                limits.ping_after.as_millis()
+        return Err(out_of_order(
+            (
+                limit_key!(dead_after_ms),
+                raw.dead_after_ms.is_some(),
+                limits.dead_after.as_millis(),
             ),
+            (
+                limit_key!(ping_after_ms),
+                raw.ping_after_ms.is_some(),
+                limits.ping_after.as_millis(),
+            ),
+            ("must be above", "must be below"),
+            ": a session is pinged before it is given up",
         ));
     }
     Ok(limits)
+}
+
+/// The refusal of two limits out of order. Each of `first` and `second` is
+/// a key, whether the file states it, and the value the transport would
+/// use. The refusal names `first` if the file states it, saying how it
+/// stands to `second` (`relation.0`), and `second` otherwise (`relation.1`).
+/// It gives a value only where that value is a default, never one the
+/// file states.
+fn out_of_order<T: std::fmt::Display>(
+    first: (&'static str, bool, T),
+    second: (&'static str, bool, T),
+    relation: (&str, &str),
+    why: &str,
+) -> ConfigError {
+    let (first_key, first_stated, first_value) = first;
+    let (second_key, second_stated, second_value) = second;
+    if first_stated {
+        let default = if second_stated {
+            String::new()
+        } else {
+            format!(", whose default is {second_value}")
+        };
+        invalid(
+            first_key,
+            format!("{} {second_key}{default}{why}", relation.0),
+        )
+    } else {
+        invalid(
+            second_key,
+            format!(
+                "{} {first_key}, whose default is {first_value}{why}",
+                relation.1
+            ),
+        )
+    }
 }
 
 /// The bound of a queue: one frame at least, and room in bytes for one

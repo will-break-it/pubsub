@@ -55,7 +55,7 @@ use crate::epoch::DEFAULT_TICK_PERIOD;
 use crate::epoch::{slot_ticker, SlotClock, SystemClock, WallClock};
 use crate::network::tcp::{TcpConfig, TcpNetwork, TransportError};
 use crate::network::TransportStats;
-use crate::recovery::{AppNotification, DeliveryRecord, NotificationSink};
+use crate::recovery::{AppNotification, DeliveryRecord, NotificationSink, PersistenceMode};
 use crate::strategies::config::{CipStrategyParams, NodeStrategies, StrategyConfigError};
 use crate::strategies::fanout::ForwardToAll;
 use crate::{
@@ -80,13 +80,12 @@ pub const DEVNET_TICK_PERIOD: Duration = Duration::from_millis(20);
 pub enum RuntimeError {
     /// A key file could not be read: `setting` names it, as
     /// `node.key_file` or `publisher[1].key_file`.
-    #[error("{setting}: {}", describe_key_error(source))]
+    #[error("{setting}: {reason}")]
     Key {
         /// The setting that names the file.
         setting: String,
-        /// What went wrong; its own message names the path.
-        #[source]
-        source: KeyFileError,
+        /// What went wrong, without the file's path.
+        reason: String,
     },
     /// A node answers on the local interface of this data directory.
     #[error(
@@ -121,6 +120,16 @@ pub enum RuntimeError {
         #[source]
         source: io::Error,
     },
+    /// The local interface's socket, or its directory, could not be
+    /// looked at or a leftover socket could not be removed.
+    #[error("control.listen: {what}: {source}")]
+    ControlSocket {
+        /// What was being done.
+        what: &'static str,
+        /// What the system said.
+        #[source]
+        source: io::Error,
+    },
     /// The data directory lets group or other in.
     #[error("node.data_dir grants access to group or other (mode {mode:o}); restrict it to 0700")]
     DataDirOpen {
@@ -128,14 +137,10 @@ pub enum RuntimeError {
         mode: u32,
     },
     /// The chain source could not be opened.
-    #[error(
-        "[chain]: the chain source cannot be opened: {}",
-        describe_chain_error(source)
-    )]
+    #[error("[chain]: the chain source cannot be opened: {reason}")]
     Chain {
-        /// What the source said; it may name the devnet's directory.
-        #[source]
-        source: ChainError,
+        /// What the source said, without a path.
+        reason: String,
     },
     /// The indexer client could not be made.
     #[cfg(feature = "indexer")]
@@ -149,8 +154,8 @@ pub enum RuntimeError {
     #[error("{0}")]
     Unsupported(&'static str),
     /// The transport could not listen.
-    #[error("transport.listen: {}", describe_transport_error(.0))]
-    Transport(#[source] TransportError),
+    #[error("transport.listen: {0}")]
+    Transport(String),
     /// The link strategies could not be built from the profile.
     #[error("[profile]: {0}")]
     Strategy(#[from] StrategyConfigError),
@@ -180,6 +185,7 @@ impl RuntimeError {
             Self::AlreadyRunning
             | Self::ControlInUse
             | Self::DataDir { .. }
+            | Self::ControlSocket { .. }
             | Self::Chain { .. }
             | Self::Transport(_)
             | Self::Node(_)
@@ -188,10 +194,37 @@ impl RuntimeError {
     }
 }
 
+impl RuntimeError {
+    /// The refusal of the key file `setting` names, without its path.
+    #[must_use]
+    pub fn key(setting: &str, error: &KeyFileError) -> Self {
+        Self::Key {
+            setting: setting.to_owned(),
+            reason: describe_key_error(error),
+        }
+    }
+
+    /// The refusal of a chain source, without a path.
+    #[must_use]
+    pub fn chain(error: &ChainError) -> Self {
+        Self::Chain {
+            reason: describe_chain_error(error),
+        }
+    }
+
+    /// The refusal of the transport, without its address.
+    #[must_use]
+    pub fn transport(error: &TransportError) -> Self {
+        Self::Transport(describe_transport_error(error))
+    }
+}
+
 /// What went wrong with a key file, without its path.
 fn describe_key_error(error: &KeyFileError) -> String {
     match error {
-        KeyFileError::Io { source, .. } => format!("the key file cannot be read: {source}"),
+        KeyFileError::Io { source, .. } => {
+            format!("the key file cannot be read ({})", source.kind())
+        }
         KeyFileError::Exists { .. } => "the key file already exists".to_owned(),
         KeyFileError::Permissions { mode, .. } => format!(
             "the key file is readable by group or other (mode {mode:o}); restrict it to 0600"
@@ -214,7 +247,9 @@ fn describe_chain_error(error: &ChainError) -> String {
 /// What went wrong with the transport, without the address.
 fn describe_transport_error(error: &TransportError) -> String {
     match error {
-        TransportError::Bind { source, .. } => format!("cannot listen there: {source}"),
+        TransportError::Bind { source, .. } => {
+            format!("cannot listen there ({})", source.kind())
+        }
         other @ TransportError::UnsupportedIdentity => other.to_string(),
     }
 }
@@ -275,6 +310,7 @@ pub struct RunningNode {
     listen: SocketAddr,
     control: ControlAddr,
     starting: Arc<AtomicBool>,
+    terminate: signals::Terminate,
 }
 
 impl RunningNode {
@@ -347,7 +383,7 @@ impl RunningNode {
             }
         };
         tokio::select! {
-            () = signals::terminate() => StopReason::Signal,
+            () = self.terminate.recv() => StopReason::Signal,
             () = stdin => StopReason::StdinClosed,
             () = self.server.shutdown_requested() => StopReason::ControlRequest,
             () = self.node.stopped() => StopReason::EventLoopStopped,
@@ -360,15 +396,31 @@ impl RunningNode {
     /// waits on its sessions and closes them. A node whose event loop
     /// ended sends no notice.
     pub async fn shutdown(self) {
+        self.shutdown_unless_signalled().await;
+    }
+
+    /// As [`shutdown`](Self::shutdown), unless a signal comes while it
+    /// runs: then it gives up at once, and returns `false`. A second
+    /// signal is the operator's word that the graceful way takes too
+    /// long.
+    pub async fn shutdown_unless_signalled(self) -> bool {
         let Self {
             node,
             server,
             network,
+            mut terminate,
             ..
         } = self;
-        server.stop().await;
-        node.shutdown().await;
+        let graceful = async {
+            server.stop().await;
+            node.shutdown().await;
+        };
+        let done = tokio::select! {
+            () = graceful => true,
+            () = terminate.recv() => false,
+        };
         drop(network);
+        done
     }
 }
 
@@ -419,7 +471,7 @@ fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
             }
             let wall: Arc<dyn WallClock> = Arc::new(SystemClock);
             let source = DevnetChain::open(dir, Arc::clone(&wall), Durability::Sync)
-                .map_err(|source| RuntimeError::Chain { source })?;
+                .map_err(|error| RuntimeError::chain(&error))?;
             Ok(ChainParts {
                 source: Box::new(source),
                 wall,
@@ -461,9 +513,28 @@ fn chain_parts(config: &NodeConfig) -> Result<ChainParts, RuntimeError> {
 /// would build.
 #[allow(clippy::too_many_lines)] // The steps of DESIGN 15.3, in order.
 pub async fn start_with(
-    config: NodeConfig,
+    mut config: NodeConfig,
     parts: StartParts,
 ) -> Result<RunningNode, RuntimeError> {
+    // The signals are taken over first: from here a SIGINT or SIGTERM is
+    // the node's to act on, also while it starts.
+    let terminate = signals::Terminate::install();
+    if config.recovery.persistence != PersistenceMode::Off {
+        return Err(RuntimeError::Unsupported(
+            "recovery.persistence is not supported by this version; leave it out or state \"off\"",
+        ));
+    }
+    // The start-up line names the socket by an absolute path.
+    if let ControlAddr::Unix(path) = &config.control.listen {
+        if path.is_relative() {
+            let here = std::env::current_dir().map_err(|source| RuntimeError::ControlSocket {
+                what: "the working directory, which the path is relative to, cannot be read",
+                source,
+            })?;
+            config.control.listen = ControlAddr::Unix(here.join(path));
+        }
+    }
+
     // 1. The node's key and the publishers' keys.
     let signer = read_key("node.key_file", &config.node.key_file)?;
     let mut local_signers: Vec<Arc<dyn Signer>> = Vec::with_capacity(config.publishers.len());
@@ -518,7 +589,7 @@ pub async fn start_with(
         Arc::new(book.clone()),
     )
     .await
-    .map_err(RuntimeError::Transport)?;
+    .map_err(|error| RuntimeError::transport(&error))?;
     let listen = network.local_addr();
 
     // 7. The hub and the link strategies.
@@ -608,15 +679,13 @@ pub async fn start_with(
         listen,
         control,
         starting,
+        terminate,
     })
 }
 
 /// Reads a secret key file; `setting` names it in a refusal.
 fn read_key(setting: &str, path: &Path) -> Result<Ed25519Signer, RuntimeError> {
-    keyfile::read_secret(path).map_err(|source| RuntimeError::Key {
-        setting: setting.to_owned(),
-        source,
-    })
+    keyfile::read_secret(path).map_err(|error| RuntimeError::key(setting, &error))
 }
 
 /// Creates the data directory with mode 0700 if it is not there, and
@@ -686,9 +755,22 @@ async fn check_single_instance(listen: &ControlAddr) -> Result<(), RuntimeError>
     .await;
     match probe {
         Ok(Ok(_)) => Err(RuntimeError::AlreadyRunning),
+        Ok(Err(ClientError::Io(error))) if error.kind() == io::ErrorKind::NotFound => {
+            // It went between the look and the connection: nothing is
+            // there.
+            Ok(())
+        }
         Ok(Err(ClientError::Io(error))) if error.kind() == io::ErrorKind::ConnectionRefused => {
-            // Nobody listens: a leftover of a node that was killed.
-            std::fs::remove_file(path).map_err(|source| RuntimeError::DataDir {
+            // Nobody listens: a leftover of a node that was killed. It is
+            // removed only if it is still the file that was looked at; a
+            // node that started meanwhile has made a new one. What is left
+            // is the time between this look and the removal, which a node
+            // started at the same moment would have to bind its socket in
+            // (`deviations.md`, W28-4).
+            if !same_file(path, &metadata) {
+                return Err(RuntimeError::ControlInUse);
+            }
+            std::fs::remove_file(path).map_err(|source| RuntimeError::ControlSocket {
                 what: "the leftover socket of an earlier node cannot be removed",
                 source,
             })?;
@@ -703,6 +785,19 @@ async fn check_single_instance(listen: &ControlAddr) -> Result<(), RuntimeError>
         // the connection and said nothing.
         Ok(Err(_)) | Err(_) => Err(RuntimeError::ControlInUse),
     }
+}
+
+/// Whether `path` is still the file `seen` was read from.
+#[cfg(unix)]
+fn same_file(path: &Path, seen: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|now| now.dev() == seen.dev() && now.ino() == seen.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &Path, _: &std::fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -725,8 +820,8 @@ fn check_socket_directory(path: &Path) -> Result<(), RuntimeError> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let metadata = std::fs::metadata(directory).map_err(|source| RuntimeError::DataDir {
-        what: "the directory of the local interface's socket cannot be read",
+    let metadata = std::fs::metadata(directory).map_err(|source| RuntimeError::ControlSocket {
+        what: "the directory of the socket cannot be read",
         source,
     })?;
     let mode = metadata.permissions().mode() & 0o777;

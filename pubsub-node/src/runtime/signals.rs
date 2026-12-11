@@ -8,46 +8,80 @@
 
 use std::io::Read;
 
-/// Resolves on the first `SIGINT` or `SIGTERM` (on Windows, the first
-/// Ctrl-C). A signal whose handler cannot be installed never resolves:
-/// the node can still be stopped by the others, and `SIGKILL`.
-pub async fn terminate() {
+/// The process's `SIGINT` and `SIGTERM` (on Windows, Ctrl-C), taken over
+/// from their default action, which ends the process at once.
+///
+/// [`install`](Self::install) takes them over; from then on a signal
+/// waits for [`recv`](Self::recv), however late it is called. The node
+/// installs them before anything else at start, so that a signal sent as
+/// soon as the start-up line is read is a graceful stop and not the end
+/// of the process.
+pub struct Terminate {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
 
-        let interrupt = signal(SignalKind::interrupt());
-        let terminate = signal(SignalKind::terminate());
-        match (interrupt, terminate) {
-            (Ok(mut interrupt), Ok(mut terminate)) => {
-                tokio::select! {
-                    _ = interrupt.recv() => {}
-                    _ = terminate.recv() => {}
+impl Terminate {
+    /// Takes the two signals over. A signal whose handler cannot be
+    /// installed is logged and keeps its default action; the node can
+    /// still be stopped by the other, by its local interface and by
+    /// `SIGKILL`. Must be called inside the asynchronous runtime.
+    #[must_use]
+    pub fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let take = |kind: SignalKind, name: &'static str| match signal(kind) {
+                Ok(signal) => Some(signal),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "pubsub_node::runtime",
+                        %error,
+                        signal = name,
+                        "a signal handler could not be installed; that signal ends the \
+                         node without a graceful stop"
+                    );
+                    None
                 }
-            }
-            (Ok(mut one), Err(error)) | (Err(error), Ok(mut one)) => {
-                tracing::warn!(
-                    target: "pubsub_node::runtime",
-                    %error,
-                    "a signal handler could not be installed; the node stops on the other"
-                );
-                one.recv().await;
-            }
-            (Err(error), Err(_)) => {
-                tracing::warn!(
-                    target: "pubsub_node::runtime",
-                    %error,
-                    "no signal handler could be installed; the node stops by its local \
-                     interface, or by the end of standard input where that was asked for"
-                );
-                std::future::pending::<()>().await;
+            };
+            Self {
+                interrupt: take(SignalKind::interrupt(), "SIGINT"),
+                terminate: take(SignalKind::terminate(), "SIGTERM"),
             }
         }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
     }
-    #[cfg(not(unix))]
-    {
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
+
+    /// Resolves at the next signal, or at once for one that came since
+    /// the last call. Never resolves if neither was taken over.
+    pub async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            async fn next(signal: Option<&mut tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(signal) => {
+                        if signal.recv().await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
+            tokio::select! {
+                () = next(self.interrupt.as_mut()) => {}
+                () = next(self.terminate.as_mut()) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 }

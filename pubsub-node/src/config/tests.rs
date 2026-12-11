@@ -1404,8 +1404,26 @@ fn two_limits_stated_together_are_in_order() {
     let dead = i64::try_from(defaults.dead_after.as_millis()).expect("a time");
     assert_eq!(
         invalid(&limits(&[("ping_after_ms", dead)])),
-        "transport.limits.dead_after_ms"
+        "transport.limits.ping_after_ms"
     );
+    // A refusal repeats no value the file states; a default it may give.
+    let reason = |text: &str| match refused(text) {
+        ConfigError::Invalid { reason, .. } => reason,
+        other => panic!("refused for another reason: {other}"),
+    };
+    let stated = reason(&limits(&[
+        ("max_sessions", 12_345),
+        ("max_inbound_sessions", 23_456),
+    ]));
+    assert!(
+        !stated.contains("12345") && !stated.contains("23456"),
+        "{stated}"
+    );
+    let stated = reason(&limits(&[("max_sessions", 3)]));
+    assert!(stated.contains("whose default is 384"), "{stated}");
+    let stated = reason(&limits(&[("dead_after_ms", 4_321)]));
+    assert!(!stated.contains("4321"), "{stated}");
+    assert!(stated.contains("whose default is 20000"), "{stated}");
 }
 
 // `command_queue` bounded the manager task of the design, which the
