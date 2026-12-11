@@ -83,6 +83,24 @@ async fn publish_and_receive() {
     );
 }
 
+/// Registers the identity `signer` on `topic`, with no endpoint.
+fn register(net: &mut ProcNet, signer: &pubsub_node::Ed25519Signer, topic: [u8; 32]) {
+    net.transact(|turn| {
+        let registries = turn.manifest().registries()?;
+        let epoch = tx::epoch_now(&turn.ledger, turn.now)?;
+        let built = tx::register_node(
+            &registries,
+            &turn.ledger,
+            signer,
+            BTreeSet::from([topic]),
+            Vec::new(),
+            epoch,
+            turn.fuel,
+        )?;
+        Ok((built, ()))
+    });
+}
+
 /// The epoch node `status` runs and its randomness.
 fn epoch_of(status: &StatusView) -> (u64, Vec<u8>) {
     let epoch = status.epoch.as_ref().expect("an epoch");
@@ -149,20 +167,7 @@ async fn late_joiner() {
     net.advance(cutoff + 1 - tip);
     let late = net.add_node([0x44; 32]);
     let signer = pubsub_node::Ed25519Signer::from_seed(&[0x44; 32]);
-    net.transact(|turn| {
-        let registries = turn.manifest().registries()?;
-        let epoch = tx::epoch_now(&turn.ledger, turn.now)?;
-        let built = tx::register_node(
-            &registries,
-            &turn.ledger,
-            &signer,
-            BTreeSet::from([topic]),
-            Vec::new(),
-            epoch,
-            turn.fuel,
-        )?;
-        Ok((built, ()))
-    });
+    register(&mut net, &signer, topic);
     net.start(late).await;
     let epoch = net.rotate().await;
     assert_eq!(epoch, 1);
@@ -175,12 +180,17 @@ async fn late_joiner() {
     let statuses = net.statuses();
     let alone = statuses[late].as_ref().expect("a status");
     assert!(
-        alone.topics.iter().all(|view| view.links.is_empty()),
-        "the late node links with nobody in epoch 1"
+        alone.topics.is_empty(),
+        "the late node has no topic in epoch 1"
     );
+    let newcomer = net.id(late);
     for status in statuses.iter().take(3).flatten() {
         assert_eq!(status.topics[0].members, 3);
-        assert!(!active_links(status, topic).contains(&net.id(late)));
+        assert!(status.topics[0]
+            .links
+            .iter()
+            .all(|link| link.peer.0 != newcomer));
+        assert!(status.connected_peers.iter().all(|peer| peer.0 != newcomer));
     }
     let before = net.publish(0, topic, b"before the join", None).await;
 
@@ -454,20 +464,14 @@ async fn two_devnets_do_not_mix() {
     let seed = pubsub_node::devnet::key_seed(38, "node", 2);
     let twin = second.add_node(seed);
     let signer = pubsub_node::Ed25519Signer::from_seed(&seed);
-    second.transact(|turn| {
-        let registries = turn.manifest().registries()?;
-        let epoch = tx::epoch_now(&turn.ledger, turn.now)?;
-        let built = tx::register_node(
-            &registries,
-            &turn.ledger,
-            &signer,
-            BTreeSet::from([b]),
-            Vec::new(),
-            epoch,
-            turn.fuel,
-        )?;
-        Ok((built, ()))
-    });
+    register(&mut second, &signer, b);
+    // The first devnet's nodes 0 and 1 are registered in the second too,
+    // with no process: only the deployment tells their sessions apart.
+    for i in 0..2 {
+        let stranger =
+            pubsub_node::Ed25519Signer::from_seed(&pubsub_node::devnet::key_seed(38, "node", i));
+        register(&mut second, &stranger, b);
+    }
     second.start_all().await;
     let impostor = first.id(2);
     assert_eq!(second.id(twin), impostor);
@@ -561,7 +565,7 @@ async fn graceful_stop() {
         })
     })
     .await;
-    // The harness moved no slot: what dropped the links was the goodbye.
+    // The harness moved no slot: the links dropped when node 2 left.
     assert_eq!(net.ledger().1, slot);
 }
 

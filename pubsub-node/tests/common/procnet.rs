@@ -59,6 +59,21 @@ pub struct ProcNet {
     changed: watch::Sender<u64>,
 }
 
+impl Drop for ProcNet {
+    /// Kills every node and reaps it, before the directory goes.
+    fn drop(&mut self) {
+        for node in &mut self.nodes {
+            if let Some(child) = node.child.as_mut() {
+                let _ = child.start_kill();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+}
+
 /// One node of a [`ProcNet`].
 struct ProcNode {
     child: Option<Child>,

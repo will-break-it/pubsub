@@ -234,6 +234,8 @@ enum FirstLine {
     Late,
     /// Nothing before a signal came.
     Interrupted,
+    /// Its output could not be read.
+    Unread,
 }
 
 /// Spawns node `index` and reads its start-up line.
@@ -281,7 +283,7 @@ fn start(
         stdin,
         ended: None,
     };
-    let first = stdout.map_or(FirstLine::Ended, |stdout| first_line(stdout, signals));
+    let first = stdout.map_or(FirstLine::Unread, |stdout| first_line(stdout, signals));
     let how = match first {
         FirstLine::Interrupted => return Ok(Started::Interrupted(node)),
         FirstLine::Line(line) => {
@@ -293,9 +295,10 @@ fn start(
         }
         FirstLine::Ended => {
             // Its output ended: it is ending, if it has not.
+            // A signal meanwhile is the stop that follows anyway.
             let deadline = Instant::now() + STOP_PATIENCE;
             while node.ended().is_none() && Instant::now() < deadline {
-                thread::sleep(POLL);
+                let _ = signals.recv_timeout(POLL);
             }
             if let Some(status) = node.ended() {
                 how(status)
@@ -307,6 +310,10 @@ fn start(
         FirstLine::Late => {
             node.kill();
             "it wrote no start-up line in time and was killed".to_owned()
+        }
+        FirstLine::Unread => {
+            node.kill();
+            "its output could not be read, and it was killed".to_owned()
         }
     };
     Err(DevnetError::Nodes(format!(
@@ -333,7 +340,7 @@ fn first_line(stdout: std::process::ChildStdout, signals: &Receiver<()>) -> Firs
             let _ = std::io::copy(&mut reader, &mut std::io::sink());
         });
     if spawned.is_err() {
-        return FirstLine::Ended;
+        return FirstLine::Unread;
     }
     let deadline = Instant::now() + START_PATIENCE;
     loop {
@@ -461,7 +468,6 @@ fn how(status: ExitStatus) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::Arc;
@@ -505,10 +511,19 @@ mod tests {
         };
         let wall: Arc<dyn WallClock> = Arc::new(ManualClock::new(0));
         init(&dir, &spec, &wall).expect("a devnet");
+        // The script is written by a process of its own: a file this
+        // process held open for writing could be inherited by another
+        // test's child, and could not be run while it is.
         let program = root.path().join("node.sh");
-        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).expect("the script");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("its mode");
+        let written = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"")
+            .arg("sh")
+            .arg(body)
+            .arg(&program)
+            .status()
+            .expect("sh runs");
+        assert!(written.success());
         (root, dir, program)
     }
 
@@ -592,11 +607,15 @@ mod tests {
     // and every node before it, and is a stop as asked.
     #[test]
     fn a_signal_during_start_up_stops_the_nodes() {
-        let body = "touch \"$(dirname \"$4\")/spawned\"\ncat > /dev/null";
-        let (_root, dir, program) = devnet(1, body);
+        let body = format!(
+            "case \"$4\" in *node-1*) touch \"$(dirname \"$4\")/spawned\" ;; \
+             *) {START_UP} ;; esac\ncat > /dev/null"
+        );
+        let (_root, dir, program) = devnet(2, &body);
         let (signal, signals) = mpsc::channel();
-        let (_heard, handle) = run(&dir, &program, signals);
-        let spawned = dir.join("node-0/spawned");
+        let (heard, handle) = run(&dir, &program, signals);
+        hear(&heard, "node 0 ");
+        let spawned = dir.join("node-1/spawned");
         let deadline = Instant::now() + Duration::from_secs(30);
         while !spawned.exists() {
             assert!(Instant::now() < deadline, "the node was not spawned");
