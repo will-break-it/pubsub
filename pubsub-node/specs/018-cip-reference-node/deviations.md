@@ -11513,3 +11513,93 @@ two-devnet scenario did not yet set only the deployment apart, and an
 assertion of `late_joiner` that held whatever the node did. What each
 point was and what changed is in `analysis.md`, addenda 66 (F436 to
 F448) and 67 (F449 to F456).
+
+## WP36 — Recovery process scenarios and control queries
+
+Starting commit `d28c370`. The package has no ADR of its own. It adds
+seven scenarios to `tests/devnet_process.rs`, `ProcNet::persist` to the
+harness, and the commands `ctl messages` and `ctl equivocation`
+(`src/cli/ctl.rs`, with a test in `tests/cli_commands.rs` and two rows of
+`docs/running-a-devnet.md`). The three queries were complete already
+(W27-3, W27-4): no file of `src/control/` changed. No dependency changed;
+the six pin tests pass with their recorded digests.
+
+### W36-1 — the scenarios
+
+Appendix E 4.4's recovery scenarios, and T127's:
+- `crash_and_catch_up`: four nodes; node 3 is killed and restarted with
+  nothing kept; it receives m2 first, is told of the gap 0..1, receives
+  m1 and m0 by recovery, marked late, the gap closes, and it holds what
+  nodes 1 and 2 hold. Appendix E's "and 0 when persistence is off" is the
+  case built: the restarted node keeps nothing.
+- `missed_final_publication`: node 3 keeps its tracker
+  (`tracker-only`) and is stopped gracefully, so that it holds the head,
+  sequence 0. The last message, sequence 1, is published while it is
+  down; restarted, it receives it by catch-up, no gap is told, and once
+  its round has ended it misses nothing. Killed rather than stopped, the
+  node would have kept nothing (its tracker is written every
+  `snapshot_interval_ticks`, at each install and at shutdown; WP35), and
+  the case would be a late joiner's.
+- `publisher_restart_keeps_sequence`: with `tracker-and-bodies`, a
+  publisher killed after three messages and restarted takes its next
+  publication at once, sequence 3, with no slot passing.
+- `publisher_restart_without_persistence_catches_up_first`: with nothing
+  kept, the publisher's stream shows the head of its own stream, learnt
+  by catch-up, before its next publication, sequence 3. Appendix E's
+  "first `publish` answers `catch_up_pending`" is not asserted: the round
+  can suffice before the first request reaches the node, and numbering
+  opens when a round has sufficed, which can precede the round's end
+  (`recovery::next_publication`).
+- `equivocation_is_delivered_with_its_evidence`: two messages signed by
+  one registered identity with no process, for sequence 0, handed to
+  nodes 0 and 1 (`publish_signed`); every node delivers both, the one it
+  took second naming the other (`conflicts_with`), tells of the
+  equivocation, and gives both as `equivocation`'s evidence, byte for
+  byte as they were signed.
+- `messages_returns_a_retained_range`: seventy messages; `messages` gives
+  64 and `next = 64`, and the rest from there.
+- `revoked_before_the_restart_is_not_recovered` (`revocation_at_tip`'s
+  second half): node 2 is killed, the key removed, node 2 restarted; after
+  the rotation and node 2's round of the new epoch it holds nothing of the
+  key, while the key listed instead publishes to it. Its peers do not
+  name the revoked stream (`serve_heads` skips a publisher not
+  acceptable), and node 2 refuses its messages itself; the two together
+  are what the scenario shows.
+
+### W36-2 — a publication with no link
+
+A publication made while its publisher holds no link on the topic is
+taken, with `forwarded_to: 0`, and nothing sends it when links form: no
+handler of a new link sends what the node holds. Its peers learn of it
+from the next message of the stream (whose parent reveals the gap) or
+from a catch-up round of theirs: `retry_ticks` after a round that did
+not suffice, or `catchup_refresh_ticks` after one that did, ten minutes
+with slots of one second. A publisher restarted before its links
+re-form, whose last publication is its last for a while, is read that
+late. This is the design's (CIP: "catch-up discovery can reveal that
+final message"), and the scenario waits for the mesh and publishes once
+more. `forwarded_to` is the application's sign of it.
+
+### W36-3 — `ctl messages` and `ctl equivocation`
+
+`ctl messages --topic --publisher [--first] [--last]` prints the
+`messages` answer (`{"messages":[<CBOR hex>…],"next":…}`; `--first`
+defaults to 0, `--last` to the largest number); a range that runs
+downwards is a usage error (2). `ctl equivocation --topic --publisher
+--sequence` prints `{"evidence":…}`. Appendix E names neither among
+`ctl`'s commands; T128 names `src/cli/ctl.rs`.
+
+### W36-4 — the time
+
+`tests/devnet_process.rs` runs its twenty scenarios in 10.8 to 11.2 s on
+this machine with the default parallelism (40 s asked).
+
+### W36-5 — the review
+
+The review found four points of weight: three scenarios that did not yet
+prove what they said, and the publication with no link (W36-2); the
+check found that two of the fixes did not hold (an assertion that a
+round ends before numbering opens, which failed two runs in fifteen, and
+a final publication whose node had kept nothing). What each point was
+and what changed is in `analysis.md`, addenda 68 (F457 to F465) and 69
+(F466 to F469).

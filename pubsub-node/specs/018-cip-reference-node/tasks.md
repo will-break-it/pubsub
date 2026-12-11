@@ -4170,7 +4170,13 @@ that. `tests/runtime_start.rs` has a restart on one host in one process
 peer could also have told the node its place; the process scenario of
 T127 is where a publisher restarts with no peer that holds its head.
 
-- [ ] T127 [US7] Tests first (separate processes), failing for the right
+**As built** (`deviations.md`, WP36): seven scenarios (W36-1); a
+publication made while its publisher holds no link reaches its peers
+with the next message or a round of theirs (W36-2); `ctl messages` and
+`ctl equivocation` are added (W36-3); the twenty scenarios run in about
+11 s (W36-4).
+
+- [x] T127 [US7] Tests first (separate processes), failing for the right
       reason before T128: a node that was down during publications reports the
       gap and fills it after restart; a restarted publisher continues its
       sequence with persistence, and after catch-up without it; two
@@ -4178,11 +4184,11 @@ T127 is where a publisher restarts with no peer that holds its head.
       everywhere and the evidence is returned by `equivocation`; `messages`
       returns a retained range; the whole process suite still completes within
       40 s.
-- [ ] T128 [US7] Implement. Scope: DESIGN 15.4 (`gaps`, `equivocation`,
+- [x] T128 [US7] Implement. Scope: DESIGN 15.4 (`gaps`, `equivocation`,
       `messages`), 16.4; the recovery scenarios of App E section 4. Files:
       `src/control/{mod,server,client}.rs`, `src/cli/ctl.rs`,
       `tests/devnet_process.rs`, `tests/control_interface.rs`.
-- [ ] T129 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T129 [US7] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: not touched. Record any
@@ -4551,6 +4557,13 @@ deployment ends the follower's loop, and the runtime stops the node
 
 **Story**: US9 · **Depends on**: WP36, WP38, WP42, WP43 · **Size**: M ·
 **ADR**: none
+
+**Note (from WP36)**: `ctl` has two commands Appendix E does not list,
+`messages` and `equivocation` (`deviations.md`, W36-3), and
+`docs/running-a-devnet.md` lists them. A publication made while its
+publisher holds no link is read by its peers with the next message or a
+catch-up round of theirs, up to `catchup_refresh_ticks` later (W36-2):
+the operator documentation of recovery says so.
 
 **Note (from WP30)**: one scenario of Appendix E 4.4 is not built,
 `koios_configuration` (`deviations.md`, W30-2): it needs a Koios

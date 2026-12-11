@@ -5965,3 +5965,65 @@ F438, F441 to F446 hold as fixed; what changed after the check is in
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 3,038 tests pass, the six of the pin with their
 recorded digests.
+
+## Addendum 68 — 2026-12-11 (the review of WP36: F457–F465)
+
+The package's first two commits (`e3b6304`, `fc15c98`) were reviewed
+against T127 to T129 and Appendix E 4.4. The twenty scenarios ran in 11.2
+and 11.0 s. What changed is in `cad8101`.
+
+- **F457 (MAJOR; non-recovery after a revocation unproven)** — the
+  assertions ran before node 2's round of the new epoch had ended, and
+  the `gaps` assertion held over an empty list. Resolved: the scenario
+  waits for that round, and `gaps` is asserted empty, which it is because
+  the stream is never named to the node (W36-1).
+- **F458 (MAJOR; the wait for catch-up not shown)** — the publisher
+  restarted with nothing kept was retried over `catch_up_pending`
+  unseen. Resolved (completed by F466).
+- **F459 (MAJOR; a late joiner's case, not a missed final publication)**
+  — Resolved (completed by F467).
+- **F460 (MAJOR; a publication with no link)** — reaches the peers only
+  with the next message or a round of theirs. Recorded (W36-2); the
+  scenario publishes again once the mesh has re-formed.
+- **F461 (MINOR; "the second marked as conflicting" not asserted)** —
+  Resolved.
+- **F462 (MINOR; `crash_and_catch_up`)** — m0's recovery and node 2's set
+  were not asserted. Resolved.
+- **F463 (NIT; a comment of the CLI test moved; the message not
+  decoded)** — Resolved.
+- **F464 (NIT; `ctl`'s stream queries matched twice)** — Resolved: two
+  functions.
+- **F465 (NIT; `persist` could write a key twice; records)** — Resolved;
+  the records are this addendum and W36.
+
+Gates after the fixes: formatting clean; clippy clean with all targets
+and all features; 3,045 tests pass, the six of the pin with their
+recorded digests.
+
+## Addendum 69 — 2026-12-11 (the check of the fixes of the WP36 review: F466–F469)
+
+The fixes (`cad8101`) were checked, with mutations of the serving side,
+of node 2's own check, and of the kept state. F457, F461 to F465 hold as
+fixed; what changed after the check is in `059c1b0`.
+
+- **F466 (MAJOR; an assertion that failed two runs in fifteen)** — that a
+  `catch_up_completed` precedes the restarted publisher's next
+  publication: numbering opens when a round has sufficed, which can come
+  before the round ends. Resolved: the publisher's stream shows the head
+  of its own stream, learnt by catch-up, before the publication; ten
+  runs without a failure.
+- **F467 (MAJOR; a head not kept)** — node 3 was killed before its
+  tracker was written, so it held no head, and the absence of a gap was
+  read before the gap was told. Resolved: node 3 is stopped gracefully,
+  and the scenario asserts no gap once its round has ended; with nothing
+  kept it fails, as it should.
+- **F468 (NIT; the revocation scenario)** — after the rotation the key is
+  out of the snapshot, so the round of the new epoch shows "not in the
+  snapshot" more than "revoked at the tip"; a mutation of both the
+  serving side and node 2's check fails it. Kept, said in W36-1.
+- **F469 (NIT; `persist` matched one spelling)** — Resolved: any line
+  that begins with the key, indented or not.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 3,045 tests pass, the six of the pin with their
+recorded digests.
