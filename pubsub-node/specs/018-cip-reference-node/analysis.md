@@ -6249,3 +6249,118 @@ Gates after the change: formatting clean; clippy clean with all targets,
 with and without all features; 3,140 tests pass with all features and
 2,894 with the default ones, the six of the pin with their recorded
 digests; `cargo check` with and without the feature on Rust 1.85.
+
+## Addendum 76 — 2026-12-11 (the review of WP43: F521–F535)
+
+The package (`daf49d4`, `e336f4d`) was reviewed against App F section
+F.5, ADR 0052 and ADR 0066. Nothing was found to change under `Hold` or
+`Stop`. What changed is in `e1b7656`; the departures are `deviations.md`,
+W43-1 to W43-13.
+
+- **F521 (BUG; the kept clock)** — the ticker started on the kept clock
+  was aborted when the chain reader ended, so a node whose reader stopped
+  no longer ticked. Resolved: it goes on after the reader (W43-7).
+- **F522 (BUG; imports)** — an import older than the four kept epochs was
+  pruned as it was written, an import of another snapshot than the pin's
+  was written, and the pinned file could be pruned. Resolved: the pinned
+  file is never let go, and an import the node would not start from is
+  refused (W43-9).
+- **F523 (BUG; the base after a restart)** — a chain install below the
+  kept epoch replaced the base, and a node restarted after a long stop
+  froze on its stale base while the chain was about to give the current
+  epoch. Resolved: the base is never lowered, and a kept base freezes only
+  once the chain is known to be away (W43-5).
+- **F524 (BUG; a diverged snapshot)** — the chain naming the frozen index
+  as diverged stopped a frozen node, whose snapshot is the base's, and a
+  pinned node could be stopped that way. Resolved (W43-6).
+- **F525 (BUG; tip views)** — a pinned node took tip views, and a frozen
+  node folded a view of its frozen index into the base's narrowings.
+  Resolved (W43-6).
+- **F526 (RISK; a changed schedule)** — a frozen node leaves only for
+  inputs its base's schedule places at the frozen index or later. Recorded
+  as a limit (W43-13).
+- **F527 (BUG; two clocks)** — a kept clock went on for the whole process
+  even when the chain's clock gave other slots. Resolved: it gives way,
+  logged (W43-7).
+- **F528 (DOC; a pinned node with no clock)** — such a node does not tick
+  until the chain's clock is read. Documented (W43-13, configuration).
+- **F529 (RISK; unauthenticated files)** — the randomness and slots of a
+  kept or imported file are not signed. The slots are checked against the
+  schedule in the core; the randomness is documented as trusted
+  (W43-9).
+- **F530 (BUG; next epoch unreadable after a restart)** — a node restarted
+  with a kept epoch did not act on the chain saying the next epoch was
+  unreadable. Resolved (W43-5).
+- **F531 (COST; the ratchet)** — the randomness was ratcheted from the
+  base at every boundary. Resolved: it goes on from the frozen epoch the
+  node is in (`frozen_inputs`'s `from`), with a test that both give the
+  same randomness.
+- **F532 (NIT; the floor)** — the freeze's floor could go below the base.
+  Resolved: it is at least the base's index.
+- **F533 (LOG; the cause)** — a kept epoch refused was logged with the
+  wrong cause. Resolved: `wrong_deployment` or `slots_not_scheduled`.
+- **F534 (DOC; ADR and module)** — ADR 0066 gave the status a digest it
+  does not show, and the runtime's module doc said the ticker starts only
+  after the anchor. Resolved (W43-8).
+- **F535 (GAP; tests)** — the property used one snapshot and no diverged
+  snapshot, tip view or kept epoch; no test imported under a pin; nothing
+  tested the reader ending under a kept clock; `Stall::hold` failed if a
+  node held the lock for a moment. Resolved, except the reader's end,
+  which Addendum 77 resolves.
+
+Gates after the change: formatting clean; clippy clean with all targets,
+with and without all features; 3,180 tests pass with all features and
+2,934 with the default ones; `cargo check` on Rust 1.85 both ways.
+
+## Addendum 77 — 2026-12-11 (the check of the fixes of the WP43 review: F536–F545)
+
+The fixes (`e1b7656`) were checked. Found correct: the ticker after the
+reader, the diverged rule, tip views of prepared epochs while frozen, the
+unreadable rule, the ratchet's starting point, the floor, the status
+shape, and no refusal repeating a path or value. What changed is in
+`d123474`.
+
+- **F536 (BUG; a stopped chain read without fault)** — a reader that
+  reaches a chain that has stopped says it is healthy and prepares
+  nothing; a restarted node would never freeze while its peers did.
+  Resolved: a tip an epoch's length behind the clock counts as away
+  (W43-5).
+- **F537 (BUG; narrowings below the base)** — a freeze from a chain epoch
+  below the kept base carried that epoch's narrowings on the base's
+  snapshot. Resolved: the base's, unless the node is frozen or in the base
+  itself (W43-5).
+- **F538 (GAP; slots in the store)** — the slot check was in the core
+  only: the store loaded and imported a file whose slots were not its
+  schedule's, and a start then had no base though an older sound file was
+  kept. Resolved: `load` passes such a file over and `import` refuses it.
+- **F539 (GAP; what an import is measured against)** — `Superseded` was
+  decided from file names, so a damaged later file blocked an import; and
+  an import of the kept epoch on another snapshot replaced the node's own
+  file silently. Resolved: measured against what `load` takes, and the
+  same epoch on another snapshot refused (W43-9).
+- **F540 (GAP; a clock that ran ahead)** — the kept clock let go is now
+  logged; the slot it reached stays, as the slot never goes back. Recorded
+  (W43-7).
+- **F541 (NIT; the order)** — the chain's status was kept after the node
+  acted on it, so a restarted node froze on the next slot rather than on
+  the status. Resolved, with a test.
+- **F542 (RISK; the first poll)** — the away status pushed while the anchor
+  could not be read stands until the reader's first poll ends. Recorded
+  (W43-13, ADR 0066).
+- **F543 (DOC)** — the ADR cited records not yet written; configuration
+  did not name the unreadable trigger or the import rule as built.
+  Resolved.
+- **F544 (GAP; surviving mutants)** — the ticker after the reader, the
+  equal-index install, unreadable at the base, the end slot. Resolved, with
+  a runtime test of a reader that stops under a kept clock and three state
+  tests. The kept ticker not let go on a different clock survives
+  (W43-14).
+- **F545 (FLAKE; `gate_with_ghost_registrations`)** — failed once in 3 runs
+  during the gates, a link seen from one end only between the wait and the
+  read. Resolved: the wait asks for links settled from both ends; 6 runs
+  pass (W43-12).
+
+Gates after the change: formatting clean; clippy clean with all targets,
+with and without all features; 3,184 tests pass with all features and
+2,938 with the default ones, the six of the pin with their recorded
+digests; `cargo check` on Rust 1.85 both ways.

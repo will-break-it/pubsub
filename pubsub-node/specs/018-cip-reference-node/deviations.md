@@ -11999,3 +11999,188 @@ number not read again (twice: the move ignored, and every refusal
 ignored); the check before signing again removed. What each point was and
 what changed is in `analysis.md`, addenda 74 (F500 to F510) and 75 (F511
 to F520).
+
+## WP43 — Frozen-snapshot mode
+
+Starting commit `0ee9e1c`. App F section F.5; ADR 0066, "As built by
+WP43", has the design as built and its known limits. Commits `daf49d4`
+(the package), `e336f4d` (the operator documents and the ADR), `e1b7656`
+(the review), `d123474` (the check). The experiments pin passes unedited
+with its recorded digests.
+
+### W43-1 — the settings are in `[epoch]`
+
+F.5.2 shows a `[degraded]` table. The policy already was
+`epoch.degraded_policy` (ADR 0052), and the hold beside it
+`epoch.max_hold_epochs`; `"freeze"` is a third value of that key, and
+`pinned_epoch` and `pinned_snapshot` go beside them in `[epoch]`. A second
+table for one policy's settings would split one choice across two. The
+configuration refuses a pin without `"freeze"`, and one key of the pin
+without the other. WP39's documents say `[epoch]` where App F and the
+task's note say `[degraded]`.
+
+### W43-2 — every field of the randomness's input framed
+
+F.5.1: `eta(i) = H(LP("pubsub/frozen-eta/v1") ‖ deployment ‖ eta(i − 1) ‖
+be64(i))`. The deployment and the previous randomness are length-prefixed
+too (`LP(deployment) ‖ LP(eta(i − 1))`): randomness is of variable length
+(1 to 64 bytes, `EpochRandomness`), so without its prefix two different
+inputs could give one preimage. The pinned vector is of this form.
+
+### W43-3 — a pin takes nothing from the chain
+
+F.5.2: "the node installs nothing from the chain for an index above
+`pinned_epoch`". A pinned node refuses every chain input, the pinned index
+and those below it included (`InputsRefusal::Pinned`), and every tip view.
+A pin exists for a chain that cannot be trusted; inputs from it for an
+earlier index would install an epoch before the pinned one, which the
+pin is there to prevent. A diverged snapshot named by the chain does not
+stop a pinned node either (W43-6).
+
+### W43-4 — the store, its file and the effect
+
+F.5.3 names `<state>/epochs/<index>-<digest>.cbor`. The file is
+`<data_dir>/epochs/<016x index>-<digest hex>.epoch`: the index in fixed
+width so that names sort as epochs do, and `.epoch` because the file is
+not CBOR alone: a magic, a length, the CBOR body and a check sum, so that
+a torn or damaged file is known as one. The core asks for the write with
+`Effect::KeepEpoch`, carried out by `RecoveryPersistence::keep_epoch`
+(the store wraps the recovery persistence, `KeepingEpochs`): the effect
+is emitted only under `Freeze`, so `Hold` and `Stop` write nothing. The
+chain's clock is kept beside the epochs (`clock`), which F.5.3 does not
+ask for: without it a node restarted while the chain is away has no slot
+and cannot freeze (W43-7). The pinned epoch's file is never let go,
+however many epochs are kept after it.
+
+### W43-5 — a kept epoch at start-up
+
+F.5.3: "at start-up loads the last". The kept epoch is handed to the core
+(`Event::LastChainEpoch`), which keeps it as the base and installs nothing
+from it. A node with no epoch installed in the process freezes on it when
+it is pinned, or when the chain is known to be away (the reader says it
+is not healthy, or its tip is an epoch's length behind the clock) and the
+epoch's hold has run out or the next epoch is known to be unreadable: a
+node restarted after a long stop does not freeze on a stale base while the
+chain is about to give it the current epoch. A kept epoch never takes the
+place of a later base, and a chain install below the base does not lower
+it (a reader behind the others may give a restarted node such an epoch);
+a freeze from such an install carries the base's narrowings. Kept inputs
+of another deployment, or whose slots are not the ones their schedule
+gives, are no base.
+
+### W43-6 — a diverged snapshot and a frozen node
+
+F.5.1 does not say what a diverged snapshot does to a frozen node. Not
+frozen, the node stops as under `Hold` (ADR 0052). Frozen, it stops only
+if the chain names the base's own epoch: a frozen epoch's snapshot is the
+base's, and the chain's snapshot of the frozen index is another epoch's.
+Pinned, it does not stop at all: the operator chose the checkpoint over
+the chain. A frozen node takes no tip view for the index it is in: its
+narrowings are the base's, which the chain's narrowings of that index do
+not narrow. Views of prepared epochs are taken as before.
+
+### W43-7 — the kept clock
+
+A node that freezes and kept the chain's clock starts its slot ticker on
+it at once, before the chain's anchor is read, and is told that the chain
+is unavailable while the anchor cannot be read. When the anchor is read
+and gives the same slots, the kept clock goes on (it is the chain's); when
+it gives other slots, the kept ticker is let go, logged, and the chain's
+is started. The ticker goes on after the chain reader ends. The slot never
+goes back, so a kept clock that ran ahead leaves the node's slot ahead
+until the chain's catches up (a known limit, ADR 0066).
+
+### W43-8 — what the status shows
+
+F.5.4: `frozen: Option<FrozenStatus { since_epoch, snapshot_digest,
+pinned }>`. The core's `EpochStatus.frozen` has the three; the status
+view (`FrozenView`, `ctl status`, the local interface) shows
+`{since_epoch, pinned}`, the digest being the epoch's own
+`snapshot_digest` beside it. `frozen_entered` carries the digest.
+
+### W43-9 — imports
+
+F.5.2 accepts an imported file "only if its digest, recomputed, is the
+pinned one". The file's snapshot is read back from its layout and its
+digest computed again (`snapshot_from_layout`), so a file whose snapshot
+is not the one its name and body state is refused. Beyond that, an import
+the node would not start from is refused and not written: under a pin, any
+but the pinned epoch on the pinned snapshot (`NotPinned`); without one,
+an epoch before one kept, or the same epoch on another snapshot than the
+kept one (`Superseded`), measured against the files a start would take.
+A file whose slots are not its schedule's is not an epoch. The randomness
+in a file is protected by a check sum, not a signature: the operator who
+imports one trusts its source (known limit, ADR 0066).
+
+### W43-10 — the beacon check of WP38
+
+The note from WP38 asks a `Freeze` that takes parameters from elsewhere
+to check them with `deployment_refusal`. An epoch file carries no
+parameters: its snapshot and randomness only, and a frozen epoch's
+randomness is the ratchet of F.5.1, not the beacon's. There is nothing
+for the check to read, and none is made.
+
+### W43-11 — "the existing tests pass unedited"
+
+PLAN says the tests of `Hold` and `Stop` pass unedited. Their assertions
+and steps are unedited; struct literals gained the new fields (`pin:
+None` in `EpochConfig`, `frozen: None` in `CoreStatus`), the status
+fixture `"frozen":null`, and the events fixture's cursor of the unknown
+event moved from 36 to 38 to make room for the two new events. Recovery
+retention counts frozen epochs as epochs: an install is an install.
+
+### W43-12 — the process scenario's outage
+
+PLAN's devnet scenario stops the chain. A devnet's chain cannot be made
+away with time passing (its source needs the log, and the tests run as a
+user that file modes do not stop), so the test holds the devnet's write
+lock (`ProcNet::stall_chain`), which makes every reader's poll fail, and
+restarts a node in place during the freeze. `gate_with_ghost_registrations`
+failed once in the gates while this package's checks ran, on links seen
+from one end only: its wait now asks for the links settled from both ends
+before it reads them.
+
+### W43-13 — what is left
+
+- A frozen node leaves only for chain inputs at its frozen index or later
+  by its base's schedule; a chain whose epoch length changed during the
+  outage can leave it frozen until its index catches up.
+- A pinned node that never kept the chain's clock does not tick until the
+  chain's clock is read.
+- A restarted node whose reader's first poll hangs, or is a long ingest
+  after the anchor could not be read, has no status from it meanwhile.
+- The η ratchet from the base is linear in the frozen epochs, once per
+  boundary now that it goes on from the epoch the node is in.
+- `docs/cip-feedback.md` (WP39) carries the exception to "a parameter
+  value must not be carried forward" and the unanalysed F-D5.
+
+### W43-14 — the review
+
+The review found a restarted node that could lose its kept base to a
+lower chain install and froze on a stale base while the chain was fine, a
+diverged snapshot of the frozen index stopping a frozen node and a pinned
+one, a pinned node taking tip views, an import pruned at once or written
+under another pin, the kept clock overriding a different chain clock and
+stopping with the reader, and gaps in the tests and the documents. The
+check confirmed the fixes and found a restarted node that would never
+freeze on a chain read without fault whose tip had stopped, a freeze from
+a chain epoch below the base taking that epoch's narrowings, kept and
+imported files whose slots were not checked, an import measured against
+file names rather than sound files, and the status acted on before it was
+kept. Mutations tried after the fixes, each caught: the ratchet done once;
+the pin taking the chain; a diverged snapshot freezing; keeping five; the
+name, digest or deployment unchecked; a pin that ignores the digest; no
+`LastChainEpoch` at start; the chain-away rule removed or made always
+true; the stale-tip rule removed or made always true; the base lowered by
+an install; an equal-index install not replacing the base; unreadable at
+the base taken as the next; the narrowings of an epoch below the base;
+the diverged rule for a pin or for an index other than the base; tip
+views while frozen; the slot check of the start or of the end; the pinned
+file pruned; an unpinned import before a kept epoch, or on another
+snapshot of the same; an import of another pin; the away status not
+pushed; the ticker not kept after the reader. Two mutants survive: the
+kept ticker not let go on a different chain clock (the slot never goes
+back, so it shows only as a later slot; the comparison itself is tested),
+and the freeze floor's guard against the base (no reachable state tells
+it). What each point was and what changed is in `analysis.md`, addenda 76
+(F521 to F535) and 77 (F536 to F545).

@@ -4603,15 +4603,15 @@ to check them with `chain::follower::deployment_refusal` itself. A refused
 deployment ends the follower's loop, and the runtime stops the node
 (`StopReason::DeploymentRefused`); `Freeze` is no answer to a refusal.
 
-- [ ] T153 [US11] Tests first: the derived randomness vector; the frozen
+- [x] T153 [US11] Tests first: the derived randomness vector; the frozen
   install, the late freezer, the return to the chain, the interleaving
   property, the pin, the epoch store (PLAN, WP43)
-- [ ] T154 [US11] `DegradedPolicy::Freeze`, `src/epoch/frozen.rs`, the
+- [x] T154 [US11] `DegradedPolicy::Freeze`, `src/epoch/frozen.rs`, the
   engine's frozen installs and the exception that lets chain inputs replace
   a frozen epoch
-- [ ] T155 [US11] Configuration and the pin; persisted epoch inputs;
+- [x] T155 [US11] Configuration and the pin; persisted epoch inputs;
   `ctl snapshot export`, `run --import-snapshot`; status and notifications
-- [ ] T156 [US11] In-process and process scenarios; ADR 0066; gates
+- [x] T156 [US11] In-process and process scenarios; ADR 0066; gates
 
 ## WP39 — Documentation and correspondence update
 
@@ -4668,6 +4668,18 @@ feature refuses an SLH-DSA file. CIP feedback from WP42: F.4's reservation
 of the number before signing cannot hold against messages from elsewhere,
 and the node reads the number again (W42-1); a CIP that adds a stateful
 scheme would need a real reservation.
+
+**Note (from WP43)**: frozen-snapshot mode is built (ADR 0066,
+`deviations.md` W43-1 to W43-14). The settings are in `[epoch]`
+(`degraded_policy = "freeze"`, `pinned_epoch`, `pinned_snapshot`), not a
+`[degraded]` table (W43-1): the documents and the correspondence say so.
+`docs/configuration.md` ("Frozen epochs") and `docs/local-interface.md`
+(`frozen_entered`, `frozen_left`, the status's `frozen`) already describe
+it, with export and import. CIP feedback: the exception to "a parameter
+value must not be carried forward", the randomness ratchet (with every
+input length-prefixed, W43-2), and the unanalysed gain of an attacker who
+chooses when the chain stops (F-D5). Known limits for the final review:
+W43-13.
 
 **Note (with App F)**: WP40 to WP43 were added after this package was
 numbered and are built before it. `docs/cip-feedback.md` also carries what
