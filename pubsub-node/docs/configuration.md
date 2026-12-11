@@ -184,9 +184,13 @@ the chain stops gains from that has not been analysed.
 
 A node that freezes keeps the last four epochs it installed from the
 chain, and the chain's clock, in `epochs/` in its data directory, so that
-a node restarted while the chain is away starts from them. A file there
-that is not whole, or whose snapshot is not the one its name states, is
-passed over.
+a node restarted while the chain is away starts from them. Restarted, it
+reads the slot from the kept clock at once, and freezes on the greatest
+kept epoch once it knows the chain is away and that epoch's hold has run
+out, as it would have had it kept running. A file there that is not
+whole, or whose snapshot is not the one its name states, is passed over.
+The files are checked for damage, not signed: a file put there or
+imported is trusted as the node's own.
 
 **A pinned checkpoint.** With `pinned_epoch` and `pinned_snapshot` the
 node takes nothing from the chain: it runs frozen epochs on the pinned
@@ -197,7 +201,12 @@ never installed it, export it on a node that did, with
 [--epoch <n>]` (which reads that node's data directory and prints the
 epoch and its snapshot's digest), and start the other with
 `pubsub-node run --config <node.toml> --import-snapshot <file>`. A file
-that is not an epoch, or is another deployment's, is refused.
+that is not an epoch, or is another deployment's, is refused, and so is
+one the node would not start from: under a pin, any but the pinned epoch
+with the pinned snapshot; without one, an epoch before one already kept.
+The pinned epoch's file is kept however many epochs are kept after it.
+A pinned node that never kept the chain's clock reads the slot only once
+the chain's clock can be read.
 
 ## `[transport]`
 

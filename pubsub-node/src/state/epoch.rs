@@ -683,11 +683,16 @@ fn install_epoch(
                 told.push(Effect::Notify(AppNotification::FrozenLeft { epoch: index }));
             }
             // Only a node that may freeze has a use for its base after a
-            // restart.
-            if freezes(engine) {
-                told.push(Effect::KeepEpoch(Box::new(base.clone())));
+            // restart. An epoch before the base, which a reader behind the
+            // others may still give a restarted node, does not replace it:
+            // the base is the last epoch the chain gave, as the node's
+            // peers have it.
+            if engine.base.as_ref().is_none_or(|held| held.index <= index) {
+                if freezes(engine) {
+                    told.push(Effect::KeepEpoch(Box::new(base.clone())));
+                }
+                engine.base = Some(base);
             }
-            engine.base = Some(base);
         }
         Origin::Frozen { pinned } => {
             let since_epoch = engine.frozen.map_or(index, |frozen| frozen.since_epoch);
@@ -863,11 +868,20 @@ fn overrun_or_stop(state: &mut NodeState) -> Option<Vec<Effect>> {
     let now = engine.now;
     let Some(current) = engine.current.as_ref() else {
         // A node that installed nothing in this process: only a base kept
-        // from before can make it freeze.
+        // from before can make it freeze. Unpinned, it waits until the
+        // chain is known to be away: a reader that is healthy, or has not
+        // said yet, is about to give the epochs, and a node restarted
+        // after a long stop does not freeze on a stale base meanwhile.
         let base = engine.base.as_ref().filter(|_| freezes)?;
+        let away = engine
+            .chain
+            .as_ref()
+            .is_some_and(|chain| !matches!(chain, ChainStatus::Healthy { .. }));
         let due = engine.pin().is_some()
-            || hold_until(config, base.start_slot, base.end_slot)
-                .is_some_and(|until| now.0 >= until);
+            || (away
+                && (engine.unreadable.is_some_and(|epoch| epoch > base.index)
+                    || hold_until(config, base.start_slot, base.end_slot)
+                        .is_some_and(|until| now.0 >= until)));
         return due.then(|| freeze(state)).flatten();
     };
     if engine.frozen.is_some() {
@@ -929,20 +943,31 @@ fn hold_until(config: &EpochConfig, start: Slot, end: Slot) -> Option<u64> {
 fn freeze(state: &mut NodeState) -> Option<Vec<Effect>> {
     let engine = &state.epoch_state;
     let base = engine.base.as_ref()?;
-    let floor = engine
-        .current
-        .as_ref()
-        .and_then(|current| current.index.checked_next())
-        .map_or(base.index, |next| next.max(base.index));
+    let floor = match engine.current.as_ref() {
+        None => Some(base.index),
+        Some(current) => current
+            .index
+            .checked_next()
+            .map(|next| next.max(base.index)),
+    };
     let at_clock = base.snapshot.schedule.epoch_at(engine.now);
-    let index = at_clock.map_or(floor, |index| index.max(floor));
+    let index = floor.map(|floor| at_clock.map_or(floor, |index| index.max(floor)));
     let narrowings = engine
         .current
         .as_ref()
         .and_then(|current| engine.narrowings.get(&current.index))
         .map_or_else(|| Arc::clone(&base.narrowings), Arc::clone);
     let pinned = engine.pin().is_some();
-    let Some(inputs) = frozen_inputs(base, index, narrowings) else {
+    // From a frozen epoch the randomness goes on from its own, a step for
+    // each index after it, and not again from the base.
+    let from = engine
+        .current
+        .as_ref()
+        .filter(|current| engine.frozen.is_some() && state.epoch.index == current.index)
+        .map(|current| (current.index, state.epoch.randomness));
+    let Some((index, inputs)) =
+        index.and_then(|index| Some((index, frozen_inputs(base, from, index, narrowings)?)))
+    else {
         stop(state, "frozen_epoch_unplaceable");
         return Some(Vec::new());
     };
@@ -995,7 +1020,14 @@ fn stop(state: &mut NodeState, cause: &'static str) {
 /// ([`NodeState::publisher_standing`]).
 pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effect> {
     let engine = &mut state.epoch_state;
-    let current = engine.current.as_ref().map(|current| current.index);
+    // A frozen epoch's narrowings are the base's, which the chain's of the
+    // same index do not narrow; a pinned node, always frozen and refusing
+    // every chain input, so takes nothing from the chain.
+    let current = engine
+        .current
+        .as_ref()
+        .filter(|_| engine.frozen.is_none())
+        .map(|current| current.index);
     let mut taken = 0_usize;
     let mut narrowed = false;
     for (index, narrowings) in &view.narrowings {
@@ -1057,11 +1089,11 @@ pub(super) fn handle_last_chain_epoch(
     state: &mut NodeState,
     inputs: Box<EpochInputs>,
 ) -> Vec<Effect> {
-    if refuse_kept(state, &inputs) {
+    if let Some(cause) = refuse_kept(state, &inputs) {
         tracing::warn!(
             target: "pubsub_node::node",
             event = "epoch_inputs_dropped",
-            cause = "wrong_deployment",
+            cause,
             self_id = %state.self_id,
             epoch = %inputs.index,
         );
@@ -1071,11 +1103,20 @@ pub(super) fn handle_last_chain_epoch(
     Vec::new()
 }
 
-/// Whether kept inputs are of another deployment than the node's, or of an
-/// epoch with no slot.
-fn refuse_kept(state: &NodeState, inputs: &EpochInputs) -> bool {
-    state.profile.deployment() != Some(&inputs.snapshot.deployment)
-        || inputs.start_slot >= inputs.end_slot
+/// Why kept inputs are not taken, if they are not: they are of another
+/// deployment than the node's, or their slots are not the ones their
+/// snapshot's schedule gives the epoch.
+fn refuse_kept(state: &NodeState, inputs: &EpochInputs) -> Option<&'static str> {
+    let schedule = &inputs.snapshot.schedule;
+    if state.profile.deployment() != Some(&inputs.snapshot.deployment) {
+        Some("wrong_deployment")
+    } else if schedule.start_slot(inputs.index).ok() != Some(inputs.start_slot)
+        || schedule.end_slot(inputs.index).ok() != Some(inputs.end_slot)
+    {
+        Some("slots_not_scheduled")
+    } else {
+        None
+    }
 }
 
 /// Transition for the chain reader's status. It is kept for what the node
@@ -1126,7 +1167,20 @@ pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) ->
         ChainStatus::SnapshotDiverged { epoch } => {
             let engine = &mut state.epoch_state;
             let current = engine.current.as_ref().map(|current| current.index);
-            if engine.in_epoch() && current == Some(*epoch) {
+            // A frozen epoch's snapshot is the base's, not the chain's of
+            // its index: only a change to the base's own snapshot stops an
+            // unpinned node, and nothing the chain says stops a pinned one.
+            let diverged = match engine.frozen {
+                None => current == Some(*epoch),
+                Some(frozen) => {
+                    !frozen.pinned
+                        && engine
+                            .base
+                            .as_ref()
+                            .is_some_and(|base| base.index == *epoch)
+                }
+            };
+            if engine.in_epoch() && diverged {
                 stop(state, "snapshot_diverged");
             } else if engine.prepared.remove(epoch).is_some() {
                 engine.narrowings.remove(epoch);

@@ -40,8 +40,9 @@ the CIP.
    its own index or a later one replace it (DESIGN 9.2 drops inputs for
    an index not above the installed one; the exception holds only while
    frozen). The application is told once on entering
-   (`FrozenEntered`) and once on leaving (`FrozenLeft`); the status shows
-   `frozen: {since_epoch, snapshot_digest, pinned}`.
+   (`FrozenEntered`, with the snapshot digest) and once on leaving
+   (`FrozenLeft`); the status shows `frozen: {since_epoch, pinned}`, the
+   digest being the epoch's own `snapshot_digest`.
 4. **A pinned checkpoint** (`epoch.pinned_epoch` and
    `epoch.pinned_snapshot`, both or neither, only under `Freeze`). The
    node takes no chain input at all and runs frozen on the pinned epoch
@@ -55,10 +56,16 @@ the CIP.
    the four greatest epochs, and keeps the chain's clock beside them. At
    start-up the greatest sound epoch, or the pinned one, is handed to the
    core (`Event::LastChainEpoch`), which installs nothing from it until
-   its hold has run out at the clock's next slot. A node with a kept
-   clock reads the slot from it at once, so it can freeze while the
-   chain is away. `ctl snapshot export` writes a kept epoch to a file and
-   `run --import-snapshot` puts one beside the kept epochs.
+   the chain is known to be away and the epoch's hold has run out (or the
+   next epoch is known to be unreadable); a pinned epoch is installed at
+   the next slot. A node with a kept clock reads the slot from it at once,
+   and is told the chain is away while the chain's clock cannot be read,
+   so it can freeze while the chain is away; once the chain's clock is
+   read and gives other slots, the chain's is followed. `ctl snapshot
+   export` writes a kept epoch to a file and `run --import-snapshot` puts
+   one beside the kept epochs, if the node would start from it: the
+   pinned epoch under a pin, else one no kept epoch comes after. The
+   pinned epoch's file is never let go.
 6. **Opt-in, and outside CIP-0201.** The default stays `Hold`. The
    operator documents say that `Freeze` carries the last epoch forward,
    which the CIP forbids, that every node of a topic has to run it for it
@@ -108,5 +115,21 @@ the CIP.
   (`five_nodes_whose_chain_goes_away_deliver_in_frozen_epochs_and_return_to_the_chain`),
   `tests/devnet_process.rs` (`degraded_freeze`: the chain stalled by
   holding its lock, one node restarted during the freeze).
+- After review (`analysis.md`, Addendum 76): a kept epoch never lowers
+  the base; a restarted node freezes on a kept epoch only once the chain
+  is away; a diverged snapshot stops a frozen node only for its base, and
+  a pinned node not at all; a frozen node takes no tip view; the ratchet
+  goes on from the frozen epoch it is in; imports and the pinned file as
+  in item 5; the kept clock goes on after the reader and gives way to a
+  chain clock that differs. Tests: the same files, and
+  `a_node_restarted_while_the_chain_is_away_freezes_on_its_kept_epoch` in
+  `tests/runtime_start.rs`.
+- Known limits, recorded in `deviations.md` (WP43): a frozen node leaves
+  only for chain inputs its base's schedule places at the frozen index or
+  later, so a chain whose epoch length changed during the outage can
+  leave it frozen until its index catches up; a pinned node with no kept
+  clock does not tick until the chain's clock is read; the randomness and
+  slots of a kept or imported file are protected by a check sum, not by a
+  signature, and the operator who imports one trusts its source.
 - The settings live in `[epoch]` with the other degraded-mode settings,
   not in a `[degraded]` table as appendix F writes them.

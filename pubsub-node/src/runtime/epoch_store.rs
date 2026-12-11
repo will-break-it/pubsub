@@ -77,6 +77,9 @@ const FILE_VERSION: u64 = 1;
 pub struct EpochStore {
     dir: PathBuf,
     durability: Durability,
+    /// The epoch and snapshot digest the operator pinned, whose file is
+    /// never let go.
+    pinned: Option<(EpochIndex, [u8; 32])>,
 }
 
 impl EpochStore {
@@ -91,6 +94,7 @@ impl EpochStore {
         Ok(Self {
             dir: dir.to_path_buf(),
             durability,
+            pinned: None,
         })
     }
 
@@ -101,11 +105,21 @@ impl EpochStore {
         Self {
             dir: dir.to_path_buf(),
             durability: Durability::Sync,
+            pinned: None,
         }
     }
 
+    /// The store, keeping the file of the pinned epoch `pinned` (its index
+    /// and snapshot digest) whatever is kept after it, and importing no
+    /// other.
+    #[must_use]
+    pub fn pinned(self, pinned: Option<(EpochIndex, [u8; 32])>) -> Self {
+        Self { pinned, ..self }
+    }
+
     /// Keeps `inputs`, in place of any file of the same epoch, and lets go
-    /// of the files beyond the [`KEPT_EPOCHS`] greatest epochs.
+    /// of the files beyond the [`KEPT_EPOCHS`] greatest epochs. The pinned
+    /// epoch's file is kept whatever its place.
     ///
     /// # Errors
     ///
@@ -127,7 +141,13 @@ impl EpochStore {
             .rev()
             .take(KEPT_EPOCHS)
             .collect();
+        let pinned = self
+            .pinned
+            .map(|(index, digest)| epoch_file_name(index, &digest));
         for (index, file) in epochs {
+            if pinned.as_ref() == Some(&file) {
+                continue;
+            }
             // Another file of the epoch just kept is of a snapshot the
             // chain no longer gives it.
             if !kept.contains(&index) || (index == inputs.index && file != name) {
@@ -165,13 +185,17 @@ impl EpochStore {
     }
 
     /// Puts `bytes`, an epoch file made elsewhere, beside the kept ones,
-    /// if they are one that [`load`](Self::load) takes for `deployment`.
-    /// Returns its epoch and snapshot digest.
+    /// if they are one that [`load`](Self::load) takes for `deployment`
+    /// and that a node would start from: the pinned epoch, if one is
+    /// pinned, and otherwise one no kept epoch comes after. Returns its
+    /// epoch and snapshot digest.
     ///
     /// # Errors
     ///
     /// The bytes are not such a file ([`ImportError::NotAnEpoch`],
-    /// [`ImportError::WrongDeployment`]), or it cannot be written.
+    /// [`ImportError::WrongDeployment`]), the node would not start from
+    /// it ([`ImportError::NotPinned`], [`ImportError::Superseded`]), or it
+    /// cannot be written.
     pub fn import(
         &self,
         bytes: &[u8],
@@ -180,6 +204,22 @@ impl EpochStore {
         let inputs = decode_epoch_file(bytes).ok_or(ImportError::NotAnEpoch)?;
         if inputs.snapshot.deployment != *deployment {
             return Err(ImportError::WrongDeployment);
+        }
+        match self.pinned {
+            Some(pinned) if pinned != (inputs.index, inputs.snapshot.digest) => {
+                return Err(ImportError::NotPinned);
+            }
+            Some(_) => {}
+            None => {
+                let later = self
+                    .epoch_files()
+                    .map_err(|error| ImportError::Io(error.kind()))?
+                    .into_iter()
+                    .any(|(index, _)| index > inputs.index);
+                if later {
+                    return Err(ImportError::Superseded);
+                }
+            }
         }
         self.keep(&inputs)
             .map_err(|error| ImportError::Io(error.kind()))?;
@@ -272,6 +312,12 @@ pub enum ImportError {
     /// The file's snapshot is of another deployment.
     #[error("the file's snapshot is of another deployment")]
     WrongDeployment,
+    /// The file is not of the pinned epoch and snapshot.
+    #[error("the file is not of the pinned epoch and snapshot")]
+    NotPinned,
+    /// A later epoch is kept already, which the node would start from.
+    #[error("a later epoch is kept already; pin the file's epoch to start from it")]
+    Superseded,
     /// It could not be written beside the kept epochs.
     #[error("it cannot be kept in the data directory ({0})")]
     Io(io::ErrorKind),

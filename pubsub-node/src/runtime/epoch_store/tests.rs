@@ -274,6 +274,75 @@ fn an_exported_epoch_imports_as_the_same_epoch() {
     assert!(same(&loaded[0], &inputs(4)));
 }
 
+// The pinned epoch's file stays however many later epochs are kept
+// after it, and however the chain gives its index again.
+#[test]
+fn the_pinned_epoch_is_never_let_go() {
+    let (_dir, store) = store();
+    let two = inputs(2);
+    let store = store.pinned(Some((two.index, two.snapshot.digest)));
+    store.keep(&two).expect("kept");
+    for index in 3..=8 {
+        store.keep(&inputs(index)).expect("kept");
+    }
+    store
+        .keep(&inputs_on(2, snapshot_of(deployment(), 51)))
+        .expect("kept");
+    let loaded = store.load(&deployment()).expect("loaded");
+    assert_eq!(indexes(&loaded), [8, 7, 6, 5, 2]);
+    assert!(loaded.iter().any(|inputs| same(inputs, &two)));
+}
+
+// Under a pin, only the pinned epoch and snapshot import, older than the
+// kept four or not; without one, an epoch before one kept already is
+// refused, for the node would not start from it. Nothing refused is
+// written.
+#[test]
+fn an_import_is_refused_unless_the_node_would_start_from_it() {
+    let (_dir, store) = store();
+    for index in 3..=7 {
+        store.keep(&inputs(index)).expect("kept");
+    }
+    let two = encode_epoch_file(&inputs(2)).expect("a file");
+    let other_two =
+        encode_epoch_file(&inputs_on(2, snapshot_of(deployment(), 51))).expect("a file");
+    let before = files(&store);
+
+    assert_eq!(
+        store.import(&two, &deployment()),
+        Err(ImportError::Superseded)
+    );
+    let pinned = store
+        .clone()
+        .pinned(Some((EpochIndex::new(2), inputs(2).snapshot.digest)));
+    assert_eq!(
+        pinned.import(&other_two, &deployment()),
+        Err(ImportError::NotPinned)
+    );
+    assert_eq!(
+        pinned.import(
+            &encode_epoch_file(&inputs(7)).expect("a file"),
+            &deployment()
+        ),
+        Err(ImportError::NotPinned)
+    );
+    assert_eq!(files(&store), before);
+
+    assert_eq!(
+        pinned.import(&two, &deployment()),
+        Ok((EpochIndex::new(2), inputs(2).snapshot.digest))
+    );
+    assert_eq!(
+        indexes(&store.load(&deployment()).expect("loaded")),
+        [7, 6, 5, 4, 2]
+    );
+    let eight = encode_epoch_file(&inputs(8)).expect("a file");
+    assert_eq!(
+        store.import(&eight, &deployment()),
+        Ok((EpochIndex::new(8), inputs(8).snapshot.digest))
+    );
+}
+
 #[test]
 fn the_clock_reads_back_and_a_broken_clock_file_is_none() {
     let (_dir, store) = store();

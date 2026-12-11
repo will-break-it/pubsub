@@ -74,6 +74,13 @@ fn frozen_eta(base: u64, index: u64) -> EpochRandomness {
     eta
 }
 
+/// The chain reader saying it cannot reach the chain.
+fn chain_away() -> Event {
+    Event::ChainStatus(ChainStatus::Unavailable {
+        reason: String::new(),
+    })
+}
+
 /// The notifications of frozen-snapshot mode among `effects`.
 fn told(effects: &[Effect]) -> Vec<AppNotification> {
     effects
@@ -200,6 +207,7 @@ fn nodes_that_begin_to_freeze_at_different_times_hold_the_same_context() {
         None,
         "nothing is installed from it"
     );
+    let _ = apply(&mut restarted, chain_away());
 
     for state in [&mut early, &mut late, &mut restarted] {
         let _ = run_to(state, 650);
@@ -222,8 +230,9 @@ fn nodes_that_begin_to_freeze_at_different_times_hold_the_same_context() {
     );
 }
 
-// A node started with a kept epoch waits for the chain as long as the
-// hold of that epoch would have lasted, and only then freezes.
+// A node started with a kept epoch, the chain away, waits for the chain
+// as long as the hold of that epoch would have lasted, and only then
+// freezes.
 #[test]
 fn a_node_started_with_a_kept_epoch_freezes_only_once_its_hold_has_run_out() {
     let mut state = state_under(freezing(1));
@@ -232,6 +241,7 @@ fn a_node_started_with_a_kept_epoch_freezes_only_once_its_hold_has_run_out() {
         &mut state,
         Event::LastChainEpoch(Box::new(cip_inputs(1, snapshot()))),
     );
+    let _ = apply(&mut state, chain_away());
     assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
     let _ = run_to(&mut state, 299);
     assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
@@ -434,10 +444,212 @@ fn a_pinned_node_runs_frozen_from_its_start_and_installs_nothing_from_the_chain(
     }
 }
 
+// A node started with a kept epoch long after it does not freeze while
+// its chain reader is healthy or has not yet said how it is: the chain is
+// about to give the epochs. Once the reader says the chain is away, the
+// node freezes at once, its hold long run out.
+#[test]
+fn a_kept_epoch_freezes_a_restarted_node_only_once_the_chain_is_away() {
+    for healthy in [false, true] {
+        let mut state = state_under(freezing(1));
+        let _ = apply(
+            &mut state,
+            Event::LastChainEpoch(Box::new(cip_inputs(1, snapshot()))),
+        );
+        if healthy {
+            let _ = apply(
+                &mut state,
+                Event::ChainStatus(ChainStatus::Healthy {
+                    horizon: crate::chain::BlockRef {
+                        height: 1,
+                        slot: Slot(0),
+                        hash: [0; 32],
+                    },
+                }),
+            );
+        }
+        let _ = run_to(&mut state, 900);
+        assert_eq!(state.epoch_status().phase, EpochPhase::Idle, "{healthy}");
+        let _ = apply(&mut state, chain_away());
+        let _ = apply(&mut state, tick(901));
+        assert_eq!(
+            state.epoch_status().frozen,
+            Some(frozen_since(9, false)),
+            "{healthy}"
+        );
+    }
+}
+
+// A restarted node whose chain says the epoch after its kept one cannot be
+// prepared freezes without waiting for the hold, as a running node does.
+#[test]
+fn an_unreadable_next_epoch_freezes_a_restarted_node_before_its_hold_runs_out() {
+    let mut state = state_under(freezing(5));
+    let _ = apply(&mut state, tick(250));
+    let _ = apply(
+        &mut state,
+        Event::LastChainEpoch(Box::new(cip_inputs(1, snapshot()))),
+    );
+    let _ = apply(
+        &mut state,
+        Event::ChainStatus(ChainStatus::ParameterUnreadable {
+            epoch: EpochIndex::new(2),
+        }),
+    );
+    let _ = apply(&mut state, tick(251));
+    assert_eq!(state.epoch_status().frozen, Some(frozen_since(2, false)));
+}
+
+// A kept epoch never takes the place of a later one the chain gave: the
+// base stays the later epoch, and the node freezes from it.
+#[test]
+fn a_kept_epoch_older_than_the_chain_install_does_not_lower_the_base() {
+    let mut state = in_chain_epoch(freezing(0), 4);
+    let effects = apply(
+        &mut state,
+        Event::LastChainEpoch(Box::new(cip_inputs(2, snapshot()))),
+    );
+    assert!(kept(&effects).is_empty());
+    let _ = run_to(&mut state, 520);
+    assert_eq!(state.epoch_status().index, Some(EpochIndex::new(5)));
+    assert_eq!(state.epoch.randomness, frozen_eta(4, 5));
+}
+
+// A kept epoch of another deployment, or with slots other than its
+// snapshot's schedule gives it, is no base: a pinned node given one does
+// not freeze on it.
+#[test]
+fn a_kept_epoch_that_does_not_fit_is_no_base() {
+    let pin = EpochPin {
+        epoch: EpochIndex::new(2),
+        snapshot: snapshot().digest,
+    };
+    let shifted = EpochInputs {
+        start_slot: Slot(cip_epoch_start(2).0 + 1),
+        ..cip_inputs(2, snapshot())
+    };
+    let mut other = snapshot();
+    other.deployment = DeploymentId::from_script_hash([0x77; DeploymentId::LEN]);
+    for kept_inputs in [shifted, cip_inputs(2, other)] {
+        let mut state = state_under(EpochConfig {
+            pin: Some(pin),
+            ..freezing(0)
+        });
+        let _ = apply(&mut state, Event::LastChainEpoch(Box::new(kept_inputs)));
+        let _ = run_to(&mut state, 730);
+        assert_eq!(state.epoch_status().frozen, None);
+        assert_eq!(state.epoch_status().index, None);
+    }
+}
+
+// A restarted node whose reader, behind, gives an epoch before the kept
+// one installs it as any node would, but keeps the later epoch as its
+// base: it is the last the chain gave, as the node's peers have it.
+#[test]
+fn a_chain_install_before_the_kept_epoch_does_not_lower_the_base() {
+    let mut state = state_under(freezing(0));
+    let _ = apply(
+        &mut state,
+        Event::LastChainEpoch(Box::new(cip_inputs(4, snapshot()))),
+    );
+    let _ = apply(&mut state, tick(450));
+    let effects = apply(&mut state, prepared(cip_inputs(3, snapshot())));
+    assert!(kept(&effects).is_empty(), "{:?}", state.epoch_status());
+    let _ = apply(&mut state, chain_away());
+    let _ = run_to(&mut state, 520);
+    assert_eq!(state.epoch_status().index, Some(EpochIndex::new(5)));
+    assert_eq!(state.epoch.randomness, frozen_eta(4, 5));
+}
+
+// The chain saying a snapshot diverged stops a frozen node only if it
+// names the frozen node's base; a pinned node, on a checkpoint the
+// operator chose, does not stop at all.
+#[test]
+fn a_diverged_snapshot_stops_a_frozen_node_only_for_its_base() {
+    let mut state = in_chain_epoch(freezing(0), 2);
+    let _ = run_to(&mut state, 520);
+    let diverged = |epoch| {
+        Event::ChainStatus(ChainStatus::SnapshotDiverged {
+            epoch: EpochIndex::new(epoch),
+        })
+    };
+    let _ = apply(&mut state, diverged(5));
+    let _ = apply(&mut state, tick(521));
+    assert_eq!(state.epoch_status().phase, EpochPhase::Running);
+    let _ = apply(&mut state, diverged(2));
+    assert!(matches!(
+        state.epoch_status().phase,
+        EpochPhase::Stopped { .. }
+    ));
+
+    let mut pinned = state_under(EpochConfig {
+        pin: Some(EpochPin {
+            epoch: EpochIndex::new(2),
+            snapshot: snapshot().digest,
+        }),
+        ..freezing(0)
+    });
+    let _ = apply(
+        &mut pinned,
+        Event::LastChainEpoch(Box::new(cip_inputs(2, snapshot()))),
+    );
+    let _ = apply(&mut pinned, tick(520));
+    let _ = apply(&mut pinned, diverged(2));
+    let _ = apply(&mut pinned, tick(521));
+    assert_eq!(pinned.epoch_status().phase, EpochPhase::Running);
+}
+
+// A pinned node takes no tip view: what its checkpoint allows is what it
+// keeps. A node frozen without a pin keeps its frozen epoch's narrowings
+// too, rather than folding in a view of an epoch it is not in.
+#[test]
+fn a_frozen_node_takes_no_tip_view() {
+    let revoked = |state: &NodeState| state.publisher_standing(&topic_t(), &key_of(2));
+    let narrowing = {
+        let mut narrowing = TipNarrowing::default();
+        narrowing.observe(&PublicationPolicy::Restricted([key_of(1)].into()));
+        narrowing
+    };
+    let view = |epoch| {
+        Event::TipView(Box::new(TipView {
+            horizon: crate::chain::BlockRef {
+                height: 1,
+                slot: Slot(530),
+                hash: [0xb1; 32],
+            },
+            narrowings: vec![(
+                EpochIndex::new(epoch),
+                Arc::new(Narrowings::from([(topic_t(), narrowing.clone())])),
+            )],
+        }))
+    };
+    let mut frozen = in_chain_epoch(freezing(0), 2);
+    let _ = run_to(&mut frozen, 520);
+    let before = revoked(&frozen);
+    assert!(apply(&mut frozen, view(5)).is_empty());
+    assert_eq!(revoked(&frozen), before);
+
+    let mut pinned = state_under(EpochConfig {
+        pin: Some(EpochPin {
+            epoch: EpochIndex::new(2),
+            snapshot: snapshot().digest,
+        }),
+        ..freezing(0)
+    });
+    let _ = apply(
+        &mut pinned,
+        Event::LastChainEpoch(Box::new(cip_inputs(2, snapshot()))),
+    );
+    let _ = apply(&mut pinned, tick(250));
+    let before = revoked(&pinned);
+    assert!(apply(&mut pinned, view(2)).is_empty());
+    assert_eq!(revoked(&pinned), before);
+}
+
 // ---- the interleaving property ---------------------------------------------------
 
 /// One step of a frozen node's world.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Step {
     /// The clock moves on by this many slots.
     Ticks(u64),
@@ -446,66 +658,125 @@ enum Step {
     Inputs(u64),
     /// The chain reader says this of itself.
     Status(u8),
+    /// The chain reader's tip view revokes a publisher in the epoch this
+    /// many indexes past the clock's.
+    Tip(u64),
+    /// An epoch kept from before, this many indexes before the last the
+    /// chain gave, is handed over again.
+    Kept(u64),
 }
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        3 => (1_u64..=150).prop_map(Step::Ticks),
+        4 => (1_u64..=150).prop_map(Step::Ticks),
         1 => (0_u64..=2).prop_map(Step::Inputs),
-        1 => (0_u8..4).prop_map(Step::Status),
+        2 => (0_u8..6).prop_map(Step::Status),
+        1 => (0_u64..=1).prop_map(Step::Tip),
+        1 => (0_u64..=2).prop_map(Step::Kept),
     ]
+}
+
+/// The snapshot the chain gives for epoch `index`: two that differ, one
+/// for even indexes and one for odd, so that a frozen epoch shows which
+/// chain epoch it was derived from.
+fn snapshot_at(index: u64) -> RegistrySnapshot {
+    if index % 2 == 0 {
+        snapshot()
+    } else {
+        snapshot_of(0..=4)
+    }
+}
+
+/// The chain's inputs of epoch `index`.
+fn chain_inputs(index: u64) -> EpochInputs {
+    cip_inputs(index, snapshot_at(index))
+}
+
+/// One step of the interleaving property: what the world does to `state`.
+fn take_step(state: &mut NodeState, step: Step, last_chain: u64) {
+    let now = state.epoch_status().now.0;
+    let at_clock = now / CIP_EPOCH_SLOTS;
+    let event = match step {
+        Step::Ticks(slots) => {
+            let _ = run_to(state, now + slots);
+            return;
+        }
+        Step::Inputs(ahead) => prepared(chain_inputs(at_clock + ahead)),
+        Step::Status(which) => {
+            let epoch = EpochIndex::new(at_clock + 1);
+            Event::ChainStatus(match which {
+                0 => ChainStatus::Unavailable {
+                    reason: String::new(),
+                },
+                1 => ChainStatus::ParameterUnreadable { epoch },
+                2 => ChainStatus::ScheduleInconsistent { epoch },
+                3 => ChainStatus::SnapshotDiverged {
+                    epoch: EpochIndex::new(at_clock),
+                },
+                4 => ChainStatus::SnapshotDiverged {
+                    epoch: EpochIndex::new(last_chain),
+                },
+                _ => ChainStatus::Healthy {
+                    horizon: crate::chain::BlockRef {
+                        height: 1,
+                        slot: Slot(now),
+                        hash: [0; 32],
+                    },
+                },
+            })
+        }
+        Step::Tip(ahead) => {
+            let mut narrowing = TipNarrowing::default();
+            narrowing.observe(&PublicationPolicy::Restricted([key_of(1)].into()));
+            Event::TipView(Box::new(TipView {
+                horizon: crate::chain::BlockRef {
+                    height: 1,
+                    slot: Slot(now),
+                    hash: [0xb1; 32],
+                },
+                narrowings: vec![(
+                    EpochIndex::new(at_clock + ahead),
+                    Arc::new(Narrowings::from([(topic_t(), narrowing)])),
+                )],
+            }))
+        }
+        Step::Kept(back) => {
+            Event::LastChainEpoch(Box::new(chain_inputs(last_chain.saturating_sub(back))))
+        }
+    };
+    let _ = apply(state, event);
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    // Whatever the order of ticks, chain statuses and inputs, a node that
-    // freezes is in one of two worlds: frozen on the last chain epoch's
-    // snapshot with the randomness derived from it, or on inputs the chain
-    // gave, as given. Never a frozen status over chain randomness, or the
-    // other way round.
+    // Whatever the order of ticks, chain statuses, inputs, tip views and
+    // kept epochs, a node that freezes is in one of two worlds: frozen on
+    // the last chain epoch's snapshot with the randomness derived from it,
+    // or on inputs the chain gave, as given. Never a frozen status over
+    // chain randomness, or the other way round, and never a frozen epoch
+    // on a snapshot of an earlier chain epoch.
     #[test]
     fn a_frozen_node_is_on_the_last_chain_snapshot_or_on_chain_inputs_never_a_mix(
         steps in proptest::collection::vec(step(), 1..40),
     ) {
-        let mut state = in_chain_epoch(freezing(1), 2);
+        let mut state = state_under(freezing(1));
+        let _ = cip_install(&mut state, 2, snapshot_at(2));
         let mut last_chain = 2_u64;
         for step in steps {
-            match step {
-                Step::Ticks(slots) => {
-                    let to = state.epoch_status().now.0 + slots;
-                    let _ = run_to(&mut state, to);
-                }
-                Step::Inputs(ahead) => {
-                    let now = state.epoch_status().now.0;
-                    let _ = apply(
-                        &mut state,
-                        prepared(cip_inputs(now / CIP_EPOCH_SLOTS + ahead, snapshot())),
-                    );
-                }
-                Step::Status(which) => {
-                    let epoch = EpochIndex::new(state.epoch_status().now.0 / CIP_EPOCH_SLOTS + 1);
-                    let status = match which {
-                        0 => ChainStatus::Unavailable { reason: String::new() },
-                        1 => ChainStatus::ParameterUnreadable { epoch },
-                        2 => ChainStatus::ScheduleInconsistent { epoch },
-                        _ => ChainStatus::Healthy { horizon: crate::chain::BlockRef {
-                            height: 1,
-                            slot: Slot(0),
-                            hash: [0; 32],
-                        } },
-                    };
-                    let _ = apply(&mut state, Event::ChainStatus(status));
-                }
-            }
+            take_step(&mut state, step, last_chain);
             let status = state.epoch_status();
             let index = status.index.expect("an epoch was installed").get();
             if let Some(frozen) = status.frozen {
-                prop_assert_eq!(frozen.snapshot_digest, snapshot().digest);
+                prop_assert_eq!(frozen.snapshot_digest, snapshot_at(last_chain).digest);
+                prop_assert_eq!(status.snapshot_digest, Some(snapshot_at(last_chain).digest));
                 prop_assert_eq!(&state.epoch.randomness, &frozen_eta(last_chain, index));
                 prop_assert!(frozen.since_epoch.get() <= index);
+                prop_assert!(last_chain <= index);
             } else {
                 prop_assert_eq!(&state.epoch.randomness, &cip_eta(index));
+                prop_assert_eq!(status.snapshot_digest, Some(snapshot_at(index).digest));
+                prop_assert!(last_chain <= index);
                 last_chain = index;
             }
         }

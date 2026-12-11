@@ -1236,6 +1236,14 @@ async fn a_kept_epoch_is_exported_and_a_node_pinned_to_it_runs_frozen_on_it() {
         matches!(refused, RuntimeError::PinnedEpochMissing),
         "{refused}"
     );
+    // Nor does the file of the epoch on the snapshot the chain gave it
+    // import under that pin.
+    let refused = refused_with(
+        config::load(&devnet.config_file(1, &freezing(wrong))).expect("a configuration"),
+        Some(exported.clone()),
+    )
+    .await;
+    assert!(matches!(refused, RuntimeError::Import { .. }), "{refused}");
 
     // A node pinned to it: refused without the file, started with it.
     let pin = Some((installed.index.get(), installed.snapshot_digest));
@@ -1261,5 +1269,61 @@ async fn a_kept_epoch_is_exported_and_a_node_pinned_to_it_runs_frozen_on_it() {
     let epoch = status.epoch.expect("an epoch");
     assert_eq!(epoch.snapshot_digest, installed.snapshot_digest);
     assert!(epoch.index >= installed.index);
+    b.shutdown().await;
+}
+
+// A node that freezes, restarted while the chain's clock cannot be read,
+// reads the slot from the clock it kept, is told the chain is away,
+// freezes on the epoch it kept once that epoch's hold has run out, and
+// returns to the chain once the chain can be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_restarted_while_the_chain_is_away_freezes_on_its_kept_epoch() {
+    let mut devnet = Devnet::new();
+    let file = devnet.config_file(0, &format!("{}max_hold_epochs = 0\n", freezing(None)));
+    let a = runtime::start(config::load(&file).expect("a configuration"))
+        .await
+        .expect("a starts");
+    devnet.deploy(&[(0, a.listen_addr())]);
+    until(a.node(), "the first epoch", |status| status.epoch.is_some()).await;
+    let installed = a.node().status().epoch.expect("an epoch");
+    let then = a.node().status().now_slot;
+    until(a.node(), "a later slot", |status| status.now_slot > then).await;
+    a.shutdown().await;
+
+    let let_go = Arc::new(AtomicBool::new(false));
+    let wall: Arc<dyn WallClock> = Arc::new(SystemClock);
+    let chain = DevnetChain::open(&devnet.chain_dir(), Arc::clone(&wall), Durability::NoSync)
+        .expect("the devnet opens");
+    let b = runtime::start_with(
+        config::load(&file).expect("a configuration"),
+        StartParts {
+            chain: Some(ChainParts {
+                source: Box::new(Withheld {
+                    chain,
+                    let_go: Arc::clone(&let_go),
+                    refused: Arc::new(AtomicU64::new(0)),
+                    asked: Arc::new(tokio::sync::Notify::new()),
+                }),
+                wall,
+                tick_period: DEVNET_TICK_PERIOD,
+                nonces: None,
+            }),
+            ..StartParts::default()
+        },
+    )
+    .await
+    .expect("the node starts on its kept epoch");
+    until(b.node(), "a frozen epoch", |status| status.frozen.is_some()).await;
+    let status = b.node().status();
+    let frozen = status.epoch.expect("an epoch");
+    assert_eq!(frozen.snapshot_digest, installed.snapshot_digest);
+    assert!(frozen.index > installed.index);
+    assert!(!status.frozen.expect("frozen").pinned);
+
+    let_go.store(true, Ordering::SeqCst);
+    until(b.node(), "an epoch from the chain", |status| {
+        status.frozen.is_none() && status.epoch.is_some()
+    })
+    .await;
     b.shutdown().await;
 }

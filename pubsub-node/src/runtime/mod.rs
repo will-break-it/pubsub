@@ -10,7 +10,10 @@
 //! until it is had, and only then are the slot ticker and the chain
 //! follower started. Until the anchor is read the status's phase is
 //! `starting`; a chain that cannot be read keeps the node up and out of
-//! the protocol, never stops it (CIP l.645).
+//! the protocol, never stops it (CIP l.645). A node that freezes and kept
+//! the chain's clock is the exception: its slot ticker starts at once on
+//! the kept clock, so that it can freeze on a kept epoch while the anchor
+//! cannot be read (ADR 0066).
 //!
 //! [`RunningNode::wait`] resolves with the first reason to stop: a signal,
 //! the end of standard input (when asked for), a `shutdown` request on
@@ -45,7 +48,7 @@ use std::time::Duration;
 use crate::chain::CrossChecked;
 use crate::chain::{
     follower_loop, AddressBook, ChainError, ChainSource, CipRules, ClockAnchor, DeploymentConfig,
-    DevnetChain, Durability, FollowerConfig, FollowerCore,
+    DevnetChain, Durability, FollowerConfig, FollowerCore, Slot,
 };
 use crate::config::{ChainSection, ControlAddr, DevnetClockKind, NodeConfig};
 use crate::control::{
@@ -56,9 +59,10 @@ use crate::crypto::keyfile::{self, KeyFileError};
 #[cfg(feature = "indexer")]
 use crate::epoch::DEFAULT_TICK_PERIOD;
 use crate::epoch::{
-    slot_ticker, DegradedPolicy, EpochInputs, LedgerNonceSource, SlotClock, SystemClock, WallClock,
+    slot_ticker, ChainStatus, DegradedPolicy, EpochInputs, LedgerNonceSource, SlotClock,
+    SystemClock, WallClock,
 };
-use crate::event::Event;
+use crate::event::{Event, EventQueue};
 use crate::network::tcp::{TcpConfig, TcpNetwork, TransportError};
 use crate::network::TransportStats;
 use crate::recovery::persist::{
@@ -748,7 +752,8 @@ pub async fn start_with(
     }
     let (persistence, kept): (Box<dyn RecoveryPersistence>, Option<KeptEpochs>) = if freezes {
         let store = EpochStore::open(&config.node.data_dir.join(EPOCHS_DIR), Durability::Sync)
-            .map_err(|error| RuntimeError::EpochStore { kind: error.kind() })?;
+            .map_err(|error| RuntimeError::EpochStore { kind: error.kind() })?
+            .pinned(config.epoch.pin.map(|pin| (pin.epoch, pin.snapshot)));
         if let Some(path) = &parts.import_snapshot {
             import_snapshot(&store, path, &deployment)?;
         }
@@ -894,18 +899,27 @@ pub async fn start_with(
                 tick_period,
             ))
         });
-        let ticking = early_ticker.is_some();
         // The task ends with the node, and the ticker with it.
-        let _abort = early_ticker.map(|ticker| AbortOnDrop(ticker.abort_handle()));
-        let Some((source, clock, anchor)) = anchor(source, poll_interval).await else {
+        let mut early_ticker = early_ticker.map(|ticker| AbortOnDrop(ticker.abort_handle()));
+        // A node on a kept clock is told the chain is away while the
+        // anchor cannot be read: it may freeze meanwhile.
+        let away = early_ticker.as_ref().map(|_| &queue);
+        let Some((source, clock, anchor)) = anchor(source, poll_interval, away).await else {
             // The kept clock goes on, if the node has one: the chain is
             // never read again, and the node stays frozen.
-            if ticking {
+            if early_ticker.is_some() {
                 std::future::pending::<()>().await;
             }
             return;
         };
         anchored.store(false, Ordering::Release);
+        // The chain's clock is the one the node follows: a kept clock that
+        // gives other slots than the chain's, as after a change to the
+        // chain's slot length, is let go.
+        if kept_clock.is_some_and(|kept| !same_slots(&kept, &anchor)) {
+            early_ticker = None;
+        }
+        let ticking = early_ticker.is_some();
         if let Some(store) = clock_store {
             keep_clock(store, anchor).await;
         }
@@ -925,6 +939,11 @@ pub async fn start_with(
             }
         };
         tokio::join!(ticker, follow);
+        // The kept clock goes on after the reader, as the chain's own
+        // ticker does: the node ends only with its task.
+        if ticking {
+            std::future::pending::<()>().await;
+        }
     });
 
     Ok(RunningNode {
@@ -998,6 +1017,16 @@ fn kept_epochs(
             .ok_or(RuntimeError::PinnedEpochMissing),
         None => Ok(kept.into_iter().next()),
     }
+}
+
+/// Whether `kept` gives every slot the time the chain's `anchor` gives it.
+fn same_slots(kept: &SlotClock, anchor: &ClockAnchor) -> bool {
+    let next = Slot(anchor.slot.0.saturating_add(1));
+    kept.unix_ms_of(anchor.slot) == anchor.unix_ms
+        && kept
+            .unix_ms_of(next)
+            .checked_sub(kept.unix_ms_of(anchor.slot))
+            == Some(anchor.slot_length_ms)
 }
 
 /// Keeps the chain's clock for a restart while the chain is away. A
@@ -1181,9 +1210,13 @@ fn check_socket_directory(_: &Path) -> Result<(), RuntimeError> {
 ///
 /// `None` only if the read itself could not be run (its task panicked):
 /// the node then never takes part, and says so.
+///
+/// `away`, if given, is told at the first failure that the chain is
+/// unavailable, as the chain reader tells it once it follows.
 async fn anchor(
     source: Box<dyn ChainSource>,
     interval: Duration,
+    away: Option<&EventQueue>,
 ) -> Option<(Box<dyn ChainSource>, SlotClock, ClockAnchor)> {
     let mut source = source;
     let mut failures: u64 = 0;
@@ -1223,6 +1256,11 @@ async fn anchor(
                 reason = %fault,
                 "the chain's clock cannot be read yet; the node waits and takes no part"
             );
+            if let Some(queue) = away {
+                queue.push(Event::ChainStatus(ChainStatus::Unavailable {
+                    reason: fault,
+                }));
+            }
         }
         failures = failures.saturating_add(1);
         tokio::time::sleep(interval).await;
@@ -1238,4 +1276,26 @@ fn holds_cursors(dir: &Path) -> bool {
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().ends_with(".cursor"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{same_slots, ClockAnchor, Slot, SlotClock};
+
+    // A kept clock is the chain's if it gives the chain's anchor slot the
+    // chain's time and its slots the chain's length, whatever slot either
+    // was anchored at.
+    #[test]
+    fn a_kept_clock_is_the_chains_only_if_it_gives_every_slot_the_same_time() {
+        let anchor = |slot: u64, unix_ms: u64, slot_length_ms: u64| ClockAnchor {
+            slot: Slot(slot),
+            unix_ms,
+            slot_length_ms,
+        };
+        let kept = SlotClock::new(anchor(10, 1_000_000, 100)).expect("a clock");
+        assert!(same_slots(&kept, &anchor(10, 1_000_000, 100)));
+        assert!(same_slots(&kept, &anchor(50, 1_004_000, 100)));
+        assert!(!same_slots(&kept, &anchor(50, 1_004_001, 100)));
+        assert!(!same_slots(&kept, &anchor(10, 1_000_000, 1_000)));
+    }
 }

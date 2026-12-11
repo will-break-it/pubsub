@@ -791,13 +791,26 @@ pub struct Stall {
 
 impl Stall {
     fn hold(path: PathBuf) -> Self {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .expect("the lock is free")
-            .write_all(b"held by the test")
-            .expect("written");
+        // A node may hold the lock for a moment, writing: the test waits
+        // until it lets go.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut file = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => break file,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("the lock is not taken: {error}"),
+            }
+        };
+        file.write_all(b"held by the test").expect("written");
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let keeper = {
             let (path, done) = (path.clone(), Arc::clone(&done));
