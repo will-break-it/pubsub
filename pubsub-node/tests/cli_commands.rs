@@ -1444,6 +1444,63 @@ mod ctl {
 
     // What `ctl` exits with: 0 done, 3 refused, 4 past its deadline, 1
     // with no node to talk to, 2 for a command it cannot use.
+    /// `messages`, `equivocation` and `gaps` on a stream of one message,
+    /// published by `id`: the message held, no evidence, no gap; a range
+    /// that runs downwards is a usage error.
+    fn stream_queries(node: &Running, id: &str) {
+        let held = ctl(
+            node,
+            &[
+                "messages",
+                "--topic",
+                &node.topic,
+                "--publisher",
+                id,
+                "--first",
+                "0",
+                "--last",
+                "9",
+            ],
+        );
+        assert_eq!(held.status.code(), Some(0), "{}", stderr(&held));
+        let held: serde_json::Value =
+            serde_json::from_str(stdout(&held).trim_end()).expect("one JSON object");
+        assert_eq!(held["messages"].as_array().map(Vec::len), Some(1), "{held}");
+        assert!(held["next"].is_null(), "{held}");
+        let evidence = ctl(
+            node,
+            &[
+                "equivocation",
+                "--topic",
+                &node.topic,
+                "--publisher",
+                id,
+                "--sequence",
+                "0",
+            ],
+        );
+        assert_eq!(evidence.status.code(), Some(0), "{}", stderr(&evidence));
+        assert_eq!(stdout(&evidence).trim_end(), r#"{"evidence":null}"#);
+        let gaps = ctl(node, &["gaps", "--topic", &node.topic, "--publisher", id]);
+        assert_eq!(gaps.status.code(), Some(0), "{}", stderr(&gaps));
+        assert_eq!(stdout(&gaps).trim_end(), "[]");
+        let backwards = ctl(
+            node,
+            &[
+                "messages",
+                "--topic",
+                &node.topic,
+                "--publisher",
+                id,
+                "--first",
+                "5",
+                "--last",
+                "4",
+            ],
+        );
+        assert_eq!(backwards.status.code(), Some(2), "{}", stderr(&backwards));
+    }
+
     #[test]
     fn ctl_exit_codes_against_a_running_node() {
         let node = start();
@@ -1514,6 +1571,10 @@ mod ctl {
         let answer: serde_json::Value =
             serde_json::from_str(stdout(&published).trim_end()).expect("one JSON object");
         assert_eq!(answer["sequence"], 0, "{answer}");
+
+        // The stream's queries: the message held, no evidence, no gap.
+        let id = view["node_id"].as_str().expect("the node's identity");
+        stream_queries(&node, id);
 
         let shutdown = ctl(&node, &["shutdown"]);
         assert_eq!(shutdown.status.code(), Some(0), "{}", stderr(&shutdown));

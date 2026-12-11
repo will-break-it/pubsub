@@ -99,6 +99,8 @@ pubsub-node ctl --config ./net/node-0/node.toml shutdown
 | `publish-signed --message-hex X` | the same, for a message signed elsewhere |
 | `subscribe [--topics T,…] [--after C]` | one JSON line per notification |
 | `gaps --topic T --publisher K` | the ranges the node misses of a stream |
+| `messages --topic T --publisher K [--first N] [--last M]` | the stream's messages the node holds, at most 64 at a time, and where the rest begins |
+| `equivocation --topic T --publisher K --sequence N` | the two messages the node holds at `N`, if it holds two |
 | `shutdown` | nothing: the node stops |
 
 A node that has not yet asked its peers what they hold of its own
