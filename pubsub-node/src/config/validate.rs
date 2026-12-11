@@ -17,15 +17,15 @@ use super::raw::{
 };
 use super::{
     AdversaryIdentities, Build, ChainSection, ControlAddr, ControlSection, DeploymentSection,
-    DevnetClockKind, LogFormat, LogSection, NodeConfig, NodeSection, PendingTransportLimits,
-    ProfileSection, Rate, Ratio, TransportSection, MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES,
-    MAX_PUBLISHERS, MAX_SETTING_MS, MAX_WORKER_THREADS, MIN_CARDANO_CONFIRMATION_DEPTH,
-    MIN_FRAME_PAYLOAD, NOTIFICATION_BUFFER_RANGE,
+    DevnetClockKind, LogFormat, LogSection, NodeConfig, NodeSection, ProfileSection, Ratio,
+    TransportSection, MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES, MAX_PUBLISHERS, MAX_SETTING_MS,
+    MAX_WORKER_THREADS, MIN_CARDANO_CONFIRMATION_DEPTH, MIN_FRAME_PAYLOAD,
+    NOTIFICATION_BUFFER_RANGE,
 };
 use crate::chain::Hash28;
 use crate::epoch::DegradedPolicy;
 use crate::error::ConfigError;
-use crate::network::{QueueBound, TransportLimits};
+use crate::network::{QueueBound, Rate, TransportLimits};
 use crate::recovery::{DeliveryRecord, PersistenceMode, RecoveryConfig};
 use crate::state::{EpochConfig, PopulationRange};
 use crate::wire::MAX_FRAME_PAYLOAD;
@@ -542,13 +542,11 @@ fn transport_section(raw: &RawTransport) -> Result<TransportSection, ConfigError
             "must be an IP address and a port, such as 127.0.0.1:4100 or [::1]:4100",
         )
     })?;
-    let (limits, pending) = transport_limits(&raw.limits)?;
     Ok(TransportSection {
         listen,
         allow_private_addresses: raw.allow_private_addresses,
         jitter_seed: raw.jitter_seed,
-        limits,
-        pending,
+        limits: transport_limits(&raw.limits)?,
     })
 }
 
@@ -559,12 +557,10 @@ macro_rules! limit_key {
     };
 }
 
-/// The limits the transport has a field for, and those it has none for
-/// yet.
+/// The limits of the transport: each key the file states, in place of the
+/// transport's default.
 #[allow(clippy::too_many_lines)] // One statement for each key of the table.
-fn transport_limits(
-    raw: &RawLimits,
-) -> Result<(TransportLimits, PendingTransportLimits), ConfigError> {
+fn transport_limits(raw: &RawLimits) -> Result<TransportLimits, ConfigError> {
     let mut limits = TransportLimits::default();
 
     /// Sets a field the transport has from a count of the file.
@@ -627,69 +623,56 @@ fn transport_limits(
     queued!(recovery_queue);
     queued!(dial_queue);
 
-    /// A count the transport has no field for yet.
-    macro_rules! pending_count {
-        ($key:ident, $max:expr) => {
-            raw.$key
-                .map(|value| count(limit_key!($key), value, 1, $max))
-                .transpose()?
-        };
-    }
-    /// A time the transport has no field for yet.
-    macro_rules! pending_time {
-        ($key:ident) => {
-            raw.$key
-                .map(|value| millis(limit_key!($key), value))
-                .transpose()?
-        };
-    }
-    /// A rate the transport has no field for yet.
-    macro_rules! pending_rate {
-        ($key:ident) => {
-            raw.$key
-                .map(|pair| rate(limit_key!($key), pair))
-                .transpose()?
-        };
-    }
+    // The limits on sessions, on what a session may send, and the
+    // keep-alive (DESIGN 13.4), which WP24 gave the transport.
+    counted!(max_sessions, MAX_SESSION_COUNT);
+    counted!(max_inbound_sessions, MAX_SESSION_COUNT);
+    counted!(max_pending_per_source, MAX_SESSION_COUNT);
+    timed!(ping_after_ms, ping_after);
+    timed!(dead_after_ms, dead_after);
+    timed!(unlinked_grace_ms, unlinked_grace);
+    timed!(maintenance_interval_ms, maintenance_interval);
+    timed!(stable_after_ms, stable_after);
+    timed!(violation_cooloff_ms, violation_cooloff);
 
-    let pending = PendingTransportLimits {
-        max_sessions: pending_count!(max_sessions, MAX_SESSION_COUNT),
-        max_inbound_sessions: pending_count!(max_inbound_sessions, MAX_SESSION_COUNT),
-        max_pending_per_source: pending_count!(max_pending_per_source, MAX_SESSION_COUNT),
-        accept_rate_per_source: pending_rate!(accept_rate_per_source),
-        ping_after: pending_time!(ping_after_ms),
-        dead_after: pending_time!(dead_after_ms),
-        unlinked_grace: pending_time!(unlinked_grace_ms),
-        maintenance_interval: pending_time!(maintenance_interval_ms),
-        stable_after: pending_time!(stable_after_ms),
-        violation_cooloff: pending_time!(violation_cooloff_ms),
-        command_queue: pending_count!(command_queue, MAX_QUEUE_FRAMES),
-        control_in: pending_rate!(control_in),
-        data_in_frames: pending_rate!(data_in_frames),
-        data_in_bytes: pending_rate!(data_in_bytes),
-        recovery_request_in: pending_rate!(recovery_request_in),
-        recovery_response_in_frames: pending_rate!(recovery_response_in_frames),
-        recovery_response_in_bytes: pending_rate!(recovery_response_in_bytes),
-        recovery_out_rate: pending_rate!(recovery_out_rate),
-    };
+    /// Sets a rate the transport has from a pair of the file.
+    macro_rules! rated {
+        ($key:ident) => {
+            if let Some(pair) = raw.$key {
+                limits.$key = rate(limit_key!($key), pair)?;
+            }
+        };
+    }
+    rated!(accept_rate_per_source);
+    rated!(control_in);
+    rated!(data_in_frames);
+    rated!(data_in_bytes);
+    rated!(recovery_request_in);
+    rated!(recovery_response_in_frames);
+    rated!(recovery_response_in_bytes);
+    rated!(recovery_out_rate);
 
-    if let (Some(all), Some(inbound)) = (pending.max_sessions, pending.max_inbound_sessions) {
-        if inbound > all {
-            return Err(invalid(
-                limit_key!(max_inbound_sessions),
-                "must not be above transport.limits.max_sessions",
-            ));
-        }
+    // The two relations, now against the value the transport will use,
+    // stated or its default.
+    if limits.max_inbound_sessions > limits.max_sessions {
+        return Err(invalid(
+            limit_key!(max_inbound_sessions),
+            format!(
+                "must not be above transport.limits.max_sessions, which is {}",
+                limits.max_sessions
+            ),
+        ));
     }
-    if let (Some(ping), Some(dead)) = (pending.ping_after, pending.dead_after) {
-        if dead <= ping {
-            return Err(invalid(
-                limit_key!(dead_after_ms),
-                "must be above transport.limits.ping_after_ms: a session is pinged before it is given up",
-            ));
-        }
+    if limits.dead_after <= limits.ping_after {
+        return Err(invalid(
+            limit_key!(dead_after_ms),
+            format!(
+                "must be above transport.limits.ping_after_ms, which is {}: a session is pinged before it is given up",
+                limits.ping_after.as_millis()
+            ),
+        ));
     }
-    Ok((limits, pending))
+    Ok(limits)
 }
 
 /// The bound of a queue: one frame at least, and room in bytes for one
@@ -717,10 +700,10 @@ fn rate(key: &'static str, pair: RawPair) -> Result<Rate, ConfigError> {
             format!("must be [burst, per second], each between 1 and {MAX_RATE}"),
         )
     };
-    Ok(Rate {
-        burst: within(key, pair.0, 1, MAX_RATE).map_err(refusal)?,
-        per_second: within(key, pair.1, 1, MAX_RATE).map_err(refusal)?,
-    })
+    Ok(Rate::per_second(
+        within(key, pair.0, 1, MAX_RATE).map_err(refusal)?,
+        within(key, pair.1, 1, MAX_RATE).map_err(refusal)?,
+    ))
 }
 
 // ---------------------------------------------------------------------

@@ -14,14 +14,14 @@ use super::validate::{parse_at, without_the_text};
 use super::{
     load, parse, AdversaryIdentities, Build, ChainSection, ControlAddr, ControlAddrError,
     ControlSection, DeploymentSection, DevnetClockKind, LogFormat, LogSection, LoopbackAddr,
-    NodeConfig, NodeSection, PendingTransportLimits, ProfileSection, Rate, Ratio, RatioError,
-    TransportSection, MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES, MAX_PUBLISHERS, MAX_SETTING_MS,
-    MAX_WORKER_THREADS, MIN_FRAME_PAYLOAD,
+    NodeConfig, NodeSection, ProfileSection, Ratio, RatioError, TransportSection,
+    MAX_BEACON_BIAS_BITS, MAX_CONFIG_BYTES, MAX_PUBLISHERS, MAX_SETTING_MS, MAX_WORKER_THREADS,
+    MIN_FRAME_PAYLOAD,
 };
 use crate::cip::message::{encode_cbor, DecodedMessage, MAX_ENCODED_LEN};
 use crate::epoch::DegradedPolicy;
 use crate::error::ConfigError;
-use crate::network::{QueueBound, TransportLimits};
+use crate::network::{QueueBound, Rate, TransportLimits};
 use crate::recovery::wire::{CatchUpResponseBody, RangeResponseBody, ResponseStatus};
 use crate::recovery::{
     DeliveryRecord, PersistenceMode, RecoveryConfig, MAX_HEAD_MESSAGES, MAX_RESPONSE_BYTES,
@@ -124,7 +124,6 @@ fn devnet_node(dir: &Path) -> NodeConfig {
             allow_private_addresses: true,
             jitter_seed: None,
             limits: TransportLimits::default(),
-            pending: PendingTransportLimits::default(),
         },
         profile: deployment_profile(0),
         control: ControlSection {
@@ -167,7 +166,6 @@ fn preview_node() -> NodeConfig {
             allow_private_addresses: false,
             jitter_seed: None,
             limits: TransportLimits::default(),
-            pending: PendingTransportLimits::default(),
         },
         profile: deployment_profile(30),
         control: ControlSection {
@@ -225,6 +223,23 @@ fn every_key_limits() -> TransportLimits {
         bytes: 300_004,
     };
     limits.dial_queue_age = ms(1_009);
+    limits.max_sessions = 100;
+    limits.max_inbound_sessions = 80;
+    limits.max_pending_per_source = 2;
+    limits.accept_rate_per_source = Rate::per_second(9, 1);
+    limits.ping_after = ms(2_001);
+    limits.dead_after = ms(6_001);
+    limits.unlinked_grace = ms(2_002);
+    limits.maintenance_interval = ms(2_003);
+    limits.stable_after = ms(2_004);
+    limits.violation_cooloff = ms(2_005);
+    limits.control_in = Rate::per_second(21, 3);
+    limits.data_in_frames = Rate::per_second(22, 4);
+    limits.data_in_bytes = Rate::per_second(1_000_001, 5);
+    limits.recovery_request_in = Rate::per_second(23, 6);
+    limits.recovery_response_in_frames = Rate::per_second(24, 7);
+    limits.recovery_response_in_bytes = Rate::per_second(1_000_002, 8);
+    limits.recovery_out_rate = Rate::per_second(1_000_003, 9);
     limits
 }
 
@@ -257,50 +272,6 @@ fn every_key(dir: &Path) -> NodeConfig {
             allow_private_addresses: true,
             jitter_seed: Some(7),
             limits: every_key_limits(),
-            pending: PendingTransportLimits {
-                max_sessions: Some(100),
-                max_inbound_sessions: Some(80),
-                max_pending_per_source: Some(2),
-                accept_rate_per_source: Some(Rate {
-                    burst: 9,
-                    per_second: 1,
-                }),
-                ping_after: Some(ms(2_001)),
-                dead_after: Some(ms(6_001)),
-                unlinked_grace: Some(ms(2_002)),
-                maintenance_interval: Some(ms(2_003)),
-                stable_after: Some(ms(2_004)),
-                violation_cooloff: Some(ms(2_005)),
-                command_queue: Some(77),
-                control_in: Some(Rate {
-                    burst: 21,
-                    per_second: 3,
-                }),
-                data_in_frames: Some(Rate {
-                    burst: 22,
-                    per_second: 4,
-                }),
-                data_in_bytes: Some(Rate {
-                    burst: 1_000_001,
-                    per_second: 5,
-                }),
-                recovery_request_in: Some(Rate {
-                    burst: 23,
-                    per_second: 6,
-                }),
-                recovery_response_in_frames: Some(Rate {
-                    burst: 24,
-                    per_second: 7,
-                }),
-                recovery_response_in_bytes: Some(Rate {
-                    burst: 1_000_002,
-                    per_second: 8,
-                }),
-                recovery_out_rate: Some(Rate {
-                    burst: 1_000_003,
-                    per_second: 9,
-                }),
-            },
         },
         profile: ProfileSection {
             pick_count: nonzero(9),
@@ -1101,6 +1072,7 @@ fn a_limit_the_file_does_not_state_is_the_transports_default() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // One case for each kind of limit.
 fn every_limit_is_held_to_its_range() {
     let limit = |key: &str, value: toml::Value| with(DEVNET, &["transport", "limits", key], value);
     let day = i64::try_from(MAX_SETTING_MS).expect("a day in milliseconds");
@@ -1128,8 +1100,29 @@ fn every_limit_is_held_to_its_range() {
                 "{key} = {value}"
             );
         }
-        accepted(&limit(key, 1.into()));
-        accepted(&limit(key, day.into()));
+        // The keep-alive's two times are in order whatever the file
+        // states: each end of the range with the other time beside it.
+        let (low, high) = match key {
+            "ping_after_ms" => (
+                limit(key, 1.into()),
+                with(
+                    &limit(key, (day - 1).into()),
+                    &["transport", "limits", "dead_after_ms"],
+                    day,
+                ),
+            ),
+            "dead_after_ms" => (
+                with(
+                    &limit(key, 2.into()),
+                    &["transport", "limits", "ping_after_ms"],
+                    1,
+                ),
+                limit(key, day.into()),
+            ),
+            _ => (limit(key, 1.into()), limit(key, day.into())),
+        };
+        accepted(&low);
+        accepted(&high);
     }
     let frame = i64::try_from(MAX_FRAME_PAYLOAD).expect("a megabyte");
     for (key, most) in [
@@ -1141,7 +1134,6 @@ fn every_limit_is_held_to_its_range() {
         ("max_sessions", 65_536),
         ("max_inbound_sessions", 65_536),
         ("max_pending_per_source", 65_536),
-        ("command_queue", 1_048_576),
     ] {
         for value in [0, most + 1] {
             assert_eq!(
@@ -1150,8 +1142,29 @@ fn every_limit_is_held_to_its_range() {
                 "{key} = {value}"
             );
         }
-        accepted(&limit(key, 1.into()));
-        accepted(&limit(key, most.into()));
+        // Sessions a peer opened are no more than sessions in all,
+        // whatever the file states.
+        let (low, high) = match key {
+            "max_sessions" => (
+                with(
+                    &limit(key, 1.into()),
+                    &["transport", "limits", "max_inbound_sessions"],
+                    1,
+                ),
+                limit(key, most.into()),
+            ),
+            "max_inbound_sessions" => (
+                limit(key, 1.into()),
+                with(
+                    &limit(key, most.into()),
+                    &["transport", "limits", "max_sessions"],
+                    most,
+                ),
+            ),
+            _ => (limit(key, 1.into()), limit(key, most.into())),
+        };
+        accepted(&low);
+        accepted(&high);
     }
     for key in [
         "control_queue",
@@ -1372,6 +1385,36 @@ fn two_limits_stated_together_are_in_order() {
         "transport.limits.dead_after_ms"
     );
     accepted(&limits(&[("ping_after_ms", 500), ("dead_after_ms", 501)]));
+    // One of the two stated is held to the default of the other: the
+    // transport uses that default.
+    let defaults = TransportLimits::default();
+    let above = |value: usize| i64::try_from(value).expect("a count") + 1;
+    assert_eq!(
+        invalid(&limits(&[(
+            "max_inbound_sessions",
+            above(defaults.max_sessions)
+        )])),
+        "transport.limits.max_inbound_sessions"
+    );
+    let ping = i64::try_from(defaults.ping_after.as_millis()).expect("a time");
+    assert_eq!(
+        invalid(&limits(&[("dead_after_ms", ping)])),
+        "transport.limits.dead_after_ms"
+    );
+    let dead = i64::try_from(defaults.dead_after.as_millis()).expect("a time");
+    assert_eq!(
+        invalid(&limits(&[("ping_after_ms", dead)])),
+        "transport.limits.dead_after_ms"
+    );
+}
+
+// `command_queue` bounded the manager task of the design, which the
+// transport does not have (`deviations.md`, W23-7): the key is no longer
+// one of the format.
+#[test]
+fn the_command_queue_is_not_a_key() {
+    let text = with(DEVNET, &["transport", "limits", "command_queue"], 77);
+    assert!(is_parse_error(&refused(&text)));
 }
 
 #[test]
@@ -2512,7 +2555,8 @@ fn arb_millis() -> impl Strategy<Value = Duration> {
 }
 
 fn arb_rate() -> impl Strategy<Value = Rate> {
-    (1_u64..=1 << 40, 1_u64..=1 << 40).prop_map(|(burst, per_second)| Rate { burst, per_second })
+    (1_u64..=1 << 40, 1_u64..=1 << 40)
+        .prop_map(|(burst, per_second)| Rate::per_second(burst, per_second))
 }
 
 fn arb_queue(frame: usize) -> impl Strategy<Value = QueueBound> {
@@ -2532,8 +2576,9 @@ fn arb_limits() -> impl Strategy<Value = TransportLimits> {
             ),
             proptest::collection::vec(arb_millis(), 9),
             proptest::collection::vec(arb_queue(frame), 4),
+            arb_session_limits(),
         )
-            .prop_map(move |(counts, times, queues)| {
+            .prop_map(move |(counts, times, queues, sessions)| {
                 let mut limits = default_limits();
                 limits.max_frame_payload = frame;
                 limits.max_pending_inbound = counts.0;
@@ -2554,53 +2599,73 @@ fn arb_limits() -> impl Strategy<Value = TransportLimits> {
                 limits.data_queue = queues[1];
                 limits.recovery_queue = queues[2];
                 limits.dial_queue = queues[3];
+                take_session_limits(&sessions, &mut limits);
                 limits
             })
     })
 }
 
-fn arb_pending() -> impl Strategy<Value = PendingTransportLimits> {
+/// The limits on sessions, on what a session may send, and the
+/// keep-alive, over the defaults: each in its range, and together keeping
+/// the two relations.
+fn arb_session_limits() -> impl Strategy<Value = TransportLimits> {
     (
-        (
-            proptest::option::of(1_usize..=65_536),
-            proptest::option::of(1_usize..=65_536),
-            proptest::option::of(1_usize..=65_536),
-            proptest::option::of(1_usize..=1_048_576),
-        ),
-        proptest::collection::vec(proptest::option::of(arb_millis()), 6),
-        proptest::collection::vec(proptest::option::of(arb_rate()), 8),
+        (1_usize..=65_536, 1_usize..=65_536, 1_usize..=65_536),
+        proptest::collection::vec(arb_millis(), 6),
+        proptest::collection::vec(arb_rate(), 8),
     )
         .prop_map(|(counts, times, rates)| {
-            // The two relations of the settings, where both are stated.
-            let (max_sessions, max_inbound_sessions) = match (counts.0, counts.1) {
-                (Some(all), Some(inbound)) => (Some(all.max(inbound)), Some(all.min(inbound))),
-                other => other,
-            };
-            let (ping_after, dead_after) = match (times[0], times[1]) {
-                (Some(ping), Some(dead)) if ping >= dead => (Some(dead), None),
-                other => other,
-            };
-            PendingTransportLimits {
-                max_sessions,
-                max_inbound_sessions,
-                max_pending_per_source: counts.2,
-                command_queue: counts.3,
-                ping_after,
-                dead_after,
-                unlinked_grace: times[2],
-                maintenance_interval: times[3],
-                stable_after: times[4],
-                violation_cooloff: times[5],
-                accept_rate_per_source: rates[0],
-                control_in: rates[1],
-                data_in_frames: rates[2],
-                data_in_bytes: rates[3],
-                recovery_request_in: rates[4],
-                recovery_response_in_frames: rates[5],
-                recovery_response_in_bytes: rates[6],
-                recovery_out_rate: rates[7],
+            let mut limits = default_limits();
+            {
+                limits.max_sessions = counts.0.max(counts.1);
+                limits.max_inbound_sessions = counts.0.min(counts.1);
+                limits.max_pending_per_source = counts.2;
+                let (mut ping, mut dead) = (times[0].min(times[1]), times[0].max(times[1]));
+                if ping == dead {
+                    if ping > Duration::from_millis(1) {
+                        ping -= Duration::from_millis(1);
+                    } else {
+                        dead += Duration::from_millis(1);
+                    }
+                }
+                limits.ping_after = ping;
+                limits.dead_after = dead;
+                limits.unlinked_grace = times[2];
+                limits.maintenance_interval = times[3];
+                limits.stable_after = times[4];
+                limits.violation_cooloff = times[5];
+                limits.accept_rate_per_source = rates[0];
+                limits.control_in = rates[1];
+                limits.data_in_frames = rates[2];
+                limits.data_in_bytes = rates[3];
+                limits.recovery_request_in = rates[4];
+                limits.recovery_response_in_frames = rates[5];
+                limits.recovery_response_in_bytes = rates[6];
+                limits.recovery_out_rate = rates[7];
             }
+            limits
         })
+}
+
+/// Copies onto `to` the limits [`arb_session_limits`] varies.
+fn take_session_limits(from: &TransportLimits, to: &mut TransportLimits) {
+    to.max_sessions = from.max_sessions;
+    to.max_inbound_sessions = from.max_inbound_sessions;
+    to.max_pending_per_source = from.max_pending_per_source;
+    to.ping_after = from.ping_after;
+    to.dead_after = from.dead_after;
+    to.unlinked_grace = from.unlinked_grace;
+    to.maintenance_interval = from.maintenance_interval;
+    to.stable_after = from.stable_after;
+    to.violation_cooloff = from.violation_cooloff;
+    to.accept_rate_per_source = from.accept_rate_per_source;
+    to.control_in = from.control_in;
+    to.data_in_frames = from.data_in_frames;
+    to.data_in_bytes = from.data_in_bytes;
+    to.recovery_request_in = from.recovery_request_in;
+    to.recovery_response_in_frames = from.recovery_response_in_frames;
+    to.recovery_response_in_bytes = from.recovery_response_in_bytes;
+    to.recovery_out_rate = from.recovery_out_rate;
 }
 
 fn arb_transport() -> impl Strategy<Value = TransportSection> {
@@ -2609,17 +2674,13 @@ fn arb_transport() -> impl Strategy<Value = TransportSection> {
         any::<bool>(),
         proptest::option::of(0..=u64::MAX >> 1),
         arb_limits(),
-        arb_pending(),
     )
         .prop_map(
-            |((address, port), allow_private_addresses, jitter_seed, limits, pending)| {
-                TransportSection {
-                    listen: SocketAddr::from((address, port)),
-                    allow_private_addresses,
-                    jitter_seed,
-                    limits,
-                    pending,
-                }
+            |((address, port), allow_private_addresses, jitter_seed, limits)| TransportSection {
+                listen: SocketAddr::from((address, port)),
+                allow_private_addresses,
+                jitter_seed,
+                limits,
             },
         )
 }
@@ -3024,48 +3085,45 @@ fn render(config: &NodeConfig) -> toml::Table {
     limit("shutdown_flush_ms", millis(limits.shutdown_flush));
     limit("dial_queue", queue(limits.dial_queue));
     limit("dial_queue_age_ms", millis(limits.dial_queue_age));
-    let pending = &transport.pending;
     for (key, count) in [
-        ("max_sessions", pending.max_sessions),
-        ("max_inbound_sessions", pending.max_inbound_sessions),
-        ("max_pending_per_source", pending.max_pending_per_source),
-        ("command_queue", pending.command_queue),
+        ("max_sessions", limits.max_sessions),
+        ("max_inbound_sessions", limits.max_inbound_sessions),
+        ("max_pending_per_source", limits.max_pending_per_source),
     ] {
-        if let Some(count) = count {
-            limit(key, int(count));
-        }
+        limit(key, int(count));
     }
     for (key, time) in [
-        ("ping_after_ms", pending.ping_after),
-        ("dead_after_ms", pending.dead_after),
-        ("unlinked_grace_ms", pending.unlinked_grace),
-        ("maintenance_interval_ms", pending.maintenance_interval),
-        ("stable_after_ms", pending.stable_after),
-        ("violation_cooloff_ms", pending.violation_cooloff),
+        ("ping_after_ms", limits.ping_after),
+        ("dead_after_ms", limits.dead_after),
+        ("unlinked_grace_ms", limits.unlinked_grace),
+        ("maintenance_interval_ms", limits.maintenance_interval),
+        ("stable_after_ms", limits.stable_after),
+        ("violation_cooloff_ms", limits.violation_cooloff),
     ] {
-        if let Some(time) = time {
-            limit(key, millis(time));
-        }
+        limit(key, millis(time));
     }
     for (key, rate) in [
-        ("accept_rate_per_source", pending.accept_rate_per_source),
-        ("control_in", pending.control_in),
-        ("data_in_frames", pending.data_in_frames),
-        ("data_in_bytes", pending.data_in_bytes),
-        ("recovery_request_in", pending.recovery_request_in),
+        ("accept_rate_per_source", limits.accept_rate_per_source),
+        ("control_in", limits.control_in),
+        ("data_in_frames", limits.data_in_frames),
+        ("data_in_bytes", limits.data_in_bytes),
+        ("recovery_request_in", limits.recovery_request_in),
         (
             "recovery_response_in_frames",
-            pending.recovery_response_in_frames,
+            limits.recovery_response_in_frames,
         ),
         (
             "recovery_response_in_bytes",
-            pending.recovery_response_in_bytes,
+            limits.recovery_response_in_bytes,
         ),
-        ("recovery_out_rate", pending.recovery_out_rate),
+        ("recovery_out_rate", limits.recovery_out_rate),
     ] {
-        if let Some(rate) = rate {
-            limit(key, two(rate.burst, rate.per_second));
-        }
+        assert_eq!(
+            rate.per,
+            Duration::from_secs(1),
+            "a rate of the file is per second"
+        );
+        limit(key, two(rate.burst, rate.refill));
     }
 
     let profile = &config.profile;

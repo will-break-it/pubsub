@@ -166,7 +166,6 @@ table! {
         maintenance_interval_ms: Option<u64>,
         stable_after_ms: Option<u64>,
         violation_cooloff_ms: Option<u64>,
-        command_queue: Option<u64>,
         control_in: Option<RawPair>,
         data_in_frames: Option<RawPair>,
         data_in_bytes: Option<RawPair>,

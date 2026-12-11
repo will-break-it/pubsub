@@ -11,12 +11,6 @@
 //!    typed and in range, with every relative path resolved against the
 //!    directory of the file.
 //!
-//! A key the format knows is not always one the node acts on yet. The
-//! limits of [`PendingTransportLimits`] and
-//! [`TransportSection::jitter_seed`] are read, checked and kept, and the
-//! transport of this tree has no field for them: stating one changes
-//! nothing until it has.
-//!
 //! What the file cannot say: the epoch length, the registry scripts, the
 //! beacon, the registration cutoff, the deposit and the node's topics are
 //! read from the chain, and the bucket table and the payload limit are
@@ -243,66 +237,6 @@ pub struct TransportSection {
     /// `[transport.limits]` states in their place. The frame size is at
     /// least [`MIN_FRAME_PAYLOAD`].
     pub limits: TransportLimits,
-    /// The bounds `[transport.limits]` states that the transport has no
-    /// field for yet.
-    pub pending: PendingTransportLimits,
-}
-
-/// How much of something is allowed at once and how fast the allowance
-/// comes back: in the file, an array of the two.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rate {
-    /// What may be used at once.
-    pub burst: u64,
-    /// What comes back in a second.
-    pub per_second: u64,
-}
-
-/// The settings of `[transport.limits]` that are read and checked, and
-/// that the transport has no field for yet: the limits on how many
-/// sessions there are, on what a session may send, and the keep-alive.
-///
-/// `None` is a setting the file does not state. Each is in its range, and
-/// of two that are stated together `max_inbound_sessions` is at most
-/// `max_sessions` and `ping_after` is below `dead_after`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PendingTransportLimits {
-    /// The most sessions at once.
-    pub max_sessions: Option<usize>,
-    /// The most sessions at once that peers opened.
-    pub max_inbound_sessions: Option<usize>,
-    /// The most handshakes under way from one source address.
-    pub max_pending_per_source: Option<usize>,
-    /// The connections accepted from one source address.
-    pub accept_rate_per_source: Option<Rate>,
-    /// How long a session may be silent before it is pinged.
-    pub ping_after: Option<Duration>,
-    /// How long a session may be silent before it is closed.
-    pub dead_after: Option<Duration>,
-    /// How long a session without a link is kept.
-    pub unlinked_grace: Option<Duration>,
-    /// How often the sessions are looked over.
-    pub maintenance_interval: Option<Duration>,
-    /// How long a session has to last for a dial's backoff to start anew.
-    pub stable_after: Option<Duration>,
-    /// How long a peer that broke a rule is not dialled and not answered.
-    pub violation_cooloff: Option<Duration>,
-    /// How many commands may wait for the connection manager.
-    pub command_queue: Option<usize>,
-    /// The link messages a session may deliver.
-    pub control_in: Option<Rate>,
-    /// The published messages a session may deliver, in frames.
-    pub data_in_frames: Option<Rate>,
-    /// The published messages a session may deliver, in bytes.
-    pub data_in_bytes: Option<Rate>,
-    /// The recovery requests a session may deliver.
-    pub recovery_request_in: Option<Rate>,
-    /// The recovery responses a session may deliver, in frames.
-    pub recovery_response_in_frames: Option<Rate>,
-    /// The recovery responses a session may deliver, in bytes.
-    pub recovery_response_in_bytes: Option<Rate>,
-    /// The bytes of the recovery exchange a session may be sent.
-    pub recovery_out_rate: Option<Rate>,
 }
 
 /// A fraction between zero and one, both included, in lowest terms.

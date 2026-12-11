@@ -172,39 +172,34 @@ default in place. A count is 1 at the least, except the frame size.
 | `shutdown_flush_ms` | 2,000 | The time the sessions have, when the node stops, to write what waits on them and say that they close. |
 | `dial_queue` | `[256, 1048576]` | What may wait for a dial to one peer to complete. A frame offered beyond it is dropped. |
 | `dial_queue_age_ms` | 30,000 | The longest a frame may wait for a dial. |
+| `max_sessions` | 512 | Sessions in all. At most 65,536. |
+| `max_inbound_sessions` | 384 | Sessions a peer opened. At most 65,536, and not above `max_sessions`. |
+| `max_pending_per_source` | 4 | Unfinished inbound handshakes from one address. At most 65,536. A devnet, whose nodes all come from one address, raises it. |
+| `accept_rate_per_source` | `[16, 2]` | Inbound connections from one address. A devnet raises it too. |
+| `ping_after_ms` | 20,000 | The silence after which a session is pinged. |
+| `dead_after_ms` | 60,000 | The silence after which a session is given up. Above `ping_after_ms`. |
+| `unlinked_grace_ms` | 60,000 | The time a session without a link is kept. |
+| `maintenance_interval_ms` | 5,000 | The time between two passes over the sessions. |
+| `stable_after_ms` | 30,000 | The time after which a session counts as stable, and the waits between dials of its peer start anew. |
+| `violation_cooloff_ms` | 60,000 | The time a peer that broke the protocol is not dialled or accepted. |
+| `control_in` | `[256, 32]` | Link messages taken from one session. |
+| `data_in_frames` | `[2048, 256]` | Publications taken from one session, in frames. |
+| `data_in_bytes` | `[8388608, 1048576]` | Publications taken from one session, in bytes. |
+| `recovery_request_in` | `[2, 4]` | Recovery requests taken from one session. |
+| `recovery_response_in_frames` | `[2, 16]` | Recovery responses taken from one session, in frames. |
+| `recovery_response_in_bytes` | `[526336, 4194304]` | Recovery responses taken from one session, in bytes. |
+| `recovery_out_rate` | `[8388608, 4194304]` | Recovery bytes sent to one session. |
 
 A queue is `[frames, bytes]`: 1 to 1,048,576 frames, and bytes between
 `max_frame_payload` and 1,073,741,824, so that a queue always has room for
 one frame of the largest size. An array of any other length than two is
 refused.
 
-The keys below are read and checked in the same way, and the value is kept
-with the configuration. **The transport of this version does not act on
-them yet**: stating one changes nothing until the transport has the
-matching limit.
+A rate is `[burst, per second]`: what may be used at once, and what
+comes back in a second, each between 1 and 1,099,511,627,776.
 
-| Key | Takes |
-| --- | --- |
-| `max_sessions` | Sessions in all. 1 to 65,536. |
-| `max_inbound_sessions` | Sessions a peer opened. 1 to 65,536, and not above `max_sessions` when both are stated. |
-| `max_pending_per_source` | Unfinished inbound handshakes from one address. 1 to 65,536. |
-| `accept_rate_per_source` | Inbound connections from one address, as `[burst, per second]`. |
-| `ping_after_ms` | The silence after which a session is pinged. |
-| `dead_after_ms` | The silence after which a session is given up. Above `ping_after_ms` when both are stated. |
-| `unlinked_grace_ms` | The time a session without a link is kept. |
-| `maintenance_interval_ms` | The time between two passes over the sessions. |
-| `stable_after_ms` | The time after which a session counts as stable. |
-| `violation_cooloff_ms` | The time a peer that broke the protocol is not dialled or accepted. |
-| `command_queue` | Commands waiting for the transport. 1 to 1,048,576. |
-| `control_in` | Link messages taken from one session, as `[burst, per second]`. |
-| `data_in_frames` | Publications taken from one session, in frames. |
-| `data_in_bytes` | Publications taken from one session, in bytes. |
-| `recovery_request_in` | Recovery requests taken from one session. |
-| `recovery_response_in_frames` | Recovery responses taken from one session, in frames. |
-| `recovery_response_in_bytes` | Recovery responses taken from one session, in bytes. |
-| `recovery_out_rate` | Recovery bytes sent to one session, as `[burst, per second]`. |
-
-A rate is `[burst, per second]`, each between 1 and 1,099,511,627,776.
+`command_queue`, which earlier versions of this page listed, is not a key:
+it bounded a task the transport does not have.
 
 ## `[profile]`
 
