@@ -11603,3 +11603,90 @@ round ends before numbering opens, which failed two runs in fifteen, and
 a final publication whose node had kept nothing). What each point was
 and what changed is in `analysis.md`, addenda 68 (F457 to F465) and 69
 (F466 to F469).
+
+## WP40 — Signature scheme tags in the registry
+
+Starting commit `2b63369`. ADR 0065 is begun ("As built by WP40"); WP41
+and WP42 finish it. CIP-0206 was read at commit
+`348bf84cfbf3814d8021abcb8d8e942e6a95b9f8` of the CIPs repository (status
+Proposed): `algId` 4 is SLH-DSA-SHA2-128s with 32-byte public keys and
+7,856-byte signatures, pure SLH-DSA with an empty context. No dependency
+changed; the six pin tests pass with their recorded digests.
+
+### W40-1 — CIP-0206 reserves the identifier 0
+
+Appendix F (F.1.1, decision F-D1) takes `0x0000` for Ed25519 on the
+reading that CIP-0206 assigns Ed25519 none. CIP-0206 at the commit read
+does more: it **reserves** `0x0000` as never valid. The list keeps 0 for
+Ed25519, because a publisher entry is not a CIP-0206 object: no Ed25519
+key is ever written as a CIP-0206 envelope by this implementation, and
+CIP-0206's own parser would refuse one. If keys of both kinds are ever to
+be written in CIP-0206's envelope (WP42's text form for tagged keys
+writes SLH-DSA keys only), Ed25519 needs an identifier from the CIP. This
+is feedback to the CIP, with F-D1, for WP39.
+
+### W40-2 — the identifier as the datum's integer
+
+App F gives `from_alg_id(id: u16)`. It takes a `u64`, the datum's
+integer: an identifier beyond 16 bits is no scheme the node knows, and
+the entry is skipped like any other unknown one. An `alg_id` that is not
+an integer in `0 ..= 2^64 − 1` (negative, wider, or not an integer) makes
+the datum malformed, as every integer field does; App F's skip rule is
+for an identifier the node does not know, and none of those is one.
+
+### W40-3 — the scheme beside the policy, not in it
+
+App F suggests `BTreeMap<PublicKey, SignatureScheme>` in place of the
+restricted policy's set "or the equivalent the package finds smallest".
+`PublicationPolicy` is shared with the prototype profile, so it is not
+changed: `TopicRecord::schemes` holds the publishers whose scheme is not
+Ed25519, and `TopicRecord::scheme_of` gives Ed25519 for every other key.
+Every key in `schemes` is one the restricted policy names (a debug
+assertion where the digest is written). The datum keeps the list as
+written (`DatumPolicy::Restricted(Vec<PublisherEntry>)`), so that a datum
+decoded and encoded again is the same bytes, and
+`DatumPolicy::publishers` applies the skip rules and T7.
+
+### W40-4 — the narrowings and a change of scheme
+
+DESIGN's narrowings (a key removed after the cutoff is refused for the
+rest of the epoch) were by key bytes. A key listed again under another
+scheme would have stayed permitted under the snapshot's. Each narrowing
+now records the schemes every observed restricted state lists its keys
+under (`TipNarrowing::stated`), and `TipNarrowing::permits_under(key,
+node_keys, scheme)` refuses a key some state lists under another scheme
+than the one asked: a change of scheme is a revocation and a grant, and
+the grant waits for the next snapshot. The node state still calls
+`permits`: it does not yet know a publisher's scheme (it builds
+`TopicEntry` from the policy alone), and nothing is sent under SLH-DSA
+before WP41, which switches it (note at WP41 in `tasks.md`).
+
+### W40-5 — what the design documents still say
+
+`design/epochs-chain.md` (the snapshot layout, `pubsub/snapshot/v1`, and
+the topic datum's `List<B32>`) and DESIGN 10.1 and its vector (405
+bytes, digest `b03787af…70f2`) describe version 1. They are not edited.
+The layout is `pubsub/snapshot/v2` with `alg_id` (u16) before each
+publisher key; the design's vector, written again, is 407 bytes with
+digest `f6688a08d8888a81626dc9c373700d54cf5ab79c913064723d6d7b7ea70a624c`,
+and the three other recorded vectors were written again too
+(`src/chain/snapshot.rs`). The datum fixtures `tests/fixtures/datums/
+topic.hex` and `topic-indefinite.hex` list one key of each scheme.
+
+### W40-6 — `devnet show`
+
+`devnet show --json` lists a restricted topic's publishers as the reader
+reads them, `{"key": <hex>, "scheme": "ed25519" | "slh-dsa-sha2-128s"}`,
+sorted by key; an entry the reader skips is not shown. Before, it listed
+every key as hex. The devnet's `tx set-policy` still writes Ed25519 keys
+only: tagged keys on the command line are WP42's (App F, F.4).
+
+### W40-7 — the review
+
+The review found no bug in the decoder, the encoder, the publisher rules
+or the digest, and five mutations were caught; it found the narrowings
+blind to a change of scheme (W40-4), `devnet show` listing raw entries,
+and a stale module doc. The check found the fixes correct and two paths
+no test held: the narrowings of an epoch given after the change, and any
+property over schemes. What each point was and what changed is in
+`analysis.md`, addenda 70 (F470 to F477) and 71 (F478 to F483).

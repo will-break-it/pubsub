@@ -4462,20 +4462,38 @@ allows it) and record the commit in ADR 0065. If it cannot be read, build
 against App F, mark the identifier unverified in the ADR and in
 `src/crypto/scheme.rs`, and report it.
 
-- [ ] T141 [US10] Tests first: the publisher entry's round trip, the skip
+- [x] T141 [US10] Tests first: the publisher entry's round trip, the skip
   rules, rule T7 in both orders, the refusal of the bare form, the digest
   that moves with a scheme, the pinned all-Ed25519 digest (PLAN, WP40)
-- [ ] T142 [US10] `SignatureScheme`; the datum entry, the reader rules, the
+- [x] T142 [US10] `SignatureScheme`; the datum entry, the reader rules, the
   scheme in `TopicRecord`, the policy and the snapshot digest; devnet tooling
   and fixtures in the new form
-- [ ] T143 [US10] `docs/contract-requirements.md`: the entry layout, T7, and
+- [x] T143 [US10] `docs/contract-requirements.md`: the entry layout, T7, and
   that nothing proves possession of a listed key; ADR 0065 begun and indexed
-- [ ] T144 [US10] Gates; the experiments pin unedited
+- [x] T144 [US10] Gates; the experiments pin unedited
+
+**As built** (`227fcfd`, `53410db`, `50c2aee`): CIP-0206 read at
+`348bf84c`; it reserves `algId` 0, which the publisher list keeps for
+Ed25519 (W40-1). The datum keeps every entry as written;
+`DatumPolicy::publishers` applies the skip rules and T7;
+`TopicRecord::schemes` holds the non-Ed25519 publishers (W40-3); the
+snapshot digest is `pubsub/snapshot/v2` with `alg_id` before each key,
+its vectors written again (W40-5); narrowings record each key's schemes
+and `permits_under` refuses a change of scheme (W40-4). Deviations W40-1
+to W40-7; analysis addenda 70 and 71.
 
 ## WP41 — Message version 2 and the scheme-aware message path
 
 **Story**: US10 · **Depends on**: WP36, WP40 · **Size**: M · **ADR**: none
 (0065)
+
+**Note (from WP40)**: the state does not yet hold publishers' schemes: it
+builds `TopicEntry` from the policy alone (`src/state/epoch.rs`). Carry
+`TopicRecord::schemes` into the state (`src/state/epoch.rs`,
+`src/topic_registry/topic_entry.rs`), verify under `scheme_of`, and switch
+`standing_under` (`src/state.rs`) from `TipNarrowing::permits` to
+`permits_under(key, node_keys, scheme_of(key))`, so that a key listed
+again under another scheme after the cutoff is refused (W40-4, F480).
 
 **Note**: App F sections F.1.3 and F.3. No new dependency: SLH-DSA
 verification is stood in for by a test-only verifier. State for each drop
@@ -4557,6 +4575,10 @@ deployment ends the follower's loop, and the runtime stops the node
 
 **Story**: US9 · **Depends on**: WP36, WP38, WP42, WP43 · **Size**: M ·
 **ADR**: none
+
+**Note (from WP40)**: CIP feedback: CIP-0206 reserves `algId` 0 and
+assigns Ed25519 none, and the publisher list uses 0 for Ed25519 (W40-1,
+F-D1). The design's snapshot layout and vector are version 1 (W40-5).
 
 **Note (from WP36)**: `ctl` has two commands Appendix E does not list,
 `messages` and `equivocation` (`deviations.md`, W36-3), and

@@ -6027,3 +6027,75 @@ fixed; what changed after the check is in `059c1b0`.
 Gates after the change: formatting clean; clippy clean with all targets
 and all features; 3,045 tests pass, the six of the pin with their
 recorded digests.
+
+## Addendum 70 — 2026-12-11 (the review of WP40: F470–F477)
+
+The package's first commit (`227fcfd`) was reviewed against T141 to T144,
+PLAN WP40 and Appendix F F.1.1, F.1.2 and F.2. Mutations tried: the
+first entry of a key replaced by the last, the scheme left out of the
+digest's layout, the identifier truncated to 16 bits, Ed25519 keys kept
+in `schemes`; each was caught. What changed is in `53410db`.
+
+- **F470 (DOC; the datum module doc)** — the layout still gave
+  `List<B32>` and the malformed endpoint as the only thing not refused.
+  Resolved: `PublisherEntry` in the layout, the skipped entry named.
+- **F471 (GAP; deviations cited and not written)** — ADR 0065 named W40-1
+  to W40-3. Resolved with the package's records (W40-1 to W40-7).
+- **F472 (GAP; narrowings blind to a scheme)** — a key listed again under
+  another scheme after the cutoff, or a node key listed under SLH-DSA on a
+  topic restricted after the cutoff, stayed permitted under the
+  snapshot's scheme. Resolved: `TipNarrowing::stated` and `permits_under`
+  (W40-4); the follower passes each state's schemes.
+- **F473 (GAP; `devnet show`)** — it listed every entry as hex, skipped
+  ones and duplicates included, with no scheme. Resolved (W40-6).
+- **F474 (NIT; the devnet's owner check)** — it compares the owner with
+  every entry, skipped ones included: stricter than the reader, which is
+  the safe side. Kept.
+- **F475 (NIT; the `schemes` invariant)** — nothing enforced that every
+  key in `TopicRecord::schemes` is one the policy names. Resolved: stated
+  on the field, and a debug assertion where the digest is written (W40-3).
+- **F476 (NIT; decode-then-encode)** — the new property starts from the
+  encoder's bytes; a datum in another form (indefinite arrays, chunked
+  strings) decodes to the same value, and the existing property over
+  arbitrary bytes holds decode, encode and decode again. Kept: there is
+  one encoding the node writes, and the identity holds for it.
+- **F477 (NIT; a proptest regression file)** —
+  `proptest-regressions/chain/snapshot.txt` keeps a seed from a run of
+  the layout test before its model was written for version 2. Kept, as
+  the crate keeps such files; it is an empty snapshot and passes.
+
+## Addendum 71 — 2026-12-11 (the check of the fixes of the WP40 review: F478–F483)
+
+The fixes (`53410db`) were checked. The narrowing still does not depend
+on the order of the states or on their division between narrowings
+absorbed: `listed_only` is an intersection, `stated` a union kept to
+`listed_only`. Mutations tried: `stated` not kept to `listed_only`
+(caught), the follower's states without their schemes (caught), absorb
+without schemes (caught), and the epoch given with its narrowings built
+without schemes (**not caught**). What changed is in `50c2aee`.
+
+- **F478 (GAP; the given epoch)** — no test gave an epoch whose
+  narrowings came from a list under another scheme. Resolved: the
+  follower test goes on to give epoch 4, after both keys are listed under
+  SLH-DSA past its cutoff; the mutation now fails it.
+- **F479 (GAP; no property over schemes)** — every property generated
+  bare policies. Resolved: a property generates states with schemes and
+  checks `permits_under` against every state, and that absorbing a split
+  gives the same narrowing.
+- **F480 (GAP for WP41; the state has no schemes)** — the state builds
+  `TopicEntry` from the policy alone (`src/state/epoch.rs`), so neither
+  the snapshot's schemes nor `permits_under` reach the message path.
+  Consistent with WP40's scope (every publisher still Ed25519 in
+  behaviour); carried to WP41 as a note naming `src/state/epoch.rs` and
+  `src/topic_registry/topic_entry.rs`.
+- **F481 (DOC; `permits_under`)** — the doc said a re-listed key is
+  permitted under neither scheme; it is refused under the snapshot's.
+  Resolved.
+- **F482 (NIT; the datum doc)** — T7's skipped duplicate was not named,
+  and a line ran long. Resolved.
+- **F483 (DOC; `devnet show`'s shape)** — Resolved:
+  `docs/running-a-devnet.md` names the publisher's key and scheme.
+
+Gates after the change: formatting clean; clippy clean with all targets
+and all features; 3,063 tests pass, the six of the pin with their
+recorded digests.
