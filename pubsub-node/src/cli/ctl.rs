@@ -8,8 +8,8 @@
 //! | `publish-signed --message-hex X` | the same |
 //! | `subscribe [--topics T,…] [--after C]` | one JSON line per notification, until the node closes the stream |
 //! | `gaps --topic T --publisher K` | the ranges the node misses of a stream, as JSON |
-//! | `messages --topic T --publisher K [--first N] [--last M]` | `{"messages":[…],"next"}`: the stream's messages the node holds, CBOR in hexadecimal, at most 64; `next` is where the rest begins |
-//! | `equivocation --topic T --publisher K --sequence N` | `{"evidence"}`: the two messages the node holds at `N`, or `null` |
+//! | `messages --topic T --publisher K [--first N] [--last M]` | `{"messages":[<CBOR hex>,…],"next":<N or null>}`: the stream's messages the node holds, at most 64; `next` is where the rest begins |
+//! | `equivocation --topic T --publisher K --sequence N` | `{"evidence":{"first_hex","second_hex"} or null}`: the two messages the node holds at `N` |
 //! | `shutdown` | nothing: the node stops |
 //!
 //! The node is named by `--socket unix:<path>` or `--socket tcp:<address>`
@@ -440,50 +440,59 @@ async fn ctl(args: &CtlArgs, out: &mut dyn Write) -> Result<(), CtlError> {
             let gaps = connect(args).await?.gaps(topic, publisher).await?;
             print(out, &gaps)
         }
-        CtlCommand::Messages { .. } | CtlCommand::Equivocation { .. } => {
-            stream_query(args, out).await
-        }
-        CtlCommand::Shutdown => Ok(connect(args).await?.shutdown().await?),
-    }
-}
-
-/// `messages` and `equivocation`: what the node holds of a stream.
-async fn stream_query(args: &CtlArgs, out: &mut dyn Write) -> Result<(), CtlError> {
-    match &args.op {
         CtlCommand::Messages {
             topic,
             publisher,
             first,
             last,
-        } => {
-            let topic = hex32("--topic", topic)?;
-            let publisher = key("--publisher", publisher)?;
-            if first > last {
-                return Err(CtlError::Usage(
-                    "--first is after --last; a range runs upwards".to_owned(),
-                ));
-            }
-            let held = connect(args)
-                .await?
-                .messages(topic, publisher, *first, *last)
-                .await?;
-            print(out, &held)
-        }
+        } => messages(args, out, (topic, publisher), *first, *last).await,
         CtlCommand::Equivocation {
             topic,
             publisher,
             sequence,
-        } => {
-            let topic = hex32("--topic", topic)?;
-            let publisher = key("--publisher", publisher)?;
-            let evidence = connect(args)
-                .await?
-                .equivocation(topic, publisher, *sequence)
-                .await?;
-            print(out, &crate::control::EquivocationReply { evidence })
-        }
-        _ => unreachable!("only the stream queries come here"),
+        } => equivocation(args, out, (topic, publisher), *sequence).await,
+        CtlCommand::Shutdown => Ok(connect(args).await?.shutdown().await?),
     }
+}
+
+/// `messages`: the stream's messages the node holds from `first` to
+/// `last`.
+async fn messages(
+    args: &CtlArgs,
+    out: &mut dyn Write,
+    (topic, publisher): (&str, &str),
+    first: u64,
+    last: u64,
+) -> Result<(), CtlError> {
+    let topic = hex32("--topic", topic)?;
+    let publisher = key("--publisher", publisher)?;
+    if first > last {
+        return Err(CtlError::Usage(
+            "--first is after --last; a range runs upwards".to_owned(),
+        ));
+    }
+    let held = connect(args)
+        .await?
+        .messages(topic, publisher, first, last)
+        .await?;
+    print(out, &held)
+}
+
+/// `equivocation`: the two messages the node holds at `sequence` of a
+/// stream, if it holds two.
+async fn equivocation(
+    args: &CtlArgs,
+    out: &mut dyn Write,
+    (topic, publisher): (&str, &str),
+    sequence: u64,
+) -> Result<(), CtlError> {
+    let topic = hex32("--topic", topic)?;
+    let publisher = key("--publisher", publisher)?;
+    let evidence = connect(args)
+        .await?
+        .equivocation(topic, publisher, sequence)
+        .await?;
+    print(out, &crate::control::EquivocationReply { evidence })
 }
 
 /// Publishes, and while the node answers with a refusal that time can

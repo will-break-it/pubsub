@@ -264,10 +264,19 @@ impl ProcNet {
     }
 
     /// Sets node `i`'s `recovery.persistence` to `mode` in its
-    /// configuration file, for its next start.
+    /// configuration file, for its next start, in place of any it had.
     pub fn persist(&self, i: usize, mode: &str) {
         let path = self.node_dir(i).join("node.toml");
         let text = std::fs::read_to_string(&path).expect("the configuration");
+        let mut kept = String::new();
+        for line in text
+            .lines()
+            .filter(|line| !line.starts_with("persistence ="))
+        {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        let text = kept;
         let line = format!("persistence = \"{mode}\"\n");
         let text = if let Some(at) = text.find("\n[recovery]\n") {
             let after = at + "\n[recovery]\n".len();

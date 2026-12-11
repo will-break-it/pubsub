@@ -1442,8 +1442,6 @@ mod ctl {
         run(&all)
     }
 
-    // What `ctl` exits with: 0 done, 3 refused, 4 past its deadline, 1
-    // with no node to talk to, 2 for a command it cannot use.
     /// `messages`, `equivocation` and `gaps` on a stream of one message,
     /// published by `id`: the message held, no evidence, no gap; a range
     /// that runs downwards is a usage error.
@@ -1465,7 +1463,13 @@ mod ctl {
         assert_eq!(held.status.code(), Some(0), "{}", stderr(&held));
         let held: serde_json::Value =
             serde_json::from_str(stdout(&held).trim_end()).expect("one JSON object");
-        assert_eq!(held["messages"].as_array().map(Vec::len), Some(1), "{held}");
+        let messages = held["messages"].as_array().expect("a list");
+        assert_eq!(messages.len(), 1, "{held}");
+        let cbor = hex::decode(messages[0].as_str().expect("hexadecimal")).expect("hexadecimal");
+        let message =
+            pubsub_node::control::codec::message_from_cbor(&cbor).expect("a message's CBOR");
+        assert_eq!(message.plain.sequence, 0);
+        assert_eq!(message.plain.payload.opaque_bytes().as_ref(), b"hello");
         assert!(held["next"].is_null(), "{held}");
         let evidence = ctl(
             node,
@@ -1501,6 +1505,8 @@ mod ctl {
         assert_eq!(backwards.status.code(), Some(2), "{}", stderr(&backwards));
     }
 
+    // What `ctl` exits with: 0 done, 3 refused, 4 past its deadline, 1
+    // with no node to talk to, 2 for a command it cannot use.
     #[test]
     fn ctl_exit_codes_against_a_running_node() {
         let node = start();
