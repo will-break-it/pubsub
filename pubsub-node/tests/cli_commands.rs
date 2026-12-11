@@ -1144,6 +1144,11 @@ mod up {
         path.to_str().expect("UTF-8")
     }
 
+    /// The lines of a process's standard error.
+    fn errors_of(errors: BufReader<std::process::ChildStderr>) -> impl Iterator<Item = String> {
+        errors.lines().map_while(Result::ok)
+    }
+
     /// A `devnet up` that is stopped if the test ends before it does.
     struct Up(Child);
 
@@ -1216,11 +1221,18 @@ mod up {
             .to_owned();
         let shutdown = run(&["ctl", "--socket", &second_control, "shutdown"]);
         assert_eq!(shutdown.status.code(), Some(0), "{}", stderr(&shutdown));
-        let mut errors = BufReader::new(up.0.stderr.take().expect("its errors"));
-        let mut report = String::new();
-        errors.read_line(&mut report).expect("a line");
+        let stderr_of_up = BufReader::new(up.0.stderr.take().expect("its errors"));
+        let (said, errors) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in errors_of(stderr_of_up) {
+                if said.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let report = errors.recv_timeout(PATIENCE).expect("a report in time");
         assert_eq!(
-            report.trim_end(),
+            report,
             "pubsub-node: node 1 stopped by itself (exit code 0); the others run on"
         );
         let status = run(&["ctl", "--socket", &control, "status"]);
@@ -1239,10 +1251,10 @@ mod up {
             assert!(started.elapsed() < PATIENCE, "`devnet up` did not end");
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        let mut err = String::new();
-        std::io::Read::read_to_string(&mut errors, &mut err).expect("UTF-8");
-        assert_eq!(ended.code(), Some(0), "{err}");
-        assert!(err.is_empty(), "{err}");
+        reader.join().expect("the reader ends");
+        let err: Vec<String> = errors.try_iter().collect();
+        assert_eq!(ended.code(), Some(0), "{err:?}");
+        assert!(err.is_empty(), "{err:?}");
         // The nodes stopped with it: their socket is gone.
         let gone = run(&["ctl", "--socket", &control, "status"]);
         assert_eq!(gone.status.code(), Some(1), "{}", stderr(&gone));

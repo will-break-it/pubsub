@@ -47,6 +47,14 @@ struct Node {
 }
 
 impl Node {
+    /// Kills it, and waits for it.
+    fn kill(&mut self) {
+        if self.ended().is_none() {
+            let _ = self.child.kill();
+            self.ended = self.child.wait().ok();
+        }
+    }
+
     /// Whether it has ended, looking again.
     fn ended(&mut self) -> Option<ExitStatus> {
         if self.ended.is_none() {
@@ -64,15 +72,12 @@ struct StartUp {
 }
 
 /// Runs the nodes of the devnet in `dir` (those of `only`, or all of them
-/// if it is empty) with `program` as `pubsub-node`, until a signal stops
-/// them or every one has stopped by itself.
+/// if it is empty) with `program` as `pubsub-node`, until `SIGINT` or
+/// `SIGTERM` stops them or every one has stopped by itself.
 ///
 /// # Errors
 ///
-/// A node `only` names that the devnet does not have; a node that does
-/// not start, in which case the nodes started before it are stopped; an
-/// endpoint that cannot be registered; nodes that had to be killed; every
-/// node having stopped by itself.
+/// As [`supervise`]; and a signal handler that cannot be installed.
 pub fn up(
     dir: &Path,
     only: &[u16],
@@ -80,26 +85,49 @@ pub fn up(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), DevnetError> {
+    let signals = interrupts()?;
+    supervise(dir, only, program, &signals, out, err)
+}
+
+/// [`up`], with each message on `signals` taken for a signal.
+///
+/// # Errors
+///
+/// A node `only` names that the devnet does not have; a node that does
+/// not start, in which case the nodes started before it are stopped; an
+/// endpoint that cannot be registered; nodes that had to be killed; every
+/// node having stopped by itself.
+pub(crate) fn supervise(
+    dir: &Path,
+    only: &[u16],
+    program: &Path,
+    signals: &Receiver<()>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DevnetError> {
     let manifest = load_manifest(dir)?;
     let selected = select(&manifest, only)?;
-    let signals = interrupts()?;
     let mut nodes: Vec<Node> = Vec::new();
     for &index in &selected {
         if signals.try_recv().is_ok() {
-            return stop_all(&mut nodes, &signals, err);
+            return stop_all(&mut nodes, signals, err);
         }
-        match start(dir, &manifest, index, program) {
-            Ok((node, started)) => {
+        match start(dir, &manifest, index, program, signals) {
+            Ok(Started::Running(node, started)) => {
                 nodes.push(node);
                 let reached = register(dir, &manifest, index, &started)
                     .and_then(|()| announce(out, &manifest, index, &started));
                 if let Err(error) = reached {
-                    let _ = stop_all(&mut nodes, &signals, err);
+                    let _ = stop_all(&mut nodes, signals, err);
                     return Err(error);
                 }
             }
+            Ok(Started::Interrupted(node)) => {
+                nodes.push(node);
+                return stop_all(&mut nodes, signals, err);
+            }
             Err(error) => {
-                let _ = stop_all(&mut nodes, &signals, err);
+                let _ = stop_all(&mut nodes, signals, err);
                 return Err(error);
             }
         }
@@ -109,7 +137,7 @@ pub fn up(
     loop {
         match signals.recv_timeout(POLL) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => {
-                return stop_all(&mut nodes, &signals, err);
+                return stop_all(&mut nodes, signals, err);
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -188,13 +216,34 @@ fn interrupts() -> Result<Receiver<()>, DevnetError> {
     Ok(signals)
 }
 
+/// What became of a node that was spawned.
+enum Started {
+    /// It wrote its start-up line.
+    Running(Node, StartUp),
+    /// A signal came before it had.
+    Interrupted(Node),
+}
+
+/// What a node's standard output gave first.
+enum FirstLine {
+    /// A line.
+    Line(String),
+    /// Its end: the node stopped.
+    Ended,
+    /// Nothing within [`START_PATIENCE`].
+    Late,
+    /// Nothing before a signal came.
+    Interrupted,
+}
+
 /// Spawns node `index` and reads its start-up line.
 fn start(
     dir: &Path,
     manifest: &Manifest,
     index: u16,
     program: &Path,
-) -> Result<(Node, StartUp), DevnetError> {
+    signals: &Receiver<()>,
+) -> Result<Started, DevnetError> {
     let entry = &manifest.nodes[usize::from(index)];
     let node_dir = dir.join(format!("node-{index}"));
     let log = OpenOptions::new()
@@ -232,29 +281,45 @@ fn start(
         stdin,
         ended: None,
     };
-    let line = stdout.and_then(|stdout| first_line(stdout, START_PATIENCE));
-    let started = line.and_then(|line| serde_json::from_str::<StartUp>(&line).ok());
-    if let Some(started) = started {
-        return Ok((node, started));
-    }
-    let how = if let Some(status) = node.ended() {
-        how(status)
-    } else {
-        let _ = node.child.kill();
-        let _ = node.child.wait();
-        "it wrote no start-up line in time and was killed".to_owned()
+    let first = stdout.map_or(FirstLine::Ended, |stdout| first_line(stdout, signals));
+    let how = match first {
+        FirstLine::Interrupted => return Ok(Started::Interrupted(node)),
+        FirstLine::Line(line) => {
+            if let Ok(started) = serde_json::from_str::<StartUp>(&line) {
+                return Ok(Started::Running(node, started));
+            }
+            node.kill();
+            "its start-up line is not one this program reads".to_owned()
+        }
+        FirstLine::Ended => {
+            // Its output ended: it is ending, if it has not.
+            let deadline = Instant::now() + STOP_PATIENCE;
+            while node.ended().is_none() && Instant::now() < deadline {
+                thread::sleep(POLL);
+            }
+            if let Some(status) = node.ended() {
+                how(status)
+            } else {
+                node.kill();
+                "it closed its output and was killed".to_owned()
+            }
+        }
+        FirstLine::Late => {
+            node.kill();
+            "it wrote no start-up line in time and was killed".to_owned()
+        }
     };
     Err(DevnetError::Nodes(format!(
         "node {index} did not start ({how}); its log says why"
     )))
 }
 
-/// The first line `stdout` gives within `patience`, on a thread that
-/// then reads the rest to its end, so that the node never blocks on a
-/// full pipe.
-fn first_line(stdout: std::process::ChildStdout, patience: Duration) -> Option<String> {
+/// The first line `stdout` gives, within [`START_PATIENCE`] and before a
+/// signal, read on a thread that then reads the rest to its end, so that
+/// the node never blocks on a full pipe.
+fn first_line(stdout: std::process::ChildStdout, signals: &Receiver<()>) -> FirstLine {
     let (send, line) = mpsc::channel();
-    thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("devnet-node-output".to_owned())
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -266,9 +331,24 @@ fn first_line(stdout: std::process::ChildStdout, patience: Duration) -> Option<S
                 _ => return,
             }
             let _ = std::io::copy(&mut reader, &mut std::io::sink());
-        })
-        .ok()?;
-    line.recv_timeout(patience).ok()
+        });
+    if spawned.is_err() {
+        return FirstLine::Ended;
+    }
+    let deadline = Instant::now() + START_PATIENCE;
+    loop {
+        if signals.try_recv().is_ok() {
+            return FirstLine::Interrupted;
+        }
+        match line.recv_timeout(POLL) {
+            Ok(line) => return FirstLine::Line(line),
+            Err(RecvTimeoutError::Disconnected) => return FirstLine::Ended,
+            Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                return FirstLine::Late;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 /// Registers the address node `index` reports, if the manifest gives it
@@ -348,8 +428,7 @@ fn stop_all(
     let mut killed = Vec::new();
     for node in nodes.iter_mut() {
         if node.ended().is_none() {
-            let _ = node.child.kill();
-            node.ended = node.child.wait().ok();
+            node.kill();
             killed.push(node.index.to_string());
         }
     }
@@ -376,5 +455,156 @@ fn how(status: ExitStatus) -> String {
     match status.code() {
         Some(code) => format!("exit code {code}"),
         None => "ended by a signal".to_owned(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{supervise, STOP_PATIENCE};
+    use crate::config::DevnetClockKind;
+    use crate::devnet::{init, DevnetError, DevnetSpec};
+    use crate::epoch::{ManualClock, WallClock};
+
+    /// A writer whose every line is a message, so that a test can wait for
+    /// what the supervisor says.
+    struct Said(Sender<String>, String);
+
+    impl Write for Said {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.1.push_str(&String::from_utf8_lossy(buf));
+            while let Some(end) = self.1.find('\n') {
+                let line: String = self.1.drain(..=end).collect();
+                let _ = self.0.send(line);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A chain-log devnet of `nodes` nodes on ports of the system's choosing,
+    /// and a stand-in for `pubsub-node` that runs `body` (its fourth
+    /// argument is the node's configuration file).
+    fn devnet(nodes: u16, body: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("net");
+        let spec = DevnetSpec {
+            clock: DevnetClockKind::ChainLog,
+            base_port: 0,
+            seed: Some(5),
+            ..DevnetSpec::new(nodes)
+        };
+        let wall: Arc<dyn WallClock> = Arc::new(ManualClock::new(0));
+        init(&dir, &spec, &wall).expect("a devnet");
+        let program = root.path().join("node.sh");
+        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).expect("the script");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("its mode");
+        (root, dir, program)
+    }
+
+    /// The thread `supervise` runs on: its result, and what it wrote on its
+    /// standard error.
+    type Supervisor = std::thread::JoinHandle<(Result<(), DevnetError>, String)>;
+
+    /// `supervise` on a thread of its own: what it says on its output, and
+    /// its result.
+    fn run(dir: &Path, program: &Path, signals: Receiver<()>) -> (Receiver<String>, Supervisor) {
+        let (said, heard) = mpsc::channel();
+        let (dir, program) = (dir.to_owned(), program.to_owned());
+        let handle = std::thread::spawn(move || {
+            let mut err = Vec::new();
+            let result = supervise(
+                &dir,
+                &[],
+                &program,
+                &signals,
+                &mut Said(said, String::new()),
+                &mut err,
+            );
+            (result, String::from_utf8(err).expect("UTF-8"))
+        });
+        (heard, handle)
+    }
+
+    /// Reads what was said until a message contains `what`.
+    fn hear(heard: &Receiver<String>, what: &str) {
+        loop {
+            let line = heard
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the supervisor says it in time");
+            if line.contains(what) {
+                return;
+            }
+        }
+    }
+
+    const START_UP: &str = r#"echo '{"control":"unix:/nowhere","listen":"127.0.0.1:1"}'"#;
+
+    // A node that does not stop when its input closes is killed at the
+    // second signal, at once.
+    #[test]
+    fn a_second_signal_kills_at_once() {
+        let (_root, dir, program) = devnet(1, &format!("{START_UP}\nexec sleep 60"));
+        let (signal, signals) = mpsc::channel();
+        let (heard, handle) = run(&dir, &program, signals);
+        hear(&heard, "1 node(s) run");
+        let asked = Instant::now();
+        signal.send(()).expect("a signal");
+        signal.send(()).expect("a second signal");
+        let (result, err) = handle.join().expect("the supervisor ends");
+        assert!(asked.elapsed() < STOP_PATIENCE);
+        assert!(
+            matches!(&result, Err(DevnetError::Nodes(why)) if why.contains("second signal")),
+            "{result:?}"
+        );
+        assert!(err.contains("killed node(s) 0"), "{err}");
+    }
+
+    // A node that ends before its start-up line is reported with its exit
+    // code, and the node started before it is stopped.
+    #[test]
+    fn a_node_that_does_not_start_stops_the_others() {
+        let body = format!("case \"$4\" in *node-1*) exit 3 ;; esac\n{START_UP}\ncat > /dev/null");
+        let (_root, dir, program) = devnet(2, &body);
+        let (_signal, signals) = mpsc::channel();
+        let (heard, handle) = run(&dir, &program, signals);
+        hear(&heard, "node 0 ");
+        let (result, err) = handle.join().expect("the supervisor ends");
+        assert!(
+            matches!(&result, Err(DevnetError::Nodes(why))
+                if why == "node 1 did not start (exit code 3); its log says why"),
+            "{result:?}"
+        );
+        assert!(err.is_empty(), "node 0 stopped when asked: {err}");
+    }
+
+    // A signal while a node has not yet written its start-up line stops it
+    // and every node before it, and is a stop as asked.
+    #[test]
+    fn a_signal_during_start_up_stops_the_nodes() {
+        let body = "touch \"$(dirname \"$4\")/spawned\"\ncat > /dev/null";
+        let (_root, dir, program) = devnet(1, body);
+        let (signal, signals) = mpsc::channel();
+        let (_heard, handle) = run(&dir, &program, signals);
+        let spawned = dir.join("node-0/spawned");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !spawned.exists() {
+            assert!(Instant::now() < deadline, "the node was not spawned");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        signal.send(()).expect("a signal");
+        let (result, err) = handle.join().expect("the supervisor ends");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(err.is_empty(), "{err}");
     }
 }

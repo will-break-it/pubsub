@@ -44,14 +44,17 @@ pub const DEADLINE: Duration = Duration::from_secs(30);
 pub const PUMP: Duration = Duration::from_millis(100);
 
 /// A devnet of node processes.
+///
+/// The nodes are declared, and so dropped and killed, before the
+/// directory they write in is removed.
 pub struct ProcNet {
+    nodes: Vec<ProcNode>,
     root: tempfile::TempDir,
     /// Whether the devnet runs on the chain-log clock, whose slots this
     /// harness moves; on the system's clock it moves none.
     chain_log: bool,
     /// The devnet's manifest as `init` wrote it.
     pub manifest: Manifest,
-    nodes: Vec<ProcNode>,
     /// Bumped whenever a node's status changes.
     changed: watch::Sender<u64>,
 }
@@ -110,10 +113,10 @@ impl ProcNet {
             .map(|_| ProcNode::idle())
             .collect();
         Self {
+            nodes,
             root,
             chain_log: spec.clock == DevnetClockKind::ChainLog,
             manifest,
-            nodes,
             changed: watch::channel(0).0,
         }
     }
@@ -410,8 +413,9 @@ impl ProcNet {
 
     /// Publishes through the first of `candidates` that takes the
     /// publication, asking each again while it has not yet asked its
-    /// peers, with slots passing. A node whose own picks did not answer
-    /// does not number a stream it may have published on before.
+    /// peers, with slots passing. A node none of whose own picks has
+    /// answered cannot tell whether it published before, and keeps
+    /// answering `catch_up_pending`: another candidate may take it.
     pub async fn publish_through(
         &mut self,
         candidates: &[usize],
@@ -552,7 +556,16 @@ async fn follow(
         .watch_status()
         .await
         .expect("its status");
-    let (send, receive) = watch::channel(None);
+    // The first status is read before the node counts as started, so
+    // that a wait over every running node never passes over one that has
+    // not said anything yet.
+    let first = tokio::time::timeout(DEADLINE, stream.next())
+        .await
+        .expect("a first status in time")
+        .expect("the status stream")
+        .expect("a first status");
+    let (send, receive) = watch::channel(Some(first));
+    changed.send_modify(|n| *n += 1);
     tokio::spawn(async move {
         while let Ok(Some(status)) = stream.next().await {
             if send.send(Some(status)).is_err() {
@@ -586,7 +599,6 @@ impl Recorder {
 
     /// Waits for the message of `hash` and moves no slot on meanwhile.
     pub async fn message_in_place(&mut self, net: &ProcNet, hash: [u8; 32]) -> StreamEvent {
-        // A clone that cannot move time: `wait` pumps only when asked.
         let what = format!("the message {}", hex::encode(hash));
         let deadline = tokio::time::Instant::now() + DEADLINE;
         if let Some(event) = self.seen.iter().find(|event| is_message(event, hash)) {
