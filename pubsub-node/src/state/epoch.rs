@@ -512,6 +512,33 @@ fn advance(state: &mut NodeState) -> Vec<Effect> {
     Vec::new()
 }
 
+/// Tells the operator, once a topic for as long as the node runs, that a
+/// topic it subscribes to lists a publisher under a scheme the node has no
+/// verifier for: the node drops that publisher's messages
+/// ([`DropCause::SchemeNotBuilt`](super::DropCause::SchemeNotBuilt)).
+fn tell_unverifiable_schemes(state: &mut NodeState) {
+    for topic in &state.subscriptions {
+        let Some(entry) = state.registered_topics.get(topic) else {
+            continue;
+        };
+        let unverifiable = entry
+            .listed_schemes()
+            .find(|scheme| !state.verifiers.verifies(*scheme));
+        if let Some(scheme) = unverifiable {
+            if state.unverifiable_told.insert(topic.clone()) {
+                tracing::warn!(
+                    target: "pubsub_node::node",
+                    event = "scheme_not_built",
+                    topic = %topic,
+                    scheme = scheme.name(),
+                    "a publisher of the topic signs under a scheme this build cannot verify; \
+                     its messages are dropped",
+                );
+            }
+        }
+    }
+}
+
 /// Put the node in the epoch of `inputs`. In this order:
 ///
 /// 1. The links, the admissions granted, the refusals received and the
@@ -589,6 +616,7 @@ fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
         })
         .collect();
     state.subscriptions = subscriptions;
+    tell_unverifiable_schemes(state);
 
     state.epoch = EpochContext {
         index,

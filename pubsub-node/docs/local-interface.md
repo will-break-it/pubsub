@@ -213,6 +213,12 @@ accepted, and a peer that asks for it later is served it.
 The answer comes when the node has accepted the message. The same message
 is told on the node's own notification stream with `"origin":"local"`.
 
+A key of a post-quantum scheme signs much more slowly than an Ed25519 key:
+an SLH-DSA-SHA2-128s signature takes a noticeable fraction of a second.
+The node signs it apart from its other work, so the answer comes later
+but the node keeps serving its peers meanwhile. Two publications on the
+same stream are signed one after the other, in the order they came.
+
 ### `publish_signed`
 
 For an application that holds a publisher key itself: `message_hex` is a
@@ -228,6 +234,7 @@ before and did nothing.
 | `not_participating` | the node is in no dissemination epoch | yes, when the status says `running` |
 | `catch_up_pending` | the node does not know the last message of the stream yet | yes, after the next `catch_up_completed` of the topic |
 | `payload_too_large` | the payload is longer than 65,536 bytes | no |
+| `signing_failed` | the key's signer gave no signature for the message; the sequence number it was to have goes to the next publication | yes |
 | `no_local_key` | the node holds no key file for `publisher` | no |
 | `topic_not_subscribed`, `topic_not_registered` | the node is no member of the topic, or the topic does not exist | no |
 | `publisher_not_authorized`, `publisher_revoked` | the key may not publish on the topic | no |
@@ -332,8 +339,8 @@ Delivery on the stream is at most once, and in the order of the cursors.
 ### Events
 
 ```
-{"event":"message","cursor":17,"topic":"<64 digits>","publisher":"<64 digits>","sequence":3,
- "parent":"<64 digits>","timestamp_ms":1796342400123,"payload_hex":"…","hash":"<64 digits>",
+{"event":"message","cursor":17,"topic":"<64 digits>","publisher":"<64 digits>","scheme":"ed25519",
+ "sequence":3,"parent":"<64 digits>","timestamp_ms":1796342400123,"payload_hex":"…","hash":"<64 digits>",
  "origin":"local","from":null,"source":"publish","late":false,"conflicts_with":null,"first_epoch":12}
 {"event":"gap_detected","cursor":18,"topic":"…","publisher":"…","first":4,"last":6}
 {"event":"gap_updated","cursor":19,"topic":"…","publisher":"…","before":[4,6],"after":[[5,5]],"chain":"verified"}
@@ -357,8 +364,10 @@ Delivery on the stream is at most once, and in the order of the cursors.
   `recovery`. `late` says that its position had been reported missing.
   `conflicts_with` is the hash of the other message the node accepted at
   the same sequence number, if this is the second. `first_epoch` is the
-  dissemination epoch in which the node first accepted it. The signature
-  is not in the event; `messages` gives the signed message.
+  dissemination epoch in which the node first accepted it. `scheme` is
+  the scheme the message is signed under: `ed25519` or
+  `slh-dsa-sha2-128s`. The signature is not in the event; `messages`
+  gives the signed message.
 - **`gap_detected`**: sequence numbers `first` to `last` of the stream are
   missing.
 - **`gap_updated`**: messages came for a range that was reported.

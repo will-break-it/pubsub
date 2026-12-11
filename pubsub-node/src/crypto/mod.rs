@@ -22,6 +22,8 @@ pub mod ed25519;
 pub mod keyfile;
 pub mod mock;
 pub mod scheme;
+#[cfg(feature = "pq-signatures")]
+pub mod slh_dsa;
 
 /// Write `bytes` to `f` as a contiguous lowercase hex string.
 fn write_lower_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
@@ -245,6 +247,24 @@ pub enum VerifyError {
     Invalid,
 }
 
+/// The verifier of each scheme beside Ed25519 this build verifies under:
+/// SLH-DSA-SHA2-128s with the cargo feature `pq-signatures`, none
+/// without it. What a node of the runtime is given.
+#[must_use]
+pub fn built_scheme_verifiers() -> Vec<(scheme::SignatureScheme, std::sync::Arc<dyn Verifier>)> {
+    #[cfg(feature = "pq-signatures")]
+    {
+        vec![(
+            scheme::SignatureScheme::SlhDsaSha2_128s,
+            std::sync::Arc::new(slh_dsa::SlhDsaVerifier),
+        )]
+    }
+    #[cfg(not(feature = "pq-signatures"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Produces signatures over arbitrary byte slices.
 ///
 /// Implementations are thread-shareable (`Send + Sync`) and define no
@@ -255,6 +275,12 @@ pub trait Signer: Send + Sync {
 
     /// Sign `msg`, returning the signature. Infallible.
     fn sign(&self, msg: &[u8]) -> Signature;
+
+    /// The scheme the signer signs under. Ed25519 unless the signer says
+    /// otherwise: every signer of a node identity is Ed25519.
+    fn scheme(&self) -> scheme::SignatureScheme {
+        scheme::SignatureScheme::Ed25519
+    }
 }
 
 /// Verifies signatures against a public key and message.

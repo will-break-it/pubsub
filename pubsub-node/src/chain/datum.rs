@@ -283,6 +283,22 @@ impl DatumPolicy {
         Self::Restricted(keys.into_iter().map(PublisherEntry::ed25519).collect())
     }
 
+    /// A restricted policy listing each key under its scheme, in ascending
+    /// order of the keys' bytes; of one key given twice, the first.
+    #[must_use]
+    pub fn restricted(keys: impl IntoIterator<Item = (SignatureScheme, [u8; 32])>) -> Self {
+        let mut listed: BTreeMap<[u8; 32], SignatureScheme> = BTreeMap::new();
+        for (scheme, key) in keys {
+            listed.entry(key).or_insert(scheme);
+        }
+        Self::Restricted(
+            listed
+                .into_iter()
+                .map(|(key, scheme)| PublisherEntry::new(scheme, key))
+                .collect(),
+        )
+    }
+
     /// The publishers a restricted policy names, each with its scheme;
     /// `None` for an open policy.
     ///

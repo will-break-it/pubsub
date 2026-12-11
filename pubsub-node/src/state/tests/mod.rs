@@ -206,6 +206,7 @@ fn cip_parts(recovery: RecoveryConfig) -> CipParts {
         recovery,
         population: PopulationRange::ANY,
         local_signers: Vec::new(),
+        verifiers: Vec::new(),
         restored: crate::recovery::RestoredRecovery::default(),
     }
 }
@@ -534,7 +535,8 @@ fn misbehaved(effects: &[Effect]) -> Vec<(PeerId, TopicId, &'static str)> {
             Effect::Send { .. }
             | Effect::Notify(_)
             | Effect::PublishOutcome { .. }
-            | Effect::Persist(_) => None,
+            | Effect::Persist(_)
+            | Effect::Sign { .. } => None,
         })
         .collect()
 }
@@ -548,7 +550,8 @@ fn severed_kinds(effects: &[Effect]) -> Vec<LinkKind> {
             Effect::Send { .. }
             | Effect::Notify(_)
             | Effect::PublishOutcome { .. }
-            | Effect::Persist(_) => None,
+            | Effect::Persist(_)
+            | Effect::Sign { .. } => None,
         })
         .collect()
 }

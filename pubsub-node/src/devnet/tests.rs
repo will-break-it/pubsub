@@ -255,6 +255,7 @@ fn what_init_refuses() {
         publishers: vec![PublisherSpec {
             topic: "n".to_owned(),
             holder: 2,
+            scheme: SignatureScheme::Ed25519,
         }],
         ..spec(2)
     });
@@ -295,9 +296,20 @@ fn topics_and_publishers_are_read_from_the_command_line() {
         "news=3".parse::<PublisherSpec>(),
         Ok(PublisherSpec {
             topic: "news".to_owned(),
-            holder: 3
+            holder: 3,
+            scheme: SignatureScheme::Ed25519,
         })
     );
+    assert_eq!(
+        "news=3:slh-dsa-sha2-128s".parse::<PublisherSpec>(),
+        Ok(PublisherSpec {
+            topic: "news".to_owned(),
+            holder: 3,
+            scheme: SignatureScheme::SlhDsaSha2_128s,
+        })
+    );
+    assert!("news=3:rsa".parse::<PublisherSpec>().is_err());
+    assert!("news=3:".parse::<PublisherSpec>().is_err());
     assert!("news".parse::<PublisherSpec>().is_err());
     assert!("news=x".parse::<PublisherSpec>().is_err());
 }
@@ -423,4 +435,135 @@ fn a_manifest_that_cannot_be_written_is_named_with_what_it_misses() {
     assert!(!error
         .to_string()
         .contains(&root.path().display().to_string()));
+}
+
+/// The registries the genesis of the devnet in `root` wrote, read twice
+/// as the reader does: the parameter output names the registries.
+#[cfg(feature = "pq-signatures")]
+fn genesis_view(root: &Path, manifest: &super::Manifest) -> crate::chain::RegistryView {
+    let mut chain =
+        DevnetChain::open(&root.join("chain"), clock(), Durability::NoSync).expect("the chain");
+    let tip = chain.tip().expect("a tip");
+    let mut read = |watched: Option<Vec<crate::chain::Hash28>>| {
+        let mut index = RegistryIndex::new(
+            manifest.deployment().expect("a deployment"),
+            Arc::new(CipRules),
+        );
+        let watched = watched.unwrap_or_else(|| index.watched());
+        for tx in chain
+            .transactions(&watched, 0, tip.height)
+            .expect("the genesis")
+        {
+            index.apply(&tx).expect("in order");
+        }
+        index
+    };
+    let first = read(None);
+    read(Some(first.watched())).view().expect("a view")
+}
+
+// A restricted topic with a publisher of each scheme: the genesis lists
+// both keys under their schemes, the manifest names each scheme, and the
+// holding node is configured with the SLH-DSA key's file, which reads back.
+#[cfg(feature = "pq-signatures")]
+#[test]
+fn a_topic_lists_a_publisher_of_each_scheme() {
+    use crate::crypto::keyfile::read_publisher_secret;
+
+    let root = tempfile::tempdir().expect("a directory");
+    let spec = DevnetSpec {
+        publishers: vec![
+            "news=1".parse().expect("a publisher"),
+            "news=2:slh-dsa-sha2-128s".parse().expect("a publisher"),
+        ],
+        ..restricted_spec()
+    };
+    let manifest = init(root.path(), &spec, &clock()).expect("a devnet");
+    let schemes: Vec<(&str, &str, u16)> = manifest
+        .publishers
+        .iter()
+        .map(|publisher| {
+            (
+                publisher.scheme.as_str(),
+                publisher.key_file.as_str(),
+                publisher.held_by,
+            )
+        })
+        .collect();
+    assert_eq!(
+        schemes,
+        [
+            ("ed25519", "keys/publisher-news.sk", 1),
+            (
+                "slh-dsa-sha2-128s",
+                "keys/publisher-news-slh-dsa-sha2-128s.sk",
+                2
+            ),
+        ]
+    );
+    let mut listed = BTreeMap::new();
+    for publisher in &manifest.publishers {
+        let signer = read_publisher_secret(&root.path().join(&publisher.key_file))
+            .expect("the key file reads");
+        assert_eq!(
+            hex::encode(signer.public_key().as_bytes()),
+            publisher.public
+        );
+        assert_eq!(signer.scheme().name(), publisher.scheme);
+        let key: [u8; 32] = signer.public_key().as_bytes().try_into().expect("32 bytes");
+        listed.insert(key, signer.scheme());
+    }
+    let news = manifest.topic_id("news").expect("a topic");
+    let view = genesis_view(root.path(), &manifest);
+    assert_eq!(view.topics[&news].policy.publishers(), Some(listed));
+    for node in &manifest.nodes {
+        let path = root.path().join(&node.config);
+        let config = config::parse(
+            &std::fs::read_to_string(&path).expect("the file"),
+            path.parent().expect("a directory"),
+        )
+        .expect("valid");
+        assert_eq!(config.publishers.len(), usize::from(node.index >= 1));
+    }
+    assert_eq!(
+        load_manifest(root.path()).expect("the manifest"),
+        manifest,
+        "the manifest reads back"
+    );
+    // A second key of one scheme on one topic is refused.
+    let twice = DevnetSpec {
+        publishers: vec![
+            "news=1:slh-dsa-sha2-128s".parse().expect("a publisher"),
+            "news=2:slh-dsa-sha2-128s".parse().expect("a publisher"),
+        ],
+        ..restricted_spec()
+    };
+    let other = tempfile::tempdir().expect("a directory");
+    assert!(matches!(
+        init(other.path(), &twice, &clock()),
+        Err(DevnetError::Spec(_))
+    ));
+}
+
+#[cfg(not(feature = "pq-signatures"))]
+#[test]
+fn a_build_without_the_feature_makes_no_slh_dsa_publisher() {
+    let root = tempfile::tempdir().expect("a directory");
+    let spec = DevnetSpec {
+        publishers: vec!["news=1:slh-dsa-sha2-128s".parse().expect("a publisher")],
+        ..restricted_spec()
+    };
+    let error = init(root.path(), &spec, &clock()).expect_err("refused");
+    assert!(error.to_string().contains("pq-signatures"), "{error}");
+    assert!(files(root.path()).is_empty());
+}
+
+// A manifest written before keys had a scheme lists Ed25519 keys.
+#[test]
+fn a_manifest_publisher_without_a_scheme_is_ed25519() {
+    let publisher: super::ManifestPublisher = toml::from_str(
+        "alias = \"news\"\npublic = \"00\"\nkey_file = \"keys/publisher-news.sk\"\nheld_by = 1\n",
+    )
+    .expect("an older manifest entry");
+    assert_eq!(publisher.scheme, "ed25519");
 }

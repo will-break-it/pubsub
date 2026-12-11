@@ -346,12 +346,15 @@ fn policy(kind: PolicyKind, publishers: &[String]) -> Result<DatumPolicy, Devnet
         PolicyKind::Restricted => publishers
             .iter()
             .map(|text| {
-                devnet::public_key(text).ok_or_else(|| {
-                    spec_error("a publisher key is a pubsub1… key or 64 hexadecimal digits")
+                devnet::publisher_key(text).ok_or_else(|| {
+                    spec_error(
+                        "a publisher key is a pubsub1… key, 64 hexadecimal digits, or the \
+                         hexadecimal CIP-0206 object of a key of another scheme",
+                    )
                 })
             })
             .collect::<Result<Vec<_>, _>>()
-            .map(DatumPolicy::restricted_ed25519),
+            .map(DatumPolicy::restricted),
     }
 }
 

@@ -34,8 +34,8 @@ use pubsub_node::control::{
     code, Ack, ChainView, ClientError, ControlClient, ControlError, ControlServer,
     EquivocationReply, EventStream, EvidenceView, GapView, GapsReply, Hello, Hex32, Hex8, HexBytes,
     LinkStateView, MessageEvent, MessagesReply, OriginView, PhaseView, Published, ReasonView,
-    Refusal, Request, RequestId, ServerParts, ShellStatus, SourceView, StatusReply, StatusView,
-    StreamEvent, Subscribed, TokenFileError, TopicList, MAX_CONNECTIONS,
+    Refusal, Request, RequestId, SchemeView, ServerParts, ShellStatus, SourceView, StatusReply,
+    StatusView, StreamEvent, Subscribed, TokenFileError, TopicList, MAX_CONNECTIONS,
     MAX_MESSAGES_PAYLOAD_BYTES, MAX_REQUEST_LINE, MAX_RESPONSE_LINE,
 };
 use pubsub_node::epoch::ChainStatus;
@@ -738,6 +738,7 @@ async fn idle_node() -> (Node, Arc<NotificationHub>) {
         notifications: hub.clone(),
         population: PopulationRange::ANY,
         local_signers: Vec::new(),
+        scheme_verifiers: Vec::new(),
         persistence: Box::new(pubsub_node::recovery::NoPersistence),
         restored: pubsub_node::recovery::RestoredRecovery::default(),
     })
@@ -892,6 +893,7 @@ async fn a_publication_is_answered_and_told_as_local_here_and_as_a_peers_there()
             cursor: told.cursor,
             topic: Hex32(topic),
             publisher: Hex32(key_bytes(0)),
+            scheme: SchemeView::Ed25519,
             sequence: 0,
             parent: Hex32([0; 32]),
             timestamp_ms: told.timestamp_ms,
@@ -2616,4 +2618,29 @@ async fn no_refusal_to_listen_or_to_connect_repeats_a_path_or_an_address() {
         let said = all_of(&refusal);
         assert!(!said.contains(MARK), "{said}");
     }
+}
+
+/// The scheme of a message event: a line that names none is of an
+/// Ed25519 message, as every line before the scheme was told; a
+/// post-quantum one is named as the node names its scheme.
+#[test]
+fn the_scheme_of_a_message_line_is_read_and_defaults_to_ed25519() {
+    let fixture = lines(include_str!("fixtures/control/events.jsonl"));
+    let line = fixture
+        .iter()
+        .find(|line| line.starts_with(r#"{"event":"message""#))
+        .expect("a message line");
+    let scheme_of = |line: &str| match decode_event(line) {
+        Ok(StreamEvent::Message(event)) => event.scheme,
+        other => panic!("not a message event: {other:?}"),
+    };
+    assert_eq!(scheme_of(line), SchemeView::Ed25519);
+    let without = line.replace(r#""scheme":"ed25519","#, "");
+    assert_ne!(without, *line);
+    assert_eq!(scheme_of(&without), SchemeView::Ed25519);
+    let post_quantum = line.replace(r#""scheme":"ed25519""#, r#""scheme":"slh-dsa-sha2-128s""#);
+    assert_eq!(scheme_of(&post_quantum), SchemeView::SlhDsaSha2_128s);
+    let decoded = decode_event(&post_quantum).expect("a message event");
+    assert_eq!(encode_event(&decoded), post_quantum);
+    assert!(decode_event(&line.replace("ed25519", "rsa")).is_err());
 }

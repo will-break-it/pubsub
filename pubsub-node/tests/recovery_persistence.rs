@@ -101,6 +101,7 @@ async fn restart_scenario(
         recovery: settings(persistence),
         persistence: first,
         restored: RestoredRecovery::default(),
+        ..NodeOptions::default()
     })
     .await;
     caught_up(&mut world, RESTARTED).await;
@@ -120,6 +121,7 @@ async fn restart_scenario(
                 recovery: settings(persistence),
                 persistence: persistence_again,
                 restored,
+                ..NodeOptions::default()
             },
         )
         .await;
@@ -230,6 +232,7 @@ async fn a_node_that_cannot_write_its_cursor_stops_and_sends_nothing() {
             refused: Arc::clone(&refused),
         }),
         restored: RestoredRecovery::default(),
+        ..NodeOptions::default()
     })
     .await;
     caught_up(&mut world, RESTARTED).await;
@@ -269,6 +272,7 @@ async fn a_node_that_cannot_write_its_snapshot_goes_on_degraded() {
             refused: Arc::clone(&refused),
         }),
         restored: RestoredRecovery::default(),
+        ..NodeOptions::default()
     })
     .await;
     // The install of epoch 0 asked for a snapshot.

@@ -482,7 +482,12 @@ impl Driver {
                 // publish is returned for the two events that ask for
                 // one; the driver publishes through `Event::Publish`,
                 // which asks for none.
-                Effect::Notify(_) | Effect::PublishOutcome { .. } | Effect::Persist(_) => {}
+                // The experiments sign under Ed25519 alone, in the
+                // transition: nothing is signed off the core.
+                Effect::Notify(_)
+                | Effect::PublishOutcome { .. }
+                | Effect::Persist(_)
+                | Effect::Sign { .. } => {}
             }
         }
     }

@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 use super::super::*;
 use super::cip_catch_up::{strategies_with, Mesh, SECRET};
 use super::cip_message::{
-    delivery, forwarded, forwards, hash_of, id, key, link, notifications, plain, profile, sign,
-    store, topic_t, CAST, EPOCH, NODE,
+    delivery, forwarded, forwards, hash_of, id, key, kinds, link, notifications, plain, profile,
+    sign, store, topic_t, CAST, EPOCH, NODE,
 };
 use super::cip_recovery::{snapshot_with, RETENTION, START};
 use super::*;
@@ -837,4 +837,279 @@ fn a_signed_version_2_message_the_path_drops_is_answered_with_its_cause() {
         .map(|cause| PublishRejection::from(cause).code()),
         ["version_not_allowed", "scheme_mismatch", "scheme_not_built"]
     );
+}
+
+// ---- a local publication under an SLH-DSA key ----------------------------------
+
+/// The stand-in signer of node [`PQ`]'s post-quantum key: it signs as the
+/// stand-in verifier verifies.
+struct StubSigner;
+
+impl Signer for StubSigner {
+    fn public_key(&self) -> PublicKey {
+        pq_key()
+    }
+
+    fn sign(&self, msg: &[u8]) -> Signature {
+        Signature::new(stub_signature(msg))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        SLH
+    }
+}
+
+/// The node under test, holding the post-quantum key's signer.
+fn signing_node() -> (NodeState, Verifiers) {
+    let (mut state, verifiers) = node();
+    state
+        .local_signers
+        .insert(pq_key(), Arc::new(StubSigner) as Arc<dyn Signer>);
+    (state, verifiers)
+}
+
+/// A request to publish `payload` on the topic under the post-quantum
+/// key, with the id `request`.
+fn publish_pq(state: &mut NodeState, request: u64, payload: &[u8]) -> Vec<Effect> {
+    apply(
+        state,
+        Event::PublishLocal {
+            request_id: request,
+            topic: topic_t(),
+            publisher: Some(pq_key()),
+            payload: Arc::from(payload),
+            timestamp: Timestamp::from_millis(1_700_000_000_000),
+        },
+    )
+}
+
+/// The one effect of a publication handed out to be signed: its request,
+/// its message and what is signed.
+fn to_sign(effects: Vec<Effect>) -> (u64, PlainMessage, Vec<u8>) {
+    let [Effect::Sign {
+        request_id,
+        signer,
+        plain,
+        preimage,
+    }] = <[Effect; 1]>::try_from(effects)
+        .unwrap_or_else(|effects| panic!("not one effect to sign: {:?}", kinds(&effects)))
+    else {
+        panic!("not an effect to sign");
+    };
+    assert_eq!(signer.public_key(), pq_key());
+    (request_id, plain, preimage)
+}
+
+/// What the shell hands back once it signed `preimage`.
+fn signed_back(
+    state: &mut NodeState,
+    request: u64,
+    plain: PlainMessage,
+    preimage: &[u8],
+) -> Vec<Effect> {
+    apply(
+        state,
+        Event::PublicationSigned {
+            request_id: request,
+            plain,
+            signature: Some(StubSigner.sign(preimage)),
+        },
+    )
+}
+
+/// The answer to `request` among `effects`.
+fn answer_to(effects: &[Effect], request: u64) -> PublishOutcome {
+    let answers: Vec<&PublishOutcome> = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::PublishOutcome {
+                request_id,
+                outcome,
+            } if *request_id == request => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers.len(), 1, "one answer to request {request}");
+    answers[0].clone()
+}
+
+// The core does not sign under SLH-DSA: it numbers the message, hands it
+// out to be signed, and publishes it when the signature comes back. The
+// message is version 2, under the key's scheme, and verified as every
+// message is.
+#[test]
+fn a_local_publication_under_slh_dsa_is_signed_off_the_core_and_then_published() {
+    let (mut state, verifiers) = signing_node();
+    let (request, plain, preimage) = to_sign(publish_pq(&mut state, 5, b"post-quantum"));
+    assert_eq!(request, 5);
+    assert_eq!(
+        (plain.scheme, plain.sequence, plain.parent_hash.clone()),
+        (SLH, 0, None)
+    );
+    assert_eq!(plain.publisher_id, PublisherId::from(pq_key()));
+    assert_eq!(Some(preimage.clone()), profile().message_preimage(&plain));
+    assert_eq!(
+        verifiers.slh.asked(),
+        0,
+        "nothing is verified before it is signed"
+    );
+
+    let effects = signed_back(&mut state, 5, plain.clone(), &preimage);
+    let message = SignedMessage {
+        plain,
+        signature: StubSigner.sign(&preimage),
+    };
+    assert_eq!(
+        answer_to(&effects, 5),
+        PublishOutcome::Accepted {
+            sequence: 0,
+            hash: hash_of(&message),
+            forwarded_to: 3,
+        }
+    );
+    assert!(matches!(
+        effects.last(),
+        Some(Effect::PublishOutcome { .. })
+    ));
+    assert_eq!(forwards(&effects), forwarded(&message, &[1, 2, 3]));
+    assert_eq!(verifiers.slh.asked(), 1);
+}
+
+// Two publications on one stream asked for together: the second waits
+// while the first is signed, and is numbered once the first is accepted,
+// naming it as its parent. Each is answered once.
+#[test]
+fn a_second_publication_on_the_stream_waits_for_the_first_and_names_it() {
+    let (mut state, _) = signing_node();
+    let (first, first_plain, first_preimage) = to_sign(publish_pq(&mut state, 1, b"one"));
+    assert!(
+        publish_pq(&mut state, 2, b"two").is_empty(),
+        "the second waits, unanswered"
+    );
+    let mut effects = signed_back(&mut state, first, first_plain.clone(), &first_preimage);
+    let first_hash = hash_of(&SignedMessage {
+        plain: first_plain,
+        signature: StubSigner.sign(&first_preimage),
+    });
+    assert!(matches!(
+        answer_to(&effects, 1),
+        PublishOutcome::Accepted { sequence: 0, .. }
+    ));
+    // The second is handed out, last, after the first's answer.
+    let Some(Effect::Sign {
+        request_id: 2,
+        plain: second_plain,
+        preimage: second_preimage,
+        ..
+    }) = effects.pop()
+    else {
+        panic!("the second is handed out to be signed");
+    };
+    assert_eq!(second_plain.sequence, 1);
+    assert_eq!(second_plain.parent_hash, Some(first_hash));
+    let effects = signed_back(&mut state, 2, second_plain, &second_preimage);
+    assert!(matches!(
+        answer_to(&effects, 2),
+        PublishOutcome::Accepted { sequence: 1, .. }
+    ));
+}
+
+// A signature that did not come is answered as such and changes nothing:
+// the publication that waited is given the same number.
+#[test]
+fn a_failed_signature_is_answered_and_the_next_takes_its_number() {
+    let (mut state, verifiers) = signing_node();
+    let (first, first_plain, _) = to_sign(publish_pq(&mut state, 1, b"one"));
+    assert!(publish_pq(&mut state, 2, b"two").is_empty());
+    let mut effects = apply(
+        &mut state,
+        Event::PublicationSigned {
+            request_id: first,
+            plain: first_plain,
+            signature: None,
+        },
+    );
+    assert_eq!(
+        answer_to(&effects, 1),
+        PublishOutcome::Rejected(PublishRejection::SigningFailed)
+    );
+    assert_eq!(PublishRejection::SigningFailed.code(), "signing_failed");
+    let Some(Effect::Sign {
+        request_id: 2,
+        plain,
+        ..
+    }) = effects.pop()
+    else {
+        panic!("the second is handed out to be signed");
+    };
+    assert_eq!((plain.sequence, plain.parent_hash), (0, None));
+    assert_eq!(verifiers.slh.asked(), 0);
+}
+
+// A signature for a message the node did not hand out with that request
+// is not published: another stream's message under the request's id.
+#[test]
+fn a_signature_for_another_message_than_handed_out_is_refused() {
+    let (mut state, verifiers) = signing_node();
+    let (request, plain, preimage) = to_sign(publish_pq(&mut state, 1, b"one"));
+    let elsewhere = PlainMessage {
+        topic: TopicId::from_id([0xee; TopicId::ID_LEN]),
+        ..plain
+    };
+    let effects = signed_back(&mut state, request, elsewhere, &preimage);
+    assert_eq!(
+        answer_to(&effects, 1),
+        PublishOutcome::Rejected(PublishRejection::SigningFailed)
+    );
+    assert_eq!(verifiers.slh.asked(), 0);
+}
+
+// What is refused before it is numbered is refused at once, and nothing is
+// handed out: a payload over the limit, a topic the node is not on.
+#[test]
+fn a_publication_refused_before_it_is_numbered_is_answered_at_once() {
+    let (mut state, _) = signing_node();
+    let too_large = vec![0_u8; crate::cip::message::MAX_PAYLOAD_LEN + 1];
+    let effects = publish_pq(&mut state, 1, &too_large);
+    assert!(matches!(
+        answer_to(&effects, 1),
+        PublishOutcome::Rejected(PublishRejection::PayloadTooLarge { .. })
+    ));
+    assert_eq!(kinds(&effects), ["outcome"]);
+    let effects = apply(
+        &mut state,
+        Event::PublishLocal {
+            request_id: 2,
+            topic: TopicId::from_id([0xee; TopicId::ID_LEN]),
+            publisher: Some(pq_key()),
+            payload: Arc::from(&b"x"[..]),
+            timestamp: Timestamp::from_millis(1_700_000_000_000),
+        },
+    );
+    assert_eq!(kinds(&effects), ["outcome"]);
+    assert!(matches!(
+        answer_to(&effects, 2),
+        PublishOutcome::Rejected(PublishRejection::Check(_))
+    ));
+}
+
+// The node stops with a publication being signed and one waiting: both
+// are let go, and a signature that comes after is not published.
+#[test]
+fn a_node_that_stops_lets_go_of_what_it_signs() {
+    let (mut state, verifiers) = signing_node();
+    let (request, plain, preimage) = to_sign(publish_pq(&mut state, 1, b"one"));
+    assert!(publish_pq(&mut state, 2, b"two").is_empty());
+    let _ = apply(&mut state, Event::Shutdown);
+    assert!(signed_back(&mut state, request, plain, &preimage).is_empty());
+    assert_eq!(verifiers.slh.asked(), 0);
+    assert!(apply(
+        &mut state,
+        Event::PublicationSigned {
+            request_id: 99,
+            plain: super::cip_message::plain(PQ, topic_t(), 0, b"never asked"),
+            signature: None,
+        },
+    )
+    .is_empty());
 }

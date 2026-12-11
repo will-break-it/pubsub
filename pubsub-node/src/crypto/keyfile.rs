@@ -9,6 +9,24 @@
 //! so a secret cannot be read where a public key is expected, nor the
 //! reverse, and the Bech32 checksum catches a damaged file.
 //!
+//! A publisher key of another scheme than Ed25519 (Appendix F, F.4) is
+//! written with a scheme field:
+//!
+//! | File | Content | Created with mode |
+//! | --- | --- | --- |
+//! | secret | `slh-dsa-sha2-128s <128 hex digits>`, the FIPS 205 private key | `0600` |
+//! | public | the 72 hexadecimal digits of the key's CIP-0206 object | `0644` |
+//!
+//! A secret file without the field is Ed25519, so every existing file
+//! reads as it did; an Ed25519 secret is never written with the field,
+//! and a file that names `ed25519` in it is refused, so that each key has
+//! one form. The secret of such a key has no checksum. Reading it
+//! recomputes its public half from its seeds, which catches damage to
+//! three of its four parts; damage to the fourth, the seed of the
+//! signature's randomiser, leaves signatures that still verify. The node's
+//! own key is always Ed25519 ([`read_secret`]); a publisher key may be of
+//! any scheme the build signs under ([`read_publisher_secret`]).
+//!
 //! Rules for the secret file:
 //!
 //! - It is created by a single call that fails if anything exists at the
@@ -47,10 +65,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
 use zeroize::Zeroizing;
 
 use super::ed25519::{parse_public_key_bytes, Ed25519Signer};
-use super::PublicKey;
+use super::scheme::{key_text, parse_key_text, KeyTextError, SignatureScheme};
+#[cfg(feature = "pq-signatures")]
+use super::slh_dsa::{self, SlhDsaSigner};
+use super::{PublicKey, Signer};
 use crate::cip::bech32::{self, Bech32Error, MAX_TEXT_LEN, NODE_HRP};
 
 /// The human-readable prefix of a secret seed.
@@ -62,9 +85,23 @@ const SECRET_MODE: u32 = 0o600;
 /// The mode a public key file is created with.
 const PUBLIC_MODE: u32 = 0o644;
 
-/// The longest a key file can be: the longest Bech32 string and a line end
-/// of two bytes. A longer file is refused.
-const MAX_FILE_LEN: usize = MAX_TEXT_LEN + 2;
+/// The length of the FIPS 205 private key of an SLH-DSA-SHA2-128s key.
+const SLH_DSA_SECRET_LEN: usize = 64;
+
+/// The longest text a key file holds: a secret with a scheme field, the
+/// longest of the forms.
+const MAX_LINE_LEN: usize = {
+    let tagged = "slh-dsa-sha2-128s ".len() + 2 * SLH_DSA_SECRET_LEN;
+    if tagged > MAX_TEXT_LEN {
+        tagged
+    } else {
+        MAX_TEXT_LEN
+    }
+};
+
+/// The longest a key file can be: the longest text and a line end of two
+/// bytes. A longer file is refused.
+const MAX_FILE_LEN: usize = MAX_LINE_LEN + 2;
 
 /// Why a key file could not be written or read.
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +142,74 @@ pub enum KeyFileError {
         #[source]
         source: Bech32Error,
     },
+    /// The content has a scheme field, and the key it gives is not one
+    /// that can be read here.
+    #[error("key file {} is not a valid key: {source}", path.display())]
+    Tagged {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong with the content.
+        #[source]
+        source: TaggedKeyError,
+    },
+    /// The content of a public key file is not the text form of a key.
+    #[error("key file {} is not a valid key: {source}", path.display())]
+    Text {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong with the content.
+        #[source]
+        source: KeyTextError,
+    },
+}
+
+/// Why a secret written with a scheme field was refused. No error repeats
+/// any part of the file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum TaggedKeyError {
+    /// The field names Ed25519, whose secret is written without one.
+    #[error("an Ed25519 secret is written without a scheme field")]
+    NeedlessField,
+    /// The key is of another scheme than Ed25519, where the node's own key
+    /// is asked for.
+    #[error("the file holds a {0} key; the node's own key is an Ed25519 key")]
+    NotEd25519(SignatureScheme),
+    /// This build of the node does not sign under the scheme.
+    #[error(
+        "this build cannot sign with a {0} key: it was built without the feature pq-signatures"
+    )]
+    NotBuilt(SignatureScheme),
+    /// The secret is not the hexadecimal digits of a secret of its scheme.
+    #[error("the {0} secret is not {len} hexadecimal digits", len = 2 * SLH_DSA_SECRET_LEN)]
+    Secret(SignatureScheme),
+    /// The secret's public half is not the one its seeds give.
+    #[error("the {0} secret is damaged: its public key does not match its seeds")]
+    Damaged(SignatureScheme),
+}
+
+/// What is wrong with a file's text, before it is said of which file.
+enum Content {
+    Bech32(Bech32Error),
+    Tagged(TaggedKeyError),
+    Text(KeyTextError),
+}
+
+impl From<Bech32Error> for Content {
+    fn from(error: Bech32Error) -> Self {
+        Self::Bech32(error)
+    }
+}
+
+impl From<TaggedKeyError> for Content {
+    fn from(error: TaggedKeyError) -> Self {
+        Self::Tagged(error)
+    }
+}
+
+impl From<KeyTextError> for Content {
+    fn from(error: KeyTextError) -> Self {
+        Self::Text(error)
+    }
 }
 
 /// Writes the signer's seed to a new file at `path`, as `pubsub_sk1…` and a
@@ -130,10 +235,89 @@ pub fn write_new_secret(path: &Path, signer: &Ed25519Signer) -> Result<(), KeyFi
 /// grants anything to group or other. One trailing `\n` or `\r\n` is
 /// accepted; the rest must be the Bech32 text of 32 bytes under
 /// `pubsub_sk`.
+///
+/// This is the reader of the node's own key, which is Ed25519: a file with
+/// a scheme field is refused, saying which scheme it names if it is one
+/// the node knows.
 pub fn read_secret(path: &Path) -> Result<Ed25519Signer, KeyFileError> {
-    read_line(path, Privacy::Secret, |line| {
-        let seed = Zeroizing::new(bech32::decode(SECRET_HRP, line)?);
-        Ok(Ed25519Signer::from_seed(&seed))
+    read_line(path, Privacy::Secret, |line| match scheme_field(line) {
+        Some((SignatureScheme::Ed25519, _)) => Err(TaggedKeyError::NeedlessField.into()),
+        Some((scheme, _)) => Err(TaggedKeyError::NotEd25519(scheme).into()),
+        None => Ok(ed25519_secret(line)?),
+    })
+}
+
+/// The scheme a line's field names and the rest of the line, if the line
+/// begins with the name of a scheme and a space. A line that does not is
+/// read as the text of an Ed25519 seed, which has no space in it.
+fn scheme_field(line: &str) -> Option<(SignatureScheme, &str)> {
+    let (field, rest) = line.split_once(' ')?;
+    Some((SignatureScheme::from_name(field)?, rest))
+}
+
+/// The Ed25519 signer of the text of a secret seed, `pubsub_sk1…`.
+fn ed25519_secret(line: &str) -> Result<Ed25519Signer, Bech32Error> {
+    let seed = Zeroizing::new(bech32::decode(SECRET_HRP, line)?);
+    Ok(Ed25519Signer::from_seed(&seed))
+}
+
+/// Reads the secret key file of a publisher key: Ed25519 without a scheme
+/// field, as [`read_secret`] reads it, or another scheme's with one.
+///
+/// Reading an SLH-DSA secret costs a key generation (tens of
+/// milliseconds), which checks it.
+pub fn read_publisher_secret(path: &Path) -> Result<Arc<dyn Signer>, KeyFileError> {
+    read_line(path, Privacy::Secret, |line| match scheme_field(line) {
+        None => Ok(Arc::new(ed25519_secret(line)?) as Arc<dyn Signer>),
+        Some((SignatureScheme::Ed25519, _)) => Err(TaggedKeyError::NeedlessField.into()),
+        Some((scheme @ SignatureScheme::SlhDsaSha2_128s, secret)) => {
+            Ok(tagged_secret(scheme, secret)?)
+        }
+    })
+}
+
+/// The signer of the secret of a key of `scheme`, from its hexadecimal
+/// digits.
+#[cfg(feature = "pq-signatures")]
+fn tagged_secret(scheme: SignatureScheme, digits: &str) -> Result<Arc<dyn Signer>, TaggedKeyError> {
+    let mut secret = Zeroizing::new([0_u8; SLH_DSA_SECRET_LEN]);
+    hex::decode_to_slice(digits, &mut secret[..]).map_err(|_| TaggedKeyError::Secret(scheme))?;
+    let signer = SlhDsaSigner::from_secret(&secret[..]).map_err(|error| match error {
+        slh_dsa::SlhDsaKeyError::WrongLength { .. } => TaggedKeyError::Secret(scheme),
+        slh_dsa::SlhDsaKeyError::Inconsistent | slh_dsa::SlhDsaKeyError::Random => {
+            TaggedKeyError::Damaged(scheme)
+        }
+    })?;
+    Ok(Arc::new(signer))
+}
+
+/// A build without the feature reads the field and signs under no other
+/// scheme than Ed25519.
+#[cfg(not(feature = "pq-signatures"))]
+fn tagged_secret(scheme: SignatureScheme, _: &str) -> Result<Arc<dyn Signer>, TaggedKeyError> {
+    Err(TaggedKeyError::NotBuilt(scheme))
+}
+
+/// Writes the secret of an SLH-DSA key to a new file at `path`, as
+/// `slh-dsa-sha2-128s <128 hex digits>` and a line feed, with mode `0600`.
+///
+/// Fails with [`KeyFileError::Exists`] if anything exists at `path`.
+#[cfg(feature = "pq-signatures")]
+pub fn write_new_slh_dsa_secret(path: &Path, signer: &SlhDsaSigner) -> Result<(), KeyFileError> {
+    let secret = signer.secret();
+    let field = SignatureScheme::SlhDsaSha2_128s.name();
+    let mut line = Zeroizing::new(String::with_capacity(MAX_LINE_LEN + 1));
+    line.push_str(field);
+    line.push(' ');
+    for byte in secret.iter() {
+        // Two digits at a time into the buffer of its final size: no
+        // other copy of the secret's text is made.
+        let digits = Zeroizing::new(hex::encode([*byte]));
+        line.push_str(&digits);
+    }
+    line.push('\n');
+    write_new(path, SECRET_MODE, Privacy::Secret, |file| {
+        file.write_all(line.as_bytes())
     })
 }
 
@@ -160,8 +344,40 @@ pub fn write_public(path: &Path, key: &PublicKey) -> Result<(), KeyFileError> {
 /// Ed25519 public key under `pubsub`.
 pub fn read_public(path: &Path) -> Result<PublicKey, KeyFileError> {
     read_line(path, Privacy::Public, |line| {
-        bech32::decode_public_key(line).map(|key| PublicKey::new(key.to_vec()))
+        Ok(bech32::decode_public_key(line).map(|key| PublicKey::new(key.to_vec()))?)
     })
+}
+
+/// Writes `key`, of `scheme`, to a new file at `path` in its text form
+/// ([`key_text`]) and a line feed, with mode `0644`: `pubsub1…` for an
+/// Ed25519 key, as [`write_public`] writes it.
+///
+/// Fails with [`KeyFileError::Exists`] if anything exists at `path`, and,
+/// creating nothing, with [`KeyFileError::Encoding`] if an Ed25519 `key`
+/// is not a valid one and with [`KeyFileError::Text`] if `key` is not of
+/// its scheme's length.
+pub fn write_public_of(
+    path: &Path,
+    scheme: SignatureScheme,
+    key: &PublicKey,
+) -> Result<(), KeyFileError> {
+    if scheme == SignatureScheme::Ed25519 {
+        return write_public(path, key);
+    }
+    let mut line = key_text(scheme, key).ok_or_else(|| KeyFileError::Text {
+        path: path.to_path_buf(),
+        source: KeyTextError::Length,
+    })?;
+    line.push('\n');
+    write_new(path, PUBLIC_MODE, Privacy::Public, |file| {
+        file.write_all(line.as_bytes())
+    })
+}
+
+/// Reads a public key file of any scheme: one line in the text form of a
+/// key ([`parse_key_text`]), and its scheme.
+pub fn read_public_of(path: &Path) -> Result<(SignatureScheme, PublicKey), KeyFileError> {
+    read_line(path, Privacy::Public, |line| Ok(parse_key_text(line)?))
 }
 
 /// Whether a file holds a secret, which decides the mode rules.
@@ -293,7 +509,7 @@ fn fill(
 fn read_line<T>(
     path: &Path,
     privacy: Privacy,
-    parse: impl FnOnce(&str) -> Result<T, Bech32Error>,
+    parse: impl FnOnce(&str) -> Result<T, Content>,
 ) -> Result<T, KeyFileError> {
     let invalid = || KeyFileError::Encoding {
         path: path.to_path_buf(),
@@ -340,9 +556,21 @@ fn read_line<T>(
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(text);
-    parse(line).map_err(|source| KeyFileError::Encoding {
-        path: path.to_path_buf(),
-        source: without_content(source),
+    parse(line).map_err(|content| match content {
+        Content::Bech32(source) | Content::Text(KeyTextError::Ed25519(source)) => {
+            KeyFileError::Encoding {
+                path: path.to_path_buf(),
+                source: without_content(source),
+            }
+        }
+        Content::Tagged(source) => KeyFileError::Tagged {
+            path: path.to_path_buf(),
+            source,
+        },
+        Content::Text(source) => KeyFileError::Text {
+            path: path.to_path_buf(),
+            source,
+        },
     })
 }
 
@@ -1169,5 +1397,191 @@ mod tests {
             let path = private_file(&dir, "k.sk", &content);
             prop_assert!(read_secret(&path).is_err(), "{:?} was read", content);
         }
+    }
+
+    /// The secret of a tagged key file: the scheme field and the digits.
+    #[cfg(feature = "pq-signatures")]
+    fn slh_signer() -> crate::crypto::slh_dsa::SlhDsaSigner {
+        crate::crypto::slh_dsa::SlhDsaSigner::from_seeds(&[1; 16], &[2; 16], &[3; 16])
+    }
+
+    fn tagged_error(result: Result<impl Sized, KeyFileError>) -> super::TaggedKeyError {
+        match result {
+            Err(KeyFileError::Tagged { source, .. }) => source,
+            Err(other) => panic!("not a tagged-key error: {other}"),
+            Ok(_) => panic!("the file was read"),
+        }
+    }
+
+    #[test]
+    fn a_publisher_secret_without_a_scheme_field_is_ed25519() {
+        let dir = dir();
+        let path = dir.path().join("p.sk");
+        write_new_secret(&path, &signer_1()).expect("written");
+        let signer = super::read_publisher_secret(&path).expect("read");
+        assert_eq!(
+            signer.scheme(),
+            crate::crypto::scheme::SignatureScheme::Ed25519
+        );
+        assert_eq!(signer.public_key(), signer_1().public_key());
+    }
+
+    #[test]
+    fn a_scheme_field_naming_ed25519_or_nothing_known_is_refused() {
+        use super::TaggedKeyError;
+        let dir = dir();
+        let needless = private_file(&dir, "a.sk", format!("ed25519 {SEED_1_TEXT}\n").as_bytes());
+        let unknown = private_file(
+            &dir,
+            "b.sk",
+            format!("rsa {}\n", "00".repeat(64)).as_bytes(),
+        );
+        assert_eq!(
+            tagged_error(super::read_publisher_secret(&needless)),
+            TaggedKeyError::NeedlessField
+        );
+        assert_eq!(
+            tagged_error(read_secret(&needless)),
+            TaggedKeyError::NeedlessField
+        );
+        // A field that names no scheme is no field: the line is not the
+        // text of a seed either.
+        assert_eq!(
+            encoding_error(super::read_publisher_secret(&unknown)),
+            Bech32Error::Invalid
+        );
+        assert_eq!(encoding_error(read_secret(&unknown)), Bech32Error::Invalid);
+    }
+
+    #[test]
+    fn the_node_key_reader_refuses_a_key_of_another_scheme() {
+        use crate::crypto::scheme::SignatureScheme;
+        let dir = dir();
+        let path = private_file(
+            &dir,
+            "slh.sk",
+            format!("slh-dsa-sha2-128s {}\n", "00".repeat(64)).as_bytes(),
+        );
+        assert_eq!(
+            tagged_error(read_secret(&path)),
+            super::TaggedKeyError::NotEd25519(SignatureScheme::SlhDsaSha2_128s)
+        );
+    }
+
+    #[cfg(not(feature = "pq-signatures"))]
+    #[test]
+    fn a_build_without_the_feature_reads_no_slh_dsa_secret() {
+        use crate::crypto::scheme::SignatureScheme;
+        let dir = dir();
+        let path = private_file(
+            &dir,
+            "slh.sk",
+            format!("slh-dsa-sha2-128s {}\n", "00".repeat(64)).as_bytes(),
+        );
+        assert_eq!(
+            tagged_error(super::read_publisher_secret(&path)),
+            super::TaggedKeyError::NotBuilt(SignatureScheme::SlhDsaSha2_128s)
+        );
+    }
+
+    #[cfg(feature = "pq-signatures")]
+    #[test]
+    fn an_slh_dsa_secret_round_trips_with_mode_0600_and_its_public_file_reads_back() {
+        use crate::crypto::scheme::{key_text, SignatureScheme};
+        let dir = dir();
+        let secret = dir.path().join("slh.sk");
+        let public = dir.path().join("slh.pub");
+        let signer = slh_signer();
+        super::write_new_slh_dsa_secret(&secret, &signer).expect("written");
+        #[cfg(unix)]
+        assert_eq!(mode_of(&secret), 0o600);
+        let content = fs::read_to_string(&secret).expect("text");
+        assert_eq!(
+            content,
+            format!("slh-dsa-sha2-128s {}\n", hex::encode(*signer.secret()))
+        );
+        let read = super::read_publisher_secret(&secret).expect("read back");
+        assert_eq!(read.scheme(), SignatureScheme::SlhDsaSha2_128s);
+        assert_eq!(read.public_key(), signer.public_key());
+        // An existing file is not replaced.
+        assert!(matches!(
+            super::write_new_slh_dsa_secret(&secret, &signer),
+            Err(KeyFileError::Exists { .. })
+        ));
+
+        super::write_public_of(
+            &public,
+            SignatureScheme::SlhDsaSha2_128s,
+            &signer.public_key(),
+        )
+        .expect("written");
+        assert_eq!(
+            fs::read_to_string(&public).expect("text"),
+            format!(
+                "{}\n",
+                key_text(SignatureScheme::SlhDsaSha2_128s, &signer.public_key()).expect("a key")
+            )
+        );
+        assert_eq!(
+            super::read_public_of(&public).expect("read back"),
+            (SignatureScheme::SlhDsaSha2_128s, signer.public_key())
+        );
+        // An Ed25519 public file reads under its scheme too.
+        let ed = dir.path().join("ed.pub");
+        write_public(&ed, &signer_1().public_key()).expect("written");
+        assert_eq!(
+            super::read_public_of(&ed).expect("read back"),
+            (SignatureScheme::Ed25519, signer_1().public_key())
+        );
+    }
+
+    #[cfg(feature = "pq-signatures")]
+    #[test]
+    fn a_damaged_or_short_slh_dsa_secret_is_refused_without_its_digits() {
+        use super::TaggedKeyError;
+        use crate::crypto::scheme::SignatureScheme::SlhDsaSha2_128s;
+        let dir = dir();
+        let digits = hex::encode(*slh_signer().secret());
+        // The last byte is a byte of `PK.root`, which the seeds give.
+        let mut damaged = digits.clone();
+        damaged.replace_range(126.., if digits.ends_with('0') { "01" } else { "00" });
+        let cases = [
+            (
+                format!("slh-dsa-sha2-128s {damaged}\n"),
+                TaggedKeyError::Damaged(SlhDsaSha2_128s),
+            ),
+            (
+                format!("slh-dsa-sha2-128s {}\n", &digits[2..]),
+                TaggedKeyError::Secret(SlhDsaSha2_128s),
+            ),
+            (
+                format!("slh-dsa-sha2-128s {}zz\n", &digits[2..]),
+                TaggedKeyError::Secret(SlhDsaSha2_128s),
+            ),
+            (
+                format!("slh-dsa-sha2-128s  {digits}\n"),
+                TaggedKeyError::Secret(SlhDsaSha2_128s),
+            ),
+        ];
+        for (i, (content, error)) in cases.into_iter().enumerate() {
+            let path = private_file(&dir, &format!("{i}.sk"), content.as_bytes());
+            let result = super::read_publisher_secret(&path);
+            let shown = match &result {
+                Err(error) => error.to_string(),
+                Ok(_) => String::new(),
+            };
+            assert_eq!(tagged_error(result), error, "{i}");
+            assert!(!shown.contains(&digits[..16]), "no error shows the secret");
+        }
+        // Longer than any key file: refused before it is parsed.
+        let long = private_file(
+            &dir,
+            "long.sk",
+            format!("slh-dsa-sha2-128s {digits}00\n").as_bytes(),
+        );
+        assert_eq!(
+            encoding_error(super::read_publisher_secret(&long)),
+            Bech32Error::Invalid
+        );
     }
 }

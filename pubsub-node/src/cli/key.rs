@@ -2,30 +2,36 @@
 //!
 //! | Command | What it does |
 //! | --- | --- |
-//! | `generate --out <file> [--public-out <file>]` | makes a new key, writes its secret key file and prints the public key |
+//! | `generate --out <file> [--public-out <file>] [--scheme <scheme>]` | makes a new key, writes its secret key file and prints the public key |
 //! | `show --key <file>` | prints the public key of a secret key file |
 //! | `registration-proof --key <file> --operator <hash>` | prints the proof that binds the key to an operator credential |
 //!
-//! A public key is printed as two lines: its Bech32 form (`pubsub1…`) and
-//! its 64 hexadecimal digits. A registration proof is one line of 128
-//! hexadecimal digits.
+//! A public key is printed as two lines: its text form and its 64
+//! hexadecimal digits. The text form of an Ed25519 key is its Bech32 form
+//! (`pubsub1…`), that of a key of another scheme the hexadecimal digits of
+//! its CIP-0206 object, which is what a topic's publisher list is given.
+//! A registration proof is one line of 128 hexadecimal digits.
+//!
+//! `generate` makes an Ed25519 key unless `--scheme slh-dsa-sha2-128s` asks
+//! for an SLH-DSA key, a publisher key only: the node's own key is always
+//! Ed25519, and a build without the feature `pq-signatures` makes none.
 //!
 //! No command prints a secret key, in any form, to either stream: what is
 //! printed is derived from the public key or is a signature, and an error
 //! names the file and never what is in it. A secret key file is never
 //! replaced: `generate` refuses a path where anything exists.
 //!
-//! These commands hold the node's identity key and nothing else. What
-//! spends from an operator's wallet is not among them.
+//! These commands hold the node's identity key and its publisher keys, and
+//! nothing else. What spends from an operator's wallet is not among them.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
-use crate::cip::bech32::encode_public_key;
 use crate::cip::registration::sign_proof;
-use crate::crypto::keyfile::{read_secret, write_new_secret, write_public, KeyFileError};
-use crate::crypto::{PublicKey, Signer};
+use crate::crypto::keyfile::{read_publisher_secret, read_secret, write_new_secret, KeyFileError};
+use crate::crypto::scheme::{key_text, SignatureScheme};
+use crate::crypto::Signer;
 use crate::Ed25519Signer;
 
 /// One command on key files.
@@ -40,8 +46,12 @@ pub enum KeyCommand {
         /// exist there.
         #[arg(long)]
         public_out: Option<PathBuf>,
+        /// The key's scheme: `ed25519`, or `slh-dsa-sha2-128s` for a
+        /// publisher key.
+        #[arg(long, default_value = "ed25519", value_parser = parse_scheme)]
+        scheme: SignatureScheme,
     },
-    /// Print the public key of a secret key file: Bech32 (`pubsub1…`) and hex.
+    /// Print the public key of a secret key file: its text form and hex.
     Show {
         /// The secret key file.
         #[arg(long)]
@@ -57,6 +67,17 @@ pub enum KeyCommand {
         #[arg(long, value_parser = parse_hash28)]
         operator: [u8; 28],
     },
+}
+
+/// A scheme from its name.
+pub fn parse_scheme(text: &str) -> Result<SignatureScheme, String> {
+    SignatureScheme::from_name(text).ok_or_else(|| {
+        let names: Vec<&str> = SignatureScheme::ALL
+            .into_iter()
+            .map(SignatureScheme::name)
+            .collect();
+        format!("expected one of: {}", names.join(", "))
+    })
 }
 
 /// A hash of 28 bytes from its 56 hexadecimal digits.
@@ -91,6 +112,14 @@ enum KeyCommandError {
     /// The key signed nothing. No Ed25519 key does that.
     #[error("the key did not produce a registration proof")]
     NoProof,
+    /// This build makes no key of the scheme.
+    #[cfg_attr(feature = "pq-signatures", allow(dead_code))]
+    #[error("this build cannot make a {0} key: it was built without the feature pq-signatures")]
+    NotBuilt(SignatureScheme),
+    /// The system's random source failed while the key was made.
+    #[cfg_attr(not(feature = "pq-signatures"), allow(dead_code))]
+    #[error("the system's random source failed; no key was made")]
+    Random,
 }
 
 impl KeyCommandError {
@@ -98,8 +127,11 @@ impl KeyCommandError {
     /// for a key file or an argument.
     const fn exit_code(&self) -> u8 {
         match self {
-            Self::Output(_) | Self::NoProof => EXIT_FAILURE,
-            Self::KeyFile(_) | Self::SameFile | Self::PublicNotWritten { .. } => EXIT_USAGE,
+            Self::Output(_) | Self::NoProof | Self::Random => EXIT_FAILURE,
+            Self::KeyFile(_)
+            | Self::SameFile
+            | Self::PublicNotWritten { .. }
+            | Self::NotBuilt(_) => EXIT_USAGE,
         }
     }
 }
@@ -111,7 +143,8 @@ pub fn run(command: &KeyCommand, out: &mut dyn Write, err: &mut dyn Write) -> u8
         KeyCommand::Generate {
             out: secret,
             public_out,
-        } => generate(secret, public_out.as_deref(), out),
+            scheme,
+        } => generate(secret, public_out.as_deref(), *scheme, out),
         KeyCommand::Show { key } => show(key, out),
         KeyCommand::RegistrationProof { key, operator } => registration_proof(key, operator, out),
     };
@@ -126,10 +159,11 @@ pub fn run(command: &KeyCommand, out: &mut dyn Write, err: &mut dyn Write) -> u8
 }
 
 /// The two lines a public key is printed as.
-fn print_public(signer: &Ed25519Signer, out: &mut dyn Write) -> Result<(), KeyCommandError> {
-    let key = signer.public_key_bytes();
-    writeln!(out, "{}", encode_public_key(&key))
-        .and_then(|()| writeln!(out, "{}", hex::encode(key)))
+fn print_public(signer: &dyn Signer, out: &mut dyn Write) -> Result<(), KeyCommandError> {
+    let key = signer.public_key();
+    let text = key_text(signer.scheme(), &key).unwrap_or_default();
+    writeln!(out, "{text}")
+        .and_then(|()| writeln!(out, "{key}"))
         .and_then(|()| out.flush())
         .map_err(KeyCommandError::Output)
 }
@@ -137,6 +171,7 @@ fn print_public(signer: &Ed25519Signer, out: &mut dyn Write) -> Result<(), KeyCo
 fn generate(
     secret: &Path,
     public: Option<&Path>,
+    scheme: SignatureScheme,
     out: &mut dyn Write,
 ) -> Result<(), KeyCommandError> {
     if let Some(public) = public {
@@ -153,15 +188,13 @@ fn generate(
             .into());
         }
     }
-    let signer = Ed25519Signer::generate();
-    write_new_secret(secret, &signer)?;
+    let signer = new_key(secret, scheme)?;
     let written = public.map_or(Ok(()), |public| {
-        let key = PublicKey::new(signer.public_key_bytes().to_vec());
-        write_public(public, &key)
+        crate::crypto::keyfile::write_public_of(public, scheme, &signer.public_key())
     });
     // The key exists from here on: its public key is printed whatever
     // became of the public file.
-    print_public(&signer, out)?;
+    print_public(signer.as_ref(), out)?;
     written.map_err(|source| KeyCommandError::PublicNotWritten {
         secret: secret.to_path_buf(),
         source,
@@ -192,9 +225,34 @@ fn resolved(path: &Path) -> Option<PathBuf> {
     Some(directory.canonicalize().ok()?.join(name))
 }
 
+/// Makes a key of `scheme` and writes its secret key file at `secret`.
+fn new_key(secret: &Path, scheme: SignatureScheme) -> Result<Box<dyn Signer>, KeyCommandError> {
+    match scheme {
+        SignatureScheme::Ed25519 => {
+            let signer = Ed25519Signer::generate();
+            write_new_secret(secret, &signer)?;
+            Ok(Box::new(signer))
+        }
+        SignatureScheme::SlhDsaSha2_128s => new_slh_dsa_key(secret),
+    }
+}
+
+#[cfg(feature = "pq-signatures")]
+fn new_slh_dsa_key(secret: &Path) -> Result<Box<dyn Signer>, KeyCommandError> {
+    use crate::crypto::slh_dsa::SlhDsaSigner;
+    let signer = SlhDsaSigner::generate().map_err(|_| KeyCommandError::Random)?;
+    crate::crypto::keyfile::write_new_slh_dsa_secret(secret, &signer)?;
+    Ok(Box::new(signer))
+}
+
+#[cfg(not(feature = "pq-signatures"))]
+fn new_slh_dsa_key(_: &Path) -> Result<Box<dyn Signer>, KeyCommandError> {
+    Err(KeyCommandError::NotBuilt(SignatureScheme::SlhDsaSha2_128s))
+}
+
 fn show(key: &Path, out: &mut dyn Write) -> Result<(), KeyCommandError> {
-    let signer = read_secret(key)?;
-    print_public(&signer, out)
+    let signer = read_publisher_secret(key)?;
+    print_public(signer.as_ref(), out)
 }
 
 fn registration_proof(
@@ -214,11 +272,12 @@ fn registration_proof(
 mod tests {
     use std::path::Path;
 
-    use super::{parse_hash28, run, KeyCommand};
+    use super::{parse_hash28, parse_scheme, run, KeyCommand};
     use crate::cip::bech32::decode_public_key;
     use crate::cip::registration::verify_proof;
     use crate::cli::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
     use crate::crypto::keyfile::{read_public, read_secret, write_new_secret, SECRET_HRP};
+    use crate::crypto::scheme::SignatureScheme;
     use crate::{Ed25519Signer, Ed25519Verifier};
 
     /// What a command wrote and the code it ended with.
@@ -258,6 +317,7 @@ mod tests {
         KeyCommand::Generate {
             out: out.to_path_buf(),
             public_out: public_out.map(Path::to_path_buf),
+            scheme: SignatureScheme::Ed25519,
         }
     }
 
@@ -610,6 +670,88 @@ mod tests {
             ),
             EXIT_USAGE
         );
+    }
+
+    #[test]
+    fn a_scheme_is_named_as_the_node_names_it() {
+        assert_eq!(parse_scheme("ed25519"), Ok(SignatureScheme::Ed25519));
+        assert_eq!(
+            parse_scheme("slh-dsa-sha2-128s"),
+            Ok(SignatureScheme::SlhDsaSha2_128s)
+        );
+        let refused = parse_scheme("rsa").expect_err("no such scheme");
+        assert!(refused.contains("ed25519") && refused.contains("slh-dsa-sha2-128s"));
+        assert!(
+            !refused.contains("rsa"),
+            "the refusal does not repeat the text"
+        );
+    }
+
+    fn generate_slh(out: &Path, public_out: Option<&Path>) -> KeyCommand {
+        KeyCommand::Generate {
+            out: out.to_path_buf(),
+            public_out: public_out.map(Path::to_path_buf),
+            scheme: SignatureScheme::SlhDsaSha2_128s,
+        }
+    }
+
+    #[cfg(feature = "pq-signatures")]
+    #[test]
+    fn an_slh_dsa_publisher_key_is_generated_shown_and_refused_as_a_node_key() {
+        use crate::crypto::keyfile::{read_public_of, read_publisher_secret};
+        use crate::crypto::scheme::parse_key_text;
+
+        let dir = tempfile::tempdir().expect("a directory for the test");
+        let secret = dir.path().join("publisher.sk");
+        let public = dir.path().join("publisher.pub");
+        let generated = ran(&generate_slh(&secret, Some(&public)));
+        assert_eq!((generated.code, generated.err.as_str()), (EXIT_OK, ""));
+        let lines: Vec<&str> = generated.out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let (scheme, key) = parse_key_text(lines[0]).expect("the first line is the text form");
+        assert_eq!(scheme, SignatureScheme::SlhDsaSha2_128s);
+        assert_eq!(lines[1], hex::encode(key.as_bytes()));
+        assert_eq!(
+            read_public_of(&public).expect("the public file reads"),
+            (scheme, key.clone())
+        );
+        let signer = read_publisher_secret(&secret).expect("the secret file reads");
+        assert_eq!((signer.scheme(), signer.public_key()), (scheme, key));
+
+        let shown = ran(&show(&secret));
+        assert_eq!(
+            (shown.code, shown.out.as_str()),
+            (EXIT_OK, generated.out.as_str())
+        );
+
+        // The node's own key is Ed25519: a registration proof is refused,
+        // and the refusal names the scheme and nothing of the file.
+        let proof = ran(&KeyCommand::RegistrationProof {
+            key: secret.clone(),
+            operator: [0xdd; 28],
+        });
+        assert_eq!(proof.code, EXIT_USAGE);
+        assert!(proof.out.is_empty());
+        assert!(proof.err.contains("slh-dsa-sha2-128s"), "{}", proof.err);
+        let content = std::fs::read_to_string(&secret).expect("the secret file");
+        let digits = content
+            .trim_end()
+            .split_once(' ')
+            .expect("a scheme field")
+            .1;
+        assert!(!proof.err.contains(&digits[..16]));
+    }
+
+    #[cfg(not(feature = "pq-signatures"))]
+    #[test]
+    fn a_build_without_the_feature_makes_no_slh_dsa_key() {
+        let dir = tempfile::tempdir().expect("a directory for the test");
+        let secret = dir.path().join("publisher.sk");
+        let refused = ran(&generate_slh(&secret, None));
+        assert_eq!(refused.code, EXIT_USAGE);
+        assert!(refused.out.is_empty());
+        assert!(refused.err.contains("pq-signatures"), "{}", refused.err);
+        assert!(!secret.exists(), "nothing is written");
     }
 
     #[test]

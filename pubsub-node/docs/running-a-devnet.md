@@ -31,7 +31,7 @@ registration of every node. The first epoch begins four slots after
 | --- | --- | --- |
 | `--nodes N` | (required) | node processes, 1 to 64 |
 | `--topic alias[:open\|:restricted]` | one open topic `t0` | a topic; repeat for more |
-| `--publisher alias=i` | none | a publisher key, held by node `i`, on the restricted topic `alias`; repeat for more |
+| `--publisher alias=i[:scheme]` | none | a publisher key, held by node `i`, on the restricted topic `alias`; repeat for more. `scheme` is `ed25519` (the default) or, in a build with the `pq-signatures` feature, `slh-dsa-sha2-128s`; a topic takes one key of each scheme |
 | `--ghosts n` | 0 | identities registered with no process and no endpoint |
 | `--clock system\|chain-log` | `system` | what tells the nodes the time (below) |
 | `--slot-ms` | 1000 | the length of a slot |

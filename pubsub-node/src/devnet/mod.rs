@@ -62,6 +62,7 @@ use crate::cip::lp::lp_into;
 use crate::cip::{registration, tags, topic_id};
 use crate::config::{self, DevnetClockKind};
 use crate::crypto::keyfile;
+use crate::crypto::scheme::SignatureScheme;
 use crate::epoch::{EpochIndex, WallClock};
 use crate::{Ed25519Signer, PublicKey};
 
@@ -140,14 +141,31 @@ impl FromStr for TopicSpec {
     }
 }
 
-/// A publisher key of a devnet: `alias=<node index>`, a fresh key that the
-/// node holds, authorised on the restricted topic `alias`.
+/// A publisher key of a devnet: `alias=<node index>[:<scheme>]`, a fresh
+/// key of the scheme (Ed25519 if none is named) that the node holds,
+/// authorised on the restricted topic `alias`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublisherSpec {
     /// The alias of the restricted topic.
     pub topic: String,
     /// The index of the node that holds the key.
     pub holder: u16,
+    /// The key's scheme.
+    pub scheme: SignatureScheme,
+}
+
+impl PublisherSpec {
+    /// The key's secret key file, relative to the devnet's directory: the
+    /// topic's, with the scheme's name after it for a scheme other than
+    /// Ed25519.
+    fn key_file(&self) -> String {
+        match self.scheme {
+            SignatureScheme::Ed25519 => format!("keys/publisher-{}.sk", self.topic),
+            other @ SignatureScheme::SlhDsaSha2_128s => {
+                format!("keys/publisher-{}-{}.sk", self.topic, other.name())
+            }
+        }
+    }
 }
 
 impl FromStr for PublisherSpec {
@@ -156,14 +174,23 @@ impl FromStr for PublisherSpec {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let (alias, holder) = text
             .split_once('=')
-            .ok_or_else(|| "expected alias=<node index>".to_owned())?;
+            .ok_or_else(|| "expected alias=<node index>[:<scheme>]".to_owned())?;
         check_alias(alias)?;
+        let (holder, scheme) = match holder.split_once(':') {
+            None => (holder, SignatureScheme::Ed25519),
+            Some((holder, scheme)) => (
+                holder,
+                SignatureScheme::from_name(scheme)
+                    .ok_or_else(|| "a scheme is ed25519 or slh-dsa-sha2-128s".to_owned())?,
+            ),
+        };
         let holder = holder
             .parse()
             .map_err(|_| "a node index is a number".to_owned())?;
         Ok(Self {
             topic: alias.to_owned(),
             holder,
+            scheme,
         })
     }
 }
@@ -292,8 +319,17 @@ impl DevnetSpec {
             if publisher.holder >= self.nodes {
                 return spec(format!("no node {}", publisher.holder));
             }
-            if !held.insert(publisher.topic.as_str()) {
-                return spec(format!("topic {} has two publisher keys", publisher.topic));
+            if !held.insert((publisher.topic.as_str(), publisher.scheme)) {
+                return spec(format!(
+                    "topic {} has two publisher keys of the scheme {}",
+                    publisher.topic, publisher.scheme
+                ));
+            }
+            if !publisher.scheme.is_built() {
+                return spec(format!(
+                    "this build makes no {} key: it was built without the feature pq-signatures",
+                    publisher.scheme
+                ));
             }
         }
         Ok(())
@@ -369,6 +405,10 @@ pub struct ManifestPublisher {
     pub alias: String,
     /// The public key, 64 hexadecimal digits.
     pub public: String,
+    /// The key's scheme, by name; a manifest that names none lists
+    /// Ed25519 keys.
+    #[serde(default = "ed25519_name")]
+    pub scheme: String,
     /// The secret key file, relative to the devnet's directory.
     pub key_file: String,
     /// The node that holds it.
@@ -486,12 +526,29 @@ impl Manifest {
     }
 }
 
+/// The name of Ed25519: what a manifest without a scheme states.
+fn ed25519_name() -> String {
+    SignatureScheme::Ed25519.name().to_owned()
+}
+
 /// A key given as `pubsub1…` or as 64 hexadecimal digits.
 #[must_use]
 pub fn public_key(text: &str) -> Option<[u8; 32]> {
     crate::cip::bech32::decode_public_key(text)
         .ok()
         .or_else(|| parse_hex::<32>(text))
+}
+
+/// A publisher key and its scheme: an Ed25519 key as [`public_key`] reads
+/// it, or a key of another scheme as the hexadecimal digits of its
+/// CIP-0206 object (Appendix F, F.4).
+#[must_use]
+pub fn publisher_key(text: &str) -> Option<(SignatureScheme, [u8; 32])> {
+    if let Some(key) = public_key(text) {
+        return Some((SignatureScheme::Ed25519, key));
+    }
+    let (scheme, key) = crate::crypto::scheme::parse_key_text(text).ok()?;
+    Some((scheme, key.as_bytes().try_into().ok()?))
 }
 
 fn parse_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
@@ -748,12 +805,14 @@ pub fn init(
     let ghosts: Vec<Ed25519Signer> = (0..spec.ghosts)
         .map(|i| key(spec.seed, "ghost", u32::from(i)))
         .collect();
-    let publishers: Vec<(PublisherSpec, Ed25519Signer)> = spec
+    let publishers: Vec<(PublisherSpec, PublisherKey)> = spec
         .publishers
         .iter()
         .zip(0_u32..)
-        .map(|(publisher, i)| (publisher.clone(), key(spec.seed, "publisher", i)))
-        .collect();
+        .map(|(publisher, i)| {
+            PublisherKey::new(spec.seed, publisher.scheme, i).map(|key| (publisher.clone(), key))
+        })
+        .collect::<Result<_, _>>()?;
 
     let keys = Keys {
         nodes,
@@ -840,7 +899,75 @@ pub fn parse_endpoint(text: &str) -> Option<Endpoint> {
 struct Keys {
     nodes: Vec<Ed25519Signer>,
     ghosts: Vec<Ed25519Signer>,
-    publishers: Vec<(PublisherSpec, Ed25519Signer)>,
+    publishers: Vec<(PublisherSpec, PublisherKey)>,
+}
+
+/// A publisher key a devnet makes.
+enum PublisherKey {
+    Ed25519(Ed25519Signer),
+    #[cfg(feature = "pq-signatures")]
+    SlhDsa(crate::crypto::slh_dsa::SlhDsaSigner),
+}
+
+impl PublisherKey {
+    /// The `index`th publisher key of a devnet, of `scheme`: derived from
+    /// `seed`, or fresh if there is none.
+    fn new(seed: Option<u64>, scheme: SignatureScheme, index: u32) -> Result<Self, DevnetError> {
+        match scheme {
+            SignatureScheme::Ed25519 => Ok(Self::Ed25519(key(seed, "publisher", index))),
+            SignatureScheme::SlhDsaSha2_128s => Self::slh_dsa(seed, index),
+        }
+    }
+
+    #[cfg(feature = "pq-signatures")]
+    fn slh_dsa(seed: Option<u64>, index: u32) -> Result<Self, DevnetError> {
+        use crate::crypto::slh_dsa::SlhDsaSigner;
+        let signer = match seed {
+            None => SlhDsaSigner::generate().map_err(|_| DevnetError::Key("cannot be made"))?,
+            Some(seed) => {
+                let one = key_seed(seed, "publisher-slh-dsa", index);
+                let two = key_seed(seed, "publisher-slh-dsa-public", index);
+                let part = |bytes: &[u8]| -> [u8; 16] {
+                    bytes.try_into().expect("16 bytes of a 32-byte seed")
+                };
+                SlhDsaSigner::from_seeds(&part(&one[..16]), &part(&one[16..]), &part(&two[..16]))
+            }
+        };
+        Ok(Self::SlhDsa(signer))
+    }
+
+    #[cfg(not(feature = "pq-signatures"))]
+    fn slh_dsa(_: Option<u64>, _: u32) -> Result<Self, DevnetError> {
+        Err(DevnetError::Spec(
+            "this build makes no slh-dsa-sha2-128s key: it was built without the feature pq-signatures"
+                .to_owned(),
+        ))
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        match self {
+            Self::Ed25519(_) => SignatureScheme::Ed25519,
+            #[cfg(feature = "pq-signatures")]
+            Self::SlhDsa(_) => SignatureScheme::SlhDsaSha2_128s,
+        }
+    }
+
+    fn public_key_bytes(&self) -> [u8; 32] {
+        match self {
+            Self::Ed25519(signer) => signer.public_key_bytes(),
+            #[cfg(feature = "pq-signatures")]
+            Self::SlhDsa(signer) => signer.public_key_bytes(),
+        }
+    }
+
+    fn write_secret(&self, path: &Path) -> Result<(), DevnetError> {
+        match self {
+            Self::Ed25519(signer) => keyfile::write_new_secret(path, signer),
+            #[cfg(feature = "pq-signatures")]
+            Self::SlhDsa(signer) => keyfile::write_new_slh_dsa_secret(path, signer),
+        }
+        .map_err(|_| DevnetError::Key("cannot be written"))
+    }
 }
 
 /// Makes the chain in `chain_path` and writes the genesis on it: the
@@ -894,11 +1021,11 @@ fn genesis(
     for topic in &topics {
         let policy = match topic.policy {
             PolicyKind::Open => DatumPolicy::Open,
-            PolicyKind::Restricted => DatumPolicy::restricted_ed25519(
+            PolicyKind::Restricted => DatumPolicy::restricted(
                 publishers
                     .iter()
                     .filter(|(publisher, _)| publisher.topic == topic.alias)
-                    .map(|(_, key)| key.public_key_bytes()),
+                    .map(|(_, key)| (key.scheme(), key.public_key_bytes())),
             ),
         };
         // The topic's identifier is derived from the transaction's only
@@ -1007,12 +1134,13 @@ fn write_files(
         write_secret(&dir.join(format!("keys/ghost-{i}.sk")), signer)?;
     }
     let mut manifest_publishers = Vec::new();
-    for (publisher, signer) in publishers {
-        let key_file = format!("keys/publisher-{}.sk", publisher.topic);
-        write_secret(&dir.join(&key_file), signer)?;
+    for (publisher, key) in publishers {
+        let key_file = publisher.key_file();
+        key.write_secret(&dir.join(&key_file))?;
         manifest_publishers.push(ManifestPublisher {
             alias: publisher.topic.clone(),
-            public: hex::encode(signer.public_key_bytes()),
+            public: hex::encode(key.public_key_bytes()),
+            scheme: key.scheme().name().to_owned(),
             key_file,
             held_by: publisher.holder,
         });

@@ -13,9 +13,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use std::sync::Arc;
 
 use crate::chain::Slot;
-use crate::crypto::{PublicKey, Timestamp};
+use crate::crypto::{PublicKey, Signature, Timestamp};
 use crate::epoch::{ChainStatus, EpochInputs, TipView};
-use crate::message::{Message, SignedMessage};
+use crate::message::{Message, PlainMessage, SignedMessage};
 use crate::peer::PeerId;
 use crate::subscription_registry::MembershipEvent;
 use crate::topic::TopicId;
@@ -162,6 +162,20 @@ pub enum Event {
         /// the wall clock by whoever pushes the event.
         timestamp: Timestamp,
     },
+    /// The signature of a local publication the shell signed off the
+    /// core's task ([`PublishLocal`](Event::PublishLocal) under a key whose
+    /// signatures take long to make), pushed by the node's own shell. The
+    /// node publishes `plain` with it and answers the request; `None` says
+    /// that signing failed, and the request is refused. A signature for a
+    /// request the node is not signing for is let go.
+    PublicationSigned {
+        /// The request the publication is.
+        request_id: u64,
+        /// The message that was signed, as the node numbered it.
+        plain: PlainMessage,
+        /// Its signature, or `None` if signing failed.
+        signature: Option<Signature>,
+    },
     /// The node's application hands the node a message that is signed
     /// already, pushed by
     /// [`Node::publish_signed`](crate::Node::publish_signed): what
@@ -235,6 +249,12 @@ impl EventQueue {
         });
     }
 
+    /// A handle that does not keep the queue open: the event loop's own,
+    /// which must not keep itself alive.
+    pub(crate) fn downgrade(&self) -> WeakEventQueue {
+        WeakEventQueue(self.0.downgrade())
+    }
+
     /// Push a frame the network delivered, as the received message it is:
     /// `message`, from the peer the network names.
     ///
@@ -246,6 +266,18 @@ impl EventQueue {
             event: Event::MessageReceived { from, message },
             delivered_frame: true,
         });
+    }
+}
+
+/// A handle to an event queue that does not keep it open
+/// ([`EventQueue::downgrade`]).
+#[derive(Clone)]
+pub(crate) struct WeakEventQueue(tokio::sync::mpsc::WeakUnboundedSender<Queued>);
+
+impl WeakEventQueue {
+    /// The queue, if it is still open.
+    pub(crate) fn upgrade(&self) -> Option<EventQueue> {
+        self.0.upgrade().map(EventQueue)
     }
 }
 

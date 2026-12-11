@@ -231,7 +231,8 @@ fn sent_action(effect: &Effect) -> Option<(&PeerId, &ConnectionAction)> {
         Effect::Misbehaved { .. }
         | Effect::Notify(_)
         | Effect::PublishOutcome { .. }
-        | Effect::Persist(_) => None,
+        | Effect::Persist(_)
+        | Effect::Sign { .. } => None,
     }
 }
 

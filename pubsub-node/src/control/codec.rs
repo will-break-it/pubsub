@@ -593,6 +593,9 @@ pub fn refusal_of(rejection: &PublishRejection) -> Refusal {
         PublishRejection::NoLocalKey => {
             "the node holds no key file for the publisher key the request names".to_owned()
         }
+        PublishRejection::SigningFailed => {
+            "signing the message failed; nothing was published".to_owned()
+        }
         PublishRejection::Check(_) => {
             "the node's checks of a message refuse this one".to_owned()
         }
@@ -802,6 +805,7 @@ fn message_event(cursor: u64, delivery: &Delivery) -> Option<MessageEvent> {
         cursor,
         topic: hex32_of_topic(&plain.topic)?,
         publisher: hex32_of_key(plain.publisher_id.as_public_key())?,
+        scheme: plain.scheme.into(),
         sequence: plain.sequence,
         parent: plain
             .parent_hash

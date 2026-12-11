@@ -774,6 +774,27 @@ pub enum ReasonView {
     TopicEnded,
 }
 
+/// A publisher's signature scheme, as the local interface names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SchemeView {
+    /// Ed25519: every message of version 1.
+    #[default]
+    #[serde(rename = "ed25519")]
+    Ed25519,
+    /// SLH-DSA-SHA2-128s: a message of version 2.
+    #[serde(rename = "slh-dsa-sha2-128s")]
+    SlhDsaSha2_128s,
+}
+
+impl From<crate::crypto::scheme::SignatureScheme> for SchemeView {
+    fn from(scheme: crate::crypto::scheme::SignatureScheme) -> Self {
+        match scheme {
+            crate::crypto::scheme::SignatureScheme::Ed25519 => Self::Ed25519,
+            crate::crypto::scheme::SignatureScheme::SlhDsaSha2_128s => Self::SlhDsaSha2_128s,
+        }
+    }
+}
+
 /// A message the node accepted, as the stream tells it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageEvent {
@@ -783,6 +804,10 @@ pub struct MessageEvent {
     pub topic: Hex32,
     /// Its publisher.
     pub publisher: Hex32,
+    /// The scheme the publisher signs under. A node that does not say is
+    /// read as saying Ed25519.
+    #[serde(default)]
+    pub scheme: SchemeView,
     /// Its sequence number.
     pub sequence: u64,
     /// The hash of the publisher's message before it; 64 zeros for a

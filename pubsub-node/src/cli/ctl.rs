@@ -322,9 +322,14 @@ fn hex32(what: &str, text: &str) -> Result<[u8; 32], CtlError> {
 }
 
 fn key(what: &str, text: &str) -> Result<[u8; 32], CtlError> {
-    crate::devnet::public_key(text).ok_or_else(|| {
-        CtlError::Usage(format!("{what} is a pubsub1… key or 64 hexadecimal digits"))
-    })
+    crate::devnet::publisher_key(text)
+        .map(|(_, key)| key)
+        .ok_or_else(|| {
+            CtlError::Usage(format!(
+                "{what} is a pubsub1… key, 64 hexadecimal digits, or the hexadecimal CIP-0206 \
+                 object of a key of another scheme"
+            ))
+        })
 }
 
 fn print(out: &mut dyn Write, value: &impl Serialize) -> Result<(), CtlError> {

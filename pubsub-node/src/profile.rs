@@ -95,6 +95,14 @@ pub enum ProfileError {
     /// valid Ed25519 public key.
     #[error("a publisher key the node is to sign with is not a valid Ed25519 public key")]
     LocalKeyNotEd25519,
+    /// A publisher key of another scheme the node is to sign with is not of
+    /// that scheme's length.
+    #[error("a {0} publisher key the node is to sign with is not of that scheme's length")]
+    LocalKeyNotOfItsScheme(SignatureScheme),
+    /// The node is to sign publications under a scheme it verifies no
+    /// signature of: it would refuse each of them.
+    #[error("the node is to sign with a {0} key and verifies no {0} signature")]
+    LocalSchemeNotVerified(SignatureScheme),
 }
 
 /// The byte constructions a node speaks.

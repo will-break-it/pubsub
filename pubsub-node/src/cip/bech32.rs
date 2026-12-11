@@ -39,7 +39,7 @@ const DATA_CHARS: usize = 52;
 const CHECKSUM_CHARS: usize = 6;
 
 /// Why a string was refused as the text form of a key.
-#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+#[derive(Clone, Debug, thiserror::Error, Eq, PartialEq)]
 pub enum Bech32Error {
     /// Not well-formed Bech32, a failed checksum (a Bech32m string among
     /// them), mixed case, too long, or not the canonical text of its data.

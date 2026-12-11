@@ -1168,3 +1168,82 @@ async fn revoked_before_the_restart_is_not_recovered() {
         .expect("the gaps")
         .is_empty());
 }
+
+/// The public key of the publisher key of `scheme` held by node `holder`.
+#[cfg(feature = "pq-signatures")]
+fn publisher_key_of(net: &ProcNet, holder: u16, scheme: &str) -> [u8; 32] {
+    let publisher = net
+        .manifest
+        .publishers
+        .iter()
+        .find(|publisher| publisher.held_by == holder && publisher.scheme == scheme)
+        .expect("a publisher key");
+    let mut key = [0; 32];
+    hex::decode_to_slice(&publisher.public, &mut key).expect("a key");
+    key
+}
+
+// A restricted topic lists a publisher of each scheme, held by nodes 0 and
+// 1: both streams reach every node, the SLH-DSA one told as such. A node
+// down while the SLH-DSA stream went on is, once restarted with nothing
+// kept, told of its head and recovers what it missed below it.
+#[cfg(feature = "pq-signatures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publishers_of_both_schemes() {
+    use pubsub_node::control::SchemeView;
+
+    let mut net = ProcNet::create(DevnetSpec {
+        topics: vec!["news:restricted".parse().expect("a topic")],
+        publishers: vec![
+            "news=0".parse().expect("a publisher"),
+            "news=1:slh-dsa-sha2-128s".parse().expect("a publisher"),
+        ],
+        ..spec(4, 70)
+    });
+    let topic = net.topic("news");
+    let classic = publisher_key_of(&net, 0, "ed25519");
+    let pq = publisher_key_of(&net, 1, "slh-dsa-sha2-128s");
+    net.start_all().await;
+    net.rotate().await;
+    net.await_full_mesh(topic, &[0, 1, 2, 3]).await;
+
+    let mut three = net.stream(3, &[topic]).await;
+    let e0 = net.publish(0, topic, b"classic", Some(classic)).await;
+    let p0 = net.publish(1, topic, b"pq 0", Some(pq)).await;
+    let told = three.message(&mut net, e0.hash.0).await;
+    assert_eq!(
+        (message(&told).publisher.0, message(&told).scheme),
+        (classic, SchemeView::Ed25519)
+    );
+    let told = three.message(&mut net, p0.hash.0).await;
+    assert_eq!(
+        (message(&told).publisher.0, message(&told).scheme),
+        (pq, SchemeView::SlhDsaSha2_128s)
+    );
+
+    net.kill(3).await;
+    let mut others = vec![net.stream(0, &[topic]).await, net.stream(2, &[topic]).await];
+    let p1 = net.publish(1, topic, b"pq 1", Some(pq)).await;
+    let p2 = net.publish(1, topic, b"pq 2", Some(pq)).await;
+    assert_eq!((p0.sequence, p1.sequence, p2.sequence), (0, 1, 2));
+    for stream in &mut others {
+        stream.message(&mut net, p2.hash.0).await;
+    }
+
+    net.start(3).await;
+    let mut three = net.stream(3, &[topic]).await;
+    three.message(&mut net, p2.hash.0).await;
+    for missed in [&p1, &p0] {
+        let got = three.message(&mut net, missed.hash.0).await;
+        assert!(message(&got).late);
+        assert_eq!(message(&got).scheme, SchemeView::SlhDsaSha2_128s);
+    }
+    three
+        .until(
+            &mut net,
+            "the gap closed",
+            |event| matches!(event, StreamEvent::GapUpdated { after, .. } if after.is_empty()),
+        )
+        .await;
+    assert_eq!(held(&net, 3, topic, pq).await, vec![0, 1, 2]);
+}

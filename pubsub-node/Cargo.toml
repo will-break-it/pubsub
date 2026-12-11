@@ -22,6 +22,10 @@ experiments = []
 # The reader of a Koios indexer. Not a default feature: a default build has
 # no TLS stack, and a devnet needs none.
 indexer = ["dep:ureq"]
+# SLH-DSA-SHA2-128s (FIPS 205) publisher keys: signing and verification.
+# Not a default feature: the dependency is unaudited (ADR 0065). A build
+# without it still reads version 2 messages and drops them unverified.
+pq-signatures = ["dep:fips205"]
 
 [dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net", "io-util"] }
@@ -43,6 +47,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 bech32 = "0.11"
 zeroize = { version = "1", features = ["derive"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"], optional = true }
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-128s"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -58,3 +63,13 @@ pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+
+# SLH-DSA signing makes some hundred thousand SHA-256 calls: unoptimised,
+# one signature takes about nine seconds, which the tests that sign cannot
+# afford. Optimising the two crates in the test builds leaves every other
+# crate as it was.
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

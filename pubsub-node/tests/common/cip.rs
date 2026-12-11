@@ -472,6 +472,10 @@ pub struct NodeOptions {
     pub recovery: RecoveryConfig,
     pub persistence: Box<dyn RecoveryPersistence>,
     pub restored: RestoredRecovery,
+    /// The publisher keys the node signs with beside its own.
+    pub local_signers: Vec<Arc<dyn Signer>>,
+    /// The verifiers of the schemes beside Ed25519 the node verifies.
+    pub scheme_verifiers: Vec<(pubsub_node::SignatureScheme, Arc<dyn pubsub_node::Verifier>)>,
 }
 
 impl Default for NodeOptions {
@@ -480,6 +484,8 @@ impl Default for NodeOptions {
             recovery: RecoveryConfig::default(),
             persistence: Box::new(NoPersistence),
             restored: RestoredRecovery::default(),
+            local_signers: Vec::new(),
+            scheme_verifiers: Vec::new(),
         }
     }
 }
@@ -736,10 +742,24 @@ impl World {
     /// [`start_node`](Self::start_node), with the recovery settings and
     /// the persistence `options` give.
     pub async fn start_node_with(&mut self, n: u8, options: NodeOptions) -> usize {
+        self.try_start_node_with(n, options)
+            .await
+            .expect("the parts make a node of the CIP profile")
+    }
+
+    /// [`start_node_with`](Self::start_node_with), or why the node was
+    /// refused its parts.
+    pub async fn try_start_node_with(
+        &mut self,
+        n: u8,
+        options: NodeOptions,
+    ) -> Result<usize, String> {
         let NodeOptions {
             recovery,
             persistence,
             restored,
+            local_signers,
+            scheme_verifiers,
         } = options;
         let signer = Arc::new(signer(n));
         let id = identity(n);
@@ -766,12 +786,13 @@ impl World {
             recovery,
             notifications: Arc::new(Both(told.clone(), hub.clone())),
             population: PopulationRange::ANY,
-            local_signers: Vec::new(),
+            local_signers,
+            scheme_verifiers,
             persistence,
             restored,
         })
         .await
-        .expect("the parts make a node of the CIP profile");
+        .map_err(|error| error.to_string())?;
 
         let mut source = self.chain.source(&self.wall);
         let clock = SlotClock::new(source.clock_anchor().expect("the chain's anchor"))
@@ -811,7 +832,7 @@ impl World {
             hub,
             book,
         });
-        self.members.len() - 1
+        Ok(self.members.len() - 1)
     }
 
     /// Shuts the numbered node down and takes it off the world and its

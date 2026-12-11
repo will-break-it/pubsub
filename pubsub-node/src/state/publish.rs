@@ -66,11 +66,13 @@
 //! peers drop what is beyond their allowance, find the gap, and recover
 //! the messages at the rate the allowance permits.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use super::{publish_message, DropCause, Effect, NodeState};
 use crate::cip::message::MAX_PAYLOAD_LEN;
-use crate::crypto::{MessageHash, PublicKey, Timestamp};
+use crate::crypto::scheme::SignatureScheme;
+use crate::crypto::{MessageHash, PublicKey, Signature, Signer, Timestamp};
 use crate::message::{Message, MessagePayload, PlainMessage, PublisherId, SignedMessage};
 use crate::profile::Profile;
 use crate::recovery::{PublishBlocked, StreamKey};
@@ -135,8 +137,11 @@ pub enum PublishRejection {
     /// The node has accepted two different messages at this sequence
     /// number of the stream already, and accepts no third.
     SequenceConflict,
-    /// The node's event loop has stopped. The request was not looked at.
+    /// The node's event loop has stopped. The request was not looked at,
+    /// or the node stopped while its message was being signed.
     NodeStopped,
+    /// Signing the message failed: the signer panicked. Nothing changed.
+    SigningFailed,
 }
 
 impl PublishRejection {
@@ -157,6 +162,7 @@ impl PublishRejection {
             Self::InvalidSignature => "invalid_signature",
             Self::SequenceConflict => "sequence_conflict",
             Self::NodeStopped => "node_stopped",
+            Self::SigningFailed => "signing_failed",
         }
     }
 }
@@ -175,8 +181,49 @@ impl From<DropCause> for PublishRejection {
     }
 }
 
+/// The local publications whose messages are signed off the core's task,
+/// and those that wait for them (Appendix F, F.4).
+///
+/// A signature under a scheme other than Ed25519 takes between a tenth of
+/// a second and a few seconds, so the core does not make it: it numbers
+/// the message, asks the shell to sign it ([`Effect::Sign`]) and publishes
+/// it when the signature comes back
+/// ([`Event::PublicationSigned`](crate::event::Event::PublicationSigned)).
+/// While a message of a stream is being signed, a second publication on
+/// the stream waits, and is numbered when the first is answered: its
+/// parent is the first if the first was accepted, so the stream stays one
+/// chain. An Ed25519 signature takes some tens of microseconds and is made
+/// in the transition, as before.
+#[derive(Default)]
+pub(crate) struct Signing {
+    /// The stream of each publication being signed, by request.
+    in_flight: BTreeMap<u64, StreamKey>,
+    /// The publications that wait for one being signed on their stream,
+    /// in the order they came.
+    waiting: BTreeMap<StreamKey, VecDeque<(u64, LocalPublication)>>,
+}
+
+impl Signing {
+    /// Whether a message of `stream` is being signed.
+    fn busy(&self, stream: &StreamKey) -> bool {
+        self.in_flight.values().any(|signing| signing == stream)
+    }
+
+    /// Lets go of every publication being signed and every one that waits:
+    /// the node stops, and each of them is answered that it did.
+    pub(super) fn clear(&mut self) {
+        self.in_flight.clear();
+        self.waiting.clear();
+    }
+}
+
+/// Whether a signer of `scheme` signs off the core's task.
+const fn signs_off_core(scheme: SignatureScheme) -> bool {
+    !matches!(scheme, SignatureScheme::Ed25519)
+}
+
 /// What the application asks the node to sign and publish.
-pub(super) struct LocalPublication {
+pub(crate) struct LocalPublication {
     /// The topic to publish on.
     pub(super) topic: TopicId,
     /// The key to publish under; the node's identity key if `None`.
@@ -284,13 +331,113 @@ pub(super) fn handle_publish_local(
         .clone()
         .unwrap_or_else(|| state.self_id.as_public_key().clone())
         .into();
-    match sign_local(state, publication) {
-        Ok(signed) => {
+    let off_core = state
+        .signer_for(publisher.as_public_key())
+        .is_some_and(|signer| signs_off_core(signer.scheme()));
+    if !off_core {
+        return match sign_local(state, publication) {
+            Ok(signed) => {
+                let hash = state.profile.message_hash(&signed.plain);
+                publish_and_answer(state, request_id, signed, hash)
+            }
+            Err(rejection) => rejected(state, request_id, &topic, &publisher, rejection),
+        };
+    }
+    let stream = StreamKey { topic, publisher };
+    if state.signing.busy(&stream) {
+        state
+            .signing
+            .waiting
+            .entry(stream)
+            .or_default()
+            .push_back((request_id, publication));
+        return Vec::new();
+    }
+    let prepared = prepare_local(state, publication).and_then(|(plain, signer)| {
+        let preimage = state
+            .profile
+            .message_preimage(&plain)
+            .ok_or(PublishRejection::Check(DropCause::MalformedForProfile))?;
+        Ok((plain, Arc::clone(signer), preimage))
+    });
+    match prepared {
+        Ok((plain, signer, preimage)) => {
+            state.signing.in_flight.insert(request_id, stream);
+            vec![Effect::Sign {
+                request_id,
+                signer,
+                plain,
+                preimage,
+            }]
+        }
+        Err(rejection) => rejected(
+            state,
+            request_id,
+            &stream.topic,
+            &stream.publisher,
+            rejection,
+        ),
+    }
+}
+
+/// Transition for
+/// [`Event::PublicationSigned`](crate::event::Event::PublicationSigned):
+/// the signature of a local publication the shell signed came back.
+/// The message is published as a publication signed in the transition
+/// would have been, and the request answered; `None` says that signing
+/// failed, and the request is refused. Then the publications that waited
+/// on the stream are taken up in the order they came, until one is being
+/// signed again.
+///
+/// A signature for no publication being signed is let go: the node
+/// stopped and started over in between, or the event is not the shell's.
+pub(super) fn handle_publication_signed(
+    state: &mut NodeState,
+    request_id: u64,
+    plain: PlainMessage,
+    signature: Option<Signature>,
+) -> Vec<Effect> {
+    let Some(stream) = state.signing.in_flight.remove(&request_id) else {
+        return Vec::new();
+    };
+    let mut effects = match signature {
+        // The message the core numbered, as it was handed out: the stream
+        // is the one recorded for the request.
+        Some(signature)
+            if stream.topic == plain.topic && stream.publisher == plain.publisher_id =>
+        {
+            let signed = SignedMessage { plain, signature };
             let hash = state.profile.message_hash(&signed.plain);
             publish_and_answer(state, request_id, signed, hash)
         }
-        Err(rejection) => rejected(state, request_id, &topic, &publisher, rejection),
+        _ => rejected(
+            state,
+            request_id,
+            &stream.topic,
+            &stream.publisher,
+            PublishRejection::SigningFailed,
+        ),
+    };
+    while !state.signing.busy(&stream) {
+        let Some((next_id, next)) = state
+            .signing
+            .waiting
+            .get_mut(&stream)
+            .and_then(VecDeque::pop_front)
+        else {
+            break;
+        };
+        effects.extend(handle_publish_local(state, next_id, next));
     }
+    if state
+        .signing
+        .waiting
+        .get(&stream)
+        .is_some_and(VecDeque::is_empty)
+    {
+        state.signing.waiting.remove(&stream);
+    }
+    effects
 }
 
 /// The message of a local publication, numbered and signed, or why the
@@ -299,6 +446,23 @@ fn sign_local(
     state: &NodeState,
     publication: LocalPublication,
 ) -> Result<SignedMessage, PublishRejection> {
+    let (plain, signer) = prepare_local(state, publication)?;
+    // The signer holds the key, so the one way left for the profile to
+    // have no signature for the message is a topic that is not a 32-byte
+    // identifier.
+    state
+        .profile
+        .sign_message(signer.as_ref(), plain)
+        .ok_or_else(|| DropCause::MalformedForProfile.into())
+}
+
+/// The message of a local publication, numbered, and the signer to sign it
+/// with; or why the request is refused. Reads the state and changes
+/// nothing.
+fn prepare_local(
+    state: &NodeState,
+    publication: LocalPublication,
+) -> Result<(PlainMessage, &Arc<dyn Signer>), PublishRejection> {
     let LocalPublication {
         topic,
         publisher,
@@ -310,9 +474,10 @@ fn sign_local(
     let signer = state.signer_for(&key).ok_or(PublishRejection::NoLocalKey)?;
     // The checks that need no signature read the topic and the publisher
     // and nothing else of the message, so they are made before the
-    // message has a sequence number.
+    // message has a sequence number. The message states the scheme its
+    // signer signs under.
     let mut plain = PlainMessage {
-        scheme: crate::SignatureScheme::Ed25519,
+        scheme: signer.scheme(),
         topic,
         publisher_id: key.into(),
         parent_hash: None,
@@ -335,13 +500,7 @@ fn sign_local(
         .map_err(PublishRejection::Blocked)?;
     plain.sequence = sequence;
     plain.parent_hash = parent;
-    // The signer holds the key, so the one way left for the profile to
-    // have no signature for the message is a topic that is not a 32-byte
-    // identifier.
-    state
-        .profile
-        .sign_message(signer.as_ref(), plain)
-        .ok_or_else(|| DropCause::MalformedForProfile.into())
+    Ok((plain, signer))
 }
 
 /// Transition for [`Event::PublishSigned`](crate::event::Event::PublishSigned):

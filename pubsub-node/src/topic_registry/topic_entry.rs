@@ -120,6 +120,11 @@ impl TopicEntry {
         self
     }
 
+    /// The schemes other than Ed25519 the entry lists a publisher under.
+    pub(crate) fn listed_schemes(&self) -> impl Iterator<Item = SignatureScheme> + '_ {
+        self.schemes.values().copied()
+    }
+
     /// The scheme `key` signs with on this topic: the one the entry states
     /// for it, else Ed25519.
     pub(crate) fn scheme_of(&self, key: &PublicKey) -> SignatureScheme {

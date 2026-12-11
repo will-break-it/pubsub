@@ -220,6 +220,13 @@ pub(crate) struct NodeState {
     /// signer is `signer` and is not repeated here. Given with the parts
     /// of the CIP profile; empty in the prototype profile.
     local_signers: BTreeMap<PublicKey, Arc<dyn Signer>>,
+    /// The topics on which the node has said that a listed publisher signs
+    /// under a scheme it has no verifier for: it says so once a topic, for
+    /// as long as it runs.
+    unverifiable_told: BTreeSet<TopicId>,
+    /// The local publications that sign off the core's task, and those
+    /// that wait for them ([`publish`]).
+    signing: publish::Signing,
     /// The topic populations the deployment's profile was computed for:
     /// what the status view holds each topic's population against.
     /// Nothing else reads it. Every population in the prototype profile.
@@ -268,6 +275,10 @@ pub(crate) struct CipParts {
     /// A signer for each publisher key the node publishes under beside
     /// its identity key, which the node's own signer holds.
     pub(crate) local_signers: Vec<Arc<dyn Signer>>,
+    /// A verifier for each scheme beside Ed25519 the node verifies
+    /// published messages under ([`SchemeVerifiers`]): none, or the
+    /// build's ([`crate::crypto::built_scheme_verifiers`]).
+    pub(crate) verifiers: Vec<(SignatureScheme, Arc<dyn Verifier>)>,
     /// What the recovery persistence read back when the node started:
     /// nothing for a node that keeps nothing or starts afresh.
     pub(crate) restored: RestoredRecovery,
@@ -319,6 +330,8 @@ impl NodeState {
             registered_nodes: Arc::default(),
             recovery: None,
             local_signers: BTreeMap::new(),
+            unverifiable_told: BTreeSet::new(),
+            signing: publish::Signing::default(),
             population: PopulationRange::ANY,
         }
     }
@@ -341,7 +354,11 @@ impl NodeState {
     /// [`ProfileError::Recovery`] if a setting is out of bounds
     /// ([`RecoveryConfig::validate`]). A publisher key the node is to
     /// sign with is a valid Ed25519 public key as well:
-    /// [`ProfileError::LocalKeyNotEd25519`] if one is not. A signer of the
+    /// [`ProfileError::LocalKeyNotEd25519`] if one is not. A signer of
+    /// another scheme signs with a key of that scheme's length
+    /// ([`ProfileError::LocalKeyNotOfItsScheme`]), under a scheme the node
+    /// is given a verifier for ([`ProfileError::LocalSchemeNotVerified`]):
+    /// the node verifies its own publications. A signer of the
     /// node's identity key among them adds nothing, the node's own signer
     /// being the one that signs with that key; of two signers of one key
     /// the first is kept.
@@ -378,14 +395,30 @@ impl NodeState {
             recovery,
             population,
             local_signers,
+            verifiers,
             restored,
         } = parts;
         recovery.validate()?;
+        for (scheme, verifier) in verifiers {
+            self.verifiers = self.verifiers.clone().with(scheme, verifier);
+        }
         let mut signers = BTreeMap::new();
         for signer in local_signers {
             let key = signer.public_key();
-            if parse_public_key(key.as_bytes()).is_err() {
-                return Err(ProfileError::LocalKeyNotEd25519);
+            match signer.scheme() {
+                SignatureScheme::Ed25519 => {
+                    if parse_public_key(key.as_bytes()).is_err() {
+                        return Err(ProfileError::LocalKeyNotEd25519);
+                    }
+                }
+                scheme @ SignatureScheme::SlhDsaSha2_128s => {
+                    if key.as_bytes().len() != scheme.public_key_len() {
+                        return Err(ProfileError::LocalKeyNotOfItsScheme(scheme));
+                    }
+                    if !self.verifiers.verifies(scheme) {
+                        return Err(ProfileError::LocalSchemeNotVerified(scheme));
+                    }
+                }
             }
             if key != *self.self_id.as_public_key() {
                 signers.entry(key).or_insert(signer);
@@ -912,6 +945,23 @@ pub(crate) enum Effect {
     /// cannot write it stops: nothing of the publication goes out. Any
     /// other operation that fails is reported and the node goes on.
     Persist(PersistOp),
+    /// Sign `preimage` with `signer` off the core's task, and push the
+    /// signature back as [`Event::PublicationSigned`] with `request_id` and
+    /// `plain`, the message it is the signature of; `None` in place of the
+    /// signature if signing failed. A local publication under a scheme
+    /// whose signatures take long to make ([`publish::Signing`]). If the
+    /// node stops before the signature comes, the request is answered that
+    /// it stopped.
+    Sign {
+        /// The request the publication is.
+        request_id: u64,
+        /// The signer of the publication's key.
+        signer: Arc<dyn Signer>,
+        /// The message, numbered.
+        plain: PlainMessage,
+        /// What the signature is over: the message's signature input.
+        preimage: Vec<u8>,
+    },
     /// The answer to a request to publish ([`Event::PublishLocal`],
     /// [`Event::PublishSigned`]): what became of it. Each request is
     /// answered once, and the answer is the last effect of the request's
@@ -1000,6 +1050,14 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
             },
             _,
         ) => publish::handle_publish_signed(state, request_id, message),
+        (
+            Event::PublicationSigned {
+                request_id,
+                plain,
+                signature,
+            },
+            _,
+        ) => publish::handle_publication_signed(state, request_id, plain, signature),
         (Event::Heartbeat, _) => handle_heartbeat(state),
         (Event::Shutdown, _) => handle_shutdown(state),
         (Event::MembershipUpdate(update), RegistryMode::Streams) => {
@@ -1265,6 +1323,9 @@ fn handle_shutdown(state: &mut NodeState) -> Vec<Effect> {
 
     state.upstream.clear();
     state.downstream.clear();
+    // The publications being signed, and those that wait for them, are
+    // answered by the shell as the loop ends: the node stopped.
+    state.signing.clear();
     // After the notices: the last tracker snapshot, if the node keeps one.
     let mut effects = effects;
     effects.extend(recovery::on_shutdown(state));

@@ -9,10 +9,11 @@ use tokio::task::JoinHandle;
 
 use crate::connection_state::LinkState;
 use crate::crypto::ed25519::Ed25519Verifier;
+use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::{PublicKey, Signature, Signer, Timestamp, Verifier};
 use crate::epoch::{EpochContext, EpochIndex};
 use crate::error::NodeError;
-use crate::event::{Event, EventQueue};
+use crate::event::{Event, EventQueue, WeakEventQueue};
 use crate::message::{ConnectionAction, Message, PlainLink, SignedMessage};
 use crate::profile::CipProfile;
 use crate::strategies::config::NodeStrategies;
@@ -422,6 +423,7 @@ impl Node {
             recovery,
             population,
             local_signers,
+            scheme_verifiers,
             notifications,
             persistence,
             restored,
@@ -465,6 +467,7 @@ impl Node {
             recovery,
             population,
             local_signers: local_signers.clone(),
+            verifiers: scheme_verifiers.clone(),
             restored,
         })?;
         // The state has checked that the identity is an Ed25519 key. That
@@ -479,8 +482,28 @@ impl Node {
         // refused by the node itself, every time.
         for local in &local_signers {
             let key = local.public_key();
-            if !signs_ed25519_as(local.as_ref(), &key, &self_id, &profile) {
-                return Err(NodeError::LocalSignerNotEd25519(key));
+            match local.scheme() {
+                SignatureScheme::Ed25519 => {
+                    if !signs_ed25519_as(local.as_ref(), &key, &self_id, &profile) {
+                        return Err(NodeError::LocalSignerNotEd25519(key));
+                    }
+                }
+                // The state has checked that the node verifies the scheme.
+                // One signature is made, which takes a fraction of a
+                // second, and verified as every message of the key is.
+                scheme @ SignatureScheme::SlhDsaSha2_128s => {
+                    let verifier = scheme_verifiers
+                        .iter()
+                        .find(|(of, _)| *of == scheme)
+                        .map(|(_, verifier)| verifier);
+                    let probe = crate::cip::tags::SIGNER_PROBE_V1;
+                    let signs = verifier.is_some_and(|verifier| {
+                        verifier.verify(&key, probe, &local.sign(probe)).is_ok()
+                    });
+                    if !signs {
+                        return Err(NodeError::LocalSignerNotOfItsScheme { key, scheme });
+                    }
+                }
             }
         }
         if !verifies_ed25519(verifier.as_ref()) {
@@ -530,6 +553,9 @@ impl Node {
         let waiters_for_task = Arc::clone(&publish_waiters);
 
         let (events, mut event_rx) = EventQueue::channel();
+        // What a signature made off the loop's task comes back through. A
+        // weak handle: the loop does not keep its own queue open.
+        let loop_events = events.downgrade();
 
         // The single consumer: drain the event queue and run each event in
         // arrival order through the pure transition, then execute whatever
@@ -597,6 +623,7 @@ impl Node {
                             notifications: notifications.as_ref(),
                             publish_waiters: &waiters_for_task,
                             persistence_degraded: &degraded_for_task,
+                            events: &loop_events,
                         },
                         persistence.as_mut(),
                         effect,
@@ -1287,6 +1314,12 @@ pub struct NodeParts<N: Network> {
     /// of a valid key. A signer of the identity key itself adds nothing,
     /// and of two signers of one key the first is kept.
     pub local_signers: Vec<Arc<dyn Signer>>,
+    /// A verifier for each scheme beside Ed25519 the node verifies
+    /// published messages under: none, or the build's
+    /// ([`built_scheme_verifiers`](crate::crypto::built_scheme_verifiers)).
+    /// A node that signs with a key of such a scheme verifies it: a signer
+    /// of a scheme with no verifier here is refused.
+    pub scheme_verifiers: Vec<(SignatureScheme, Arc<dyn Verifier>)>,
     /// Where the node makes durable what its recovery settings keep
     /// (`recovery.persistence`): [`NoPersistence`] for a node that keeps
     /// nothing. The event loop owns it, and runs each write before the
@@ -1434,6 +1467,7 @@ async fn execute_effect(
         notifications,
         publish_waiters,
         persistence_degraded,
+        events,
     } = *executor;
     let handshake_violation = effect.is_handshake_violation();
     let response_violation = effect.is_response_violation();
@@ -1452,6 +1486,28 @@ async fn execute_effect(
             if let Some(waiter) = waiter {
                 // The future of the request may be gone; nobody is told.
                 let _ = waiter.send(outcome);
+            }
+        }
+        Effect::Sign {
+            request_id,
+            signer,
+            plain,
+            preimage,
+        } => {
+            // The loop goes on while the signature is made on a thread
+            // that may block. A node that stopped meanwhile takes nothing:
+            // its requests were answered as the loop ended.
+            if let Some(events) = events.upgrade() {
+                tokio::spawn(async move {
+                    let signature = tokio::task::spawn_blocking(move || signer.sign(&preimage))
+                        .await
+                        .ok();
+                    events.push(Event::PublicationSigned {
+                        request_id,
+                        plain,
+                        signature,
+                    });
+                });
             }
         }
         Effect::Send { to, message } => {
@@ -1514,6 +1570,7 @@ struct Executor<'a> {
     notifications: &'a dyn NotificationSink,
     publish_waiters: &'a Mutex<PublishWaiters>,
     persistence_degraded: &'a AtomicBool,
+    events: &'a WeakEventQueue,
 }
 
 /// Execute one [`Effect::Persist`]: see [`execute_effect`].
@@ -1754,6 +1811,7 @@ mod tests {
         effect: Effect,
     ) {
         let degraded = AtomicBool::new(false);
+        let (queue, _) = EventQueue::channel();
         let flow = execute_effect(
             &Executor {
                 sender,
@@ -1761,6 +1819,7 @@ mod tests {
                 notifications,
                 publish_waiters,
                 persistence_degraded: &degraded,
+                events: &queue.downgrade(),
             },
             &mut NoPersistence,
             effect,
@@ -2149,6 +2208,7 @@ mod tests {
                 notifications: Arc::new(Collected::default()),
                 population: PopulationRange::ANY,
                 local_signers: Vec::new(),
+                scheme_verifiers: Vec::new(),
                 persistence: Box::new(crate::recovery::NoPersistence),
                 restored: crate::recovery::RestoredRecovery::default(),
             }

@@ -81,6 +81,9 @@ tags! {
     pub(crate) const SELECTION_DRAW_V1: &[u8] = b"pubsub-node/selection/v1";
     /// The per-round start offset among the peers asked during catch-up.
     pub(crate) const CATCHUP_OFFSET_V1: &[u8] = b"pubsub-node/catchup-offset/v1";
+    /// What a node signs once with a publisher key of another scheme than
+    /// Ed25519 as it starts, to check its signer; never sent.
+    pub(crate) const SIGNER_PROBE_V1: &[u8] = b"pubsub-node/signer-probe/v1";
 }
 
 #[cfg(test)]
@@ -112,6 +115,7 @@ mod tests {
         ("SELECTION_SECRET_V1", "pubsub-node/selection-secret/v1"),
         ("SELECTION_DRAW_V1", "pubsub-node/selection/v1"),
         ("CATCHUP_OFFSET_V1", "pubsub-node/catchup-offset/v1"),
+        ("SIGNER_PROBE_V1", "pubsub-node/signer-probe/v1"),
     ];
 
     /// Calls `check` on every unordered pair of declared tags.

@@ -66,6 +66,7 @@ fn state_under(config: EpochConfig, strategies: NodeStrategies) -> NodeState {
         recovery: RecoveryConfig::default(),
         population: PopulationRange::ANY,
         local_signers: Vec::new(),
+        verifiers: Vec::new(),
         restored: crate::recovery::RestoredRecovery::default(),
     })
     .expect("the fixture's identity, strategies and settings fit the CIP profile")

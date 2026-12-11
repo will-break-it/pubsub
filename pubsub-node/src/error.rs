@@ -203,4 +203,16 @@ pub enum NodeError {
     /// refuse every publication under that key.
     #[error("the signer of publisher key {0} does not produce Ed25519 signatures of that key")]
     LocalSignerNotEd25519(PublicKey),
+
+    /// A signer handed to a node of the CIP profile for a publisher key of
+    /// another scheme than Ed25519 does not sign as the scheme's keys do:
+    /// its signature does not verify under the scheme as a signature of
+    /// the key it names.
+    #[error("the signer of publisher key {key} does not produce {scheme} signatures of that key")]
+    LocalSignerNotOfItsScheme {
+        /// The key the signer names.
+        key: PublicKey,
+        /// The scheme it says it signs under.
+        scheme: crate::crypto::scheme::SignatureScheme,
+    },
 }

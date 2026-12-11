@@ -276,7 +276,7 @@ more secret key file the node may sign publications with.
 
 | Key | Required | Takes |
 | --- | --- | --- |
-| `key_file` | yes | The path of a secret key file. |
+| `key_file` | yes | The path of a secret key file: an Ed25519 key, or, in a build with the `pq-signatures` feature, an SLH-DSA-SHA2-128s key (below). |
 
 At most 256 tables, and no file twice. Two tables that name one file are
 refused by their places in the file, counted from 1 ("tables 2 and 4 of
@@ -366,6 +366,21 @@ another file than `--out`.
 
 `pubsub-node key show --key node.sk` prints the same two lines for an
 existing key file.
+
+A build with the `pq-signatures` feature (`cargo build --release
+--features pq-signatures`) also signs and verifies SLH-DSA-SHA2-128s, the
+post-quantum scheme a restricted topic may list a publisher key under.
+`pubsub-node key generate --scheme slh-dsa-sha2-128s --out pub.sk` makes
+such a key. Its file starts with the scheme's name, so that it cannot be
+taken for an Ed25519 key. Its public key has no Bech32 form: it is printed
+as the scheme's tagged key in hexadecimal (72 digits, starting `01000401`),
+which is what `ctl publish --publisher` and the devnet's `set-policy`
+take, and then as 64 hexadecimal digits. Such a key can only publish, from
+a `[[publisher]]` table: it cannot be a node's own key, and `key
+registration-proof` refuses it. A build without the feature refuses its
+file, and drops the messages signed under it that it is handed: it cannot
+check them. It says so in its log once for each topic that lists such a
+key.
 
 `pubsub-node key registration-proof --key node.sk --operator <56 hex>`
 prints the proof that binds the key to the operator credential whose hash

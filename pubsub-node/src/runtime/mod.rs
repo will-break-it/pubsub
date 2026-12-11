@@ -40,9 +40,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "indexer")]
+use crate::chain::CrossChecked;
 use crate::chain::{
-    follower_loop, AddressBook, ChainError, ChainSource, CipRules, CrossChecked, DeploymentConfig,
-    DevnetChain, Durability, FollowerConfig, FollowerCore,
+    follower_loop, AddressBook, ChainError, ChainSource, CipRules, DeploymentConfig, DevnetChain,
+    Durability, FollowerConfig, FollowerCore,
 };
 use crate::config::{ChainSection, ControlAddr, DevnetClockKind, NodeConfig};
 use crate::control::{
@@ -272,6 +274,12 @@ pub(crate) fn describe_key_error(error: &KeyFileError) -> String {
         ),
         KeyFileError::Encoding { source, .. } => {
             format!("the key file does not hold a secret key: {source}")
+        }
+        KeyFileError::Tagged { source, .. } => {
+            format!("the key file does not hold a secret key this node reads: {source}")
+        }
+        KeyFileError::Text { source, .. } => {
+            format!("the key file does not hold a key: {source}")
         }
     }
 }
@@ -652,7 +660,10 @@ pub async fn start_with(
     let mut local_signers: Vec<Arc<dyn Signer>> = Vec::with_capacity(config.publishers.len());
     for (place, path) in config.publishers.iter().enumerate() {
         let setting = format!("publisher[{}].key_file", place + 1);
-        local_signers.push(Arc::new(read_key(&setting, path)?));
+        local_signers.push(
+            keyfile::read_publisher_secret(path)
+                .map_err(|error| RuntimeError::key(&setting, &error))?,
+        );
     }
     let self_id = PeerId::new(signer.public_key());
     let signer = Arc::new(signer);
@@ -748,6 +759,7 @@ pub async fn start_with(
         },
         population: config.profile.population,
         local_signers,
+        scheme_verifiers: crate::crypto::built_scheme_verifiers(),
         persistence,
         restored,
     })

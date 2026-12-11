@@ -41,7 +41,7 @@ pub const SEED_LEN: usize = 32;
 pub const SIGNATURE_LEN: usize = 64;
 
 /// Why bytes were refused as an Ed25519 public key.
-#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
 pub enum Ed25519KeyError {
     /// The input is not 32 bytes.
     #[error("an Ed25519 public key is 32 bytes; got {got}")]
