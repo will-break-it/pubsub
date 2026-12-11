@@ -379,8 +379,8 @@ take, and then as 64 hexadecimal digits. Such a key can only publish, from
 a `[[publisher]]` table: it cannot be a node's own key, and `key
 registration-proof` refuses it. A build without the feature refuses its
 file, and drops the messages signed under it that it is handed: it cannot
-check them. It says so in its log once for each topic that lists such a
-key.
+check them. It says so in its log once for each topic it is a member of
+that lists such a key.
 
 `pubsub-node key registration-proof --key node.sk --operator <56 hex>`
 prints the proof that binds the key to the operator credential whose hash

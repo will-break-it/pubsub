@@ -150,7 +150,10 @@ pubsub-node devnet tx --dir ./net claim-node --node 2     # once its epoch has c
 ```
 
 A node is named by its index in the manifest, by its `pubsub1…` key or
-by its 64 hexadecimal digits; an endpoint is `host:port`.
+by its 64 hexadecimal digits; an endpoint is `host:port`. A publisher key
+of `set-policy` is an Ed25519 key in either of those forms, or a
+post-quantum key as the 72 hexadecimal digits `pubsub-node key show`
+prints first.
 `create-topic` adds the topic to the manifest under its alias. A
 retired node's deposit can be claimed from the epoch after the next one
 to start, and not before the last epoch whose snapshot may still hold it

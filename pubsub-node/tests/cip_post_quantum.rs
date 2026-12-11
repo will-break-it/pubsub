@@ -221,9 +221,20 @@ async fn a_publication_still_signing_at_shutdown_is_told_that_the_node_stopped()
     tokio::task::spawn_blocking(move || began.recv().expect("signing began"))
         .await
         .expect("the wait");
+    // A second publication on the stream: it waits behind the first, or
+    // comes after the node stopped. Either way it is answered.
+    let behind = tokio::spawn(world.member(2).node.publish_local(
+        world.topic(),
+        Some(slh_key().public_key()),
+        Arc::from(&b"never sent either"[..]),
+    ));
     world.stop_node(2).await;
     assert_eq!(
         answer.await.expect("the request's task"),
+        PublishOutcome::Rejected(PublishRejection::NodeStopped)
+    );
+    assert_eq!(
+        behind.await.expect("the request's task"),
         PublishOutcome::Rejected(PublishRejection::NodeStopped)
     );
     release.send(()).expect("the signer waits");
@@ -248,6 +259,18 @@ async fn a_signer_that_does_not_sign_as_its_key_is_refused() {
         }
         fn sign(&self, msg: &[u8]) -> Signature {
             SlhDsaSigner::from_seeds(&[9; 16], &[9; 16], &[9; 16]).sign(msg)
+        }
+        fn scheme(&self) -> SignatureScheme {
+            SLH
+        }
+    }
+    struct Panicking;
+    impl Signer for Panicking {
+        fn public_key(&self) -> PublicKey {
+            slh_key().public_key()
+        }
+        fn sign(&self, _: &[u8]) -> Signature {
+            panic!("this signer signs nothing")
         }
         fn scheme(&self) -> SignatureScheme {
             SLH
@@ -280,5 +303,14 @@ async fn a_signer_that_does_not_sign_as_its_key_is_refused() {
     assert!(
         unverified.contains("verifies no slh-dsa-sha2-128s signature"),
         "{unverified}"
+    );
+    // A signer that panics signs nothing, and the node does not start.
+    let panicked = world
+        .try_start_node_with(2, built(vec![Arc::new(Panicking)]))
+        .await
+        .expect_err("refused");
+    assert!(
+        panicked.contains("does not produce slh-dsa-sha2-128s signatures"),
+        "{panicked}"
     );
 }

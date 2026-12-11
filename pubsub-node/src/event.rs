@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::chain::Slot;
 use crate::crypto::{PublicKey, Signature, Timestamp};
 use crate::epoch::{ChainStatus, EpochInputs, TipView};
-use crate::message::{Message, PlainMessage, SignedMessage};
+use crate::message::{Message, SignedMessage};
 use crate::peer::PeerId;
 use crate::subscription_registry::MembershipEvent;
 use crate::topic::TopicId;
@@ -164,16 +164,17 @@ pub enum Event {
     },
     /// The signature of a local publication the shell signed off the
     /// core's task ([`PublishLocal`](Event::PublishLocal) under a key whose
-    /// signatures take long to make), pushed by the node's own shell. The
-    /// node publishes `plain` with it and answers the request; `None` says
-    /// that signing failed, and the request is refused. A signature for a
-    /// request the node is not signing for is let go.
+    /// signatures take long to make), pushed by the node's own shell and
+    /// by nothing else. The node publishes the message it numbered for the
+    /// request with it, verified as every message is, and answers the
+    /// request; `None` says that signing failed, and the request is
+    /// refused. A signature for a request the node is not signing for is
+    /// let go.
+    #[doc(hidden)]
     PublicationSigned {
         /// The request the publication is.
         request_id: u64,
-        /// The message that was signed, as the node numbered it.
-        plain: PlainMessage,
-        /// Its signature, or `None` if signing failed.
+        /// The signature, or `None` if signing failed.
         signature: Option<Signature>,
     },
     /// The node's application hands the node a message that is signed

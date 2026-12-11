@@ -490,16 +490,23 @@ impl Node {
                 }
                 // The state has checked that the node verifies the scheme.
                 // One signature is made, which takes a fraction of a
-                // second, and verified as every message of the key is.
+                // second, on a thread that may block, and verified as
+                // every message of the key is. A signer that panics signs
+                // nothing.
                 scheme @ SignatureScheme::SlhDsaSha2_128s => {
                     let verifier = scheme_verifiers
                         .iter()
                         .find(|(of, _)| *of == scheme)
-                        .map(|(_, verifier)| verifier);
-                    let probe = crate::cip::tags::SIGNER_PROBE_V1;
-                    let signs = verifier.is_some_and(|verifier| {
-                        verifier.verify(&key, probe, &local.sign(probe)).is_ok()
-                    });
+                        .map(|(_, verifier)| Arc::clone(verifier));
+                    let (signer, of) = (Arc::clone(local), key.clone());
+                    let signs = tokio::task::spawn_blocking(move || {
+                        let probe = crate::cip::tags::SIGNER_PROBE_V1;
+                        verifier.is_some_and(|verifier| {
+                            verifier.verify(&of, probe, &signer.sign(probe)).is_ok()
+                        })
+                    })
+                    .await
+                    .unwrap_or(false);
                     if !signs {
                         return Err(NodeError::LocalSignerNotOfItsScheme { key, scheme });
                     }
@@ -1407,6 +1414,37 @@ fn verifies_ed25519(verifier: &dyn Verifier) -> bool {
         && verifier.verify(&key, b"other bytes", &signature).is_err()
 }
 
+/// Sign `preimage` with `signer` on a thread that may block, and push
+/// the signature back for `request_id` ([`Effect::Sign`]). The loop goes
+/// on meanwhile. A node that stopped takes nothing: its requests were
+/// answered as the loop ended.
+fn sign_off_core(
+    events: &WeakEventQueue,
+    request_id: u64,
+    signer: Arc<dyn Signer>,
+    preimage: Vec<u8>,
+) {
+    let Some(events) = events.upgrade() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let signature = tokio::task::spawn_blocking(move || signer.sign(&preimage))
+            .await
+            .inspect_err(|_| {
+                tracing::warn!(
+                    target: "pubsub_node::node",
+                    event = "signing_failed",
+                    "a publisher key's signer failed; the publication is refused",
+                );
+            })
+            .ok();
+        events.push(Event::PublicationSigned {
+            request_id,
+            signature,
+        });
+    });
+}
+
 /// Execute one [`Effect`] the transition returned, outside the state lock.
 ///
 /// `Send` failures are logged and otherwise ignored — the network drops sends
@@ -1491,25 +1529,8 @@ async fn execute_effect(
         Effect::Sign {
             request_id,
             signer,
-            plain,
             preimage,
-        } => {
-            // The loop goes on while the signature is made on a thread
-            // that may block. A node that stopped meanwhile takes nothing:
-            // its requests were answered as the loop ended.
-            if let Some(events) = events.upgrade() {
-                tokio::spawn(async move {
-                    let signature = tokio::task::spawn_blocking(move || signer.sign(&preimage))
-                        .await
-                        .ok();
-                    events.push(Event::PublicationSigned {
-                        request_id,
-                        plain,
-                        signature,
-                    });
-                });
-            }
-        }
+        } => sign_off_core(events, request_id, signer, preimage),
         Effect::Send { to, message } => {
             if let Err(error) = sender.send(self_id, &to, message).await {
                 tracing::warn!(

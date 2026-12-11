@@ -199,7 +199,8 @@ The node builds a message with `payload_hex` on `topic`, gives it the next
 sequence number of its stream and the hash of the message before it,
 signs it, and hands it to every peer it holds a link with on the topic.
 It signs with its identity key, or with the key `publisher` names if its
-configuration holds a key file for that key.
+configuration holds a key file for that key. `publisher` is the key's 64
+hexadecimal digits, of a post-quantum key as of an Ed25519 one.
 
 ```
 {"cmd":"publish","id":2,"topic":"1111…","payload_hex":"68656c6c6f"}
@@ -217,7 +218,10 @@ A key of a post-quantum scheme signs much more slowly than an Ed25519 key:
 an SLH-DSA-SHA2-128s signature takes a noticeable fraction of a second.
 The node signs it apart from its other work, so the answer comes later
 but the node keeps serving its peers meanwhile. Two publications on the
-same stream are signed one after the other, in the order they came.
+same stream are signed one after the other, in the order they came. If a
+message of the stream was accepted while one was signed (one handed in
+with `publish_signed`, say), the publication is numbered after it and
+signed again.
 
 ### `publish_signed`
 
@@ -234,7 +238,7 @@ before and did nothing.
 | `not_participating` | the node is in no dissemination epoch | yes, when the status says `running` |
 | `catch_up_pending` | the node does not know the last message of the stream yet | yes, after the next `catch_up_completed` of the topic |
 | `payload_too_large` | the payload is longer than 65,536 bytes | no |
-| `signing_failed` | the key's signer gave no signature for the message; the sequence number it was to have goes to the next publication | yes |
+| `signing_failed` | the key's signer gave no signature for the message; the sequence number it was to have goes to the next publication. The node's log says so | no, not before the signer is mended |
 | `no_local_key` | the node holds no key file for `publisher` | no |
 | `topic_not_subscribed`, `topic_not_registered` | the node is no member of the topic, or the topic does not exist | no |
 | `publisher_not_authorized`, `publisher_revoked` | the key may not publish on the topic | no |

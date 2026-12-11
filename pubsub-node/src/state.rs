@@ -946,27 +946,27 @@ pub(crate) enum Effect {
     /// other operation that fails is reported and the node goes on.
     Persist(PersistOp),
     /// Sign `preimage` with `signer` off the core's task, and push the
-    /// signature back as [`Event::PublicationSigned`] with `request_id` and
-    /// `plain`, the message it is the signature of; `None` in place of the
-    /// signature if signing failed. A local publication under a scheme
-    /// whose signatures take long to make ([`publish::Signing`]). If the
-    /// node stops before the signature comes, the request is answered that
-    /// it stopped.
+    /// signature back as [`Event::PublicationSigned`] with `request_id`;
+    /// `None` in place of the signature if signing failed. A local
+    /// publication under a scheme whose signatures take long to make
+    /// ([`publish::Signing`]): the core keeps the message it numbered, and
+    /// takes nothing of it back. If the node stops before the signature
+    /// comes, the request is answered that it stopped.
     Sign {
         /// The request the publication is.
         request_id: u64,
         /// The signer of the publication's key.
         signer: Arc<dyn Signer>,
-        /// The message, numbered.
-        plain: PlainMessage,
-        /// What the signature is over: the message's signature input.
+        /// What the signature is over: the numbered message's signature
+        /// input.
         preimage: Vec<u8>,
     },
     /// The answer to a request to publish ([`Event::PublishLocal`],
     /// [`Event::PublishSigned`]): what became of it. Each request is
-    /// answered once, and the answer is the last effect of the request's
-    /// transition, after the delivery and the sends of an accepted
-    /// publication. The executor hands it to whoever waits for the
+    /// answered once, after the delivery and the sends of an accepted
+    /// publication, as the last effect of the request's transition; a
+    /// publication signed off the core is answered in the transition its
+    /// signature comes back in ([`publish::Signing`]). The executor hands it to whoever waits for the
     /// request's answer.
     PublishOutcome {
         /// The id the request carried.
@@ -1053,11 +1053,10 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
         (
             Event::PublicationSigned {
                 request_id,
-                plain,
                 signature,
             },
             _,
-        ) => publish::handle_publication_signed(state, request_id, plain, signature),
+        ) => publish::handle_publication_signed(state, request_id, signature),
         (Event::Heartbeat, _) => handle_heartbeat(state),
         (Event::Shutdown, _) => handle_shutdown(state),
         (Event::MembershipUpdate(update), RegistryMode::Streams) => {

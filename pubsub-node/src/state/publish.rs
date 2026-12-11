@@ -3,16 +3,21 @@
 //!
 //! Both end in the message path every publication takes
 //! ([`publish_message`](super::publish_message)), and each is answered with
-//! exactly one [`Effect::PublishOutcome`], the last effect of its
-//! transition. A request that is refused changes nothing in the state and
-//! has no other effect. The operator's log has one record of it: the
+//! exactly one [`Effect::PublishOutcome`]. It is the last effect of the
+//! request's transition, except for a publication signed off the core
+//! ([`Signing`]): that one is answered in the transition its signature
+//! comes back in, which may also answer, and hand out to be signed, the
+//! publications that waited behind it on the stream. A request that is
+//! refused changes nothing in the state and has no other effect. The operator's log has one record of it: the
 //! message path's `message_dropped` for a message it dropped, and
 //! `publish_refused` for a request refused before it got there, each with
 //! the cause, the topic and the publisher.
 //!
 //! # A publication the node signs ([`handle_publish_local`])
 //!
-//! The application gives a topic and bytes. The checks are made in this
+//! The application gives a topic and bytes. A publication under a key
+//! signed off the core waits first, unchecked, while another message of
+//! its stream is being signed ([`Signing`]). The checks are made in this
 //! order, and the first that fails is the answer:
 //!
 //! 1. the node is in the CIP profile
@@ -194,10 +199,20 @@ impl From<DropCause> for PublishRejection {
 /// parent is the first if the first was accepted, so the stream stays one
 /// chain. An Ed25519 signature takes some tens of microseconds and is made
 /// in the transition, as before.
+///
+/// The number a message is given is not the stream's until the message is
+/// accepted, as for any publication. When the signature comes back the
+/// number is read again: a message of the stream accepted meanwhile (one
+/// the application handed in signed, or one under the key from elsewhere)
+/// may have taken it. The message is then numbered anew and signed again,
+/// or refused if the stream can no longer be continued, so that the node
+/// never publishes a second message at a position of its own stream.
 #[derive(Default)]
 pub(crate) struct Signing {
-    /// The stream of each publication being signed, by request.
-    in_flight: BTreeMap<u64, StreamKey>,
+    /// The stream and the numbered message of each publication being
+    /// signed, by request. The core keeps the message: the shell hands
+    /// back the signature alone.
+    in_flight: BTreeMap<u64, (StreamKey, PlainMessage)>,
     /// The publications that wait for one being signed on their stream,
     /// in the order they came.
     waiting: BTreeMap<StreamKey, VecDeque<(u64, LocalPublication)>>,
@@ -206,7 +221,15 @@ pub(crate) struct Signing {
 impl Signing {
     /// Whether a message of `stream` is being signed.
     fn busy(&self, stream: &StreamKey) -> bool {
-        self.in_flight.values().any(|signing| signing == stream)
+        self.in_flight
+            .values()
+            .any(|(signing, _)| signing == stream)
+    }
+
+    /// The message being signed for `request`, as the core numbered it.
+    #[cfg(test)]
+    pub(super) fn message_of(&self, request: u64) -> Option<&PlainMessage> {
+        self.in_flight.get(&request).map(|(_, plain)| plain)
     }
 
     /// Lets go of every publication being signed and every one that waits:
@@ -353,23 +376,8 @@ pub(super) fn handle_publish_local(
             .push_back((request_id, publication));
         return Vec::new();
     }
-    let prepared = prepare_local(state, publication).and_then(|(plain, signer)| {
-        let preimage = state
-            .profile
-            .message_preimage(&plain)
-            .ok_or(PublishRejection::Check(DropCause::MalformedForProfile))?;
-        Ok((plain, Arc::clone(signer), preimage))
-    });
-    match prepared {
-        Ok((plain, signer, preimage)) => {
-            state.signing.in_flight.insert(request_id, stream);
-            vec![Effect::Sign {
-                request_id,
-                signer,
-                plain,
-                preimage,
-            }]
-        }
+    match prepare_local(state, publication) {
+        Ok((plain, _)) => hand_out(state, request_id, stream, plain),
         Err(rejection) => rejected(
             state,
             request_id,
@@ -380,13 +388,54 @@ pub(super) fn handle_publish_local(
     }
 }
 
+/// Hand the numbered message of `request_id` out to be signed, and keep it
+/// until its signature comes back.
+fn hand_out(
+    state: &mut NodeState,
+    request_id: u64,
+    stream: StreamKey,
+    plain: PlainMessage,
+) -> Vec<Effect> {
+    let signed_by = state.signer_for(plain.publisher_id.as_public_key());
+    let Some((signer, preimage)) = signed_by
+        .map(Arc::clone)
+        .zip(state.profile.message_preimage(&plain))
+    else {
+        // The signer was there when the message was numbered and the
+        // node's keys do not change while it runs, and the one message
+        // with no signature input is on a topic that is no identifier.
+        let rejection = match signed_by {
+            None => PublishRejection::NoLocalKey,
+            Some(_) => DropCause::MalformedForProfile.into(),
+        };
+        return rejected(
+            state,
+            request_id,
+            &stream.topic,
+            &stream.publisher,
+            rejection,
+        );
+    };
+    state.signing.in_flight.insert(request_id, (stream, plain));
+    vec![Effect::Sign {
+        request_id,
+        signer,
+        preimage,
+    }]
+}
+
 /// Transition for
 /// [`Event::PublicationSigned`](crate::event::Event::PublicationSigned):
 /// the signature of a local publication the shell signed came back.
-/// The message is published as a publication signed in the transition
-/// would have been, and the request answered; `None` says that signing
-/// failed, and the request is refused. Then the publications that waited
-/// on the stream are taken up in the order they came, until one is being
+///
+/// `None` says that signing failed, and the request is refused. Otherwise
+/// the stream's next number is read again ([`Signing`]): if it is still
+/// the message's, the message is published as a publication signed in the
+/// transition would have been, its signature verified with the rest, and
+/// the request answered; if the stream moved on, the message is numbered
+/// anew and handed out to be signed again; if the stream can no longer be
+/// numbered, the request is refused. Then the publications that waited on
+/// the stream are taken up in the order they came, until one is being
 /// signed again.
 ///
 /// A signature for no publication being signed is let go: the node
@@ -394,29 +443,47 @@ pub(super) fn handle_publish_local(
 pub(super) fn handle_publication_signed(
     state: &mut NodeState,
     request_id: u64,
-    plain: PlainMessage,
     signature: Option<Signature>,
 ) -> Vec<Effect> {
-    let Some(stream) = state.signing.in_flight.remove(&request_id) else {
+    let Some((stream, mut plain)) = state.signing.in_flight.remove(&request_id) else {
         return Vec::new();
     };
-    let mut effects = match signature {
-        // The message the core numbered, as it was handed out: the stream
-        // is the one recorded for the request.
-        Some(signature)
-            if stream.topic == plain.topic && stream.publisher == plain.publisher_id =>
-        {
-            let signed = SignedMessage { plain, signature };
-            let hash = state.profile.message_hash(&signed.plain);
-            publish_and_answer(state, request_id, signed, hash)
-        }
-        _ => rejected(
+    let next = state
+        .recovery
+        .as_ref()
+        .ok_or(PublishRejection::UnsupportedProfile)
+        .and_then(|recovery| {
+            recovery
+                .next_publication(&stream)
+                .map_err(PublishRejection::Blocked)
+        });
+    let mut effects = match (signature, next) {
+        (None, _) => rejected(
             state,
             request_id,
             &stream.topic,
             &stream.publisher,
             PublishRejection::SigningFailed,
         ),
+        (Some(_), Err(rejection)) => rejected(
+            state,
+            request_id,
+            &stream.topic,
+            &stream.publisher,
+            rejection,
+        ),
+        (Some(signature), Ok((sequence, parent)))
+            if (sequence, &parent) == (plain.sequence, &plain.parent_hash) =>
+        {
+            let signed = SignedMessage { plain, signature };
+            let hash = state.profile.message_hash(&signed.plain);
+            publish_and_answer(state, request_id, signed, hash)
+        }
+        (Some(_), Ok((sequence, parent))) => {
+            plain.sequence = sequence;
+            plain.parent_hash = parent;
+            hand_out(state, request_id, stream.clone(), plain)
+        }
     };
     while !state.signing.busy(&stream) {
         let Some((next_id, next)) = state
