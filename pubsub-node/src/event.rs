@@ -104,6 +104,12 @@ pub enum Event {
     /// and refuses from then on a publisher they revoke; a node of the
     /// prototype profile ignores the event.
     TipView(Box<TipView>),
+    /// The inputs of the last epoch the node installed from the chain
+    /// before this process started, as its epoch store kept them. A node
+    /// of the CIP profile under the policy that freezes keeps them as the
+    /// base of frozen epochs and installs nothing from them; every other
+    /// node ignores them, in effect. Pushed by the shell at start.
+    LastChainEpoch(Box<EpochInputs>),
     /// How the chain reader is doing, pushed for every status a poll of
     /// the chain gives: a status that holds over many polls arrives at
     /// each of them, and is taken as the one status. A node of

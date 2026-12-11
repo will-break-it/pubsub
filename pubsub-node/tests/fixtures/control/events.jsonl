@@ -17,5 +17,7 @@
 {"event":"chain_conflict","cursor":33,"topic":"1111111111111111111111111111111111111111111111111111111111111111","publisher":"2222222222222222222222222222222222222222222222222222222222222222","sequence":1,"message":"9999999999999999999999999999999999999999999999999999999999999999","parent_claimed":null,"predecessors":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]}
 {"event":"equivocation","cursor":34,"topic":"1111111111111111111111111111111111111111111111111111111111111111","publisher":"2222222222222222222222222222222222222222222222222222222222222222","sequence":7,"first":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","second":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
 {"event":"catch_up_completed","cursor":35,"topic":"1111111111111111111111111111111111111111111111111111111111111111","epoch":12,"asked":3,"answered":2}
+{"event":"frozen_entered","cursor":36,"epoch":13,"snapshot_digest":"5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d","pinned":false}
+{"event":"frozen_left","cursor":37,"epoch":15}
 {"event":"lagged","missed":120}
-{"event":"unknown","cursor":36}
+{"event":"unknown","cursor":38}

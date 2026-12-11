@@ -67,6 +67,7 @@ use crate::topic::TopicId;
 
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
+pub(crate) use persist::{create_private_dir, sync_directory};
 pub use persist::{
     FilePersistence, MemoryPersistence, NoPersistence, PersistError, PersistOp,
     RecoveryPersistence, RestoredRecovery, StreamSnapshot, TrackerSnapshot,

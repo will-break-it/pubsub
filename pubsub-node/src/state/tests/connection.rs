@@ -232,7 +232,8 @@ fn sent_action(effect: &Effect) -> Option<(&PeerId, &ConnectionAction)> {
         | Effect::Notify(_)
         | Effect::PublishOutcome { .. }
         | Effect::Persist(_)
-        | Effect::Sign { .. } => None,
+        | Effect::Sign { .. }
+        | Effect::KeepEpoch(_) => None,
     }
 }
 

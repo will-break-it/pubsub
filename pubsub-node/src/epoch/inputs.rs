@@ -371,6 +371,11 @@ pub enum DegradedPolicy {
     Hold,
     /// Stop taking part at once.
     Stop,
+    /// Keep the topology of the epoch that ended, for a bounded time, and
+    /// then go on in frozen epochs derived from the last epoch the chain
+    /// gave ([`frozen`](super::frozen)) until the chain gives the next.
+    /// Outside the CIP, which forbids carrying a parameter value forward.
+    Freeze,
 }
 
 #[cfg(test)]

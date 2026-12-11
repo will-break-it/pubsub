@@ -61,11 +61,13 @@ use std::sync::Arc;
 use super::{handle_heartbeat, recovery, Effect, NodeState};
 use crate::chain::Slot;
 use crate::crypto::PublicKey;
+use crate::epoch::frozen::frozen_inputs;
 use crate::epoch::{
     ChainStatus, DegradedPolicy, EpochContext, EpochIndex, EpochInputs, Narrowings,
     RegistrySnapshot, TipNarrowing, TipView,
 };
 use crate::peer::PeerId;
+use crate::recovery::AppNotification;
 use crate::topic::TopicId;
 use crate::topic_registry::TopicEntry;
 
@@ -126,6 +128,21 @@ pub struct EpochConfig {
     /// the end of its epoch, it may go on with publication policies it
     /// cannot refresh.
     pub max_hold_epochs: u64,
+    /// The operator's pinned checkpoint, under [`DegradedPolicy::Freeze`]
+    /// only: the node installs nothing from the chain and runs frozen from
+    /// the pinned epoch's snapshot from its start.
+    pub pin: Option<EpochPin>,
+}
+
+/// A checkpoint the operator names: the last epoch whose snapshot is
+/// trusted, and that snapshot's digest. The shell finds the snapshot by
+/// its digest; the state reads the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochPin {
+    /// The pinned epoch.
+    pub epoch: EpochIndex,
+    /// The digest of its snapshot.
+    pub snapshot: [u8; 32],
 }
 
 impl Default for EpochConfig {
@@ -136,6 +153,7 @@ impl Default for EpochConfig {
             degraded_policy: DegradedPolicy::Hold,
             redial_interval_slots: 30,
             max_hold_epochs: 1,
+            pin: None,
         }
     }
 }
@@ -188,6 +206,24 @@ pub(crate) struct EpochState {
     unreadable: Option<EpochIndex>,
     /// What the chain reader last said of itself.
     chain: Option<ChainStatus>,
+    /// The last epoch the chain gave, with the narrowings it had come to:
+    /// the base of every frozen epoch. Installed in this process, or kept
+    /// from before it ([`EpochState::keep_base`]).
+    base: Option<EpochInputs>,
+    /// Whether the installed epoch is frozen, and since when: `Some`
+    /// exactly while it is.
+    frozen: Option<FrozenStatus>,
+}
+
+/// What the node reports of a frozen epoch it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrozenStatus {
+    /// The first frozen epoch of this stretch.
+    pub since_epoch: EpochIndex,
+    /// The digest of the snapshot the frozen epochs carry.
+    pub snapshot_digest: [u8; 32],
+    /// Whether that snapshot is the operator's pinned checkpoint.
+    pub pinned: bool,
 }
 
 /// What the node reports of its epoch.
@@ -212,6 +248,8 @@ pub struct EpochStatus {
     /// How the chain reader is doing, as it last said; `None` until it
     /// has.
     pub chain: Option<ChainStatus>,
+    /// Whether the epoch the node is in is frozen; `None` if it is not.
+    pub frozen: Option<FrozenStatus>,
 }
 
 /// Why a prepared epoch was not kept.
@@ -223,6 +261,9 @@ enum InputsRefusal {
     EmptyInterval,
     /// The node is in this epoch already, or in a later one.
     NotAhead,
+    /// The operator pinned a checkpoint: nothing from the chain is
+    /// installed.
+    Pinned,
 }
 
 impl InputsRefusal {
@@ -232,6 +273,7 @@ impl InputsRefusal {
             Self::WrongDeployment => "wrong_deployment",
             Self::EmptyInterval => "empty_slot_interval",
             Self::NotAhead => "epoch_not_ahead",
+            Self::Pinned => "pinned_checkpoint",
         }
     }
 }
@@ -262,7 +304,31 @@ impl EpochState {
             dial_passes: 0,
             unreadable: None,
             chain: None,
+            base: None,
+            frozen: None,
         }
+    }
+
+    /// Keep `base`, the inputs of an epoch the node installed from the
+    /// chain before it started, as the base of frozen epochs: used only
+    /// under [`DegradedPolicy::Freeze`], and only if the node has installed
+    /// no later epoch from the chain since.
+    pub(super) fn keep_base(&mut self, base: EpochInputs) {
+        if self
+            .base
+            .as_ref()
+            .is_none_or(|held| held.index < base.index)
+        {
+            self.base = Some(base);
+        }
+    }
+
+    /// The operator's pin, under the policy that freezes.
+    fn pin(&self) -> Option<EpochPin> {
+        self.config
+            .as_ref()
+            .filter(|config| config.degraded_policy == DegradedPolicy::Freeze)
+            .and_then(|config| config.pin)
     }
 
     /// Where the state's membership, topics and epoch come from.
@@ -297,6 +363,7 @@ impl EpochState {
                 EpochPhase::Idle | EpochPhase::Running | EpochPhase::Stopped { .. } => None,
             },
             chain: self.chain.clone(),
+            frozen: self.frozen,
         }
     }
 
@@ -441,11 +508,19 @@ fn refuse_inputs(state: &NodeState, inputs: &EpochInputs) -> Option<InputsRefusa
     if inputs.start_slot >= inputs.end_slot {
         return Some(InputsRefusal::EmptyInterval);
     }
-    let behind = state
-        .epoch_state
-        .current
-        .as_ref()
-        .is_some_and(|current| inputs.index <= current.index);
+    let engine = &state.epoch_state;
+    if engine.pin().is_some() {
+        return Some(InputsRefusal::Pinned);
+    }
+    // A frozen epoch is replaced by the chain's inputs for its own index
+    // as well as for a later one.
+    let behind = engine.current.as_ref().is_some_and(|current| {
+        if engine.frozen.is_some() {
+            inputs.index < current.index
+        } else {
+            inputs.index <= current.index
+        }
+    });
     behind.then_some(InputsRefusal::NotAhead)
 }
 
@@ -490,20 +565,28 @@ fn advance(state: &mut NodeState) -> Vec<Effect> {
                     installed = %index,
                 );
             }
-            let mut effects = install_epoch(state, *inputs);
+            let (dials, told) = install_epoch(state, *inputs, Origin::Chain);
             // An epoch installed after its end is under rule 2 at once:
-            // stopped, it asks nobody for a link.
-            overrun_or_stop(state);
-            if matches!(state.epoch_state.phase, EpochPhase::Stopped { .. }) {
-                effects.clear();
-            }
+            // stopped, it asks nobody for a link; frozen, it asks for the
+            // links of the frozen epoch.
+            let frozen = overrun_or_stop(state);
+            let stopped = matches!(state.epoch_state.phase, EpochPhase::Stopped { .. });
+            let mut effects = if frozen.is_none() && !stopped {
+                dials
+            } else {
+                Vec::new()
+            };
+            effects.extend(told);
             // What the install does to the node's streams the application
             // is told in either case.
             effects.extend(recovery::on_epoch_installed(state, index));
+            effects.extend(frozen.unwrap_or_default());
             return effects;
         }
     }
-    overrun_or_stop(state);
+    if let Some(effects) = overrun_or_stop(state) {
+        return effects;
+    }
     let engine = &mut state.epoch_state;
     if engine.in_epoch() && now >= engine.next_dial {
         engine.schedule_next_dial();
@@ -539,6 +622,101 @@ fn tell_unverifiable_schemes(state: &mut NodeState) {
     }
 }
 
+/// Whether the engine's policy is to freeze.
+fn freezes(engine: &EpochState) -> bool {
+    engine
+        .config
+        .as_ref()
+        .is_some_and(|config| config.degraded_policy == DegradedPolicy::Freeze)
+}
+
+/// Where the inputs of an install come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// The chain reader prepared them.
+    Chain,
+    /// They are a frozen epoch's, derived from the base.
+    Frozen {
+        /// Whether the base is the operator's pinned checkpoint.
+        pinned: bool,
+    },
+}
+
+/// Install `inputs` ([`install_epoch_parts`]) and say what changed of the
+/// node's frozen-snapshot mode. Returns the effects of the epoch's first
+/// dial pass, then those that tell: an install from the chain is kept as
+/// the base of frozen epochs ([`Effect::KeepEpoch`]), and entering or
+/// leaving frozen-snapshot mode is told to the application.
+fn install_epoch(
+    state: &mut NodeState,
+    inputs: EpochInputs,
+    origin: Origin,
+) -> (Vec<Effect>, Vec<Effect>) {
+    let (index, start_slot, end_slot) = (inputs.index, inputs.start_slot, inputs.end_slot);
+    let (eta, snapshot) = (inputs.eta, Arc::clone(&inputs.snapshot));
+    let dials = install_epoch_parts(state, inputs, matches!(origin, Origin::Frozen { .. }));
+    let engine = &mut state.epoch_state;
+    let digest = snapshot.digest;
+    let mut told = Vec::new();
+    match origin {
+        Origin::Chain => {
+            let narrowings = engine
+                .narrowings
+                .get(&index)
+                .map(Arc::clone)
+                .unwrap_or_default();
+            let base = EpochInputs {
+                index,
+                start_slot,
+                end_slot,
+                eta,
+                snapshot,
+                narrowings,
+            };
+            if engine.frozen.take().is_some() {
+                tracing::warn!(
+                    target: "pubsub_node::node",
+                    event = "frozen_left",
+                    self_id = %state.self_id,
+                    epoch = %index,
+                );
+                told.push(Effect::Notify(AppNotification::FrozenLeft { epoch: index }));
+            }
+            // Only a node that may freeze has a use for its base after a
+            // restart.
+            if freezes(engine) {
+                told.push(Effect::KeepEpoch(Box::new(base.clone())));
+            }
+            engine.base = Some(base);
+        }
+        Origin::Frozen { pinned } => {
+            let since_epoch = engine.frozen.map_or(index, |frozen| frozen.since_epoch);
+            let entering = engine.frozen.is_none();
+            engine.frozen = Some(FrozenStatus {
+                since_epoch,
+                snapshot_digest: digest,
+                pinned,
+            });
+            if entering {
+                tracing::warn!(
+                    target: "pubsub_node::node",
+                    event = "frozen_entered",
+                    self_id = %state.self_id,
+                    epoch = %index,
+                    snapshot_digest = %hex::encode(digest),
+                    pinned,
+                );
+                told.push(Effect::Notify(AppNotification::FrozenEntered {
+                    epoch: index,
+                    snapshot_digest: digest,
+                    pinned,
+                }));
+            }
+        }
+    }
+    (dials, told)
+}
+
 /// Put the node in the epoch of `inputs`. In this order:
 ///
 /// 1. The links, the admissions granted, the refusals received and the
@@ -563,7 +741,7 @@ fn tell_unverifiable_schemes(state: &mut NodeState) {
 /// 7. The dial retries are scheduled from the current slot.
 /// 8. The first dial pass of the epoch is made; its requests are the
 ///    effects.
-fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
+fn install_epoch_parts(state: &mut NodeState, inputs: EpochInputs, frozen: bool) -> Vec<Effect> {
     // Taken apart by name, so that a part added later cannot be left out.
     let EpochInputs {
         index,
@@ -633,6 +811,7 @@ fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
         snapshot_digest = %hex::encode(snapshot.digest),
         topics = state.registered_topics.len(),
         subscriptions = state.subscriptions.len(),
+        frozen,
     );
 
     let engine = &mut state.epoch_state;
@@ -667,24 +846,39 @@ fn install_epoch(state: &mut NodeState, inputs: EpochInputs) -> Vec<Effect> {
 /// that was running goes on in the ended epoch, under its index and with
 /// its topology, and reports how long it has done so.
 ///
+/// Under [`DegradedPolicy::Freeze`] a node that would stop for an
+/// unreadable epoch or a hold that ran out installs a frozen epoch instead
+/// ([`freeze`]), and so does one whose frozen epoch has ended. A node with
+/// no epoch installed that holds a base, kept from before it started,
+/// freezes once the hold of that base would have run out, and at once if
+/// the base is the operator's pinned checkpoint. Returns the effects of a
+/// frozen install, `None` if there was none.
+///
 /// Nothing changes before the end slot, nor for a node that is not in an
-/// epoch.
-fn overrun_or_stop(state: &mut NodeState) {
+/// epoch and holds no base.
+fn overrun_or_stop(state: &mut NodeState) -> Option<Vec<Effect>> {
     let engine = &mut state.epoch_state;
-    let (Some(config), Some(current)) = (engine.config.as_ref(), engine.current.as_ref()) else {
-        return;
-    };
+    let config = engine.config.as_ref()?;
+    let freezes = config.degraded_policy == DegradedPolicy::Freeze;
     let now = engine.now;
-    if !engine.in_epoch() || now < current.end_slot {
-        return;
+    let Some(current) = engine.current.as_ref() else {
+        // A node that installed nothing in this process: only a base kept
+        // from before can make it freeze.
+        let base = engine.base.as_ref().filter(|_| freezes)?;
+        let due = engine.pin().is_some()
+            || hold_until(config, base.start_slot, base.end_slot)
+                .is_some_and(|until| now.0 >= until);
+        return due.then(|| freeze(state)).flatten();
+    };
+    if engine.frozen.is_some() {
+        return (now >= current.end_slot && engine.in_epoch())
+            .then(|| freeze(state))
+            .flatten();
     }
-    // The slot from which the ended epoch is no longer kept. One that the
-    // slots cannot express is never reached.
-    let length = current.end_slot.0.saturating_sub(current.start_slot.0);
-    let hold_until = config
-        .max_hold_epochs
-        .checked_mul(length)
-        .and_then(|hold| current.end_slot.0.checked_add(hold));
+    if !engine.in_epoch() || now < current.end_slot {
+        return None;
+    }
+    let hold_until = hold_until(config, current.start_slot, current.end_slot);
     let cause = if engine.unreadable.is_some_and(|epoch| epoch > current.index) {
         Some("next_epoch_unreadable")
     } else if config.degraded_policy == DegradedPolicy::Stop {
@@ -695,6 +889,7 @@ fn overrun_or_stop(state: &mut NodeState) {
         None
     };
     match cause {
+        Some(_) if freezes => return freeze(state),
         Some(cause) => stop(state, cause),
         None => {
             if engine.phase == EpochPhase::Running {
@@ -711,6 +906,51 @@ fn overrun_or_stop(state: &mut NodeState) {
             }
         }
     }
+    None
+}
+
+/// The slot from which an epoch with these slots that ended is no longer
+/// kept. `None` for one that the slots cannot express, which is never
+/// reached.
+fn hold_until(config: &EpochConfig, start: Slot, end: Slot) -> Option<u64> {
+    let length = end.0.saturating_sub(start.0);
+    config
+        .max_hold_epochs
+        .checked_mul(length)
+        .and_then(|hold| end.0.checked_add(hold))
+}
+
+/// Install the frozen epoch the clock is in, derived from the base: the
+/// index the base snapshot's schedule gives the current slot, and never
+/// one before the base or before an epoch the node installed. The
+/// narrowings in force are carried. Returns the install's effects, and
+/// the notification if the node enters frozen-snapshot mode here; `None`,
+/// and the node stops, if the schedule cannot place the epoch.
+fn freeze(state: &mut NodeState) -> Option<Vec<Effect>> {
+    let engine = &state.epoch_state;
+    let base = engine.base.as_ref()?;
+    let floor = engine
+        .current
+        .as_ref()
+        .and_then(|current| current.index.checked_next())
+        .map_or(base.index, |next| next.max(base.index));
+    let at_clock = base.snapshot.schedule.epoch_at(engine.now);
+    let index = at_clock.map_or(floor, |index| index.max(floor));
+    let narrowings = engine
+        .current
+        .as_ref()
+        .and_then(|current| engine.narrowings.get(&current.index))
+        .map_or_else(|| Arc::clone(&base.narrowings), Arc::clone);
+    let pinned = engine.pin().is_some();
+    let Some(inputs) = frozen_inputs(base, index, narrowings) else {
+        stop(state, "frozen_epoch_unplaceable");
+        return Some(Vec::new());
+    };
+    let (dials, told) = install_epoch(state, inputs, Origin::Frozen { pinned });
+    let mut effects = dials;
+    effects.extend(told);
+    effects.extend(recovery::on_epoch_installed(state, index));
+    Some(effects)
 }
 
 /// Stop taking part: the links in both directions are cleared and the
@@ -784,13 +1024,58 @@ pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effe
         epochs = taken,
         ignored = view.narrowings.len().saturating_sub(taken),
     );
+    // The narrowings of the epoch the chain gave last go with it into
+    // frozen epochs, so the base is kept again with them.
+    let mut kept = Vec::new();
+    if narrowed && engine.frozen.is_none() && freezes(engine) {
+        if let (Some(base), Some(index)) = (engine.base.as_mut(), current) {
+            if let Some(narrowings) = engine
+                .narrowings
+                .get(&index)
+                .filter(|_| base.index == index)
+            {
+                base.narrowings = Arc::clone(narrowings);
+                kept.push(Effect::KeepEpoch(Box::new(base.clone())));
+            }
+        }
+    }
     // A publisher the current epoch's narrowings no longer permit has
     // lost its standing: the node stops asking for what its streams miss.
     if narrowed {
-        recovery::on_authorisation_changed(state)
-    } else {
-        Vec::new()
+        kept.extend(recovery::on_authorisation_changed(state));
     }
+    kept
+}
+
+/// Transition for the inputs of an epoch the node installed from the
+/// chain before it started ([`EpochState::keep_base`]): kept as the base
+/// of frozen epochs. Nothing is installed here: the node freezes on it at
+/// the clock's next slot, if its hold has run out by then or it is pinned
+/// ([`advance`]), so the frozen epoch is the one the clock is in, never
+/// one placed by the slot the node had before the clock told it any.
+pub(super) fn handle_last_chain_epoch(
+    state: &mut NodeState,
+    inputs: Box<EpochInputs>,
+) -> Vec<Effect> {
+    if refuse_kept(state, &inputs) {
+        tracing::warn!(
+            target: "pubsub_node::node",
+            event = "epoch_inputs_dropped",
+            cause = "wrong_deployment",
+            self_id = %state.self_id,
+            epoch = %inputs.index,
+        );
+        return Vec::new();
+    }
+    state.epoch_state.keep_base(*inputs);
+    Vec::new()
+}
+
+/// Whether kept inputs are of another deployment than the node's, or of an
+/// epoch with no slot.
+fn refuse_kept(state: &NodeState, inputs: &EpochInputs) -> bool {
+    state.profile.deployment() != Some(&inputs.snapshot.deployment)
+        || inputs.start_slot >= inputs.end_slot
 }
 
 /// Transition for the chain reader's status. It is kept for what the node

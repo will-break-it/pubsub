@@ -618,6 +618,17 @@ pub struct EpochLine {
     pub snapshot_digest: Hex32,
 }
 
+/// What a node in frozen-snapshot mode reports of it. The snapshot is
+/// the epoch's own ([`EpochLine::snapshot_digest`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenView {
+    /// The first frozen epoch of the run the node is in.
+    pub since_epoch: u64,
+    /// Whether the node runs on a pinned checkpoint and takes nothing
+    /// from the chain.
+    pub pinned: bool,
+}
+
 /// One link of a node on a topic.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkView {
@@ -690,6 +701,9 @@ pub struct StatusView {
     /// For how many slots the node has kept an epoch that ended; stated
     /// in the phase `overrun` only.
     pub overrun_slots: Option<u64>,
+    /// Whether the node's epoch is a frozen one, derived from the last
+    /// epoch the chain gave; `null` on an epoch of the chain.
+    pub frozen: Option<FrozenView>,
     /// How the chain reader is doing, once it has said.
     pub chain: Option<ChainView>,
     /// The height of the last confirmed block the reader took in, while
@@ -940,6 +954,26 @@ pub enum StreamEvent {
         /// How many of them answered.
         answered: u8,
     },
+    /// The node entered frozen-snapshot mode. About the node: told on
+    /// every stream, whatever topics it asked for.
+    FrozenEntered {
+        /// The notification's cursor.
+        cursor: u64,
+        /// The frozen epoch installed.
+        epoch: u64,
+        /// The digest of the snapshot the frozen epochs carry.
+        snapshot_digest: Hex32,
+        /// Whether that snapshot is the operator's pinned checkpoint.
+        pinned: bool,
+    },
+    /// The node left frozen-snapshot mode: it installed an epoch the
+    /// chain gave. Told on every stream.
+    FrozenLeft {
+        /// The notification's cursor.
+        cursor: u64,
+        /// The epoch installed.
+        epoch: u64,
+    },
     /// The subscriber read more slowly than the node told: this many
     /// notifications were let go before it came for them. The stream
     /// goes on with the oldest the node still keeps.
@@ -968,6 +1002,8 @@ impl StreamEvent {
             | Self::ChainConflict { cursor, .. }
             | Self::Equivocation { cursor, .. }
             | Self::CatchUpCompleted { cursor, .. }
+            | Self::FrozenEntered { cursor, .. }
+            | Self::FrozenLeft { cursor, .. }
             | Self::Unknown { cursor } => Some(*cursor),
         }
     }

@@ -11,6 +11,7 @@
 //! | `messages --topic T --publisher K [--first N] [--last M]` | `{"messages":[<CBOR hex>,…],"next":<N or null>}`: the stream's messages the node holds, at most 64; `next` is where the rest begins |
 //! | `equivocation --topic T --publisher K --sequence N` | `{"evidence":{"first_hex","second_hex"} or null}`: the two messages the node holds at `N` |
 //! | `shutdown` | nothing: the node stops |
+//! | `snapshot export --out F [--epoch N]` | `{"epoch","snapshot_digest"}`: the kept epoch written to `F`, read from the data directory of `--config`'s node, which need not run |
 //!
 //! The node is named by `--socket unix:<path>` or `--socket tcp:<address>`
 //! (with `--token-file`), or by `--config <node.toml>`, whose `[control]`
@@ -37,6 +38,8 @@ use serde::Serialize;
 use super::{EXIT_FAILURE, EXIT_OK, EXIT_REFUSED, EXIT_TIMEOUT, EXIT_USAGE};
 use crate::config::{self, ControlAddr};
 use crate::control::{ClientError, ControlClient, PhaseView};
+use crate::epoch::EpochIndex;
+use crate::runtime::epoch_store::{EpochStore, EPOCHS_DIR};
 
 /// The arguments of `ctl`.
 #[derive(clap::Args, Clone, Debug)]
@@ -161,6 +164,29 @@ pub enum CtlCommand {
     },
     /// Ask the node to stop.
     Shutdown,
+    /// The epochs a node under `epoch.degraded_policy = "freeze"` keeps,
+    /// read from its data directory; the node need not run. Takes
+    /// `--config`.
+    Snapshot {
+        /// What to do with them.
+        #[command(subcommand)]
+        op: SnapshotCommand,
+    },
+}
+
+/// What `ctl snapshot` does.
+#[derive(clap::Subcommand, Clone, Debug)]
+pub enum SnapshotCommand {
+    /// Write a kept epoch to a file that `run --import-snapshot` takes;
+    /// prints `{"epoch":…,"snapshot_digest":…}`.
+    Export {
+        /// The file to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// The epoch to write; the greatest kept if not given.
+        #[arg(long)]
+        epoch: Option<u64>,
+    },
 }
 
 /// Why `ctl` did not do what it was asked.
@@ -234,6 +260,53 @@ pub fn run(args: &CtlArgs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             error.exit_code()
         }
     }
+}
+
+/// `ctl snapshot export`: the kept epoch, from the data directory the
+/// configuration names, written to `file`.
+fn export_snapshot(
+    args: &CtlArgs,
+    file: &std::path::Path,
+    epoch: Option<u64>,
+    out: &mut dyn Write,
+) -> Result<(), CtlError> {
+    let Some(path) = &args.config else {
+        return Err(CtlError::Usage(
+            "snapshot export reads the node's data directory: name the node with --config"
+                .to_owned(),
+        ));
+    };
+    let config = config::load(path).map_err(|error| CtlError::Usage(without_path(error)))?;
+    let deployment = crate::DeploymentId::from_script_hash(config.deployment.parameter_script_hash);
+    let store = EpochStore::at(&config.node.data_dir.join(EPOCHS_DIR));
+    let wanted = epoch.map(EpochIndex::new);
+    let (index, bytes) = store
+        .export(wanted, &deployment)
+        .map_err(|error| {
+            CtlError::Usage(format!("the kept epochs cannot be read ({})", error.kind()))
+        })?
+        .ok_or_else(|| {
+            CtlError::Usage(match wanted {
+                Some(_) => "the data directory keeps no sound file of that epoch".to_owned(),
+                None => "the data directory keeps no sound epoch file".to_owned(),
+            })
+        })?;
+    let digest = crate::runtime::epoch_store::decode_epoch_file(&bytes)
+        .map(|inputs| inputs.snapshot.digest)
+        .ok_or_else(|| CtlError::Usage("the kept epoch does not read back".to_owned()))?;
+    std::fs::write(file, &bytes).map_err(|error| {
+        CtlError::Usage(format!(
+            "--out: the file cannot be written ({})",
+            error.kind()
+        ))
+    })?;
+    print(
+        out,
+        &serde_json::json!({
+            "epoch": index.get(),
+            "snapshot_digest": hex::encode(digest),
+        }),
+    )
 }
 
 /// Where the node listens, and the token file of a TCP interface.
@@ -373,6 +446,9 @@ const RETRIED: [&str; 2] = ["catch_up_pending", "not_participating"];
 
 async fn ctl(args: &CtlArgs, out: &mut dyn Write) -> Result<(), CtlError> {
     match &args.op {
+        CtlCommand::Snapshot {
+            op: SnapshotCommand::Export { out: file, epoch },
+        } => export_snapshot(args, file, *epoch, out),
         CtlCommand::Status { watch: false } => {
             let status = connect(args).await?.status().await?;
             print(out, &status)

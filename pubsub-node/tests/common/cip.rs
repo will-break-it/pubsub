@@ -36,7 +36,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -275,6 +275,67 @@ impl ChainSource for SharedMemory {
     }
 }
 
+/// A reader's chain that the test can take away: while `down` holds,
+/// every read but the clock's is unavailable, as an indexer that does not
+/// answer. The chain itself goes on.
+struct Outage {
+    inner: Box<dyn ChainSource>,
+    down: Arc<AtomicBool>,
+}
+
+impl Outage {
+    fn up(&self) -> Result<(), ChainError> {
+        if self.down.load(Ordering::SeqCst) {
+            Err(ChainError::Unavailable("the chain is away".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ChainSource for Outage {
+    fn network(&self) -> NetworkKind {
+        self.inner.network()
+    }
+
+    fn clock_anchor(&mut self) -> Result<ClockAnchor, ChainError> {
+        self.inner.clock_anchor()
+    }
+
+    fn tip(&mut self) -> Result<BlockRef, ChainError> {
+        self.up()?;
+        self.inner.tip()
+    }
+
+    fn block_at(&mut self, height: u64) -> Result<BlockRef, ChainError> {
+        self.up()?;
+        self.inner.block_at(height)
+    }
+
+    fn transactions(
+        &mut self,
+        watched: &[Hash28],
+        after: u64,
+        upto: u64,
+    ) -> Result<Vec<ChainTx>, ChainError> {
+        self.up()?;
+        self.inner.transactions(watched, after, upto)
+    }
+
+    fn beacon_mismatch(
+        &mut self,
+        beacon: &pubsub_node::chain::BeaconSource,
+    ) -> Result<Option<String>, ChainError> {
+        self.up()?;
+        self.inner.beacon_mismatch(beacon)
+    }
+
+    fn ensure_block_after(&mut self, slot: Slot) -> Result<(), ChainError> {
+        self.up()?;
+        self.inner.ensure_block_after(slot)
+    }
+}
+
 /// The one chain of a world.
 enum Chain {
     Devnet {
@@ -443,6 +504,22 @@ impl Told {
             })
     }
 
+    /// What the node told of frozen-snapshot mode, in order.
+    pub fn frozen(&self) -> Vec<AppNotification> {
+        self.0
+            .lock()
+            .expect("not poisoned")
+            .iter()
+            .filter(|notification| {
+                matches!(
+                    notification,
+                    AppNotification::FrozenEntered { .. } | AppNotification::FrozenLeft { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
     /// The hashes of those messages, in order.
     pub fn delivered_hashes(&self) -> Vec<MessageHash> {
         self.deliveries()
@@ -476,6 +553,8 @@ pub struct NodeOptions {
     pub local_signers: Vec<Arc<dyn Signer>>,
     /// The verifiers of the schemes beside Ed25519 the node verifies.
     pub scheme_verifiers: Vec<(pubsub_node::SignatureScheme, Arc<dyn pubsub_node::Verifier>)>,
+    /// The engine's settings.
+    pub epoch: EpochConfig,
 }
 
 impl Default for NodeOptions {
@@ -486,6 +565,7 @@ impl Default for NodeOptions {
             restored: RestoredRecovery::default(),
             local_signers: Vec::new(),
             scheme_verifiers: Vec::new(),
+            epoch: EpochConfig::default(),
         }
     }
 }
@@ -552,6 +632,8 @@ pub struct World {
     topic_output: Option<OutputRef>,
     /// The parameters [`World::deploy`] puts on the chain.
     parameters: ParametersDatum,
+    /// Whether the nodes' readers find the chain away.
+    chain_down: Arc<AtomicBool>,
 }
 
 impl World {
@@ -590,7 +672,14 @@ impl World {
             topic: None,
             topic_output: None,
             parameters,
+            chain_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// From now on every node's reader finds the chain away (`true`), or
+    /// back (`false`). The chain goes on making its blocks.
+    pub fn set_chain_away(&mut self, away: bool) {
+        self.chain_down.store(away, Ordering::SeqCst);
     }
 
     /// The height of the tip of a chain in memory.
@@ -760,6 +849,7 @@ impl World {
             restored,
             local_signers,
             scheme_verifiers,
+            epoch,
         } = options;
         let signer = Arc::new(signer(n));
         let id = identity(n);
@@ -782,7 +872,7 @@ impl World {
             verifier: Arc::new(Ed25519Verifier),
             strategies,
             fanout_strategy: Arc::new(ForwardToAll),
-            epoch: EpochConfig::default(),
+            epoch,
             recovery,
             notifications: Arc::new(Both(told.clone(), hub.clone())),
             population: PopulationRange::ANY,
@@ -794,7 +884,10 @@ impl World {
         .await
         .map_err(|error| error.to_string())?;
 
-        let mut source = self.chain.source(&self.wall);
+        let mut source: Box<dyn ChainSource> = Box::new(Outage {
+            inner: self.chain.source(&self.wall),
+            down: Arc::clone(&self.chain_down),
+        });
         let clock = SlotClock::new(source.clock_anchor().expect("the chain's anchor"))
             .expect("slots of a second");
         assert_eq!(clock, self.clock, "the chain's clock is the world's");

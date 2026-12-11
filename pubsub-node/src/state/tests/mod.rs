@@ -10,6 +10,7 @@
 mod apply_basics;
 mod cip_catch_up;
 mod cip_epoch;
+mod cip_epoch_frozen;
 mod cip_link;
 mod cip_message;
 mod cip_message_v2;
@@ -536,7 +537,8 @@ fn misbehaved(effects: &[Effect]) -> Vec<(PeerId, TopicId, &'static str)> {
             | Effect::Notify(_)
             | Effect::PublishOutcome { .. }
             | Effect::Persist(_)
-            | Effect::Sign { .. } => None,
+            | Effect::Sign { .. }
+            | Effect::KeepEpoch(_) => None,
         })
         .collect()
 }
@@ -551,7 +553,8 @@ fn severed_kinds(effects: &[Effect]) -> Vec<LinkKind> {
             | Effect::Notify(_)
             | Effect::PublishOutcome { .. }
             | Effect::Persist(_)
-            | Effect::Sign { .. } => None,
+            | Effect::Sign { .. }
+            | Effect::KeepEpoch(_) => None,
         })
         .collect()
 }

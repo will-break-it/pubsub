@@ -245,6 +245,16 @@ pub enum PersistError {
 pub trait RecoveryPersistence: Send + 'static {
     /// Make `op` durable. Returns when it is, or with why it is not.
     fn apply(&mut self, op: PersistOp) -> Result<(), PersistError>;
+
+    /// Keep the inputs of an epoch the node installed from the chain, the
+    /// base of frozen epochs after a restart ([`Effect::KeepEpoch`]).
+    /// They are not recovery state and are kept apart from it, if at all:
+    /// by default they are not.
+    ///
+    /// [`Effect::KeepEpoch`]: crate::state::Effect::KeepEpoch
+    fn keep_epoch(&mut self, _inputs: &crate::epoch::EpochInputs) -> Result<(), PersistError> {
+        Ok(())
+    }
 }
 
 /// Keeps nothing.
@@ -1054,7 +1064,7 @@ fn read_segment(bytes: &[u8]) -> (Vec<SignedMessage>, usize) {
 // ---- the file system ----------------------------------------------------------------------
 
 /// Create `dir` and its parents, mode 0700 on Unix, if it is not there.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -1089,7 +1099,7 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 
 /// Flush a directory's entries to the disk, so that a rename in it
 /// survives a crash. A no-op where directories cannot be opened as files.
-fn sync_directory(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()?;

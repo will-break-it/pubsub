@@ -116,6 +116,7 @@ fn a_node_before_its_first_epoch_reports_its_identity_and_the_idle_phase() {
             epoch: None,
             now_slot: Slot(0),
             overrun_slots: None,
+            frozen: None,
             chain: None,
             registered: false,
             topics: vec![],
@@ -251,6 +252,7 @@ fn the_status_of_a_node_on_a_topic_with_its_links_and_admissions() {
             }),
             now_slot: Slot(0),
             overrun_slots: None,
+            frozen: None,
             chain: None,
             registered: true,
             topics: vec![TopicStatus {

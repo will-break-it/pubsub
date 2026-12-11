@@ -365,7 +365,12 @@ pub fn derive_eta_ledger(
 }
 
 /// The bytes that are hashed into an epoch's randomness.
-fn eta_preimage(tag: &[u8], deployment: &Hash28, source_value: &[u8], e: EpochIndex) -> Vec<u8> {
+pub(super) fn eta_preimage(
+    tag: &[u8],
+    deployment: &Hash28,
+    source_value: &[u8],
+    e: EpochIndex,
+) -> Vec<u8> {
     let mut preimage = Vec::new();
     lp_into(&mut preimage, tag);
     lp_into(&mut preimage, deployment);
@@ -375,7 +380,7 @@ fn eta_preimage(tag: &[u8], deployment: &Hash28, source_value: &[u8], e: EpochIn
 }
 
 /// The SHA-256 of `preimage`, as an epoch's randomness.
-fn hash_to_randomness(preimage: &[u8]) -> EpochRandomness {
+pub(super) fn hash_to_randomness(preimage: &[u8]) -> EpochRandomness {
     let digest: [u8; 32] = Sha256::digest(preimage).into();
     EpochRandomness::from_bytes(&digest).expect("32 bytes are within a randomness's length")
 }

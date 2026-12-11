@@ -13,7 +13,9 @@ use std::sync::Arc;
 use common::procnet::{active_links, ProcNet};
 use pubsub_node::chain::DatumPolicy;
 use pubsub_node::config::DevnetClockKind;
-use pubsub_node::control::{ChainView, OriginView, PhaseView, SourceView, StatusView, StreamEvent};
+use pubsub_node::control::{
+    ChainView, Hex32, OriginView, PhaseView, SourceView, StatusView, StreamEvent,
+};
 use pubsub_node::devnet::{tx, DevnetSpec};
 use pubsub_node::epoch::EpochIndex;
 
@@ -722,6 +724,104 @@ async fn wall_clock_smoke() {
             .all(|status| status.epoch.as_ref().is_some_and(|line| line.index > epoch))
     })
     .await;
+}
+
+// ---- frozen-snapshot mode (WP43) ------------------------------------------------------
+
+/// Whether every running node is frozen in one epoch, with one randomness
+/// and the snapshot `digest`; that epoch, if so.
+fn one_frozen_epoch(all: &[Option<&StatusView>], digest: Hex32) -> Option<(u64, Vec<u8>)> {
+    let lines: BTreeSet<(u64, Vec<u8>)> = all
+        .iter()
+        .flatten()
+        .filter(|status| status.frozen.is_some() && status.phase == PhaseView::Running)
+        .filter_map(|status| status.epoch.as_ref())
+        .filter(|line| line.snapshot_digest == digest)
+        .map(|line| (line.index, line.eta.0.clone()))
+        .collect();
+    let running = all.iter().flatten().count();
+    let frozen = all
+        .iter()
+        .flatten()
+        .filter(|status| status.frozen.is_some())
+        .count();
+    match lines.into_iter().collect::<Vec<_>>().as_slice() {
+        [one] if frozen == running => Some(one.clone()),
+        _ => None,
+    }
+}
+
+// Under the policy that freezes, three node processes whose chain stops
+// making blocks go on at the end of their epoch in frozen epochs on its
+// snapshot, all in the same one, and deliver there. One restarted during
+// the freeze starts from the epoch it kept and is in the others' frozen
+// epoch again; across the next frozen boundary the three deliver still.
+// Once blocks are made again they return to the chain and deliver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn degraded_freeze() {
+    let mut net = ProcNet::create_on(DevnetSpec {
+        clock: DevnetClockKind::System,
+        slot_ms: 100,
+        epoch_slots: 40,
+        ..spec(3, 44)
+    });
+    for i in 0..3 {
+        net.freeze(i);
+    }
+    let topic = net.topic("t0");
+    net.start_all().await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let digest = net.statuses()[0]
+        .as_ref()
+        .and_then(|status| status.epoch.as_ref())
+        .expect("an epoch")
+        .snapshot_digest;
+
+    let stall = net.stall_chain();
+    net.await_status("every node frozen in one epoch", false, |all| {
+        one_frozen_epoch(all, digest).is_some()
+    })
+    .await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let mut two = net.stream(2, &[topic]).await;
+    let sent = net.publish(0, topic, b"frozen", None).await;
+    two.message(&mut net, sent.hash.0).await;
+
+    net.restart_in_place(1).await;
+    net.await_status(
+        "the restarted node is frozen with the others",
+        false,
+        |all| all[1].is_some() && one_frozen_epoch(all, digest).is_some(),
+    )
+    .await;
+    let (restarted_in, _) = one_frozen_epoch(
+        &net.statuses()
+            .iter()
+            .map(Option::as_ref)
+            .collect::<Vec<_>>(),
+        digest,
+    )
+    .expect("one frozen epoch");
+    net.await_status("the next frozen epoch", false, |all| {
+        one_frozen_epoch(all, digest).is_some_and(|(index, _)| index > restarted_in)
+    })
+    .await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let mut zero = net.stream(0, &[topic]).await;
+    let sent = net.publish(1, topic, b"after the restart", None).await;
+    zero.message(&mut net, sent.hash.0).await;
+
+    drop(stall);
+    net.await_status("every node back on the chain", false, |all| {
+        all.iter()
+            .flatten()
+            .all(|status| status.frozen.is_none() && status.phase == PhaseView::Running)
+    })
+    .await;
+    net.await_full_mesh(topic, &[0, 1, 2]).await;
+    let mut one = net.stream(1, &[topic]).await;
+    let sent = net.publish(2, topic, b"back on the chain", None).await;
+    one.message(&mut net, sent.hash.0).await;
 }
 
 // ---- recovery across processes (WP36) -------------------------------------------------

@@ -1219,6 +1219,19 @@ fn notification_of(event: &StreamEvent) -> AppNotification {
             asked: *asked,
             answered: *answered,
         },
+        StreamEvent::FrozenEntered {
+            epoch,
+            snapshot_digest,
+            pinned,
+            ..
+        } => AppNotification::FrozenEntered {
+            epoch: EpochIndex::new(*epoch),
+            snapshot_digest: snapshot_digest.0,
+            pinned: *pinned,
+        },
+        StreamEvent::FrozenLeft { epoch, .. } => AppNotification::FrozenLeft {
+            epoch: EpochIndex::new(*epoch),
+        },
         other @ (StreamEvent::Status { .. }
         | StreamEvent::Lagged { .. }
         | StreamEvent::Unknown { .. }) => panic!("no notification is told as {other:?}"),
@@ -1334,6 +1347,12 @@ fn any_status() -> impl Strategy<Value = StatusView> {
             proptest::option::of(chain),
             proptest::option::of(any::<u64>()),
             any::<bool>(),
+            proptest::option::of((any::<u64>(), any::<bool>()).prop_map(
+                |(since_epoch, pinned)| FrozenView {
+                    since_epoch,
+                    pinned,
+                },
+            )),
         ),
         proptest::collection::vec(any_topic_view(), 0..3),
         proptest::option::of(recovery),
@@ -1348,7 +1367,7 @@ fn any_status() -> impl Strategy<Value = StatusView> {
         .prop_map(
             |(
                 (node_id, phase, epoch, now_slot),
-                (overrun_slots, chain, horizon_height, registered),
+                (overrun_slots, chain, horizon_height, registered, frozen),
                 topics,
                 recovery,
                 (listen, connected_peers, caught_up, profile_digest, persistence_degraded),
@@ -1358,6 +1377,7 @@ fn any_status() -> impl Strategy<Value = StatusView> {
                 epoch,
                 now_slot,
                 overrun_slots,
+                frozen,
                 chain,
                 horizon_height,
                 registered,
@@ -1563,6 +1583,7 @@ fn core(phase: EpochPhase, chain: Option<ChainStatus>) -> CoreStatus {
         epoch: None,
         now_slot: crate::chain::Slot(0),
         overrun_slots: None,
+        frozen: None,
         chain,
         registered: false,
         topics: Vec::new(),

@@ -63,6 +63,9 @@ tags! {
 
     /// The epoch randomness of the deterministic test beacon.
     pub const BEACON_DETERMINISTIC_V1: &[u8] = b"pubsub/beacon/deterministic/v1";
+    /// The randomness of a frozen epoch, derived from the epoch's before it
+    /// (frozen-snapshot mode, outside the CIP).
+    pub const FROZEN_ETA_V1: &[u8] = b"pubsub/frozen-eta/v1";
     /// The identifier of a devnet transaction.
     pub const DEVNET_TX_V1: &[u8] = b"pubsub/devnet/tx/v1";
     /// The script hashes of a devnet deployment.
@@ -106,6 +109,7 @@ mod tests {
         ("BEACON_LEDGER_V1", "pubsub/beacon/ledger-nonce/v1"),
         ("SNAPSHOT_V2", "pubsub/snapshot/v2"),
         ("BEACON_DETERMINISTIC_V1", "pubsub/beacon/deterministic/v1"),
+        ("FROZEN_ETA_V1", "pubsub/frozen-eta/v1"),
         ("DEVNET_TX_V1", "pubsub/devnet/tx/v1"),
         ("DEVNET_SCRIPT_V1", "pubsub/devnet/script/v1"),
         ("DEVNET_OPERATOR_V1", "pubsub/devnet/operator/v1"),

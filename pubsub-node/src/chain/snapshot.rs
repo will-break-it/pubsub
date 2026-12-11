@@ -46,7 +46,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use super::datum::{DatumPolicy, NodeEntryState, TopicEntryState};
+use super::datum::{DatumPolicy, NodeEntryState, PendingChange, TopicEntryState};
 use super::index::RegistryView;
 use super::types::Slot;
 use crate::cip::lp::lp;
@@ -55,7 +55,7 @@ use crate::crypto::ed25519::parse_public_key;
 use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::PublicKey;
 use crate::epoch::inputs::{Narrowings, NodeRecord, RegistrySnapshot, TopicRecord};
-use crate::epoch::{EpochSchedule, ScheduleError};
+use crate::epoch::{EpochIndex, EpochSchedule, ScheduleError};
 use crate::profile::DeploymentId;
 use crate::topic::TopicId;
 use crate::topic_registry::PublicationPolicy;
@@ -190,9 +190,173 @@ pub fn snapshot_digest(snapshot: &RegistrySnapshot) -> Option<[u8; 32]> {
     Some(hash.finalize().into())
 }
 
-/// Where the bytes of the layout go: into the hash, and in the tests into a
-/// vector. The digest is over a snapshot's whole content, and a copy of that
-/// content in memory is not needed to hash it.
+/// The layout of `snapshot`, the bytes its digest is taken over: the whole
+/// snapshot but its digest, in a form [`snapshot_from_layout`] reads back.
+/// A node keeps the snapshot of its last chain epoch in it (ADR 0066).
+/// `None` when the snapshot has no layout, as for [`snapshot_digest`].
+#[must_use]
+pub fn snapshot_layout(snapshot: &RegistrySnapshot) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    write_layout(snapshot, &mut out)?;
+    Some(out)
+}
+
+/// The snapshot whose layout `bytes` are, with its digest computed: the
+/// inverse of [`snapshot_layout`]. `None` for bytes that are not the whole
+/// of one layout: another version's tag, a list out of ascending order or
+/// with a key twice, a byte for an alternative that is neither, a schedule
+/// the epoch rules refuse, a scheme identifier no scheme has, or bytes
+/// left over.
+///
+/// A publisher whose scheme is Ed25519 is not stated in the topic's
+/// schemes, as the chain reader states none (`TopicRecord::schemes`).
+#[must_use]
+pub fn snapshot_from_layout(bytes: &[u8]) -> Option<RegistrySnapshot> {
+    let mut read = Layout(bytes);
+    if read.take(SNAPSHOT_V2.len() + 4)? != lp(SNAPSHOT_V2).as_slice() {
+        return None;
+    }
+    let deployment = DeploymentId::from_script_hash(read.array()?);
+    let cutoff = Slot(read.u64()?);
+    let t_epoch = read.u64()?;
+    let anchor_epoch = EpochIndex::new(read.u64()?);
+    let anchor_slot = Slot(read.u64()?);
+    let pending = if read.choice()? {
+        Some(PendingChange {
+            t_epoch: read.u64()?,
+            effective_from: EpochIndex::new(read.u64()?),
+        })
+    } else {
+        None
+    };
+    let schedule = EpochSchedule::new(anchor_epoch, anchor_slot, t_epoch, pending).ok()?;
+
+    let mut nodes = BTreeMap::new();
+    let mut last_key: Option<[u8; 32]> = None;
+    for _ in 0..read.count()? {
+        let key: [u8; 32] = read.array()?;
+        ascending(&mut last_key, key)?;
+        let active = !read.choice()?;
+        let mut topics = std::collections::BTreeSet::new();
+        let mut last_topic = None;
+        for _ in 0..read.count()? {
+            let topic: [u8; 32] = read.array()?;
+            ascending(&mut last_topic, topic)?;
+            topics.insert(TopicId::from_id(topic));
+        }
+        nodes.insert(PublicKey::new(key.to_vec()), NodeRecord { active, topics });
+    }
+
+    let mut topics = BTreeMap::new();
+    let mut last_topic = None;
+    for _ in 0..read.count()? {
+        let topic: [u8; 32] = read.array()?;
+        ascending(&mut last_topic, topic)?;
+        let mut schemes = BTreeMap::new();
+        let policy = if read.choice()? {
+            let mut publishers = std::collections::BTreeSet::new();
+            let mut last_publisher = None;
+            for _ in 0..read.count()? {
+                let scheme = SignatureScheme::from_alg_id(u64::from(read.u16()?))?;
+                let publisher: [u8; 32] = read.array()?;
+                ascending(&mut last_publisher, publisher)?;
+                let publisher = PublicKey::new(publisher.to_vec());
+                if scheme != SignatureScheme::Ed25519 {
+                    schemes.insert(publisher.clone(), scheme);
+                }
+                publishers.insert(publisher);
+            }
+            PublicationPolicy::Restricted(publishers)
+        } else {
+            PublicationPolicy::Open
+        };
+        let retention = read.u64()?;
+        let ends_at = if read.choice()? {
+            Some(EpochIndex::new(read.u64()?))
+        } else {
+            None
+        };
+        topics.insert(
+            TopicId::from_id(topic),
+            TopicRecord {
+                policy,
+                retention,
+                ends_at,
+                schemes,
+            },
+        );
+    }
+    if !read.0.is_empty() {
+        return None;
+    }
+    with_digest(RegistrySnapshot {
+        deployment,
+        cutoff,
+        schedule,
+        nodes,
+        topics,
+        digest: [0; 32],
+    })
+    .ok()
+}
+
+/// Keeps `next` as the last of a list, or `None` if it is not after the
+/// one before: the layout writes each list ascending, with no key twice.
+fn ascending(last: &mut Option<[u8; 32]>, next: [u8; 32]) -> Option<()> {
+    if last.is_some_and(|last| last >= next) {
+        return None;
+    }
+    *last = Some(next);
+    Some(())
+}
+
+/// The layout not yet read.
+struct Layout<'a>(&'a [u8]);
+
+impl<'a> Layout<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Some(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_be_bytes)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.array().map(u16::from_be_bytes)
+    }
+
+    /// A list's count. Each element of every list takes at least one byte,
+    /// so a count above the bytes left is refused before anything is read
+    /// for it.
+    fn count(&mut self) -> Option<usize> {
+        let count = usize::try_from(u32::from_be_bytes(self.array()?)).ok()?;
+        (count <= self.0.len()).then_some(count)
+    }
+
+    /// The byte of an alternative: `false` for the first, `true` for the
+    /// second.
+    fn choice(&mut self) -> Option<bool> {
+        match self.take(1)? {
+            [FIRST] => Some(false),
+            [SECOND] => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// Where the bytes of the layout go: into the hash, or into a vector. The
+/// digest is over a snapshot's whole content, and a copy of that content
+/// in memory is not needed to hash it.
 trait Sink {
     fn put(&mut self, bytes: &[u8]);
 }
@@ -200,6 +364,12 @@ trait Sink {
 impl Sink for Sha256 {
     fn put(&mut self, bytes: &[u8]) {
         self.update(bytes);
+    }
+}
+
+impl Sink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
     }
 }
 
@@ -338,8 +508,8 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        build_snapshot, count, publication_policy, publisher_schemes, snapshot_digest, with_digest,
-        write_layout, NarrowingAccumulator, Sink, SnapshotError,
+        build_snapshot, count, publication_policy, publisher_schemes, snapshot_digest,
+        snapshot_from_layout, snapshot_layout, with_digest, NarrowingAccumulator, SnapshotError,
     };
     use crate::chain::{
         encode_node, encode_parameters, encode_topic, Authority, BeaconSource, ChainTx, CipRules,
@@ -361,17 +531,9 @@ mod tests {
     use crate::topic::TopicId;
     use crate::topic_registry::{OpenRule, PublicationPolicy};
 
-    impl Sink for Vec<u8> {
-        fn put(&mut self, bytes: &[u8]) {
-            self.extend_from_slice(bytes);
-        }
-    }
-
     /// The bytes the digest of `snapshot` is taken over.
     fn preimage(snapshot: &RegistrySnapshot) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        write_layout(snapshot, &mut out)?;
-        Some(out)
+        snapshot_layout(snapshot)
     }
 
     fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -686,6 +848,72 @@ mod tests {
         assert_eq!(
             snapshot_digest(&snapshot).map(|digest| digest.to_vec()),
             Some(unhex(ONE_NODE_DIGEST))
+        );
+    }
+
+    // A layout that is not one a snapshot writes: each list out of order or
+    // with an element twice, a byte for an alternative that is neither, a
+    // count beyond the bytes, another version's tag, a scheme no scheme
+    // has, and a schedule the epoch rules refuse.
+    #[test]
+    fn a_layout_no_snapshot_writes_reads_as_none() {
+        let one_node = unhex(ONE_NODE_PREIMAGE);
+        assert!(snapshot_from_layout(&one_node).is_some());
+        let at = |offset: usize, bytes: &[u8]| {
+            let mut changed = one_node.clone();
+            changed[offset..offset + bytes.len()].copy_from_slice(bytes);
+            changed
+        };
+        // The offsets in the one-node layout: the tag 0, the deployment 22,
+        // the cutoff 50, t_epoch 58, anchor epoch 66, anchor slot 74, the
+        // pending byte 82, the node count 83, the key 87, active 119, the
+        // topic count 120, the topic 124, the topic-entry count 156.
+        assert_eq!(snapshot_from_layout(&at(21, b"3")), None, "another tag");
+        assert_eq!(snapshot_from_layout(&at(58, &[0; 8])), None, "t_epoch 0");
+        assert_eq!(snapshot_from_layout(&at(82, &[2])), None, "pending byte 2");
+        assert_eq!(snapshot_from_layout(&at(119, &[2])), None, "active byte 2");
+        assert_eq!(
+            snapshot_from_layout(&at(83, &[0, 0, 0, 2])),
+            None,
+            "two nodes, one written"
+        );
+        assert_eq!(
+            snapshot_from_layout(&at(83, &[0xff; 4])),
+            None,
+            "a count beyond the bytes"
+        );
+
+        let mut snapshot = design_snapshot();
+        snapshot.topics.insert(
+            topic([3; 32]),
+            topic_record(
+                PublicationPolicy::Restricted([key([8; 32]), key([9; 32])].into_iter().collect()),
+                1,
+                None,
+            ),
+        );
+        let layout = preimage(&snapshot).expect("a layout");
+        assert!(snapshot_from_layout(&layout).is_some());
+        // The two publishers of the topic last written swapped: the second
+        // is no longer after the first.
+        let second = layout.len() - 9 - 32;
+        let first = second - 2 - 32;
+        let mut swapped = layout.clone();
+        swapped[first..first + 32].copy_from_slice(&[9; 32]);
+        swapped[second..second + 32].copy_from_slice(&[8; 32]);
+        assert_eq!(
+            snapshot_from_layout(&swapped),
+            None,
+            "publishers descending"
+        );
+        swapped[first..first + 32].copy_from_slice(&[8; 32]);
+        assert_eq!(snapshot_from_layout(&swapped), None, "a publisher twice");
+        let mut unknown = layout;
+        unknown[first - 2..first].copy_from_slice(&0xfffe_u16.to_be_bytes());
+        assert_eq!(
+            snapshot_from_layout(&unknown),
+            None,
+            "no scheme has the identifier"
         );
     }
 
@@ -1519,6 +1747,19 @@ mod tests {
             let layout = raw.layout();
             prop_assert_eq!(snapshot_digest(&snapshot), Some(sha256(&layout)));
             prop_assert_eq!(preimage(&snapshot), Some(layout));
+        }
+
+        /// The layout reads back as the snapshot it was written from, with
+        /// its digest, and no shorter or longer bytes read as any.
+        #[test]
+        fn a_layout_reads_back_as_its_snapshot(raw in any_raw(), cut in any::<usize>()) {
+            let snapshot = with_digest(raw.snapshot()).expect("a digest");
+            let layout = snapshot_layout(&snapshot).expect("a layout");
+            prop_assert_eq!(snapshot_from_layout(&layout), Some(snapshot));
+            prop_assert_eq!(snapshot_from_layout(&layout[..cut % layout.len()]), None);
+            let mut longer = layout.clone();
+            longer.push(0);
+            prop_assert_eq!(snapshot_from_layout(&longer), None);
         }
 
         /// The order in which the entries, the topics of a node and the

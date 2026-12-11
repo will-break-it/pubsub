@@ -24,7 +24,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::config::{self, LogFormat, NodeConfig};
-use crate::runtime::{self, StopReason};
+use crate::runtime::{self, StartParts, StopReason};
 
 use super::{EXIT_FAILURE, EXIT_USAGE};
 
@@ -44,6 +44,12 @@ pub struct RunArgs {
     /// Shut down gracefully when standard input ends.
     #[arg(long)]
     pub exit_on_stdin_eof: bool,
+    /// An epoch file, as `ctl snapshot export` writes one, to keep beside
+    /// the epochs the node kept itself before it starts. Taken only with
+    /// `epoch.degraded_policy = "freeze"`; a pinned checkpoint is found
+    /// among them.
+    #[arg(long)]
+    pub import_snapshot: Option<PathBuf>,
 }
 
 /// Runs `run` to its end and returns the process's exit code.
@@ -74,6 +80,11 @@ pub fn run(args: &RunArgs) -> u8 {
     };
     let code = runtime.block_on(serve(
         config,
+        StartParts {
+            take_signals: true,
+            import_snapshot: args.import_snapshot.clone(),
+            ..StartParts::default()
+        },
         args.exit_on_stdin_eof,
         &mut std::io::stdout(),
     ));
@@ -83,10 +94,16 @@ pub fn run(args: &RunArgs) -> u8 {
     code
 }
 
-/// Starts the node of `config`, writes the start-up line to `out`, waits
-/// for a reason to stop and stops the node. Returns the exit code.
-pub async fn serve(config: NodeConfig, exit_on_stdin_eof: bool, out: &mut impl Write) -> u8 {
-    let mut node = match runtime::start(config).await {
+/// Starts the node of `config` with `parts`, writes the start-up line to
+/// `out`, waits for a reason to stop and stops the node. Returns the exit
+/// code.
+pub async fn serve(
+    config: NodeConfig,
+    parts: StartParts,
+    exit_on_stdin_eof: bool,
+    out: &mut impl Write,
+) -> u8 {
+    let mut node = match runtime::start_with(config, parts).await {
         Ok(node) => node,
         Err(error) => {
             // Said once, on standard error, whatever the log's level.

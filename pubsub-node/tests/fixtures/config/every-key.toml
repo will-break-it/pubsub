@@ -17,9 +17,11 @@ devnet_clock = "chain-log"
 poll_interval_ms = 50
 
 [epoch]
-degraded_policy = "stop"
+degraded_policy = "freeze"
 redial_interval_slots = 7
 max_hold_epochs = 3
+pinned_epoch = 412
+pinned_snapshot = "abababababababababababababababababababababababababababababababab"
 
 [transport]
 listen = "[::1]:0"

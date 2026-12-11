@@ -23,11 +23,11 @@ use super::{
     NOTIFICATION_BUFFER_RANGE,
 };
 use crate::chain::Hash28;
-use crate::epoch::DegradedPolicy;
+use crate::epoch::{DegradedPolicy, EpochIndex};
 use crate::error::ConfigError;
 use crate::network::{QueueBound, Rate, TransportLimits};
 use crate::recovery::{DeliveryRecord, PersistenceMode, RecoveryConfig};
-use crate::state::{EpochConfig, PopulationRange};
+use crate::state::{EpochConfig, EpochPin, PopulationRange};
 use crate::wire::MAX_FRAME_PAYLOAD;
 
 /// How long a devnet's reader waits between two readings, unless the file
@@ -533,6 +533,7 @@ fn epoch_config(raw: &RawEpoch) -> Result<EpochConfig, ConfigError> {
         epoch.degraded_policy = match policy {
             RawDegraded::Hold => DegradedPolicy::Hold,
             RawDegraded::Stop => DegradedPolicy::Stop,
+            RawDegraded::Freeze => DegradedPolicy::Freeze,
         };
     }
     if let Some(slots) = raw.redial_interval_slots {
@@ -544,6 +545,36 @@ fn epoch_config(raw: &RawEpoch) -> Result<EpochConfig, ConfigError> {
     if let Some(epochs) = raw.max_hold_epochs {
         epoch.max_hold_epochs = epochs;
     }
+    epoch.pin = match (raw.pinned_epoch, raw.pinned_snapshot.as_deref()) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(invalid(
+                "epoch.pinned_snapshot",
+                "is required with epoch.pinned_epoch: the digest of the pinned epoch's snapshot",
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(invalid(
+                "epoch.pinned_epoch",
+                "is required with epoch.pinned_snapshot: the epoch whose snapshot it is",
+            ))
+        }
+        (Some(pinned), Some(digest)) => {
+            if epoch.degraded_policy != DegradedPolicy::Freeze {
+                return Err(invalid(
+                    "epoch.pinned_epoch",
+                    "is taken only with epoch.degraded_policy = \"freeze\"",
+                ));
+            }
+            let mut snapshot = [0_u8; 32];
+            hex::decode_to_slice(digest, &mut snapshot)
+                .map_err(|_| invalid("epoch.pinned_snapshot", "must be 64 hexadecimal digits"))?;
+            Some(EpochPin {
+                epoch: EpochIndex::new(pinned),
+                snapshot,
+            })
+        }
+    };
     Ok(epoch)
 }
 

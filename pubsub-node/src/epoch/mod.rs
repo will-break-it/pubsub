@@ -13,6 +13,8 @@
 //!   each fixes an epoch's randomness, and the derivation of the randomness.
 //! - [`clock`]: the wall clock, the slot a time falls in, and the ticker
 //!   that tells a node the slot.
+//! - [`frozen`]: the inputs of a frozen epoch, derived from the last
+//!   epoch the chain gave when the chain cannot give the next.
 //! - [`inputs`]: the values the chain reader hands to the node's state: the
 //!   registry snapshot an epoch is derived from, the inputs of one epoch,
 //!   the narrowing of a topic's publication policy by what the chain has
@@ -25,6 +27,7 @@
 pub mod beacon;
 pub mod clock;
 mod context;
+pub mod frozen;
 pub mod inputs;
 pub mod schedule;
 

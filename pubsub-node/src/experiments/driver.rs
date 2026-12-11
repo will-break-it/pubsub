@@ -487,7 +487,8 @@ impl Driver {
                 Effect::Notify(_)
                 | Effect::PublishOutcome { .. }
                 | Effect::Persist(_)
-                | Effect::Sign { .. } => {}
+                | Effect::Sign { .. }
+                | Effect::KeepEpoch(_) => {}
             }
         }
     }

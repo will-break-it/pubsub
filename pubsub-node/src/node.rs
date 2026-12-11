@@ -11,7 +11,7 @@ use crate::connection_state::LinkState;
 use crate::crypto::ed25519::Ed25519Verifier;
 use crate::crypto::scheme::SignatureScheme;
 use crate::crypto::{PublicKey, Signature, Signer, Timestamp, Verifier};
-use crate::epoch::{EpochContext, EpochIndex};
+use crate::epoch::{EpochContext, EpochIndex, EpochInputs};
 use crate::error::NodeError;
 use crate::event::{Event, EventQueue, WeakEventQueue};
 use crate::message::{ConnectionAction, Message, PlainLink, SignedMessage};
@@ -1515,6 +1515,7 @@ async fn execute_effect(
     let response_violation = effect.is_response_violation();
     match effect {
         Effect::Persist(op) => return persist(persistence, persistence_degraded, op),
+        Effect::KeepEpoch(inputs) => keep_epoch(persistence, &inputs),
         Effect::Notify(notification) => notifications.notify(notification),
         Effect::PublishOutcome {
             request_id,
@@ -1637,6 +1638,30 @@ fn persist(
     );
     degraded.store(true, Ordering::Release);
     ControlFlow::Continue(())
+}
+
+/// Execute one [`Effect::KeepEpoch`]: on a runtime with several worker
+/// threads in place of the loop's task, as [`persist`] does. A file that
+/// cannot be written is reported, and the node goes on: it is needed only
+/// if the node restarts while the chain is away.
+fn keep_epoch(persistence: &mut dyn RecoveryPersistence, inputs: &EpochInputs) {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let mut write = || persistence.keep_epoch(inputs);
+    let result = if multi_thread {
+        tokio::task::block_in_place(write)
+    } else {
+        write()
+    };
+    if let Err(error) = result {
+        tracing::warn!(
+            target: "pubsub_node::node",
+            event = "epoch_not_kept",
+            epoch = %inputs.index,
+            %error,
+            "the epoch could not be kept for a restart while the chain is away; the node goes on",
+        );
+    }
 }
 
 /// The name of a persistence operation in the operator's log.

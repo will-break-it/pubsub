@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 use super::{
-    code, ChainCheckView, ChainView, EpochLine, EvidenceView, GapView, Hex32, HexBytes,
+    code, ChainCheckView, ChainView, EpochLine, EvidenceView, FrozenView, GapView, Hex32, HexBytes,
     LinkStateView, LinkView, MessageEvent, OriginView, PhaseView, PolicyView, ReasonView,
     RecoveryView, Refusal, Request, RequestId, SourceView, StatusView, StreamEvent, TopicList,
     TopicView, MAX_ID_LEN,
@@ -674,7 +674,7 @@ pub fn gap_view(gap: &GapEntry) -> GapView {
 // ---- the stream ------------------------------------------------------------------------
 
 /// The names of the events this version of the protocol knows.
-const EVENTS: [&str; 10] = [
+const EVENTS: [&str; 12] = [
     "status",
     "message",
     "gap_detected",
@@ -683,6 +683,8 @@ const EVENTS: [&str; 10] = [
     "chain_conflict",
     "equivocation",
     "catch_up_completed",
+    "frozen_entered",
+    "frozen_left",
     "lagged",
     "unknown",
 ];
@@ -768,17 +770,19 @@ const fn reason_view(reason: UnrecoverableReason) -> ReasonView {
     }
 }
 
-/// The topic a notification is about.
+/// The topic a notification is about; `None` for one about the node,
+/// which every stream is told.
 #[must_use]
-pub fn topic_of(notification: &AppNotification) -> &TopicId {
+pub fn topic_of(notification: &AppNotification) -> Option<&TopicId> {
     match notification {
-        AppNotification::Delivered(delivery) => &delivery.message.plain.topic,
+        AppNotification::Delivered(delivery) => Some(&delivery.message.plain.topic),
         AppNotification::GapDetected { stream, .. }
         | AppNotification::GapUpdated { stream, .. }
         | AppNotification::GapUnrecoverable { stream, .. }
         | AppNotification::ChainConflict { stream, .. }
-        | AppNotification::Equivocation { stream, .. } => &stream.topic,
-        AppNotification::CatchUpCompleted { topic, .. } => topic,
+        | AppNotification::Equivocation { stream, .. } => Some(&stream.topic),
+        AppNotification::CatchUpCompleted { topic, .. } => Some(topic),
+        AppNotification::FrozenEntered { .. } | AppNotification::FrozenLeft { .. } => None,
     }
 }
 
@@ -823,6 +827,7 @@ fn message_event(cursor: u64, delivery: &Delivery) -> Option<MessageEvent> {
     })
 }
 
+#[allow(clippy::too_many_lines)] // One arm for each notification.
 fn rendered(cursor: u64, notification: &AppNotification) -> Option<StreamEvent> {
     Some(match notification {
         AppNotification::Delivered(delivery) => {
@@ -917,6 +922,20 @@ fn rendered(cursor: u64, notification: &AppNotification) -> Option<StreamEvent> 
             asked: *asked,
             answered: *answered,
         },
+        AppNotification::FrozenEntered {
+            epoch,
+            snapshot_digest,
+            pinned,
+        } => StreamEvent::FrozenEntered {
+            cursor,
+            epoch: epoch.get(),
+            snapshot_digest: Hex32(*snapshot_digest),
+            pinned: *pinned,
+        },
+        AppNotification::FrozenLeft { epoch } => StreamEvent::FrozenLeft {
+            cursor,
+            epoch: epoch.get(),
+        },
     })
 }
 
@@ -1007,6 +1026,10 @@ pub fn status_view(
         }),
         now_slot: core.now_slot.0,
         overrun_slots: core.overrun_slots,
+        frozen: core.frozen.as_ref().map(|frozen| FrozenView {
+            since_epoch: frozen.since_epoch.get(),
+            pinned: frozen.pinned,
+        }),
         chain,
         horizon_height,
         registered: core.registered,

@@ -27,6 +27,7 @@
 //! an address or a name. The setting is named instead, as the
 //! configuration's own refusals name it (ADR 0060).
 
+pub mod epoch_store;
 pub mod hub;
 pub mod signals;
 
@@ -43,8 +44,8 @@ use std::time::Duration;
 #[cfg(feature = "indexer")]
 use crate::chain::CrossChecked;
 use crate::chain::{
-    follower_loop, AddressBook, ChainError, ChainSource, CipRules, DeploymentConfig, DevnetChain,
-    Durability, FollowerConfig, FollowerCore,
+    follower_loop, AddressBook, ChainError, ChainSource, CipRules, ClockAnchor, DeploymentConfig,
+    DevnetChain, Durability, FollowerConfig, FollowerCore,
 };
 use crate::config::{ChainSection, ControlAddr, DevnetClockKind, NodeConfig};
 use crate::control::{
@@ -54,19 +55,24 @@ use crate::control::{
 use crate::crypto::keyfile::{self, KeyFileError};
 #[cfg(feature = "indexer")]
 use crate::epoch::DEFAULT_TICK_PERIOD;
-use crate::epoch::{slot_ticker, LedgerNonceSource, SlotClock, SystemClock, WallClock};
+use crate::epoch::{
+    slot_ticker, DegradedPolicy, EpochInputs, LedgerNonceSource, SlotClock, SystemClock, WallClock,
+};
+use crate::event::Event;
 use crate::network::tcp::{TcpConfig, TcpNetwork, TransportError};
 use crate::network::TransportStats;
 use crate::recovery::persist::{
     FilePersistence, NoPersistence, PersistError, RecoveryPersistence, RestoredRecovery,
 };
 use crate::recovery::{AppNotification, DeliveryRecord, NotificationSink, PersistenceMode};
+use crate::state::EpochConfig;
 use crate::strategies::config::{CipStrategyParams, NodeStrategies, StrategyConfigError};
 use crate::strategies::fanout::ForwardToAll;
 use crate::{
     CipProfile, DeploymentId, Ed25519Signer, Ed25519Verifier, Node, NodeError, NodeParts, PeerId,
     Signer,
 };
+use epoch_store::{EpochStore, KeepingEpochs, EPOCHS_DIR};
 
 /// The directory of the data directory the recovery state is kept in.
 pub const RECOVERY_DIR: &str = "recovery";
@@ -167,6 +173,33 @@ pub enum RuntimeError {
          as if this run had published nothing; move recovery away to start without it"
     )]
     StaleRecovery,
+    /// A pinned checkpoint is configured, and no epoch kept in the data
+    /// directory is the pinned epoch with the pinned snapshot.
+    #[error(
+        "epoch.pinned_epoch: the data directory keeps no file of the pinned epoch whose \
+         snapshot has the digest epoch.pinned_snapshot states; import one with \
+         `run --import-snapshot`"
+    )]
+    PinnedEpochMissing,
+    /// `run --import-snapshot` was given to a node whose policy does not
+    /// freeze, which keeps no epochs.
+    #[error(
+        "--import-snapshot is taken only with epoch.degraded_policy = \"freeze\": no other \
+         policy reads kept epochs"
+    )]
+    ImportWithoutFreeze,
+    /// The file `run --import-snapshot` names could not be imported.
+    #[error("--import-snapshot: {reason}")]
+    Import {
+        /// Why, without the file's path.
+        reason: String,
+    },
+    /// The epochs kept in the data directory could not be read.
+    #[error("node.data_dir: the kept epochs cannot be read ({kind})")]
+    EpochStore {
+        /// What the system said, by its kind.
+        kind: io::ErrorKind,
+    },
     /// The indexer client could not be made.
     #[cfg(feature = "indexer")]
     #[error("[chain]: {0}")]
@@ -203,6 +236,9 @@ impl RuntimeError {
             | Self::DataDirOpen { .. }
             | Self::TokenEnv(_)
             | Self::StaleRecovery
+            | Self::PinnedEpochMissing
+            | Self::ImportWithoutFreeze
+            | Self::Import { .. }
             | Self::Unsupported(_)
             | Self::Strategy(_) => crate::cli::EXIT_USAGE,
             #[cfg(feature = "indexer")]
@@ -213,6 +249,7 @@ impl RuntimeError {
             | Self::ControlSocket { .. }
             | Self::Chain { .. }
             | Self::Persistence { .. }
+            | Self::EpochStore { .. }
             | Self::Transport(_)
             | Self::Node(_)
             | Self::Control(_) => crate::cli::EXIT_FAILURE,
@@ -355,6 +392,10 @@ pub struct StartParts {
     /// [`start`] does. Without, no signal is a reason to stop and the
     /// signals keep their default action.
     pub take_signals: bool,
+    /// An epoch file to put beside the epochs the node keeps before it
+    /// reads them (`run --import-snapshot`), under the policy that
+    /// freezes.
+    pub import_snapshot: Option<std::path::PathBuf>,
 }
 
 /// The chain a node reads, and the clock it reads the slot from.
@@ -698,6 +739,28 @@ pub async fn start_with(
             (Box::new(files), restored)
         };
 
+    // 4b. Under the policy that freezes, the epochs kept from the chain:
+    // the node keeps each it installs from there, and starts from the
+    // greatest it kept, or from the pinned one (ADR 0066).
+    let freezes = config.epoch.degraded_policy == DegradedPolicy::Freeze;
+    if !freezes && parts.import_snapshot.is_some() {
+        return Err(RuntimeError::ImportWithoutFreeze);
+    }
+    let (persistence, kept): (Box<dyn RecoveryPersistence>, Option<KeptEpochs>) = if freezes {
+        let store = EpochStore::open(&config.node.data_dir.join(EPOCHS_DIR), Durability::Sync)
+            .map_err(|error| RuntimeError::EpochStore { kind: error.kind() })?;
+        if let Some(path) = &parts.import_snapshot {
+            import_snapshot(&store, path, &deployment)?;
+        }
+        let kept = kept_epochs(&store, &config.epoch, &deployment)?;
+        (
+            Box::new(KeepingEpochs::new(persistence, store.clone())),
+            Some(KeptEpochs { store, base: kept }),
+        )
+    } else {
+        (persistence, None)
+    };
+
     // 5. The chain source and the clock.
     let chain = match parts.chain {
         Some(chain) => chain,
@@ -765,6 +828,13 @@ pub async fn start_with(
     })
     .await?;
 
+    // 8b. The epoch kept from the chain, the base of frozen epochs until
+    // the chain gives one. It installs nothing: the node freezes on it
+    // only once its hold has run out, at the clock's next slot.
+    if let Some(base) = kept.as_ref().and_then(|kept| kept.base.clone()) {
+        node.events().push(Event::LastChainEpoch(Box::new(base)));
+    }
+
     // 9. The local interface. From here the node answers there, in phase
     // `starting`.
     let starting = Arc::new(AtomicBool::new(true));
@@ -800,6 +870,14 @@ pub async fn start_with(
     };
     let anchored = Arc::clone(&starting);
     let (refusal, refused) = tokio::sync::watch::channel(None);
+    // A node that freezes and kept the chain's clock reads the slot from
+    // it at once, so that it can freeze while the chain is away; the chain
+    // gives the same clock when it is back (ADR 0066).
+    let kept_clock = kept
+        .as_ref()
+        .and_then(|kept| kept.store.clock())
+        .and_then(|anchor| SlotClock::new(anchor).ok());
+    let clock_store = kept.map(|kept| kept.store);
     node.spawn_producer(move |queue| async move {
         let ChainParts {
             source,
@@ -807,16 +885,42 @@ pub async fn start_with(
             tick_period,
             nonces,
         } = chain;
-        let Some((source, clock)) = anchor(source, poll_interval).await else {
+        let early_ticker = kept_clock.map(|clock| {
+            anchored.store(false, Ordering::Release);
+            tokio::spawn(slot_ticker(
+                queue.clone(),
+                clock,
+                Arc::clone(&wall),
+                tick_period,
+            ))
+        });
+        let ticking = early_ticker.is_some();
+        // The task ends with the node, and the ticker with it.
+        let _abort = early_ticker.map(|ticker| AbortOnDrop(ticker.abort_handle()));
+        let Some((source, clock, anchor)) = anchor(source, poll_interval).await else {
+            // The kept clock goes on, if the node has one: the chain is
+            // never read again, and the node stays frozen.
+            if ticking {
+                std::future::pending::<()>().await;
+            }
             return;
         };
         anchored.store(false, Ordering::Release);
+        if let Some(store) = clock_store {
+            keep_clock(store, anchor).await;
+        }
         let core = FollowerCore::new(follower, Arc::new(CipRules), nonces);
         // A reader that refused the deployment tells whoever waits on the
         // node, which stops it; the ticker goes on until then.
-        let ticker = slot_ticker(queue.clone(), clock, Arc::clone(&wall), tick_period);
-        let follow = async move {
-            if let Some(reason) = follower_loop(queue, core, source, clock, wall, book).await {
+        let ticker = async {
+            if !ticking {
+                slot_ticker(queue.clone(), clock, Arc::clone(&wall), tick_period).await;
+            }
+        };
+        let follow = async {
+            if let Some(reason) =
+                follower_loop(queue.clone(), core, source, clock, Arc::clone(&wall), book).await
+            {
                 refusal.send_replace(Some(reason));
             }
         };
@@ -833,6 +937,81 @@ pub async fn start_with(
         terminate,
         refused,
     })
+}
+
+/// What a node that freezes keeps of the chain: the store, and the epoch
+/// it starts from, if it kept one.
+struct KeptEpochs {
+    store: EpochStore,
+    base: Option<EpochInputs>,
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Puts the epoch file at `path` beside the kept epochs.
+fn import_snapshot(
+    store: &EpochStore,
+    path: &Path,
+    deployment: &DeploymentId,
+) -> Result<(), RuntimeError> {
+    let bytes = std::fs::read(path).map_err(|error| RuntimeError::Import {
+        reason: format!("the file cannot be read ({})", error.kind()),
+    })?;
+    let (epoch, digest) =
+        store
+            .import(&bytes, deployment)
+            .map_err(|error| RuntimeError::Import {
+                reason: error.to_string(),
+            })?;
+    tracing::info!(
+        target: "pubsub_node::runtime",
+        event = "epoch_imported",
+        %epoch,
+        snapshot_digest = %hex::encode(digest),
+        "an epoch is imported beside the kept ones"
+    );
+    Ok(())
+}
+
+/// The epoch a node that freezes starts from: the pinned one, which has
+/// to be kept, or else the greatest kept.
+fn kept_epochs(
+    store: &EpochStore,
+    epoch: &EpochConfig,
+    deployment: &DeploymentId,
+) -> Result<Option<EpochInputs>, RuntimeError> {
+    let kept = store
+        .load(deployment)
+        .map_err(|error| RuntimeError::EpochStore { kind: error.kind() })?;
+    match epoch.pin {
+        Some(pin) => kept
+            .into_iter()
+            .find(|inputs| inputs.index == pin.epoch && inputs.snapshot.digest == pin.snapshot)
+            .map(Some)
+            .ok_or(RuntimeError::PinnedEpochMissing),
+        None => Ok(kept.into_iter().next()),
+    }
+}
+
+/// Keeps the chain's clock for a restart while the chain is away. A
+/// failure is said and the node goes on: it is a fallback.
+async fn keep_clock(store: EpochStore, anchor: ClockAnchor) {
+    let kept = tokio::task::spawn_blocking(move || store.keep_clock(anchor)).await;
+    if let Ok(Err(error)) = kept {
+        tracing::warn!(
+            target: "pubsub_node::runtime",
+            event = "clock_not_kept",
+            error = %error.kind(),
+            "the chain's clock could not be kept for a restart while the chain is away"
+        );
+    }
 }
 
 /// Waits until the chain reader refused the deployment; forever if it
@@ -1005,7 +1184,7 @@ fn check_socket_directory(_: &Path) -> Result<(), RuntimeError> {
 async fn anchor(
     source: Box<dyn ChainSource>,
     interval: Duration,
-) -> Option<(Box<dyn ChainSource>, SlotClock)> {
+) -> Option<(Box<dyn ChainSource>, SlotClock, ClockAnchor)> {
     let mut source = source;
     let mut failures: u64 = 0;
     loop {
@@ -1024,17 +1203,17 @@ async fn anchor(
             return None;
         };
         source = returned;
-        let fault = match anchor.map(SlotClock::new) {
-            Ok(Ok(clock)) => {
+        let fault = match anchor.map(|anchor| (SlotClock::new(anchor), anchor)) {
+            Ok((Ok(clock), anchor)) => {
                 tracing::info!(
                     target: "pubsub_node::runtime",
                     event = "chain_anchor_read",
                     failures,
                     "the chain's clock is read; the node follows the chain"
                 );
-                return Some((source, clock));
+                return Some((source, clock, anchor));
             }
-            Ok(Err(error)) => error.to_string(),
+            Ok((Err(error), _)) => error.to_string(),
             Err(error) => describe_chain_error(&error),
         };
         if failures == 0 {

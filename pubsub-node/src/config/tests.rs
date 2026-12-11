@@ -19,7 +19,7 @@ use super::{
     MIN_FRAME_PAYLOAD,
 };
 use crate::cip::message::{DecodedMessage, MAX_ENCODED_LEN_V2};
-use crate::epoch::DegradedPolicy;
+use crate::epoch::{DegradedPolicy, EpochIndex};
 use crate::error::ConfigError;
 use crate::network::{QueueBound, Rate, TransportLimits};
 use crate::recovery::wire::{CatchUpResponseBody, RangeResponseBody, ResponseStatus};
@@ -27,7 +27,7 @@ use crate::recovery::{
     DeliveryRecord, PersistenceMode, RecoveryConfig, MAX_HEAD_MESSAGES, MAX_RESPONSE_BYTES,
     MAX_RUN_MESSAGES,
 };
-use crate::state::{EpochConfig, PopulationRange};
+use crate::state::{EpochConfig, EpochPin, PopulationRange};
 use crate::wire::{WireMessage, MAX_FRAME_PAYLOAD};
 
 const DEVNET: &str = include_str!("../../tests/fixtures/config/devnet-node.toml");
@@ -264,9 +264,13 @@ fn every_key(dir: &Path) -> NodeConfig {
             poll_interval: ms(50),
         },
         epoch: EpochConfig {
-            degraded_policy: DegradedPolicy::Stop,
+            degraded_policy: DegradedPolicy::Freeze,
             redial_interval_slots: 7,
             max_hold_epochs: 3,
+            pin: Some(EpochPin {
+                epoch: EpochIndex::new(412),
+                snapshot: [0xab; 32],
+            }),
         },
         transport: TransportSection {
             listen: "[::1]:0".parse().expect("an address"),
@@ -1061,12 +1065,72 @@ fn the_epoch_settings_are_read_and_a_redial_interval_of_no_slot_is_refused() {
             degraded_policy: DegradedPolicy::Stop,
             redial_interval_slots: 30,
             max_hold_epochs: 0,
+            pin: None,
         }
     );
     // The longest hold a file can state: a TOML integer's greatest value.
     let text = with(DEVNET, &["epoch", "max_hold_epochs"], i64::MAX);
     assert_eq!(accepted(&text).epoch.max_hold_epochs, u64::MAX >> 1);
     let text = with(DEVNET, &["epoch", "degraded_policy"], "wait");
+    assert!(is_parse_error(&refused(&text)));
+}
+
+#[test]
+fn a_pinned_checkpoint_takes_both_keys_and_the_policy_that_freezes() {
+    let digest = "c3".repeat(32);
+    let freezing = with(DEVNET, &["epoch", "degraded_policy"], "freeze");
+    assert_eq!(
+        accepted(&freezing).epoch.degraded_policy,
+        DegradedPolicy::Freeze
+    );
+    assert_eq!(accepted(&freezing).epoch.pin, None);
+    let pinned = with(
+        &with(&freezing, &["epoch", "pinned_epoch"], 7),
+        &["epoch", "pinned_snapshot"],
+        digest.as_str(),
+    );
+    assert_eq!(
+        accepted(&pinned).epoch.pin,
+        Some(EpochPin {
+            epoch: EpochIndex::new(7),
+            snapshot: [0xc3; 32],
+        })
+    );
+    // One key without the other.
+    let text = with(&freezing, &["epoch", "pinned_epoch"], 7);
+    assert_eq!(invalid(&text), "epoch.pinned_snapshot");
+    let text = with(&freezing, &["epoch", "pinned_snapshot"], digest.as_str());
+    assert_eq!(invalid(&text), "epoch.pinned_epoch");
+    // A pin under a policy that does not freeze.
+    for policy in ["hold", "stop"] {
+        let text = with(&pinned, &["epoch", "degraded_policy"], policy);
+        assert_eq!(invalid(&text), "epoch.pinned_epoch");
+    }
+    // A digest that is not 32 bytes in hexadecimal, and the refusal does
+    // not repeat it.
+    for wrong in [
+        "c3".repeat(31),
+        "c3".repeat(33),
+        "zz".repeat(32),
+        String::new(),
+    ] {
+        let text = with(&pinned, &["epoch", "pinned_snapshot"], wrong.as_str());
+        let error = refused(&text);
+        assert!(
+            matches!(
+                error,
+                ConfigError::Invalid {
+                    key: "epoch.pinned_snapshot",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        if !wrong.is_empty() {
+            assert!(!error.to_string().contains(&wrong));
+        }
+    }
+    let text = with(&pinned, &["epoch", "pinned_epoch"], -1);
     assert!(is_parse_error(&refused(&text)));
 }
 
@@ -2969,15 +3033,26 @@ fn arb_config() -> impl Strategy<Value = NodeConfig> {
             data_dir,
             worker_threads: threads.map(nonzero),
         });
-    let epoch = (any::<bool>(), 1_u64..=10_000, 0..=u64::MAX >> 1).prop_map(
-        |(hold, redial_interval_slots, max_hold_epochs)| EpochConfig {
-            degraded_policy: if hold {
-                DegradedPolicy::Hold
-            } else {
-                DegradedPolicy::Stop
-            },
-            redial_interval_slots,
-            max_hold_epochs,
+    let pin = proptest::option::of((0..=u64::MAX >> 1, any::<[u8; 32]>()));
+    let epoch = (0_u8..3, 1_u64..=10_000, 0..=u64::MAX >> 1, pin).prop_map(
+        |(policy, redial_interval_slots, max_hold_epochs, pin)| {
+            let degraded_policy = match policy {
+                0 => DegradedPolicy::Hold,
+                1 => DegradedPolicy::Stop,
+                _ => DegradedPolicy::Freeze,
+            };
+            EpochConfig {
+                degraded_policy,
+                redial_interval_slots,
+                max_hold_epochs,
+                // A pin is taken only by a node that freezes.
+                pin: pin
+                    .filter(|_| degraded_policy == DegradedPolicy::Freeze)
+                    .map(|(epoch, snapshot)| EpochPin {
+                        epoch: EpochIndex::new(epoch),
+                        snapshot,
+                    }),
+            }
         },
     );
     let log = (0_usize..5, any::<bool>()).prop_map(|(level, json)| LogSection {
@@ -3140,6 +3215,7 @@ fn render(config: &NodeConfig) -> toml::Table {
     let policy = match config.epoch.degraded_policy {
         DegradedPolicy::Hold => "hold",
         DegradedPolicy::Stop => "stop",
+        DegradedPolicy::Freeze => "freeze",
     };
     put(&["epoch", "degraded_policy"], policy.into());
     put(
@@ -3150,6 +3226,13 @@ fn render(config: &NodeConfig) -> toml::Table {
         &["epoch", "max_hold_epochs"],
         int(config.epoch.max_hold_epochs),
     );
+    if let Some(pin) = &config.epoch.pin {
+        put(&["epoch", "pinned_epoch"], int(pin.epoch.get()));
+        put(
+            &["epoch", "pinned_snapshot"],
+            hex::encode(pin.snapshot).into(),
+        );
+    }
 
     let transport = &config.transport;
     put(

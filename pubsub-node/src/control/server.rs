@@ -1177,10 +1177,11 @@ where
         }
         for (at, notification) in entries {
             cursor = at;
+            // A notification about the node, and not a topic, is for
+            // every stream.
             let asked_for = wanted.is_empty()
                 || topic_of(&notification)
-                    .id()
-                    .is_some_and(|topic| wanted.contains(topic));
+                    .is_none_or(|topic| topic.id().is_some_and(|topic| wanted.contains(topic)));
             if asked_for {
                 out.line(encode_event(&render(at, &notification))).await?;
             }

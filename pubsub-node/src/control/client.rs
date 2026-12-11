@@ -735,6 +735,7 @@ mod tests {
             epoch: None,
             now_slot,
             overrun_slots: None,
+            frozen: None,
             chain: None,
             horizon_height: None,
             registered: false,

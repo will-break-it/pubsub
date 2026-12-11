@@ -102,8 +102,20 @@ impl Devnet {
 
     /// The configuration of the numbered node.
     fn config(&self, n: u8) -> NodeConfig {
-        let dir = self.node_dir(n);
-        let text = format!(
+        config::parse(&self.config_text(), &self.node_dir(n)).expect("the configuration is valid")
+    }
+
+    /// The configuration of the numbered node, with `more` after it,
+    /// written to `node.toml` in its directory. Returns the file.
+    fn config_file(&self, n: u8, more: &str) -> PathBuf {
+        let file = self.node_dir(n).join("node.toml");
+        std::fs::write(&file, format!("{}\n{more}", self.config_text())).expect("written");
+        file
+    }
+
+    /// The text of the numbered node's configuration.
+    fn config_text(&self) -> String {
+        format!(
             r#"
 [node]
 key_file = "node.sk"
@@ -136,8 +148,7 @@ beacon_bias_bits = 0
 "#,
             params = hex::encode(PARAMS),
             chain = self.chain_dir().display(),
-        );
-        config::parse(&text, &dir).expect("the configuration is valid")
+        )
     }
 
     /// The slot the system clock is in.
@@ -389,6 +400,7 @@ async fn while_the_clock_anchor_is_unavailable_the_node_is_starting_and_answers(
             }),
             also_notify: None,
             take_signals: false,
+            import_snapshot: None,
         },
     )
     .await
@@ -654,6 +666,7 @@ async fn a_stopped_event_loop_is_a_reason_to_stop() {
             chain: None,
             also_notify: Some(Arc::new(Panics)),
             take_signals: false,
+            import_snapshot: None,
         },
     )
     .await
@@ -753,6 +766,11 @@ fn each_runtime_error_maps_to_its_exit_code() {
         RuntimeError::DataDirOpen { mode: 0o755 },
         RuntimeError::TokenEnv("chain.indexer_token_env"),
         RuntimeError::StaleRecovery,
+        RuntimeError::PinnedEpochMissing,
+        RuntimeError::ImportWithoutFreeze,
+        RuntimeError::Import {
+            reason: "the file is not an epoch".to_owned(),
+        },
         RuntimeError::Unsupported("not built"),
         RuntimeError::Strategy(strategy),
     ];
@@ -779,6 +797,9 @@ fn each_runtime_error_maps_to_its_exit_code() {
         RuntimeError::Node(pubsub_node::NodeError::VerifierNotEd25519),
         RuntimeError::Control(pubsub_node::control::ControlError::SocketExists),
         RuntimeError::persistence(&PersistError::WrongDeployment),
+        RuntimeError::EpochStore {
+            kind: std::io::ErrorKind::PermissionDenied,
+        },
         RuntimeError::persistence(&PersistError::Corrupt {
             file: "tracker.snapshot".to_owned(),
         }),
@@ -1047,4 +1068,186 @@ async fn a_deployment_the_node_does_not_take_part_in_stops_it() {
     assert!(refusal.contains("5 slots"), "{refusal}");
     assert!(!refusal.contains(&*devnet.node_dir(0).to_string_lossy()));
     node.shutdown().await;
+}
+
+// ---- frozen-snapshot mode -----------------------------------------------------------
+
+/// The `[epoch]` table of a node that freezes, pinned to `pin` if given.
+fn freezing(pin: Option<(u64, [u8; 32])>) -> String {
+    let pinned = pin.map_or_else(String::new, |(epoch, digest)| {
+        format!(
+            "pinned_epoch = {epoch}\npinned_snapshot = \"{}\"\n",
+            hex::encode(digest)
+        )
+    });
+    format!("[epoch]\ndegraded_policy = \"freeze\"\n{pinned}")
+}
+
+/// `ctl` with `args`, run as the command runs it, on a thread of its own:
+/// its exit code, and what it printed and said.
+async fn ctl(args: &[&str]) -> (u8, String, String) {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    tokio::task::spawn_blocking(move || ctl_now(&args))
+        .await
+        .expect("ctl returns")
+}
+
+fn ctl_now(args: &[String]) -> (u8, String, String) {
+    use clap::Parser;
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        ctl: pubsub_node::cli::CtlArgs,
+    }
+    let cli = Cli::try_parse_from(std::iter::once("ctl").chain(args.iter().map(String::as_str)))
+        .expect("the arguments parse");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = pubsub_node::cli::ctl::run(&cli.ctl, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).expect("text"),
+        String::from_utf8(err).expect("text"),
+    )
+}
+
+/// The start of a node on `config` with `import`, which is refused.
+async fn refused_with(config: NodeConfig, import: Option<PathBuf>) -> RuntimeError {
+    let Err(refused) = runtime::start_with(
+        config,
+        StartParts {
+            import_snapshot: import,
+            ..StartParts::default()
+        },
+    )
+    .await
+    else {
+        panic!("the start is refused");
+    };
+    refused
+}
+
+/// The starts of node 1 that are refused: pinned with no epoch kept, with
+/// a file that is not an epoch or is not there, and an import under a
+/// policy that does not freeze. No refusal repeats a path.
+async fn pinned_starts_refused(devnet: &Devnet, pinned: &NodeConfig, exported: &Path) {
+    let refused = refused_with(pinned.clone(), None).await;
+    assert!(
+        matches!(refused, RuntimeError::PinnedEpochMissing),
+        "{refused}"
+    );
+    assert_eq!(refused.exit_code(), 2);
+
+    let garbage = devnet.node_dir(1).join("not-an-epoch");
+    std::fs::write(&garbage, b"PSE1 and nothing else").expect("written");
+    let refused = refused_with(pinned.clone(), Some(garbage)).await;
+    assert!(matches!(refused, RuntimeError::Import { .. }), "{refused}");
+    assert_eq!(refused.exit_code(), 2);
+    let missing = refused_with(pinned.clone(), Some(devnet.node_dir(1).join("absent"))).await;
+    for refusal in [&refused, &missing] {
+        let shown = format!("{refusal} {refusal:?}");
+        assert!(
+            !shown.contains(&*devnet.node_dir(1).to_string_lossy()),
+            "{shown}"
+        );
+    }
+    let refused = refused_with(devnet.config(1), Some(exported.to_path_buf())).await;
+    assert!(
+        matches!(refused, RuntimeError::ImportWithoutFreeze),
+        "{refused}"
+    );
+}
+
+// A node that freezes keeps each epoch it installs from the chain, and the
+// chain's clock, in its data directory. `ctl snapshot export` writes the
+// kept epoch to a file; another node pinned to that epoch does not start
+// without it, takes it with `run --import-snapshot`, and runs frozen on
+// it. A file that is not an epoch, or an import under a policy that does
+// not freeze, is refused, and no refusal repeats a path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_epoch_is_exported_and_a_node_pinned_to_it_runs_frozen_on_it() {
+    let mut devnet = Devnet::new();
+    let file = devnet.config_file(0, &freezing(None));
+    let a = runtime::start(config::load(&file).expect("a configuration"))
+        .await
+        .expect("a starts");
+    devnet.deploy(&[(0, a.listen_addr())]);
+    until(a.node(), "the first epoch", |status| status.epoch.is_some()).await;
+    let installed = a.node().status().epoch.expect("an epoch");
+    // The status of a later slot is that of a later event: the install's
+    // effects, the write among them, are done.
+    let then = a.node().status().now_slot;
+    until(a.node(), "a later slot", |status| status.now_slot > then).await;
+    let epochs = devnet.node_dir(0).join("data").join("epochs");
+    let wanted = format!(
+        "{:016x}-{}.epoch",
+        installed.index.get(),
+        hex::encode(installed.snapshot_digest)
+    );
+    assert!(epochs.join(&wanted).is_file(), "the epoch is kept");
+    assert!(epochs.join("clock").is_file(), "the clock is kept");
+    assert_eq!(a.node().status().frozen, None);
+    a.shutdown().await;
+
+    // The export, from the data directory, with the node stopped.
+    let exported = devnet.node_dir(0).join("epoch.bin");
+    let (code, out, err) = ctl(&[
+        "--config",
+        file.to_str().expect("a path"),
+        "snapshot",
+        "export",
+        "--out",
+        exported.to_str().expect("a path"),
+    ])
+    .await;
+    assert_eq!(code, 0, "{err}");
+    let digest = hex::encode(installed.snapshot_digest);
+    assert_eq!(
+        out.trim(),
+        format!(
+            r#"{{"epoch":{},"snapshot_digest":"{digest}"}}"#,
+            installed.index.get()
+        )
+    );
+    let (code, _, err) = ctl(&[
+        "--config",
+        file.to_str().expect("a path"),
+        "snapshot",
+        "export",
+        "--epoch",
+        "999",
+        "--out",
+        exported.to_str().expect("a path"),
+    ])
+    .await;
+    assert_eq!(code, 2);
+    assert!(
+        !err.contains(&*devnet.node_dir(0).to_string_lossy()),
+        "{err}"
+    );
+
+    // A node pinned to it: refused without the file, started with it.
+    let pin = Some((installed.index.get(), installed.snapshot_digest));
+    let pinned = config::load(&devnet.config_file(1, &freezing(pin))).expect("a configuration");
+    pinned_starts_refused(&devnet, &pinned, &exported).await;
+
+    let b = runtime::start_with(
+        pinned,
+        StartParts {
+            import_snapshot: Some(exported),
+            ..StartParts::default()
+        },
+    )
+    .await
+    .expect("b starts on the imported epoch");
+    until(
+        b.node(),
+        "a frozen epoch on the pinned checkpoint",
+        |status| status.frozen.is_some_and(|frozen| frozen.pinned),
+    )
+    .await;
+    let status = b.node().status();
+    let epoch = status.epoch.expect("an epoch");
+    assert_eq!(epoch.snapshot_digest, installed.snapshot_digest);
+    assert!(epoch.index >= installed.index);
+    b.shutdown().await;
 }

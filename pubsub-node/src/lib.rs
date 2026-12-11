@@ -228,9 +228,9 @@ pub use recovery::{
     RecoveryMessage, RecoveryStatus, ResponseStatus, SeqRange, StreamKey, UnrecoverableReason,
 };
 pub use state::{
-    CoreStatus, DropCause, EpochConfig, EpochPhase, EpochStatus, EpochView, LinkStatus, PolicyKind,
-    PopulationRange, PublishOutcome, PublishRejection, RetainedPage, TopicStatus,
-    MAX_REVOKED_SHOWN,
+    CoreStatus, DropCause, EpochConfig, EpochPhase, EpochPin, EpochStatus, EpochView, FrozenStatus,
+    LinkStatus, PolicyKind, PopulationRange, PublishOutcome, PublishRejection, RetainedPage,
+    TopicStatus, MAX_REVOKED_SHOWN,
 };
 pub use strategies::acceptance::{Admission, ConnectionAcceptanceStrategy, UnifiedAcceptance};
 pub use strategies::config::{

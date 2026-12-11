@@ -128,6 +128,7 @@ fn a_state_is_in_no_epoch_until_it_installs_one() {
             now: Slot(0),
             overrun_slots: None,
             chain: None,
+            frozen: None,
         }
     );
     assert!(!state.is_synced());
@@ -344,6 +345,7 @@ fn an_install_sets_what_the_snapshot_fixes() {
             now: cip_epoch_start(4),
             overrun_slots: None,
             chain: None,
+            frozen: None,
         }
     );
 }
@@ -1089,6 +1091,7 @@ fn the_interval_of_the_later_dial_passes_is_the_configured_one() {
         degraded_policy: DegradedPolicy::Hold,
         redial_interval_slots,
         max_hold_epochs: 1,
+        pin: None,
     };
     let start = cip_epoch_start(1).0;
 
@@ -1508,6 +1511,7 @@ fn holding(max_hold_epochs: u64) -> EpochConfig {
         degraded_policy: DegradedPolicy::Hold,
         redial_interval_slots: 30,
         max_hold_epochs,
+        pin: None,
     }
 }
 
@@ -2126,6 +2130,7 @@ fn epoch_status_reports_overrun_slots_and_the_chain_status() {
         now: Slot(50),
         overrun_slots: None,
         chain: None,
+        frozen: None,
     };
     assert_eq!(state.epoch_status(), running);
 

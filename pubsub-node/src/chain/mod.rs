@@ -74,7 +74,8 @@ pub use koios::{KoiosClient, KoiosConfig, KoiosConfigError, KoiosGenesis, KoiosT
 pub use memory::{MemoryChain, MemoryOutput, MemoryTx};
 pub use plutus_data::{CborFault, PlutusData};
 pub use snapshot::{
-    build_snapshot, publication_policy, snapshot_digest, NarrowingAccumulator, SnapshotError,
+    build_snapshot, publication_policy, snapshot_digest, snapshot_from_layout, snapshot_layout,
+    NarrowingAccumulator, SnapshotError,
 };
 pub use source::{ChainError, ChainSource};
 pub use types::{

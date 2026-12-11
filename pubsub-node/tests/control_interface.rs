@@ -44,10 +44,10 @@ use pubsub_node::runtime::NotificationHub;
 use pubsub_node::{
     AppNotification, ChainCheck, CipProfile, CipStrategyParams, CoreStatus, DeploymentId,
     Ed25519Verifier, EpochConfig, EpochIndex, EpochPhase, EpochRandomness, EpochView, ForwardToAll,
-    InMemoryNetwork, LinkState, LinkStatus, MessageHash, MessagePayload, Node, NodeParts,
-    NodeStrategies, NotificationSink, Origin, PeerId, PlainMessage, PolicyKind, PopulationRange,
-    PublicKey, PublishBlocked, PublishRejection, PublisherId, RecoveryConfig, RecoveryStatus,
-    SeqRange, Signature, SignedMessage, StreamKey, Timestamp, TopicId, TopicStatus,
+    FrozenStatus, InMemoryNetwork, LinkState, LinkStatus, MessageHash, MessagePayload, Node,
+    NodeParts, NodeStrategies, NotificationSink, Origin, PeerId, PlainMessage, PolicyKind,
+    PopulationRange, PublicKey, PublishBlocked, PublishRejection, PublisherId, RecoveryConfig,
+    RecoveryStatus, SeqRange, Signature, SignedMessage, StreamKey, Timestamp, TopicId, TopicStatus,
     UnrecoverableReason,
 };
 use tempfile::TempDir;
@@ -437,6 +437,14 @@ fn every_notification_is_told_as_its_line_field_for_field() {
             asked: 3,
             answered: 2,
         },
+        AppNotification::FrozenEntered {
+            epoch: EpochIndex::new(13),
+            snapshot_digest: [0x5d; 32],
+            pinned: false,
+        },
+        AppNotification::FrozenLeft {
+            epoch: EpochIndex::new(15),
+        },
     ];
     let mut events: Vec<StreamEvent> = (17..)
         .zip(&notifications)
@@ -446,7 +454,7 @@ fn every_notification_is_told_as_its_line_field_for_field() {
     // A notification this version has no line for: one about a topic
     // that is a name.
     events.push(render(
-        36,
+        38,
         &AppNotification::CatchUpCompleted {
             topic: "a-named-topic".parse().expect("a name"),
             epoch: EpochIndex::new(1),
@@ -478,6 +486,7 @@ fn the_status_is_shown_as_its_line() {
         }),
         now_slot: Slot(143),
         overrun_slots: Some(3),
+        frozen: None,
         chain: Some(ChainStatus::Healthy {
             horizon: BlockRef {
                 height: 812,
@@ -540,7 +549,7 @@ fn the_status_is_shown_as_its_line() {
     let status = status_view(&core, &shell, &caught_up, DIGEST);
 
     let fixture = lines(include_str!("fixtures/control/status.jsonl"));
-    assert_eq!(fixture.len(), 3);
+    assert_eq!(fixture.len(), 4);
     let reply = StatusReply {
         status: status.clone(),
     };
@@ -566,6 +575,7 @@ fn the_status_is_shown_as_its_line() {
             epoch: None,
             now_slot: Slot(0),
             overrun_slots: None,
+            frozen: None,
             chain: None,
             registered: false,
             topics: Vec::new(),
@@ -582,6 +592,38 @@ fn the_status_is_shown_as_its_line() {
         encode_ok(None, &StatusReply { status: starting }),
         fixture[2]
     );
+
+    // A node in a frozen epoch, on a checkpoint the operator pinned.
+    let frozen = status_view(
+        &CoreStatus {
+            node_id: PeerId::new(fixture_node()),
+            phase: EpochPhase::Running,
+            epoch: Some(EpochView {
+                index: EpochIndex::new(9),
+                start_slot: Slot(180),
+                end_slot: Slot(200),
+                randomness: EpochRandomness::from_bytes(&[0xe9; 32]).expect("32 bytes"),
+                snapshot_digest: [0x5d; 32],
+            }),
+            now_slot: Slot(185),
+            overrun_slots: None,
+            frozen: Some(FrozenStatus {
+                since_epoch: EpochIndex::new(7),
+                snapshot_digest: [0x5d; 32],
+                pinned: true,
+            }),
+            chain: Some(ChainStatus::Unavailable {
+                reason: "the indexer does not answer".to_owned(),
+            }),
+            registered: true,
+            topics: Vec::new(),
+            recovery: None,
+        },
+        &ShellStatus::default(),
+        &BTreeSet::new(),
+        DIGEST,
+    );
+    assert_eq!(encode_ok(None, &StatusReply { status: frozen }), fixture[3]);
 }
 
 // ---- a node behind a socket -------------------------------------------------------------

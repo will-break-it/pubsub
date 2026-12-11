@@ -626,6 +626,7 @@ pub(super) fn kinds(effects: &[Effect]) -> Vec<&'static str> {
             Effect::PublishOutcome { .. } => "outcome",
             Effect::Persist(_) => "persist",
             Effect::Sign { .. } => "sign",
+            Effect::KeepEpoch(_) => "keep_epoch",
         })
         .collect()
 }

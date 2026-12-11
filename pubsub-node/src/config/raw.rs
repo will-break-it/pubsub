@@ -109,6 +109,8 @@ table! {
         degraded_policy: Option<RawDegraded>,
         redial_interval_slots: Option<u64>,
         max_hold_epochs: Option<u64>,
+        pinned_epoch: Option<u64>,
+        pinned_snapshot: Option<String>,
     }
 }
 
@@ -118,6 +120,7 @@ table! {
 pub(super) enum RawDegraded {
     Hold,
     Stop,
+    Freeze,
 }
 
 table! {

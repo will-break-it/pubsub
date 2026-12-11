@@ -262,6 +262,23 @@ pub enum AppNotification {
         /// How many of them answered: handed over everything they serve.
         answered: u8,
     },
+    /// The node entered frozen-snapshot mode: the chain gave no next
+    /// epoch, and the node installed a frozen epoch derived from the last
+    /// one it gave. About the node, not a topic.
+    FrozenEntered {
+        /// The frozen epoch installed.
+        epoch: EpochIndex,
+        /// The digest of the snapshot every frozen epoch carries.
+        snapshot_digest: [u8; 32],
+        /// Whether the snapshot is the operator's pinned checkpoint.
+        pinned: bool,
+    },
+    /// The node left frozen-snapshot mode: it installed an epoch the chain
+    /// gave. About the node, not a topic.
+    FrozenLeft {
+        /// The epoch installed.
+        epoch: EpochIndex,
+    },
 }
 
 /// One entry of a stream's gap report.

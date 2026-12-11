@@ -17,14 +17,14 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::cip::{
-    cutoff_of, eta_of, hash_of, identity, key, start_of, ChainKind, World, EPOCH_SLOTS,
+    cutoff_of, eta_of, hash_of, identity, key, start_of, ChainKind, NodeOptions, World, EPOCH_SLOTS,
 };
 use pubsub_node::chain::{DatumPolicy, Slot};
 use pubsub_node::cip::message::{preimage, MessageFields, ZERO_PARENT};
-use pubsub_node::epoch::ChainStatus;
+use pubsub_node::epoch::{ChainStatus, DegradedPolicy};
 use pubsub_node::{
-    Ed25519Verifier, EpochIndex, EpochPhase, LinkState, Message, Origin, PeerDirectory,
-    SignedMessage, Verifier,
+    AppNotification, Ed25519Verifier, EpochConfig, EpochIndex, EpochPhase, LinkState, Message,
+    Origin, PeerDirectory, SignedMessage, Verifier,
 };
 use sha2::{Digest, Sha256};
 
@@ -785,4 +785,127 @@ async fn a_deep_rollback_that_changes_the_running_snapshot_stops_the_node_until_
             world.full_mesh(1, &FIVE)
         })
         .await;
+}
+
+// ---- frozen-snapshot mode -------------------------------------------------------------
+
+// Five nodes under the policy that freezes, whose chain goes away in
+// epoch 0 before epoch 1 is prepared: at the end of epoch 0 each freezes
+// on it, at the same time and into the same frozen epoch, and a message
+// published in each of three frozen epochs after it reaches all five.
+// Every frozen epoch has the snapshot of epoch 0 and randomness that is
+// not the chain's. When the chain comes back the nodes install the
+// epochs it gives, are told so, and deliver again.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)] // Three frozen epochs, then the chain's, in order.
+async fn five_nodes_whose_chain_goes_away_deliver_in_frozen_epochs_and_return_to_the_chain() {
+    let mut world = World::new(ChainKind::Memory);
+    world.advance_to(1).await;
+    world.deploy(DatumPolicy::Open, &FIVE);
+    for n in FIVE {
+        world
+            .start_node_with(
+                n,
+                NodeOptions {
+                    epoch: EpochConfig {
+                        degraded_policy: DegradedPolicy::Freeze,
+                        max_hold_epochs: 0,
+                        ..EpochConfig::default()
+                    },
+                    ..NodeOptions::default()
+                },
+            )
+            .await;
+    }
+    world.advance_to(start_of(0) - 1).await;
+    world
+        .until("the full mesh of epoch 0", SOON, |world| {
+            world.full_mesh(0, &FIVE)
+        })
+        .await;
+    let chain_snapshot = world.member(0).node.epoch_status().snapshot_digest;
+    world.advance_to(start_of(0) + 2).await;
+    world.set_chain_away(true);
+
+    for (epoch, publisher) in [(1, 0), (2, 1), (3, 2)] {
+        world.advance_to(start_of(epoch) - 1).await;
+        world
+            .until("a frozen epoch, meshed", SOON, |world| {
+                world.full_mesh(epoch, &FIVE)
+            })
+            .await;
+        let contexts: BTreeSet<_> = world
+            .members
+            .iter()
+            .map(|member| {
+                let status = member.node.epoch_status();
+                assert_eq!(
+                    status.frozen.map(|frozen| frozen.since_epoch),
+                    Some(EpochIndex::new(1)),
+                    "node {}",
+                    member.n
+                );
+                assert_eq!(status.snapshot_digest, chain_snapshot);
+                let context = member.node.epoch_context().expect("an epoch");
+                assert_ne!(context.randomness, eta_of(epoch));
+                (context.index, context.randomness.as_bytes().to_vec())
+            })
+            .collect();
+        assert_eq!(contexts.len(), 1, "one frozen context: {contexts:?}");
+
+        let message = world.message(publisher, 1, None, b"while the chain is away");
+        let hash = hash_of(&message);
+        world.member(publisher).node.publish(message);
+        world
+            .until("the message reaches every node", SOON, |world| {
+                world.all_told(&FIVE, &hash)
+            })
+            .await;
+    }
+
+    world.set_chain_away(false);
+    world
+        .until("back on the chain", 2 * EPOCH_SLOTS, |world| {
+            world.members.iter().all(|member| {
+                member.node.epoch_status().frozen.is_none()
+                    && member
+                        .node
+                        .epoch_context()
+                        .is_some_and(|context| context.randomness == eta_of(context.index.get()))
+            })
+        })
+        .await;
+    let back = world.member(0).epoch().expect("an epoch");
+    world
+        .until(
+            "the full mesh on the chain's epoch",
+            2 * EPOCH_SLOTS,
+            |world| world.full_mesh(back, &FIVE) || world.full_mesh(back + 1, &FIVE),
+        )
+        .await;
+    let message = world.message(3, 1, None, b"the chain is back");
+    let hash = hash_of(&message);
+    world.member(3).node.publish(message);
+    world
+        .until("the message reaches every node", SOON, |world| {
+            world.all_told(&FIVE, &hash)
+        })
+        .await;
+    for member in &world.members {
+        let told = member.told.frozen();
+        assert_eq!(told.len(), 2, "node {}: {told:?}", member.n);
+        assert_eq!(
+            told[0],
+            AppNotification::FrozenEntered {
+                epoch: EpochIndex::new(1),
+                snapshot_digest: chain_snapshot.expect("a snapshot"),
+                pinned: false,
+            }
+        );
+        assert!(
+            matches!(told[1], AppNotification::FrozenLeft { epoch } if epoch.get() >= 3),
+            "node {}: {told:?}",
+            member.n
+        );
+    }
 }

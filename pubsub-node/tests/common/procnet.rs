@@ -21,6 +21,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -161,6 +162,28 @@ impl ProcNet {
     /// Starts node `i`: spawns it, reads its start-up line, registers the
     /// address it reports as its endpoint, and follows its status.
     pub async fn start(&mut self, i: usize) {
+        self.spawn(i, true).await;
+    }
+
+    /// Stops node `i` and starts it again on the address it listened on,
+    /// which its registration already names: nothing is written to the
+    /// chain, which may be stalled ([`ProcNet::stall_chain`]).
+    pub async fn restart_in_place(&mut self, i: usize) {
+        let listen = self.nodes[i].listen.clone().expect("a running node");
+        self.stop(i).await;
+        let path = self.node_dir(i).join("node.toml");
+        let text = std::fs::read_to_string(&path).expect("the configuration");
+        let any_port = "listen = \"127.0.0.1:0\"";
+        assert_eq!(text.matches(any_port).count(), 1, "one transport address");
+        std::fs::write(
+            &path,
+            text.replace(any_port, &format!("listen = \"{listen}\"")),
+        )
+        .expect("the configuration");
+        self.spawn(i, false).await;
+    }
+
+    async fn spawn(&mut self, i: usize, register: bool) {
         let config = self.dir().join(&self.manifest.nodes[i].config);
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -189,19 +212,21 @@ impl ProcNet {
         let control: ControlAddr = started.control.parse().expect("a control address");
         let endpoint = endpoint(&started.listen);
         let id = self.id(i);
-        self.transact(|turn| {
-            let registries = turn.manifest().registries()?;
-            let epoch = tx::epoch_now(&turn.ledger, turn.now)?;
-            let tx = tx::update_node(
-                &registries,
-                &turn.ledger,
-                &id,
-                None,
-                Some(vec![endpoint]),
-                epoch,
-            )?;
-            Ok((tx, ()))
-        });
+        if register {
+            self.transact(|turn| {
+                let registries = turn.manifest().registries()?;
+                let epoch = tx::epoch_now(&turn.ledger, turn.now)?;
+                let tx = tx::update_node(
+                    &registries,
+                    &turn.ledger,
+                    &id,
+                    None,
+                    Some(vec![endpoint]),
+                    epoch,
+                )?;
+                Ok((tx, ()))
+            });
+        }
         let status = follow(&control, self.changed.clone()).await;
         self.nodes[i] = ProcNode {
             child: Some(child),
@@ -285,6 +310,25 @@ impl ProcNet {
             format!("{text}\n[recovery]\n{line}")
         };
         std::fs::write(&path, text).expect("the configuration");
+    }
+
+    /// Puts node `i` under the policy that freezes, with no hold: at the
+    /// end of an epoch the chain gave no successor for, it goes on in
+    /// frozen epochs at once. Takes effect at its next start.
+    pub fn freeze(&self, i: usize) {
+        let path = self.node_dir(i).join("node.toml");
+        let mut text = std::fs::read_to_string(&path).expect("the configuration");
+        assert!(!text.contains("\n[epoch]\n"), "no [epoch] table yet");
+        text.push_str("\n[epoch]\ndegraded_policy = \"freeze\"\nmax_hold_epochs = 0\n");
+        std::fs::write(&path, text).expect("the configuration");
+    }
+
+    /// Stops the chain making blocks until the [`Stall`] is dropped: the
+    /// test holds the devnet's lock, which every writer takes, so no node
+    /// appends a tick and no transaction is written. The chain stays
+    /// readable as it stands.
+    pub fn stall_chain(&self) -> Stall {
+        Stall::hold(devnet::chain_dir(&self.dir(), &self.manifest).join("chain.lock"))
     }
 
     /// Asks node `i` to shut down on its local interface, and waits for it
@@ -733,4 +777,54 @@ pub fn data_dir(net: &ProcNet, i: usize) -> PathBuf {
 /// Whether `path` exists.
 pub fn exists(path: &Path) -> bool {
     path.exists()
+}
+
+/// The devnet's lock, held by the test: see [`ProcNet::stall_chain`].
+///
+/// A writer takes a lock file whose time is old enough for one left
+/// behind; the file's time is kept fresh while the stall lasts.
+pub struct Stall {
+    path: PathBuf,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    keeper: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Stall {
+    fn hold(path: PathBuf) -> Self {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("the lock is free")
+            .write_all(b"held by the test")
+            .expect("written");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let keeper = {
+            let (path, done) = (path.clone(), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                        let _ = file.set_modified(std::time::SystemTime::now());
+                    }
+                    std::thread::park_timeout(Duration::from_millis(500));
+                }
+            })
+        };
+        Self {
+            path,
+            done,
+            keeper: Some(keeper),
+        }
+    }
+}
+
+impl Drop for Stall {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(keeper) = self.keeper.take() {
+            keeper.thread().unpark();
+            let _ = keeper.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
 }

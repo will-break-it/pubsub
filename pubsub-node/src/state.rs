@@ -20,7 +20,7 @@ use crate::connection_state::{LinkKey, LinkKind, LinkState};
 use crate::crypto::ed25519::parse_public_key;
 use crate::crypto::scheme::{SchemeVerifiers, SchemeVerifyError, SignatureScheme};
 use crate::crypto::{MessageHash, PublicKey, Signer, Verifier};
-use crate::epoch::EpochContext;
+use crate::epoch::{EpochContext, EpochInputs};
 use crate::event::Event;
 use crate::message::{
     ConnectionAction, ConnectionMessage, HandshakeKind, LinkMessage, Message, PlainConnection,
@@ -937,6 +937,12 @@ pub(crate) enum Effect {
     /// notification sink. Emitted by the acceptance point of the CIP
     /// profile; a node in the prototype profile emits none.
     Notify(AppNotification),
+    /// Keep the inputs of an epoch the node installed from the chain, with
+    /// the narrowings it has come to, as the base of frozen epochs after a
+    /// restart: the executor hands them to the node's epoch store, if it
+    /// has one. Emitted at the install and when the epoch's narrowings
+    /// change; the latest for an epoch replaces the ones before.
+    KeepEpoch(Box<EpochInputs>),
     /// Make durable what the recovery persistence keeps: the executor
     /// hands the operation to the node's persistence and waits for it
     /// before it runs the next effect. Emitted by a node of the CIP
@@ -1072,6 +1078,9 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
             epoch::handle_epoch_inputs(state, inputs)
         }
         (Event::TipView(view), RegistryMode::Snapshots) => epoch::handle_tip_view(state, &view),
+        (Event::LastChainEpoch(inputs), RegistryMode::Snapshots) => {
+            epoch::handle_last_chain_epoch(state, inputs)
+        }
         (Event::ChainStatus(status), RegistryMode::Snapshots) => {
             epoch::handle_chain_status(state, status)
         }
@@ -1089,6 +1098,7 @@ pub(crate) fn apply(state: &mut NodeState, event: Event) -> Vec<Effect> {
             Event::SlotTick { .. }
             | Event::EpochInputs(_)
             | Event::TipView(_)
+            | Event::LastChainEpoch(_)
             | Event::ChainStatus(_)
             | Event::PeerDisconnected { .. },
             RegistryMode::Streams,
@@ -1970,7 +1980,7 @@ mod handlers;
 
 // The epoch engine of the CIP profile.
 mod epoch;
-pub use epoch::{EpochConfig, EpochPhase, EpochStatus};
+pub use epoch::{EpochConfig, EpochPhase, EpochPin, EpochStatus, FrozenStatus};
 use epoch::{EpochState, RegistryMode};
 
 // The link handshake of the CIP profile.

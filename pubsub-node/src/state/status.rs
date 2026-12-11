@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{EpochPhase, NodeState, Standing};
+use super::{EpochPhase, FrozenStatus, NodeState, Standing};
 use crate::chain::Slot;
 use crate::cip::table2;
 use crate::connection_state::LinkState;
@@ -97,6 +97,9 @@ pub struct CoreStatus {
     /// For how many slots the node has kept the topology of an epoch that
     /// ended; `None` in every phase but [`EpochPhase::Overrun`].
     pub overrun_slots: Option<u64>,
+    /// Whether the epoch the node is in is frozen, and since when; `None`
+    /// on chain epochs (ADR 0066).
+    pub frozen: Option<FrozenStatus>,
     /// How the chain reader is doing, as it last said; `None` until it
     /// has.
     pub chain: Option<ChainStatus>,
@@ -215,6 +218,7 @@ impl NodeState {
             epoch: installed,
             now_slot: epoch.now,
             overrun_slots: epoch.overrun_slots,
+            frozen: epoch.frozen,
             chain: epoch.chain,
             registered,
             topics,
