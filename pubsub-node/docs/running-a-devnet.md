@@ -82,7 +82,7 @@ pubsub-node ctl --config ./net/node-0/node.toml shutdown
 A node that has not yet asked its peers what they hold of its own
 streams refuses a publication (`catch_up_pending`); `--retry-ms` tries
 again whenever the node's status changes, until the time given has
-passed or the node stops.
+passed or the node goes away.
 
 Exit codes: 0 done; 1 there is no node to talk to, or the connection
 failed; 2 the command, or something it names (a configuration file, a

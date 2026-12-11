@@ -1091,6 +1091,20 @@ mod devnet {
         assert_eq!(node["topics"], serde_json::json!(["t0", "news"]));
         assert_eq!(node["endpoints"], serde_json::json!(["127.0.0.1:4999"]));
 
+        // A key file that is not there is the command's to fix, and the
+        // refusal does not repeat its path.
+        let absent = root.path().join("absent-key.sk");
+        let unread = tx(
+            &dir,
+            &["register-node", "--key", text(&absent), "--topics", "t0"],
+        );
+        assert_eq!(unread.status.code(), Some(2), "{}", stderr(&unread));
+        assert!(
+            !stderr(&unread).contains("absent-key"),
+            "{}",
+            stderr(&unread)
+        );
+
         // Registered twice is refused, and the log does not grow.
         let log = dir.join("chain/chain.log");
         let before = std::fs::read(&log).expect("the log");
@@ -1309,6 +1323,25 @@ mod ctl {
         assert_eq!(unread.status.code(), Some(2));
         assert!(
             !stderr(&unread).contains("secret-name"),
+            "{}",
+            stderr(&unread)
+        );
+        // A TCP interface takes a token file: none, or one that is not
+        // there, is the command's to fix.
+        let tokenless = run(&["ctl", "--socket", "tcp:127.0.0.1:9", "status"]);
+        assert_eq!(tokenless.status.code(), Some(2), "{}", stderr(&tokenless));
+        let token = root.path().join("token-name");
+        let unread = run(&[
+            "ctl",
+            "--socket",
+            "tcp:127.0.0.1:9",
+            "--token-file",
+            text(&token),
+            "status",
+        ]);
+        assert_eq!(unread.status.code(), Some(2), "{}", stderr(&unread));
+        assert!(
+            !stderr(&unread).contains("token-name"),
             "{}",
             stderr(&unread)
         );

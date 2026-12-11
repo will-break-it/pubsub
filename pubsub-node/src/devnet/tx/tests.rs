@@ -370,11 +370,11 @@ fn claimable_from_follows_the_next_epoch_and_the_notice() {
         (0, 1),  // before the first epoch, which is the next to start
         (4, 1),  // at the first epoch's start
         (5, 2),  // inside epoch 0: epoch 1 is the next to start
-        (11, 2), // epoch 1 starts in 3 slots: inside the notice
-        (13, 2),
+        (11, 2), // epoch 1 starts in 3 slots, not closer than the notice
+        (12, 2), // epoch 1 starts in 2 slots: its snapshot may hold the node
         (14, 2), // at epoch 1's start
         (15, 3),
-        (21, 3), // epoch 2's start is inside the notice
+        (21, 3), // epoch 2 is the next to start
     ] {
         assert_eq!(
             claimable_from(&schedule, 3, 1, Slot(now)),
@@ -382,6 +382,17 @@ fn claimable_from_follows_the_next_epoch_and_the_notice() {
             "retired at slot {now}"
         );
     }
+    // The last epoch closer than the notice: at slot 4 with a notice of 10
+    // slots it is epoch 0 (epoch 1 starts 10 slots later), with 11 it is
+    // epoch 1.
+    assert_eq!(
+        claimable_from(&schedule, 10, 1, Slot(4)),
+        EpochIndex::new(1)
+    );
+    assert_eq!(
+        claimable_from(&schedule, 11, 1, Slot(4)),
+        EpochIndex::new(2)
+    );
     // A notice longer than an epoch: at slot 4, the epochs that start at
     // 4, 6 and 8 are closer than 5 slots, and the last is epoch 2.
     let short = EpochSchedule::new(EpochIndex::ZERO, Slot(4), 2, None).expect("a schedule");

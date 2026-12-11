@@ -568,6 +568,19 @@ pub enum DevnetError {
     /// A transaction would break a rule of the registries.
     #[error(transparent)]
     Tx(#[from] TxError),
+    /// A transaction was written, and the manifest that should record what
+    /// it made could not be.
+    #[error(
+        "the transaction was written and the manifest was not ({}): {note}; \
+         add it to the manifest by hand",
+        .source.kind()
+    )]
+    Unrecorded {
+        /// What the manifest misses.
+        note: String,
+        /// Why it could not be written.
+        source: io::Error,
+    },
 }
 
 impl From<ChainError> for DevnetError {
@@ -586,9 +599,11 @@ impl DevnetError {
             Self::Exists | Self::Spec(_) | Self::Manifest(_) | Self::Tx(_) => {
                 crate::cli::EXIT_USAGE
             }
-            Self::Io { .. } | Self::Chain(_) | Self::Config { .. } | Self::Key(_) => {
-                crate::cli::EXIT_FAILURE
-            }
+            Self::Io { .. }
+            | Self::Chain(_)
+            | Self::Config { .. }
+            | Self::Key(_)
+            | Self::Unrecorded { .. } => crate::cli::EXIT_FAILURE,
         }
     }
 }
@@ -770,16 +785,22 @@ pub fn init(
 /// one. Two processes that change the manifest are ordered by the chain's
 /// lock ([`transact`]).
 pub fn save_manifest(dir: &Path, manifest: &Manifest) -> Result<(), DevnetError> {
-    let io = |what: &'static str| move |source| DevnetError::Io { what, source };
     let text = toml::to_string(manifest)
         .map_err(|_| DevnetError::Manifest("the manifest cannot be written"))?;
     let temporary = dir.join(format!("{MANIFEST_FILE}.{}.new", std::process::id()));
-    let mut file = fs::File::create(&temporary).map_err(io("the manifest cannot be written"))?;
-    io::Write::write_all(&mut file, text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(io("the manifest cannot be written"))?;
-    drop(file);
-    fs::rename(&temporary, dir.join(MANIFEST_FILE)).map_err(io("the manifest cannot be written"))
+    let written = fs::File::create(&temporary)
+        .and_then(|mut file| {
+            io::Write::write_all(&mut file, text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, dir.join(MANIFEST_FILE)));
+    written.map_err(|source| {
+        let _ = fs::remove_file(&temporary);
+        DevnetError::Io {
+            what: "the manifest cannot be written",
+            source,
+        }
+    })
 }
 
 /// An endpoint given as `host:port`: an IPv4 address, an IPv6 address in

@@ -22,8 +22,9 @@
 //! No message repeats a path or an address.
 //!
 //! `wait` waits for a node that does not listen yet, too: it is the command
-//! to run after starting one. `publish --retry-ms` gives up early, with the
-//! refusal, when the node stops.
+//! to run after starting one. (On TCP, the token file has to exist: a node
+//! writes it when it first starts.) `publish --retry-ms` gives up early,
+//! with the refusal, when the node closes the connection.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -434,11 +435,8 @@ async fn publish(
         let mut status = connect(args).await?.watch_status().await?;
         let mut last = first;
         loop {
-            let Some(now) = status.next().await? else {
-                return Err(CtlError::Client(ClientError::Closed));
-            };
-            if now.phase == PhaseView::Stopped {
-                // A node that has stopped lifts no refusal.
+            if status.next().await?.is_none() {
+                // The node went away: its last word is the refusal.
                 return Ok(last?);
             }
             last = client.publish(topic, payload, publisher).await;

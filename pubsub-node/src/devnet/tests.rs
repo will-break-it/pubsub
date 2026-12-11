@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{
-    init, load_manifest, DevnetError, DevnetSpec, PolicyKind, PublisherSpec, TopicSpec,
+    chain_dir, init, load_manifest, DevnetError, DevnetSpec, PolicyKind, PublisherSpec, TopicSpec,
     MANIFEST_FILE,
 };
 use crate::chain::follower::deployment_refusal;
 use crate::chain::{
-    build_snapshot, ChainSource, CipRules, DatumPolicy, DevnetChain, Durability, NetworkKind,
-    RegistryIndex, Slot,
+    build_snapshot, ChainSource, CipRules, DatumPolicy, DevnetChain, DevnetTx, Durability,
+    NetworkKind, RegistryIndex, Slot,
 };
 use crate::config::{self, ChainSection, DevnetClockKind};
 use crate::epoch::{cutoff_slot, EpochIndex, EpochSchedule, ManualClock, WallClock};
@@ -350,4 +350,67 @@ fn the_genesis_is_written_at_one_slot_on_a_clock_that_moves() {
     let tip = chain.tip().expect("a tip");
     assert!(tip.height > 20, "{tip:?}");
     assert_eq!(tip.slot, Slot(0));
+}
+
+/// A one-node devnet of the system's clock in `dir`, made now.
+fn system_devnet(dir: &Path) -> super::Manifest {
+    let wall: Arc<dyn WallClock> = Arc::new(crate::epoch::SystemClock);
+    init(
+        dir,
+        &DevnetSpec {
+            base_port: 0,
+            ..spec(1)
+        },
+        &wall,
+    )
+    .expect("a devnet")
+}
+
+fn create(turn: &mut super::Turn<'_>, alias: &str) -> Result<(DevnetTx, ()), DevnetError> {
+    let registries = turn.manifest().registries()?;
+    let (tx, id) = super::tx::create_topic(&registries, DatumPolicy::Open, 2, turn.fuel)?;
+    turn.add_topic(super::ManifestTopic {
+        alias: alias.to_owned(),
+        id: hex::encode(id),
+        policy: PolicyKind::Open,
+    });
+    Ok((tx, ()))
+}
+
+// On the system's clock a transaction is written at the slot the clock
+// reads, or at the chain's last slot if that is later: never before what
+// the chain already holds.
+#[test]
+fn a_transaction_is_not_written_before_the_chains_last_slot() {
+    let root = tempfile::tempdir().expect("a directory");
+    let manifest = system_devnet(root.path());
+    let tip = super::tick(&chain_dir(root.path(), &manifest), 1_000).expect("a tick");
+    assert!(tip.0 >= 1_000);
+    let (slot, ()) = super::transact(root.path(), |turn| create(turn, "late")).expect("written");
+    assert_eq!(slot, tip);
+}
+
+// A transaction written whose manifest could not be: the error says what
+// the manifest misses, and the chain holds it.
+#[test]
+fn a_manifest_that_cannot_be_written_is_named_with_what_it_misses() {
+    let root = tempfile::tempdir().expect("a directory");
+    system_devnet(root.path());
+    // Where the manifest's temporary file would go, a directory.
+    std::fs::create_dir(
+        root.path()
+            .join(format!("{}.{}.new", MANIFEST_FILE, std::process::id())),
+    )
+    .expect("a directory in the way");
+    let error = super::transact(root.path(), |turn| create(turn, "lost")).expect_err("refused");
+    let DevnetError::Unrecorded { note, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(note.starts_with("topic lost "), "{note}");
+    let (manifest, ledger, _) = super::read(root.path()).expect("the devnet");
+    assert_eq!(manifest.topics.len(), 1, "the manifest is as it was");
+    assert_eq!(ledger.topics().len(), 2, "the chain has the topic");
+    assert!(!error
+        .to_string()
+        .contains(&root.path().display().to_string()));
 }

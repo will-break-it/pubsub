@@ -15,7 +15,9 @@ use crate::epoch::{ManualClock, SystemClock, WallClock};
 /// lock is held ([`transact`]).
 pub struct Turn<'a> {
     manifest: &'a mut Manifest,
-    changed: bool,
+    /// What was added to the manifest, said for an operator who has to
+    /// add it by hand.
+    added: Vec<String>,
     /// The registries as the chain holds them.
     pub ledger: DevnetLedger,
     /// The slot the transaction is written at.
@@ -35,8 +37,11 @@ impl Turn<'_> {
     /// Adds `topic` to the manifest, which is written once the
     /// transaction is.
     pub fn add_topic(&mut self, topic: ManifestTopic) {
+        self.added.push(format!(
+            "topic {} {} ({})",
+            topic.alias, topic.id, topic.policy
+        ));
         self.manifest.topics.push(topic);
-        self.changed = true;
     }
 }
 
@@ -81,20 +86,26 @@ pub fn transact<T>(
     let mut turn = Turn {
         fuel: fuel(&manifest.devnet_id()?, tip.height),
         manifest: &mut manifest,
-        changed: false,
+        added: Vec::new(),
         ledger,
         now,
     };
     let (tx, value) = build(&mut turn)?;
-    let changed = turn.changed;
+    let added = std::mem::take(&mut turn.added);
     let height = held.submit_at(now, tx)?;
     if !held.chain().took_effect(height)? {
         return Err(DevnetError::Chain(
             "the transaction took no effect".to_owned(),
         ));
     }
-    if changed {
-        save_manifest(dir, &manifest)?;
+    if !added.is_empty() {
+        save_manifest(dir, &manifest).map_err(|error| match error {
+            DevnetError::Io { source, .. } => DevnetError::Unrecorded {
+                note: added.join(", "),
+                source,
+            },
+            other => other,
+        })?;
     }
     Ok((now, value))
 }
