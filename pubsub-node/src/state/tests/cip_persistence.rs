@@ -478,6 +478,35 @@ fn a_node_that_keeps_no_bodies_takes_none_and_removes_them() {
     assert_eq!(persisted_kinds(&next), ["tracker"]);
 }
 
+// A node that stopped, its epoch over and no next one installed, still
+// writes what it tracks at shutdown.
+#[test]
+fn a_stopped_node_writes_its_snapshot_at_shutdown() {
+    let mut state = node(settings(PersistenceMode::TrackerOnly));
+    receive(&mut state, 1, &message(4, 0, b"m"))
+        .0
+        .expect("accepted");
+    tick_to(&mut state, START + 100 * CIP_EPOCH_SLOTS);
+    assert!(matches!(
+        state.epoch_status().phase,
+        EpochPhase::Stopped { .. }
+    ));
+    let effects = apply(&mut state, Event::Shutdown);
+    let ops = persisted(&effects);
+    let [PersistOp::Tracker(snapshot)] = ops.as_slice() else {
+        panic!("one snapshot: {:?}", persisted_kinds(&effects));
+    };
+    assert_eq!(snapshot.epoch, EpochIndex::new(super::cip_message::EPOCH));
+    assert_eq!(
+        snapshot
+            .streams
+            .iter()
+            .map(|stream| stream.stream.clone())
+            .collect::<Vec<_>>(),
+        [stream_of(4)]
+    );
+}
+
 // A node shut down before its first install after a restart writes no
 // snapshot: the tracks it read back wait for that install, and the one
 // it holds until then would write over them with nothing.

@@ -824,18 +824,14 @@ pub(super) fn on_tick(state: &mut NodeState, now: Tick) -> Vec<Effect> {
 /// the tracks read back wait for it, and a snapshot of the tracks the
 /// node holds until then would write over them with nothing.
 fn snapshot(state: &NodeState, recovery: &mut Recovery) -> Option<Effect> {
-    if recovery.config.persistence == PersistenceMode::Off
-        || recovery.pending_restore.is_some()
-        || state.epoch_context().is_none()
-    {
+    if recovery.config.persistence == PersistenceMode::Off || recovery.pending_restore.is_some() {
         return None;
     }
     let Profile::Cip(profile) = &state.profile else {
         return None;
     };
-    let epoch = state
-        .epoch_context()
-        .map_or(EpochIndex::ZERO, |context| context.index);
+    // The epoch installed last: a node that stopped keeps what it tracked.
+    let epoch = state.epoch_status().index.unwrap_or(EpochIndex::ZERO);
     recovery.dirty = false;
     recovery.last_snapshot = recovery.now;
     Some(Effect::Persist(PersistOp::Tracker(Box::new(

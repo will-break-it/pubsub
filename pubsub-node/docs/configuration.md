@@ -314,17 +314,26 @@ reported under the key `recovery` with the name of the setting.
 With `persistence` other than `"off"` the node keeps its recovery state
 in `<data_dir>/recovery`: where each of its own streams stands (written
 before a publication leaves the node), the sequence tracking of every
-stream, the evidence of two contents and, with `"tracker-and-bodies"`, the
-messages it holds. After a restart on the same data directory it is not
-told again of what it accepted before, and it continues its own streams
-without waiting for its peers. What it keeps belongs to one deployment: a
-node of another deployment does not start on it. A file there that is not
-what the node wrote is named in the refusal, and the node starts without
-it once it is moved away. A node with `persistence = "off"` does not start
-on a data directory that holds this state, because a later run that keeps
-it would go on from where it stood then; move `recovery` away first. A
-node that can no longer write where its stream stands stops; one that
-cannot write the rest goes on and reports `persistence_degraded`.
+stream (written every `snapshot_interval_ticks`, at each epoch and at
+shutdown), the evidence of two contents and, with `"tracker-and-bodies"`,
+the messages it holds. After a restart on the same data directory it is
+not told again of what it had accepted by the last time its tracking was
+written, and it continues its own streams without waiting for its peers.
+
+What it keeps belongs to one deployment: a node of another deployment
+does not start on it. A cursor file, or the `deployment` file, that is not
+what the node wrote refuses the start and is named in the refusal. Do not
+simply move a cursor file away: without it the node no longer knows where
+its stream stood, and must learn it from its peers before it publishes
+(see `fresh_start`). A tracking file that is not sound is set aside as
+`tracker.snapshot.corrupt` and the node starts without it; a message or
+evidence record cut short by a crash is dropped.
+
+A node with `persistence = "off"` does not start on a data directory that
+holds where an earlier run's streams stood, because a later run that keeps
+its state would go on from there; move `recovery` away first. A node that
+can no longer write where its stream stands stops; one that cannot write
+the rest goes on and reports `persistence_degraded`.
 
 Whether a node keeps a list of everything it received is not a setting: a
 node started from a file never keeps one, because nothing would bound it.

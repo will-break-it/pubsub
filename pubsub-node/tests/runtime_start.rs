@@ -962,18 +962,35 @@ async fn the_state_of_another_deployment_refuses_the_start() {
     );
 }
 
-// A node that keeps nothing does not start on a data directory that
-// holds an earlier run's state: it would leave the cursors there as they
-// stand, and a later run keeping them would number its next publication
-// at a position this run may have published at. Moved away, the state
-// is not in the way.
+// A node that keeps nothing does not start on a data directory where an
+// earlier run kept where its streams stood: it would leave the cursors
+// there as they stand, and a later run keeping them would number its
+// next publication at a position this run may have published at. State
+// that holds no cursor, or that was moved away, is not in the way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_that_keeps_nothing_does_not_start_on_kept_state() {
+async fn a_node_that_keeps_nothing_does_not_start_on_kept_cursors() {
     let devnet = Devnet::new();
     let node = runtime::start(keeping(&devnet, 0))
         .await
         .expect("it starts");
     node.shutdown().await;
+    let node = runtime::start(devnet.config(0))
+        .await
+        .expect("no cursor is kept: it starts keeping nothing");
+    node.shutdown().await;
+
+    let data = devnet.node_dir(0).join("data");
+    let cursor = pubsub_node::recovery::PublisherCursor {
+        sequence: 3,
+        hash: pubsub_node::MessageHash::new([0x33; 32]),
+    };
+    std::fs::write(
+        data.join(runtime::RECOVERY_DIR)
+            .join("publisher")
+            .join(format!("{}.{}.cursor", "77".repeat(32), "ab".repeat(32))),
+        persist::encode_cursor(&cursor),
+    )
+    .expect("a cursor");
     let Err(refused) = runtime::start(devnet.config(0)).await else {
         panic!("the start is refused");
     };
@@ -982,7 +999,6 @@ async fn a_node_that_keeps_nothing_does_not_start_on_kept_state() {
         "{refused:?}"
     );
     assert_eq!(refused.exit_code(), 2);
-    let data = devnet.node_dir(0).join("data");
     assert!(!format!("{refused} {refused:?}").contains(&*data.to_string_lossy()));
     std::fs::rename(
         data.join(runtime::RECOVERY_DIR),

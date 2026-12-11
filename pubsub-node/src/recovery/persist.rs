@@ -102,7 +102,8 @@ const TRACKER_CORRUPT: &str = "tracker.snapshot.corrupt";
 const TRACKER_MAGIC: &[u8; 4] = b"PST1";
 const CURSOR_MAGIC: &[u8; 4] = b"PSC1";
 const BODIES_DIR: &str = "bodies";
-const PUBLISHER_DIR: &str = "publisher";
+/// The directory of the publisher cursors, in the recovery directory.
+pub(crate) const PUBLISHER_DIR: &str = "publisher";
 const SEGMENT_SUFFIX: &str = ".seg";
 const CURSOR_SUFFIX: &str = ".cursor";
 const TEMP_SUFFIX: &str = ".tmp";
@@ -1004,9 +1005,9 @@ fn repair_segment(path: &Path) -> Result<Vec<SignedMessage>, PersistError> {
     Ok(messages)
 }
 
-/// Cut the evidence log after its last whole and sound record: a record
-/// torn by a crash would hide every record appended after it from a
-/// reader that reads the log from its start.
+/// Cut the evidence log at its first record that is not whole and
+/// sound: a record torn by a crash would hide every record appended after
+/// it from a reader that reads the log from its start.
 fn repair_log(path: &Path) -> Result<(), PersistError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,

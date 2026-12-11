@@ -155,14 +155,14 @@ pub enum RuntimeError {
         /// What went wrong, without a path.
         reason: String,
     },
-    /// `recovery.persistence` is off, and the data directory holds the
-    /// recovery state of an earlier run that kept it: a later run keeping
-    /// it would number its next publication from where that run stood,
+    /// `recovery.persistence` is off, and the data directory holds where
+    /// the streams of an earlier run that kept its recovery state stood: a
+    /// later run keeping it would number its next publication from there,
     /// at a position this run may have published at.
     #[error(
         "recovery.persistence: the node keeps no recovery state, and the data directory holds \
-         an earlier run's, which a later run keeping it would go on from as if this run had \
-         published nothing; move recovery away to start without it"
+         where an earlier run's streams stood, which a later run keeping it would go on from \
+         as if this run had published nothing; move recovery away to start without it"
     )]
     StaleRecovery,
     /// The indexer client could not be made.
@@ -631,7 +631,7 @@ pub async fn start_with(
             // would number its next publication from there, at a position
             // this run may have published at, and sign a second message
             // for it. The operator moves the state away, or keeps it.
-            if config.node.data_dir.join(RECOVERY_DIR).exists() {
+            if holds_cursors(&config.node.data_dir.join(RECOVERY_DIR)) {
                 return Err(RuntimeError::StaleRecovery);
             }
             (Box::new(NoPersistence), RestoredRecovery::default())
@@ -975,4 +975,15 @@ async fn anchor(
         failures = failures.saturating_add(1);
         tokio::time::sleep(interval).await;
     }
+}
+
+/// Whether the recovery directory `dir` holds a publisher cursor: where a
+/// stream the node published on stood. A directory that is not there, or
+/// cannot be read, holds none the node could go on from.
+fn holds_cursors(dir: &Path) -> bool {
+    std::fs::read_dir(dir.join(crate::recovery::persist::PUBLISHER_DIR)).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".cursor"))
+    })
 }
