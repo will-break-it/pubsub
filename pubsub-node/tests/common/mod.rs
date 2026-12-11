@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod cip;
+pub mod procnet;
 
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;

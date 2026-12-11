@@ -48,7 +48,7 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"], op
 tempfile = "3"
 proptest = "1"
 # The paused clock of the runtime, for the tests of the loops that wait.
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "process"] }
 
 [lints.rust]
 rust_2018_idioms = { level = "deny", priority = -1 }
