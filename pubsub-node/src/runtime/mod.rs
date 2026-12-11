@@ -918,6 +918,12 @@ pub async fn start_with(
         // chain's slot length, is let go.
         if kept_clock.is_some_and(|kept| !same_slots(&kept, &anchor)) {
             early_ticker = None;
+            tracing::warn!(
+                target: "pubsub_node::runtime",
+                event = "kept_clock_dropped",
+                "the chain's clock gives other slots than the clock kept; \
+                 the node follows the chain's"
+            );
         }
         let ticking = early_ticker.is_some();
         if let Some(store) = clock_store {

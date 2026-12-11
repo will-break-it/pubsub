@@ -599,19 +599,35 @@ async fn gate_with_ghost_registrations() {
     // an answer that does not come; a dial to a running node that failed
     // is tried again a slot later, once its back-off is over, so slots
     // pass until no link between running nodes is half made.
+    // Settled is seen from both ends: a link one end holds active and the
+    // other has not yet listed is half made too.
     let running = ids.clone();
     net.await_status(
         "the links between running nodes have settled",
         true,
         |all| {
-            all.iter().flatten().all(|status| {
-                status.topics.iter().all(|view| {
-                    view.links.iter().all(|link| {
-                        link.state == pubsub_node::control::LinkStateView::Active
-                            || !running.contains(&link.peer.0)
+            let statuses: Vec<&StatusView> = all.iter().flatten().copied().collect();
+            let linked: Vec<BTreeSet<[u8; 32]>> = statuses
+                .iter()
+                .map(|status| active_links(status, topic))
+                .collect();
+            statuses.len() == running.len()
+                && statuses.iter().all(|status| {
+                    status.topics.iter().all(|view| {
+                        view.links.iter().all(|link| {
+                            link.state == pubsub_node::control::LinkStateView::Active
+                                || !running.contains(&link.peer.0)
+                        })
                     })
                 })
-            })
+                && linked.iter().enumerate().all(|(i, links)| {
+                    links.iter().all(|peer| {
+                        running
+                            .iter()
+                            .position(|id| id == peer)
+                            .is_some_and(|j| linked[j].contains(&running[i]))
+                    })
+                })
         },
     )
     .await;

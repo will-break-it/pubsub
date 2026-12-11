@@ -445,38 +445,35 @@ fn a_pinned_node_runs_frozen_from_its_start_and_installs_nothing_from_the_chain(
 }
 
 // A node started with a kept epoch long after it does not freeze while
-// its chain reader is healthy or has not yet said how it is: the chain is
-// about to give the epochs. Once the reader says the chain is away, the
-// node freezes at once, its hold long run out.
+// its chain reader has not yet said how it is, or says it is healthy with
+// a recent tip: the chain is about to give the epochs. Once the reader
+// says the chain is away, or its tip is an epoch's length behind the
+// clock, the node freezes at once, its hold long run out.
 #[test]
 fn a_kept_epoch_freezes_a_restarted_node_only_once_the_chain_is_away() {
-    for healthy in [false, true] {
+    let healthy = |tip| {
+        Event::ChainStatus(ChainStatus::Healthy {
+            horizon: crate::chain::BlockRef {
+                height: 1,
+                slot: Slot(tip),
+                hash: [0; 32],
+            },
+        })
+    };
+    for away in [chain_away(), healthy(800)] {
         let mut state = state_under(freezing(1));
         let _ = apply(
             &mut state,
             Event::LastChainEpoch(Box::new(cip_inputs(1, snapshot()))),
         );
-        if healthy {
-            let _ = apply(
-                &mut state,
-                Event::ChainStatus(ChainStatus::Healthy {
-                    horizon: crate::chain::BlockRef {
-                        height: 1,
-                        slot: Slot(0),
-                        hash: [0; 32],
-                    },
-                }),
-            );
-        }
         let _ = run_to(&mut state, 900);
-        assert_eq!(state.epoch_status().phase, EpochPhase::Idle, "{healthy}");
-        let _ = apply(&mut state, chain_away());
+        assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
+        let _ = apply(&mut state, healthy(801));
+        let _ = apply(&mut state, tick(900));
+        assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
+        let _ = apply(&mut state, away);
         let _ = apply(&mut state, tick(901));
-        assert_eq!(
-            state.epoch_status().frozen,
-            Some(frozen_since(9, false)),
-            "{healthy}"
-        );
+        assert_eq!(state.epoch_status().frozen, Some(frozen_since(9, false)));
     }
 }
 
@@ -490,13 +487,18 @@ fn an_unreadable_next_epoch_freezes_a_restarted_node_before_its_hold_runs_out() 
         &mut state,
         Event::LastChainEpoch(Box::new(cip_inputs(1, snapshot()))),
     );
-    let _ = apply(
-        &mut state,
+    let unreadable = |epoch| {
         Event::ChainStatus(ChainStatus::ParameterUnreadable {
-            epoch: EpochIndex::new(2),
-        }),
-    );
+            epoch: EpochIndex::new(epoch),
+        })
+    };
+    // The kept epoch itself unreadable says nothing of the next.
+    let _ = apply(&mut state, unreadable(1));
     let _ = apply(&mut state, tick(251));
+    assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
+    // The status alone is enough: the node freezes on it, not at a later
+    // slot.
+    let _ = apply(&mut state, unreadable(2));
     assert_eq!(state.epoch_status().frozen, Some(frozen_since(2, false)));
 }
 
@@ -524,13 +526,17 @@ fn a_kept_epoch_that_does_not_fit_is_no_base() {
         epoch: EpochIndex::new(2),
         snapshot: snapshot().digest,
     };
-    let shifted = EpochInputs {
+    let started_late = EpochInputs {
         start_slot: Slot(cip_epoch_start(2).0 + 1),
+        ..cip_inputs(2, snapshot())
+    };
+    let ended_late = EpochInputs {
+        end_slot: Slot(cip_epoch_start(3).0 + 1),
         ..cip_inputs(2, snapshot())
     };
     let mut other = snapshot();
     other.deployment = DeploymentId::from_script_hash([0x77; DeploymentId::LEN]);
-    for kept_inputs in [shifted, cip_inputs(2, other)] {
+    for kept_inputs in [started_late, ended_late, cip_inputs(2, other)] {
         let mut state = state_under(EpochConfig {
             pin: Some(pin),
             ..freezing(0)
@@ -553,12 +559,45 @@ fn a_chain_install_before_the_kept_epoch_does_not_lower_the_base() {
         Event::LastChainEpoch(Box::new(cip_inputs(4, snapshot()))),
     );
     let _ = apply(&mut state, tick(450));
-    let effects = apply(&mut state, prepared(cip_inputs(3, snapshot())));
+    // Epoch 3 comes with a revocation, which is not carried into epochs
+    // frozen from 4: their narrowings are 4's, as the node's peers have
+    // them.
+    let mut narrowing = TipNarrowing::default();
+    narrowing.observe(&PublicationPolicy::Restricted([key_of(1)].into()));
+    let three = EpochInputs {
+        narrowings: Arc::new(Narrowings::from([(topic_t(), narrowing)])),
+        ..cip_inputs(3, snapshot())
+    };
+    let effects = apply(&mut state, prepared(three));
     assert!(kept(&effects).is_empty(), "{:?}", state.epoch_status());
     let _ = apply(&mut state, chain_away());
     let _ = run_to(&mut state, 520);
     assert_eq!(state.epoch_status().index, Some(EpochIndex::new(5)));
     assert_eq!(state.epoch.randomness, frozen_eta(4, 5));
+    assert_eq!(
+        state.publisher_standing(&topic_t(), &key_of(2)),
+        crate::state::Standing::Authorised
+    );
+}
+
+// The chain giving the kept epoch's own index again replaces the kept
+// base with what the chain gives now, and keeps it.
+#[test]
+fn a_chain_install_of_the_kept_epoch_replaces_the_base() {
+    let mut state = state_under(freezing(0));
+    let _ = apply(
+        &mut state,
+        Event::LastChainEpoch(Box::new(cip_inputs(4, snapshot_of(0..=2)))),
+    );
+    let _ = apply(&mut state, tick(450));
+    let effects = apply(&mut state, prepared(cip_inputs(4, snapshot())));
+    assert_eq!(kept(&effects), [4]);
+    let _ = apply(&mut state, chain_away());
+    let _ = run_to(&mut state, 520);
+    assert_eq!(
+        state.epoch_status().snapshot_digest,
+        Some(snapshot().digest)
+    );
 }
 
 // The chain saying a snapshot diverged stops a frozen node only if it

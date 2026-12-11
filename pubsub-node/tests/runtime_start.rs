@@ -1327,3 +1327,78 @@ async fn a_node_restarted_while_the_chain_is_away_freezes_on_its_kept_epoch() {
     .await;
     b.shutdown().await;
 }
+
+/// A devnet's chain whose clock can be read and whose blocks cannot: a
+/// poll of it panics, and the chain reader stops.
+struct Broken {
+    chain: DevnetChain,
+}
+
+impl ChainSource for Broken {
+    fn network(&self) -> NetworkKind {
+        self.chain.network()
+    }
+
+    fn clock_anchor(&mut self) -> Result<ClockAnchor, ChainError> {
+        self.chain.clock_anchor()
+    }
+
+    fn tip(&mut self) -> Result<BlockRef, ChainError> {
+        panic!("the test breaks the chain reader")
+    }
+
+    fn block_at(&mut self, _height: u64) -> Result<BlockRef, ChainError> {
+        panic!("the test breaks the chain reader")
+    }
+
+    fn transactions(
+        &mut self,
+        _watched: &[Hash28],
+        _after: u64,
+        _upto: u64,
+    ) -> Result<Vec<ChainTx>, ChainError> {
+        panic!("the test breaks the chain reader")
+    }
+
+    fn ensure_block_after(&mut self, _slot: Slot) -> Result<(), ChainError> {
+        panic!("the test breaks the chain reader")
+    }
+}
+
+// A node on a kept clock whose chain reader stops goes on reading the slot
+// from the kept clock: it freezes on its kept epoch, and its slot goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_on_a_kept_clock_goes_on_after_its_chain_reader_stops() {
+    let mut devnet = Devnet::new();
+    let file = devnet.config_file(0, &format!("{}max_hold_epochs = 0\n", freezing(None)));
+    let a = runtime::start(config::load(&file).expect("a configuration"))
+        .await
+        .expect("a starts");
+    devnet.deploy(&[(0, a.listen_addr())]);
+    until(a.node(), "the first epoch", |status| status.epoch.is_some()).await;
+    let then = a.node().status().now_slot;
+    until(a.node(), "a later slot", |status| status.now_slot > then).await;
+    a.shutdown().await;
+
+    let wall: Arc<dyn WallClock> = Arc::new(SystemClock);
+    let chain = DevnetChain::open(&devnet.chain_dir(), Arc::clone(&wall), Durability::NoSync)
+        .expect("the devnet opens");
+    let b = runtime::start_with(
+        config::load(&file).expect("a configuration"),
+        StartParts {
+            chain: Some(ChainParts {
+                source: Box::new(Broken { chain }),
+                wall,
+                tick_period: DEVNET_TICK_PERIOD,
+                nonces: None,
+            }),
+            ..StartParts::default()
+        },
+    )
+    .await
+    .expect("the node starts on its kept epoch");
+    until(b.node(), "a frozen epoch", |status| status.frozen.is_some()).await;
+    let then = b.node().status().now_slot;
+    until(b.node(), "a later slot", |status| status.now_slot > then).await;
+    b.shutdown().await;
+}

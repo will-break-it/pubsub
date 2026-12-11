@@ -343,6 +343,72 @@ fn an_import_is_refused_unless_the_node_would_start_from_it() {
     );
 }
 
+// A sound file whose slots are not the ones its schedule gives the epoch
+// is passed over, an older one taken in its place, and is not imported.
+#[test]
+fn an_epoch_whose_slots_are_not_scheduled_is_passed_over_and_not_imported() {
+    let (_dir, store) = store();
+    store.keep(&inputs(4)).expect("kept");
+    let five = inputs(5);
+    for shifted in [
+        EpochInputs {
+            start_slot: Slot(five.start_slot.0 + 1),
+            ..five.clone()
+        },
+        EpochInputs {
+            end_slot: Slot(five.end_slot.0 + 1),
+            ..five.clone()
+        },
+    ] {
+        let bytes = encode_epoch_file(&shifted).expect("a file");
+        let name = epoch_file_name(shifted.index, &shifted.snapshot.digest);
+        fs::write(store.dir.join(&name), &bytes).expect("written");
+        assert_eq!(indexes(&store.load(&deployment()).expect("loaded")), [4]);
+        let (_other, fresh) = super::tests::store();
+        assert_eq!(
+            fresh.import(&bytes, &deployment()),
+            Err(ImportError::NotAnEpoch)
+        );
+    }
+}
+
+// Without a pin, the same epoch on another snapshot than the kept one is
+// refused; a later file that a start would pass over does not stand in
+// the way.
+#[test]
+fn an_import_is_measured_against_the_epochs_a_start_would_take() {
+    let (_dir, store) = store();
+    store.keep(&inputs(4)).expect("kept");
+    let other_four =
+        encode_epoch_file(&inputs_on(4, snapshot_of(deployment(), 51))).expect("a file");
+    assert_eq!(
+        store.import(&other_four, &deployment()),
+        Err(ImportError::Superseded)
+    );
+    assert_eq!(
+        store.import(
+            &encode_epoch_file(&inputs(4)).expect("a file"),
+            &deployment()
+        ),
+        Ok((EpochIndex::new(4), inputs(4).snapshot.digest))
+    );
+    let six = inputs(6);
+    fs::write(
+        store
+            .dir
+            .join(epoch_file_name(six.index, &six.snapshot.digest)),
+        b"PSE1 cut short",
+    )
+    .expect("written");
+    assert_eq!(
+        store.import(
+            &encode_epoch_file(&inputs(5)).expect("a file"),
+            &deployment()
+        ),
+        Ok((EpochIndex::new(5), inputs(5).snapshot.digest))
+    );
+}
+
 #[test]
 fn the_clock_reads_back_and_a_broken_clock_file_is_none() {
     let (_dir, store) = store();

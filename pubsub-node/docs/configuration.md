@@ -186,9 +186,12 @@ A node that freezes keeps the last four epochs it installed from the
 chain, and the chain's clock, in `epochs/` in its data directory, so that
 a node restarted while the chain is away starts from them. Restarted, it
 reads the slot from the kept clock at once, and freezes on the greatest
-kept epoch once it knows the chain is away and that epoch's hold has run
-out, as it would have had it kept running. A file there that is not
-whole, or whose snapshot is not the one its name states, is passed over.
+kept epoch once it knows the chain is away (the chain cannot be read, or
+its last block is an epoch's length old) and that epoch's hold has run
+out, or the next epoch is known to be unreadable, as it would have had it
+kept running. A file there that is not whole, whose snapshot is not the
+one its name states, or whose slots are not the ones its schedule gives,
+is passed over.
 The files are checked for damage, not signed: a file put there or
 imported is trusted as the node's own.
 
@@ -203,7 +206,8 @@ epoch and its snapshot's digest), and start the other with
 `pubsub-node run --config <node.toml> --import-snapshot <file>`. A file
 that is not an epoch, or is another deployment's, is refused, and so is
 one the node would not start from: under a pin, any but the pinned epoch
-with the pinned snapshot; without one, an epoch before one already kept.
+with the pinned snapshot; without one, an epoch before one already kept,
+or the same epoch on another snapshot than the kept one.
 The pinned epoch's file is kept however many epochs are kept after it.
 A pinned node that never kept the chain's clock reads the slot only once
 the chain's clock can be read.

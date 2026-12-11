@@ -311,6 +311,17 @@ pub struct EpochInputs {
     pub narrowings: Arc<Narrowings>,
 }
 
+impl EpochInputs {
+    /// Whether the epoch's slots are the ones its snapshot's schedule
+    /// gives its index.
+    #[must_use]
+    pub fn slots_scheduled(&self) -> bool {
+        let schedule = &self.snapshot.schedule;
+        schedule.start_slot(self.index).ok() == Some(self.start_slot)
+            && schedule.end_slot(self.index).ok() == Some(self.end_slot)
+    }
+}
+
 /// What the chain has confirmed up to a position, for the epochs the
 /// reader has prepared.
 #[derive(Clone, Debug)]

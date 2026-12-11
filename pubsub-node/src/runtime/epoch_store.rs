@@ -177,6 +177,7 @@ impl EpochStore {
             if inputs.index == index
                 && name == epoch_file_name(index, &inputs.snapshot.digest)
                 && inputs.snapshot.deployment == *deployment
+                && inputs.slots_scheduled()
             {
                 loaded.push(inputs);
             }
@@ -187,7 +188,8 @@ impl EpochStore {
     /// Puts `bytes`, an epoch file made elsewhere, beside the kept ones,
     /// if they are one that [`load`](Self::load) takes for `deployment`
     /// and that a node would start from: the pinned epoch, if one is
-    /// pinned, and otherwise one no kept epoch comes after. Returns its
+    /// pinned, and otherwise one that no sound kept epoch comes after or
+    /// has on another snapshot. Returns its
     /// epoch and snapshot digest.
     ///
     /// # Errors
@@ -201,7 +203,9 @@ impl EpochStore {
         bytes: &[u8],
         deployment: &DeploymentId,
     ) -> Result<(EpochIndex, [u8; 32]), ImportError> {
-        let inputs = decode_epoch_file(bytes).ok_or(ImportError::NotAnEpoch)?;
+        let inputs = decode_epoch_file(bytes)
+            .filter(EpochInputs::slots_scheduled)
+            .ok_or(ImportError::NotAnEpoch)?;
         if inputs.snapshot.deployment != *deployment {
             return Err(ImportError::WrongDeployment);
         }
@@ -211,12 +215,18 @@ impl EpochStore {
             }
             Some(_) => {}
             None => {
-                let later = self
-                    .epoch_files()
+                // Of what a start takes: a later epoch, or the same epoch on
+                // another snapshot, which the chain gave the node itself.
+                let superseded = self
+                    .load(deployment)
                     .map_err(|error| ImportError::Io(error.kind()))?
-                    .into_iter()
-                    .any(|(index, _)| index > inputs.index);
-                if later {
+                    .iter()
+                    .any(|kept| {
+                        kept.index > inputs.index
+                            || (kept.index == inputs.index
+                                && kept.snapshot.digest != inputs.snapshot.digest)
+                    });
+                if superseded {
                     return Err(ImportError::Superseded);
                 }
             }
@@ -315,8 +325,9 @@ pub enum ImportError {
     /// The file is not of the pinned epoch and snapshot.
     #[error("the file is not of the pinned epoch and snapshot")]
     NotPinned,
-    /// A later epoch is kept already, which the node would start from.
-    #[error("a later epoch is kept already; pin the file's epoch to start from it")]
+    /// A later epoch, or the same on another snapshot, is kept already,
+    /// which the node would start from.
+    #[error("the node keeps a later epoch, or this one on another snapshot; pin the file's epoch and snapshot to start from it")]
     Superseded,
     /// It could not be written beside the kept epochs.
     #[error("it cannot be kept in the data directory ({0})")]

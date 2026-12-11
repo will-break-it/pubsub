@@ -871,12 +871,15 @@ fn overrun_or_stop(state: &mut NodeState) -> Option<Vec<Effect>> {
         // from before can make it freeze. Unpinned, it waits until the
         // chain is known to be away: a reader that is healthy, or has not
         // said yet, is about to give the epochs, and a node restarted
-        // after a long stop does not freeze on a stale base meanwhile.
+        // after a long stop does not freeze on a stale base meanwhile. A
+        // chain read without fault whose tip is an epoch's length behind
+        // the clock has stopped, and is away too.
         let base = engine.base.as_ref().filter(|_| freezes)?;
-        let away = engine
-            .chain
-            .as_ref()
-            .is_some_and(|chain| !matches!(chain, ChainStatus::Healthy { .. }));
+        let epoch_slots = base.end_slot.0.saturating_sub(base.start_slot.0);
+        let away = engine.chain.as_ref().is_some_and(|chain| match chain {
+            ChainStatus::Healthy { horizon } => horizon.slot.0.saturating_add(epoch_slots) <= now.0,
+            _ => true,
+        });
         let due = engine.pin().is_some()
             || (away
                 && (engine.unreadable.is_some_and(|epoch| epoch > base.index)
@@ -952,9 +955,13 @@ fn freeze(state: &mut NodeState) -> Option<Vec<Effect>> {
     };
     let at_clock = base.snapshot.schedule.epoch_at(engine.now);
     let index = floor.map(|floor| at_clock.map_or(floor, |index| index.max(floor)));
+    // The narrowings the epoch the node is in came to, if it is frozen or
+    // the base itself; those of a chain epoch before the base are not the
+    // base's, which the node's peers carry.
     let narrowings = engine
         .current
         .as_ref()
+        .filter(|current| engine.frozen.is_some() || current.index == base.index)
         .and_then(|current| engine.narrowings.get(&current.index))
         .map_or_else(|| Arc::clone(&base.narrowings), Arc::clone);
     let pinned = engine.pin().is_some();
@@ -1107,12 +1114,9 @@ pub(super) fn handle_last_chain_epoch(
 /// deployment than the node's, or their slots are not the ones their
 /// snapshot's schedule gives the epoch.
 fn refuse_kept(state: &NodeState, inputs: &EpochInputs) -> Option<&'static str> {
-    let schedule = &inputs.snapshot.schedule;
     if state.profile.deployment() != Some(&inputs.snapshot.deployment) {
         Some("wrong_deployment")
-    } else if schedule.start_slot(inputs.index).ok() != Some(inputs.start_slot)
-        || schedule.end_slot(inputs.index).ok() != Some(inputs.end_slot)
-    {
+    } else if !inputs.slots_scheduled() {
         Some("slots_not_scheduled")
     } else {
         None
@@ -1145,7 +1149,9 @@ fn refuse_kept(state: &NodeState, inputs: &EpochInputs) -> Option<&'static str> 
 /// - Anything else changes nothing: while no next epoch can be prepared
 ///   the node holds its epoch past the end, for a bounded time.
 pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) -> Vec<Effect> {
-    let effects = match &status {
+    // Kept first: what the node does at once may turn on it.
+    let status = state.epoch_state.chain.insert(status).clone();
+    match &status {
         ChainStatus::ParameterUnreadable { epoch }
         | ChainStatus::ScheduleInconsistent { epoch } => {
             let engine = &mut state.epoch_state;
@@ -1197,7 +1203,5 @@ pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) ->
         ChainStatus::Healthy { .. }
         | ChainStatus::Unavailable { .. }
         | ChainStatus::DeepRollback { .. } => Vec::new(),
-    };
-    state.epoch_state.chain = Some(status);
-    effects
+    }
 }
