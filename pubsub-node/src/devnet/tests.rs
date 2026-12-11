@@ -326,3 +326,28 @@ fn endpoints_parse_as_host_and_port() {
     assert!(super::parse_endpoint(&format!("{longest}:1")).is_some());
     assert_eq!(super::parse_endpoint(&format!("{longest}a:1")), None);
 }
+
+// However long the genesis takes to write, every record of it is at the
+// slot it starts at, before the first epoch's cutoff.
+#[test]
+fn the_genesis_is_written_at_one_slot_on_a_clock_that_moves() {
+    /// A clock that is a slot later at every reading.
+    struct Racing(std::sync::atomic::AtomicU64);
+    impl WallClock for Racing {
+        fn now_unix_ms(&self) -> u64 {
+            self.0.fetch_add(1_000, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    let root = tempfile::tempdir().expect("a directory");
+    let racing: Arc<dyn WallClock> = Arc::new(Racing(START_MS.into()));
+    let spec = DevnetSpec {
+        ghosts: 20,
+        ..restricted_spec()
+    };
+    init(root.path(), &spec, &racing).expect("a devnet");
+    let mut chain = DevnetChain::open(&root.path().join("chain"), clock(), Durability::NoSync)
+        .expect("the chain");
+    let tip = chain.tip().expect("a tip");
+    assert!(tip.height > 20, "{tip:?}");
+    assert_eq!(tip.slot, Slot(0));
+}

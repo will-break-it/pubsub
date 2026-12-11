@@ -367,8 +367,7 @@ pub fn update_node(
 }
 
 /// The retirement of `node` at `now`: its entry becomes withdrawing, and
-/// its deposit can be claimed `withdrawal_delay` epochs after the epoch
-/// `now` is in.
+/// its deposit can be claimed from the epoch [`claimable_from`] gives.
 pub fn retire_node(
     registries: &Registries,
     ledger: &DevnetLedger,
@@ -381,13 +380,40 @@ pub fn retire_node(
     if datum.state != NodeEntryState::Active {
         return Err(TxError::Withdrawing);
     }
-    let epoch = epoch_at(&schedule, now);
+    let min_notice = parameters(ledger)?.min_notice;
     let mut datum = datum.clone();
     datum.state = NodeEntryState::Withdrawing {
-        claimable_from: EpochIndex::new(epoch.get().saturating_add(delay)),
+        claimable_from: claimable_from(&schedule, min_notice, delay, now),
     };
     let out = output(registries.node_registry, *lovelace, encode_node(&datum));
     Ok(continuing(registries, *place, vec![out]))
+}
+
+/// The first epoch in which the deposit of a node retired at `now` can be
+/// claimed: `max(e_wait + delay, e_last + 1)`, where `e_wait` is the first
+/// epoch that starts at or after `now`, and `e_last` the last epoch whose
+/// start is less than `min_notice` slots after `now`, the last whose
+/// snapshot may have been fixed with the node active.
+#[must_use]
+pub fn claimable_from(
+    schedule: &EpochSchedule,
+    min_notice: u64,
+    delay: u64,
+    now: Slot,
+) -> EpochIndex {
+    let e_wait = match schedule.epoch_at(now) {
+        // Before the first epoch: the first epoch starts after `now`.
+        None => schedule.anchor_epoch(),
+        Some(epoch) if schedule.start_slot(epoch).is_ok_and(|start| start == now) => epoch,
+        Some(epoch) => EpochIndex::new(epoch.get().saturating_add(1)),
+    };
+    let waited = e_wait.get().saturating_add(delay);
+    let e_last = now
+        .0
+        .saturating_add(min_notice)
+        .checked_sub(1)
+        .and_then(|slot| schedule.epoch_at(Slot(slot)));
+    EpochIndex::new(e_last.map_or(waited, |last| waited.max(last.get().saturating_add(1))))
 }
 
 /// The claim of `node`'s deposit at `now`: the entry is spent and its

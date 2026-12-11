@@ -970,6 +970,91 @@ mod devnet {
         assert!(ends(show(&dir)).is_null());
     }
 
+    // Operators who create topics at once each get theirs, in the chain
+    // and in the manifest.
+    #[test]
+    fn concurrent_transactions_are_written_one_after_another() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = with_news(root.path());
+        let children: Vec<_> = (0..8)
+            .map(|i| {
+                super::binary()
+                    .args([
+                        "devnet",
+                        "tx",
+                        "--dir",
+                        text(&dir),
+                        "create-topic",
+                        "--alias",
+                        &format!("c{i}"),
+                        "--policy",
+                        "open",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("the command starts")
+            })
+            .collect();
+        for child in children {
+            ok(&child.wait_with_output().expect("it ends"));
+        }
+        let shown = show(&dir);
+        assert_eq!(shown["topics"].as_array().expect("topics").len(), 10);
+        let aliases = shown["manifest"]["topic"]
+            .as_array()
+            .expect("aliases")
+            .len();
+        assert_eq!(aliases, 10, "{}", shown["manifest"]);
+    }
+
+    // On a chain-log devnet a transaction is written at the slot of the
+    // log's last record, and moves no time.
+    #[test]
+    fn a_transaction_is_written_at_the_logs_last_slot() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = with_news(root.path());
+        ok(&run(&[
+            "devnet",
+            "tick",
+            "--dir",
+            text(&dir),
+            "--slots",
+            "7",
+        ]));
+        let ended = ok(&tx(
+            &dir,
+            &["announce-end", "--topic", "news", "--at-epoch", "1"],
+        ));
+        assert!(ended.trim_end().ends_with("at slot 7"), "{ended}");
+        assert_eq!(show(&dir)["tip_slot"], 7);
+        // Epoch 1 starts at slot 34; at slot 31 the notice of 3 slots is
+        // still met, at slot 32 it is not.
+        ok(&run(&[
+            "devnet",
+            "tick",
+            "--dir",
+            text(&dir),
+            "--slots",
+            "24",
+        ]));
+        ok(&tx(&dir, &["cancel-end", "--topic", "news"]));
+        ok(&run(&[
+            "devnet",
+            "tick",
+            "--dir",
+            text(&dir),
+            "--slots",
+            "1",
+        ]));
+        let late = tx(
+            &dir,
+            &["announce-end", "--topic", "news", "--at-epoch", "1"],
+        );
+        assert_eq!(late.status.code(), Some(2), "{}", stderr(&late));
+    }
+
     // A node's transactions as `show` sees them; a transaction the registry
     // would refuse is exit code 2 and writes nothing.
     #[test]
@@ -1061,7 +1146,9 @@ mod ctl {
         }
     }
 
-    fn start() -> Running {
+    /// A one-node chain-log devnet, its node not started: the devnet's
+    /// directory, the node's configuration file and the topic's identifier.
+    fn devnet() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
         let root = tempfile::tempdir().expect("a temporary directory");
         let dir = root.path().join("net");
         let output = run(&[
@@ -1087,6 +1174,15 @@ mod ctl {
             .expect("an id")
             .to_owned();
         let config = dir.join("node-0/node.toml");
+        (root, dir, config, topic)
+    }
+
+    fn start() -> Running {
+        let (root, dir, config, topic) = devnet();
+        spawn(root, dir, config, topic)
+    }
+
+    fn spawn(root: tempfile::TempDir, dir: PathBuf, config: PathBuf, topic: String) -> Running {
         let mut child = binary()
             .args(["run", "--config", text(&config), "--exit-on-stdin-eof"])
             .stdin(Stdio::piped())
@@ -1206,5 +1302,63 @@ mod ctl {
         assert_eq!(nameless.status.code(), Some(2));
         let malformed = run(&["ctl", "--socket", "tcp:", "status"]);
         assert_eq!(malformed.status.code(), Some(2));
+        // A configuration file that is not there is the command's to fix,
+        // and the refusal does not repeat its path.
+        let missing = root.path().join("secret-name.toml");
+        let unread = run(&["ctl", "--config", text(&missing), "status"]);
+        assert_eq!(unread.status.code(), Some(2));
+        assert!(
+            !stderr(&unread).contains("secret-name"),
+            "{}",
+            stderr(&unread)
+        );
+    }
+
+    // `wait` started before the node waits for it to listen, and ends when
+    // the node runs.
+    #[test]
+    fn wait_waits_for_a_node_that_does_not_listen_yet() {
+        let (root, dir, config, topic) = devnet();
+        let waiting = binary()
+            .args([
+                "ctl",
+                "--config",
+                text(&config),
+                "wait",
+                "--phase",
+                "running",
+                "--timeout-ms",
+                "50000",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ctl starts");
+        let node = spawn(root, dir, config, topic);
+        let ticked = run(&["devnet", "tick", "--dir", text(&node.dir), "--slots", "5"]);
+        assert_eq!(ticked.status.code(), Some(0), "{}", stderr(&ticked));
+        let waited = waiting.wait_with_output().expect("ctl ends");
+        assert_eq!(waited.status.code(), Some(0), "{}", stderr(&waited));
+    }
+
+    // A publication the node keeps refusing for want of time is exit code
+    // 4 once `--retry-ms` has passed.
+    #[test]
+    fn publish_retry_ends_at_its_deadline() {
+        let node = start();
+        let late = ctl(
+            &node,
+            &[
+                "publish",
+                "--topic",
+                &node.topic,
+                "--text",
+                "x",
+                "--retry-ms",
+                "300",
+            ],
+        );
+        assert_eq!(late.status.code(), Some(4), "{}", stderr(&late));
     }
 }

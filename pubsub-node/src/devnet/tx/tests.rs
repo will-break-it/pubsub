@@ -4,8 +4,8 @@ use std::sync::Arc;
 use proptest::prelude::*;
 
 use super::{
-    announce_end, cancel_end, claim_node, create_topic, key_hash, register_node, retire_node,
-    set_policy, update_node, Registries, TxError,
+    announce_end, cancel_end, claim_node, claimable_from, create_topic, key_hash, register_node,
+    retire_node, set_policy, update_node, Registries, TxError,
 };
 use crate::chain::{
     encode_node, ChainSource, CipRules, Credential, DatumPolicy, DevnetChain, DevnetOutput,
@@ -13,7 +13,7 @@ use crate::chain::{
 };
 use crate::cip::registration;
 use crate::devnet::{fuel, init, DevnetLedger, DevnetSpec, Manifest};
-use crate::epoch::{EpochIndex, ManualClock};
+use crate::epoch::{EpochIndex, EpochSchedule, ManualClock};
 use crate::Ed25519Signer;
 
 const START_MS: u64 = 1_700_000_000_000;
@@ -318,8 +318,9 @@ fn an_operator_missing_from_the_signers_is_refused() {
     );
 }
 
-// A retirement sets the claim one withdrawal delay after the epoch it is
-// made in; the deposit is not claimed before, and is claimed then.
+// A retirement sets the claim after the next epoch to start, and after
+// every epoch whose snapshot may already hold the node active; the deposit
+// is not claimed before, and is claimed then.
 #[test]
 fn a_claim_before_claimable_from_is_refused() {
     let mut world = World::new();
@@ -337,24 +338,97 @@ fn a_claim_before_claimable_from_is_refused() {
     assert_eq!(
         ledger.node(&node).map(|entry| entry.2.state),
         Some(NodeEntryState::Withdrawing {
-            claimable_from: EpochIndex::new(1)
+            claimable_from: EpochIndex::new(2)
         })
     );
     assert_eq!(
         retire_node(&registries, &ledger, &node, world.slot()),
         Err(TxError::Withdrawing)
     );
+    world.advance(9); // slot 14: epoch 1, which may hold the node
     assert_eq!(
         claim_node(&registries, &ledger, &node, world.slot()),
         Err(TxError::ClaimTooEarly {
-            claimable_from: 1,
-            now: 0
+            claimable_from: 2,
+            now: 1
         })
     );
-    world.advance(9); // slot 14: epoch 1
+    world.advance(10); // slot 24: epoch 2
     let tx = claim_node(&registries, &ledger, &node, world.slot()).expect("a claim");
     world.submit(tx);
     assert!(world.ledger().node(&node).is_none());
+}
+
+// max(e_wait + delay, e_last + 1): the first epoch to start at or after the
+// retirement, plus the delay, and the epoch after the last one whose start
+// is closer than the notice to it.
+#[test]
+fn claimable_from_follows_the_next_epoch_and_the_notice() {
+    // Epochs of 10 slots from slot 4; a notice of 3 slots; a delay of 1.
+    let schedule = EpochSchedule::new(EpochIndex::ZERO, Slot(4), 10, None).expect("a schedule");
+    for (now, expected) in [
+        (0, 1),  // before the first epoch, which is the next to start
+        (4, 1),  // at the first epoch's start
+        (5, 2),  // inside epoch 0: epoch 1 is the next to start
+        (11, 2), // epoch 1 starts in 3 slots: inside the notice
+        (13, 2),
+        (14, 2), // at epoch 1's start
+        (15, 3),
+        (21, 3), // epoch 2's start is inside the notice
+    ] {
+        assert_eq!(
+            claimable_from(&schedule, 3, 1, Slot(now)),
+            EpochIndex::new(expected),
+            "retired at slot {now}"
+        );
+    }
+    // A notice longer than an epoch: at slot 4, the epochs that start at
+    // 4, 6 and 8 are closer than 5 slots, and the last is epoch 2.
+    let short = EpochSchedule::new(EpochIndex::ZERO, Slot(4), 2, None).expect("a schedule");
+    assert_eq!(claimable_from(&short, 5, 1, Slot(4)), EpochIndex::new(3));
+    assert_eq!(claimable_from(&short, 5, 4, Slot(4)), EpochIndex::new(4));
+}
+
+// An update of a withdrawing entry keeps its claim.
+#[test]
+fn an_update_keeps_a_withdrawal() {
+    let mut world = World::new();
+    let node = world.node("1");
+    let registries = world.registries;
+    world.advance(5);
+    let ledger = world.ledger();
+    world.submit(retire_node(&registries, &ledger, &node, world.slot()).expect("a retirement"));
+    let ledger = world.ledger();
+    let state = ledger.node(&node).map(|entry| entry.2.state);
+    let tx = update_node(
+        &registries,
+        &ledger,
+        &node,
+        None,
+        Some(vec![endpoint(5001)]),
+        world.epoch(),
+    )
+    .expect("an update");
+    world.submit(tx);
+    let after = world.ledger().node(&node).cloned().expect("an entry");
+    assert_eq!(after.2.endpoints, vec![endpoint(5001)]);
+    assert_eq!(Some(after.2.state), state);
+}
+
+// An end is announced with notice when its epoch starts exactly the notice
+// after now, and not a slot later.
+#[test]
+fn the_notice_is_met_at_its_last_slot() {
+    let mut world = World::new();
+    let registries = world.registries;
+    let topic = world.topic("t0");
+    let ledger = world.ledger();
+    // Epoch 1 starts at slot 14; the notice is 3 slots.
+    assert!(announce_end(&registries, &ledger, &topic, EpochIndex::new(1), Slot(11)).is_ok());
+    assert_eq!(
+        announce_end(&registries, &ledger, &topic, EpochIndex::new(1), Slot(12)),
+        Err(TxError::InsideNotice)
+    );
 }
 
 #[test]

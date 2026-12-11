@@ -4,95 +4,111 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::{
-    chain_dir, load_manifest, next_fuel, DevnetError, DevnetLedger, LogClock, Manifest,
-    ManifestClock,
+    chain_dir, fuel, load_manifest, save_manifest, DevnetError, DevnetLedger, Manifest,
+    ManifestClock, ManifestTopic,
 };
 use crate::chain::{ChainSource, ClockAnchor, DevnetChain, DevnetTx, Durability, OutputRef, Slot};
-use crate::epoch::{SystemClock, WallClock};
+use crate::epoch::{ManualClock, SystemClock, WallClock};
 
-/// The devnet in a directory, open to append the transactions of its
-/// operator.
-///
-/// A transaction is written at the slot the devnet's clock reads: the
-/// system's clock, or, on a chain-log devnet, the slot of the log's last
-/// record, so that a transaction never moves the time of such a devnet.
-pub struct Writer {
-    manifest: Manifest,
-    chain: DevnetChain,
-    wall: Arc<dyn WallClock>,
-    anchor: ClockAnchor,
-    devnet_id: [u8; 16],
+/// What a transaction of the devnet's operator is built from: the
+/// manifest, the registries and the slot, as they stand while the chain's
+/// lock is held ([`transact`]).
+pub struct Turn<'a> {
+    manifest: &'a mut Manifest,
+    changed: bool,
+    /// The registries as the chain holds them.
+    pub ledger: DevnetLedger,
+    /// The slot the transaction is written at.
+    pub now: Slot,
+    /// The fuel input the transaction may spend, which no other
+    /// transaction spends.
+    pub fuel: OutputRef,
 }
 
-impl Writer {
-    /// Opens the devnet in `dir`.
-    pub fn open(dir: &Path) -> Result<Self, DevnetError> {
-        let manifest = load_manifest(dir)?;
-        let path = chain_dir(dir, &manifest);
-        let wall: Arc<dyn WallClock> = match manifest.clock {
-            ManifestClock::System => Arc::new(SystemClock),
-            ManifestClock::ChainLog => Arc::new(LogClock::open(&path)?),
-        };
-        let mut chain = DevnetChain::open(&path, Arc::clone(&wall), Durability::Sync)?;
-        let anchor = chain.clock_anchor()?;
-        let devnet_id = manifest.devnet_id()?;
-        Ok(Self {
-            manifest,
-            chain,
-            wall,
-            anchor,
-            devnet_id,
-        })
-    }
-
+impl Turn<'_> {
     /// The devnet's manifest.
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
-        &self.manifest
+        self.manifest
     }
 
-    /// The devnet's manifest, to change before [`save_manifest`](super::save_manifest).
-    pub fn manifest_mut(&mut self) -> &mut Manifest {
-        &mut self.manifest
+    /// Adds `topic` to the manifest, which is written once the
+    /// transaction is.
+    pub fn add_topic(&mut self, topic: ManifestTopic) {
+        self.manifest.topics.push(topic);
+        self.changed = true;
     }
+}
 
-    /// The slot the devnet's clock reads, at which a transaction is
-    /// written.
-    #[must_use]
-    pub fn now(&self) -> Slot {
-        let elapsed = self.wall.now_unix_ms().saturating_sub(self.anchor.unix_ms);
-        Slot(
-            self.anchor
-                .slot
-                .0
-                .saturating_add(elapsed / self.anchor.slot_length_ms.max(1)),
-        )
-    }
+/// The slot the system's clock reads under `anchor`.
+fn system_slot(anchor: &ClockAnchor) -> Slot {
+    let elapsed = SystemClock.now_unix_ms().saturating_sub(anchor.unix_ms);
+    Slot(
+        anchor
+            .slot
+            .0
+            .saturating_add(elapsed / anchor.slot_length_ms.max(1)),
+    )
+}
 
-    /// The registries as the chain holds them now.
-    pub fn ledger(&mut self) -> Result<DevnetLedger, DevnetError> {
-        DevnetLedger::scan(&mut self.chain, &self.manifest)
+/// Builds one transaction of the devnet in `dir` with `build` and appends
+/// it, all while holding the chain's lock, so that what `build` reads is
+/// still the chain when the transaction is written, and two operators'
+/// transactions, and their changes of the manifest, follow each other.
+///
+/// The transaction is written at the slot the devnet's clock reads: the
+/// system's clock, or, on a chain-log devnet, the slot of the log's last
+/// record, so that a transaction never moves the time of such a devnet.
+/// Returns that slot and what `build` gave besides the transaction.
+pub fn transact<T>(
+    dir: &Path,
+    build: impl FnOnce(&mut Turn<'_>) -> Result<(DevnetTx, T), DevnetError>,
+) -> Result<(Slot, T), DevnetError> {
+    let path = chain_dir(dir, &load_manifest(dir)?);
+    // The chain's own clock is not read: every record is written at the
+    // slot chosen below.
+    let mut chain = DevnetChain::open(&path, Arc::new(ManualClock::new(0)), Durability::Sync)?;
+    let anchor = chain.clock_anchor()?;
+    let mut held = chain.hold()?;
+    // Read again under the lock: another operator may have changed it.
+    let mut manifest = load_manifest(dir)?;
+    let tip = held.chain().tip()?;
+    let now = match manifest.clock {
+        ManifestClock::System => system_slot(&anchor).max(tip.slot),
+        ManifestClock::ChainLog => tip.slot,
+    };
+    let ledger = DevnetLedger::scan(held.chain(), &manifest)?;
+    let mut turn = Turn {
+        fuel: fuel(&manifest.devnet_id()?, tip.height),
+        manifest: &mut manifest,
+        changed: false,
+        ledger,
+        now,
+    };
+    let (tx, value) = build(&mut turn)?;
+    let changed = turn.changed;
+    let height = held.submit_at(now, tx)?;
+    if !held.chain().took_effect(height)? {
+        return Err(DevnetError::Chain(
+            "the transaction took no effect".to_owned(),
+        ));
     }
+    if changed {
+        save_manifest(dir, &manifest)?;
+    }
+    Ok((now, value))
+}
 
-    /// The slot of the chain's last record.
-    pub fn tip(&mut self) -> Result<Slot, DevnetError> {
-        Ok(self.chain.tip()?.slot)
-    }
-
-    /// The fuel input of the next transaction.
-    pub fn fuel(&mut self) -> Result<OutputRef, DevnetError> {
-        Ok(next_fuel(&mut self.chain, &self.devnet_id)?)
-    }
-
-    /// Appends `tx` and returns the slot it was written at. A transaction
-    /// the chain skips (one of its inputs was spent meanwhile) is an error.
-    pub fn submit(&mut self, tx: DevnetTx) -> Result<Slot, DevnetError> {
-        let height = self.chain.submit(tx)?;
-        if !self.chain.took_effect(height)? {
-            return Err(DevnetError::Chain(
-                "the transaction took no effect: what it spends was spent meanwhile".to_owned(),
-            ));
-        }
-        Ok(self.chain.tip()?.slot)
-    }
+/// The devnet in `dir` as it stands: its manifest, its registries and the
+/// slot of its chain's last record.
+pub fn read(dir: &Path) -> Result<(Manifest, DevnetLedger, Slot), DevnetError> {
+    let manifest = load_manifest(dir)?;
+    let mut chain = DevnetChain::open(
+        &chain_dir(dir, &manifest),
+        Arc::new(ManualClock::new(0)),
+        Durability::NoSync,
+    )?;
+    let ledger = DevnetLedger::scan(&mut chain, &manifest)?;
+    let tip = chain.tip()?.slot;
+    Ok((manifest, ledger, tip))
 }

@@ -1159,6 +1159,22 @@ impl DevnetChain {
         self.append(&record)
     }
 
+    /// Takes the chain's lock and holds it until the [`Held`] is dropped:
+    /// no writer that keeps to the lock appends meanwhile, so what is read
+    /// through the [`Held`] stays the tip until it appends. One operator's
+    /// read, build and append is so one step among other writers'.
+    ///
+    /// Appending through this chain itself while it is held waits for the
+    /// lock the [`Held`] has, and gives up.
+    pub fn hold(&mut self) -> Result<Held<'_>, ChainError> {
+        let lock = self.lock()?;
+        self.refresh()?;
+        Ok(Held {
+            chain: self,
+            _lock: lock,
+        })
+    }
+
     /// Whether the line at `height` is a transaction that took effect. A
     /// tick, a line that is no record and a transaction that was skipped
     /// did not, and neither did the chain before any line. A height above
@@ -1274,6 +1290,32 @@ impl DevnetChain {
     fn with_lock_clock(mut self, clock: Arc<dyn LockClock>) -> Self {
         self.lock_clock = clock;
         self
+    }
+}
+
+/// A [`DevnetChain`] whose lock this writer holds ([`DevnetChain::hold`]).
+pub struct Held<'a> {
+    chain: &'a mut DevnetChain,
+    _lock: Lock,
+}
+
+impl Held<'_> {
+    /// The chain, to read. Appending through it waits for the lock this
+    /// holds, and gives up: append with [`submit_at`](Self::submit_at).
+    pub fn chain(&mut self) -> &mut DevnetChain {
+        self.chain
+    }
+
+    /// Appends `tx` as a record at `slot`, or at the slot of the last
+    /// block if that is later (rule 3), and returns the height of its
+    /// line. As [`DevnetChain::submit`] otherwise.
+    pub fn submit_at(&mut self, slot: Slot, tx: DevnetTx) -> Result<u64, ChainError> {
+        let line = Record::of(slot, tx).line();
+        if let Err(why) = Record::read(line.as_bytes()) {
+            return Err(refused(format!("the record was not written: {why}")));
+        }
+        let unfinished = self.chain.refresh()?;
+        self.chain.write(&line, unfinished)
     }
 }
 

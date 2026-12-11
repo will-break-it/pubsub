@@ -261,7 +261,7 @@ impl RuntimeError {
 }
 
 /// What went wrong with a key file, without its path.
-fn describe_key_error(error: &KeyFileError) -> String {
+pub(crate) fn describe_key_error(error: &KeyFileError) -> String {
     match error {
         KeyFileError::Io { source, .. } => {
             format!("the key file cannot be read ({})", source.kind())

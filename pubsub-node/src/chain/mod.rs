@@ -60,7 +60,9 @@ pub use datum::{
     Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,
     NodeEntryState, ParametersDatum, PendingChange, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
 };
-pub use devnet::{devnet_tx_hash, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability};
+pub use devnet::{
+    devnet_tx_hash, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability, Held,
+};
 pub use follower::{follower_loop, FollowerConfig, FollowerCore, FollowerOutput};
 pub use index::{
     Applied, CipRules, DeploymentConfig, OutOfOrder, RegistryIndex, RegistryRules, RegistryView,

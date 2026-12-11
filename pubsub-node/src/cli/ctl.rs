@@ -16,9 +16,14 @@
 //! digits; a key may also be given as `pubsub1…`.
 //!
 //! Exit codes: 0 done; 1 the node could not be reached or the connection
-//! failed; 2 the command or what it names is not usable; 3 the node
-//! refused (the refusal's code is printed); 4 the deadline of `wait` or of
-//! `publish --retry-ms` passed. No message repeats a path or an address.
+//! failed; 2 the command or what it names (a configuration file, a token
+//! file) is not usable; 3 the node refused (the refusal's code is
+//! printed); 4 the deadline of `wait` or of `publish --retry-ms` passed.
+//! No message repeats a path or an address.
+//!
+//! `wait` waits for a node that does not listen yet, too: it is the command
+//! to run after starting one. `publish --retry-ms` gives up early, with the
+//! refusal, when the node stops.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -141,6 +146,9 @@ enum CtlError {
     /// The node could not be reached, or the connection failed.
     #[error("{0}")]
     Client(ClientError),
+    /// The connection was not made in time.
+    #[error("the node did not answer in time")]
+    Unreachable,
     /// What was asked for could not be printed.
     #[error("cannot write to standard output: {0}")]
     Output(std::io::Error),
@@ -150,6 +158,11 @@ impl From<ClientError> for CtlError {
     fn from(error: ClientError) -> Self {
         match error {
             ClientError::Refused { code, message } => Self::Refused { code, message },
+            // The token file is named on the command line or in the
+            // configuration: a file to fix, as a key file is.
+            error @ (ClientError::NoTokenFile | ClientError::Token(_)) => {
+                Self::Usage(error.to_string())
+            }
             other => Self::Client(other),
         }
     }
@@ -161,7 +174,7 @@ impl CtlError {
             Self::Usage(_) => EXIT_USAGE,
             Self::Refused { .. } => EXIT_REFUSED,
             Self::Timeout(_) => EXIT_TIMEOUT,
-            Self::Client(_) | Self::Output(_) => EXIT_FAILURE,
+            Self::Client(_) | Self::Unreachable | Self::Output(_) => EXIT_FAILURE,
         }
     }
 }
@@ -201,7 +214,8 @@ fn address(args: &CtlArgs) -> Result<(ControlAddr, Option<PathBuf>), CtlError> {
             Ok((addr, args.token_file.clone()))
         }
         (None, Some(path)) => {
-            let config = config::load(path).map_err(|error| CtlError::Usage(error.to_string()))?;
+            let config =
+                config::load(path).map_err(|error| CtlError::Usage(without_path(error)))?;
             Ok((config.control.listen, config.control.token_file))
         }
         _ => Err(CtlError::Usage(
@@ -210,9 +224,62 @@ fn address(args: &CtlArgs) -> Result<(ControlAddr, Option<PathBuf>), CtlError> {
     }
 }
 
+/// What is wrong with the configuration file, without its path.
+fn without_path(error: crate::ConfigError) -> String {
+    use crate::ConfigError;
+    match error {
+        ConfigError::Io { source, .. } => {
+            format!("--config: the file cannot be read ({})", source.kind())
+        }
+        ConfigError::Syntax { at, message, .. } => {
+            let place = at.map_or_else(String::new, |(line, column)| {
+                format!(" at line {line}, column {column}")
+            });
+            format!("--config: the file is not a configuration{place}: {message}")
+        }
+        ConfigError::Parse { .. } => "--config: the file is not a configuration".to_owned(),
+        ConfigError::FileTooLarge { limit, .. } => {
+            format!("--config: the file is longer than {limit} bytes")
+        }
+        other => format!("--config: {other}"),
+    }
+}
+
+/// How long a connection, with the proof of a TCP interface's token, may
+/// take before the node is taken for one that does not answer.
+const CONNECT_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long `wait` lets pass between two attempts to reach a node that is
+/// not listening yet.
+const WAIT_RETRY: Duration = Duration::from_millis(50);
+
 async fn connect(args: &CtlArgs) -> Result<ControlClient, CtlError> {
     let (addr, token_file) = address(args)?;
-    Ok(ControlClient::connect(&addr, token_file.as_deref()).await?)
+    tokio::time::timeout(
+        CONNECT_PATIENCE,
+        ControlClient::connect(&addr, token_file.as_deref()),
+    )
+    .await
+    .map_err(|_| CtlError::Unreachable)?
+    .map_err(CtlError::from)
+}
+
+/// Connects, and while nothing listens where the node will (it has not
+/// bound its interface yet), tries again. The caller bounds the time.
+async fn connect_when_listening(args: &CtlArgs) -> Result<ControlClient, CtlError> {
+    loop {
+        match connect(args).await {
+            Err(CtlError::Client(ClientError::Io(error)))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                tokio::time::sleep(WAIT_RETRY).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 fn hex32(what: &str, text: &str) -> Result<[u8; 32], CtlError> {
@@ -286,7 +353,7 @@ async fn ctl(args: &CtlArgs, out: &mut dyn Write) -> Result<(), CtlError> {
         } => {
             let want = phase(want)?;
             let reached = async {
-                let mut stream = connect(args).await?.watch_status().await?;
+                let mut stream = connect_when_listening(args).await?.watch_status().await?;
                 while let Some(status) = stream.next().await? {
                     if status.phase == want {
                         return Ok(());
@@ -365,13 +432,18 @@ async fn publish(
         // Each change of the node's status (its slot moves with every
         // tick) is a moment the refusal may have been lifted.
         let mut status = connect(args).await?.watch_status().await?;
+        let mut last = first;
         loop {
-            if status.next().await?.is_none() {
+            let Some(now) = status.next().await? else {
                 return Err(CtlError::Client(ClientError::Closed));
+            };
+            if now.phase == PhaseView::Stopped {
+                // A node that has stopped lifts no refusal.
+                return Ok(last?);
             }
-            let result = client.publish(topic, payload, publisher).await;
-            if !retried(&result) {
-                return Ok(result?);
+            last = client.publish(topic, payload, publisher).await;
+            if !retried(&last) {
+                return Ok(last?);
             }
         }
     };

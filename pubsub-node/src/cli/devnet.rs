@@ -31,13 +31,13 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::EXIT_OK;
-use crate::chain::{DatumPolicy, Endpoint, HostAddr, NodeEntryState, TopicEntryState};
+use crate::chain::{DatumPolicy, DevnetTx, Endpoint, HostAddr, NodeEntryState, TopicEntryState};
 use crate::cip::bech32::encode_public_key;
 use crate::config::DevnetClockKind;
 use crate::crypto::keyfile;
 use crate::devnet::{
     self, tx, DevnetError, DevnetSpec, Manifest, ManifestClock, ManifestTopic, PolicyKind,
-    PublisherSpec, TopicSpec, Writer,
+    PublisherSpec, TopicSpec, Turn,
 };
 use crate::epoch::{SystemClock, WallClock};
 
@@ -332,37 +332,53 @@ fn policy(kind: PolicyKind, publishers: &[String]) -> Result<DatumPolicy, Devnet
 }
 
 fn transaction(dir: &Path, op: &DevnetTxCommand, out: &mut dyn Write) -> Result<(), DevnetError> {
-    let mut writer = Writer::open(dir)?;
-    let registries = writer.manifest().registries()?;
-    let ledger = writer.ledger()?;
-    let now = writer.now();
-    let epoch = tx::epoch_now(&ledger, now)?;
-    let manifest = writer.manifest().clone();
-    let what = match op {
+    // A key file is read before the chain's lock is taken.
+    let signer = match op {
+        DevnetTxCommand::RegisterNode { key, .. } => {
+            Some(keyfile::read_secret(key).map_err(|error| {
+                spec_error(format!(
+                    "--key: {}",
+                    crate::runtime::describe_key_error(&error)
+                ))
+            })?)
+        }
+        _ => None,
+    };
+    let (slot, what) = devnet::transact(dir, |turn| build(turn, op, signer.as_ref()))?;
+    writeln!(out, "{what} at slot {}", slot.0).map_err(output)
+}
+
+/// The transaction `op` asks for, and what to say of it once written.
+fn build(
+    turn: &mut Turn<'_>,
+    op: &DevnetTxCommand,
+    signer: Option<&crate::Ed25519Signer>,
+) -> Result<(DevnetTx, String), DevnetError> {
+    let manifest = turn.manifest();
+    let registries = manifest.registries()?;
+    let ledger = &turn.ledger;
+    let now = turn.now;
+    let epoch = tx::epoch_now(ledger, now)?;
+    Ok(match op {
         DevnetTxCommand::RegisterNode {
-            key,
             topics: names,
             endpoint,
+            ..
         } => {
-            let signer = keyfile::read_secret(key)
-                .map_err(|_| DevnetError::Key("the node's key file cannot be read"))?;
-            let topics = topics(&manifest, names)?;
+            let signer = signer.expect("the key file was read");
+            let topics = topics(manifest, names)?;
             let endpoints = endpoints(endpoint)?;
-            let fuel = writer.fuel()?;
             let built = tx::register_node(
                 &registries,
-                &ledger,
-                &signer,
+                ledger,
+                signer,
                 topics,
                 endpoints,
                 epoch,
-                fuel,
+                turn.fuel,
             )?;
-            writer.submit(built)?;
-            format!(
-                "registered {}",
-                encode_public_key(&signer.public_key_bytes())
-            )
+            let id = encode_public_key(&signer.public_key_bytes());
+            (built, format!("registered {id}"))
         }
         DevnetTxCommand::UpdateNode {
             node,
@@ -372,7 +388,7 @@ fn transaction(dir: &Path, op: &DevnetTxCommand, out: &mut dyn Write) -> Result<
             let id = manifest.node_id(node)?;
             let topics = names
                 .as_deref()
-                .map(|names| topics(&manifest, names))
+                .map(|names| topics(manifest, names))
                 .transpose()?;
             let endpoints = endpoint.as_deref().map(endpoints).transpose()?;
             if topics.is_none() && endpoints.is_none() {
@@ -380,32 +396,40 @@ fn transaction(dir: &Path, op: &DevnetTxCommand, out: &mut dyn Write) -> Result<
                     "update-node changes --topics, --endpoint or both",
                 ));
             }
-            writer.submit(tx::update_node(
-                &registries,
-                &ledger,
-                &id,
-                topics,
-                endpoints,
-                epoch,
-            )?)?;
-            "updated the node".to_owned()
+            let built = tx::update_node(&registries, ledger, &id, topics, endpoints, epoch)?;
+            (built, "updated the node".to_owned())
         }
         DevnetTxCommand::RetireNode { node } => {
             let id = manifest.node_id(node)?;
-            writer.submit(tx::retire_node(&registries, &ledger, &id, now)?)?;
-            "the node is withdrawing".to_owned()
+            let built = tx::retire_node(&registries, ledger, &id, now)?;
+            (built, "the node is withdrawing".to_owned())
         }
         DevnetTxCommand::ClaimNode { node } => {
             let id = manifest.node_id(node)?;
-            writer.submit(tx::claim_node(&registries, &ledger, &id, now)?)?;
-            "the node's entry is closed".to_owned()
+            let built = tx::claim_node(&registries, ledger, &id, now)?;
+            (built, "the node's entry is closed".to_owned())
         }
         DevnetTxCommand::CreateTopic {
             alias,
             policy: kind,
             publisher,
             retention,
-        } => create_topic(&mut writer, dir, alias, *kind, publisher, *retention)?,
+        } => {
+            devnet::check_alias(alias).map_err(DevnetError::Spec)?;
+            if manifest.topics.iter().any(|topic| &topic.alias == alias) {
+                return Err(spec_error(format!(
+                    "topic {alias} is in the manifest already"
+                )));
+            }
+            let policy = policy(*kind, publisher)?;
+            let (built, id) = tx::create_topic(&registries, policy, *retention, turn.fuel)?;
+            turn.add_topic(ManifestTopic {
+                alias: alias.clone(),
+                id: hex::encode(id),
+                policy: *kind,
+            });
+            (built, format!("created topic {alias} {}", hex::encode(id)))
+        }
         DevnetTxCommand::SetPolicy {
             topic,
             policy: kind,
@@ -413,55 +437,21 @@ fn transaction(dir: &Path, op: &DevnetTxCommand, out: &mut dyn Write) -> Result<
         } => {
             let id = manifest.topic_id(topic)?;
             let policy = policy(*kind, publisher)?;
-            writer.submit(tx::set_policy(&registries, &ledger, &id, policy)?)?;
-            format!("the topic is {kind}")
+            let built = tx::set_policy(&registries, ledger, &id, policy)?;
+            (built, format!("the topic is {kind}"))
         }
         DevnetTxCommand::AnnounceEnd { topic, at_epoch } => {
             let id = manifest.topic_id(topic)?;
             let ends_at = crate::epoch::EpochIndex::new(*at_epoch);
-            writer.submit(tx::announce_end(&registries, &ledger, &id, ends_at, now)?)?;
-            format!("the topic ends at epoch {at_epoch}")
+            let built = tx::announce_end(&registries, ledger, &id, ends_at, now)?;
+            (built, format!("the topic ends at epoch {at_epoch}"))
         }
         DevnetTxCommand::CancelEnd { topic } => {
             let id = manifest.topic_id(topic)?;
-            writer.submit(tx::cancel_end(&registries, &ledger, &id, now)?)?;
-            "the topic's end is withdrawn".to_owned()
+            let built = tx::cancel_end(&registries, ledger, &id, now)?;
+            (built, "the topic's end is withdrawn".to_owned())
         }
-    };
-    writeln!(out, "{what} at slot {}", now.0).map_err(output)
-}
-
-fn create_topic(
-    writer: &mut Writer,
-    dir: &Path,
-    alias: &str,
-    kind: PolicyKind,
-    publishers: &[String],
-    retention: u64,
-) -> Result<String, DevnetError> {
-    devnet::check_alias(alias).map_err(DevnetError::Spec)?;
-    if writer
-        .manifest()
-        .topics
-        .iter()
-        .any(|topic| topic.alias == alias)
-    {
-        return Err(spec_error(format!(
-            "topic {alias} is in the manifest already"
-        )));
-    }
-    let policy = policy(kind, publishers)?;
-    let registries = writer.manifest().registries()?;
-    let fuel = writer.fuel()?;
-    let (built, id) = tx::create_topic(&registries, policy, retention, fuel)?;
-    writer.submit(built)?;
-    writer.manifest_mut().topics.push(ManifestTopic {
-        alias: alias.to_owned(),
-        id: hex::encode(id),
-        policy: kind,
-    });
-    devnet::save_manifest(dir, writer.manifest())?;
-    Ok(format!("created topic {alias} {}", hex::encode(id)))
+    })
 }
 
 fn tick(dir: &Path, slots: u64, out: &mut dyn Write) -> Result<(), DevnetError> {
@@ -516,11 +506,9 @@ fn endpoint_text(endpoint: &Endpoint) -> String {
 }
 
 fn show(dir: &Path, json: bool, out: &mut dyn Write) -> Result<(), DevnetError> {
-    let mut writer = Writer::open(dir)?;
-    let ledger = writer.ledger()?;
-    let tip = writer.tip()?;
+    let (manifest, ledger, tip) = devnet::read(dir)?;
     let epoch = tx::epoch_now(&ledger, tip)?;
-    let manifest = writer.manifest();
+    let manifest = &manifest;
     let alias_of = |id: &[u8; 32]| {
         let id = hex::encode(id);
         manifest

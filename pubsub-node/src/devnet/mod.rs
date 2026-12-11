@@ -67,7 +67,7 @@ use crate::{Ed25519Signer, PublicKey};
 pub use ledger::DevnetLedger;
 pub use log_clock::{tick, LogClock};
 pub use tx::TxError;
-pub use writer::Writer;
+pub use writer::{read, transact, Turn};
 
 /// The manifest's name in a devnet's directory.
 pub const MANIFEST_FILE: &str = "devnet.toml";
@@ -765,14 +765,20 @@ pub fn init(
 }
 
 /// Writes `manifest` as the manifest of the devnet in `dir`: into a
-/// temporary file first, which then takes the manifest's place, so that a
-/// reader finds the old manifest or the new one.
+/// temporary file first, flushed to the disk, which then takes the
+/// manifest's place, so that a reader finds the old manifest or the new
+/// one. Two processes that change the manifest are ordered by the chain's
+/// lock ([`transact`]).
 pub fn save_manifest(dir: &Path, manifest: &Manifest) -> Result<(), DevnetError> {
     let io = |what: &'static str| move |source| DevnetError::Io { what, source };
     let text = toml::to_string(manifest)
         .map_err(|_| DevnetError::Manifest("the manifest cannot be written"))?;
-    let temporary = dir.join(format!("{MANIFEST_FILE}.new"));
-    fs::write(&temporary, text).map_err(io("the manifest cannot be written"))?;
+    let temporary = dir.join(format!("{MANIFEST_FILE}.{}.new", std::process::id()));
+    let mut file = fs::File::create(&temporary).map_err(io("the manifest cannot be written"))?;
+    io::Write::write_all(&mut file, text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(io("the manifest cannot be written"))?;
+    drop(file);
     fs::rename(&temporary, dir.join(MANIFEST_FILE)).map_err(io("the manifest cannot be written"))
 }
 
@@ -836,8 +842,15 @@ fn genesis(
             slot_length_ms: spec.slot_ms,
         },
     )?;
-    let mut chain = DevnetChain::open(chain_path, Arc::clone(wall), Durability::Sync)?;
-    let s0 = Slot(wall.now_unix_ms().saturating_sub(start) / spec.slot_ms);
+    // Every record of the genesis is written at the slot of its start,
+    // however long the writing takes: a clock that moved meanwhile would
+    // put the last entries after the first epoch's cutoff.
+    let mut chain = DevnetChain::open(
+        chain_path,
+        Arc::new(crate::epoch::ManualClock::new(start)),
+        Durability::Sync,
+    )?;
+    let s0 = Slot(0);
     let parameters = genesis_parameters(devnet_id, s0, spec.epoch_slots);
     let parameter_script = script_hash(devnet_id, "parameter");
     let submit = |chain: &mut DevnetChain, payment: Hash28, lovelace: u64, datum: Vec<u8>| {
