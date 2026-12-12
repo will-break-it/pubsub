@@ -71,9 +71,33 @@ pub trait ConnectionAcceptanceStrategy: Send + Sync {
     ///
     /// `emitter`/`topic` are the request; the view supplies the node state a
     /// policy reads — `subscriptions`/`candidates` (membership), `downstream`
-    /// (the current inbound set, to count the cap), and `epoch_nonce` (to
+    /// (the current inbound set, to count the cap), and `epoch` (to
     /// recompute the verifiable edge predicate).
     fn admit(&self, emitter: &PeerId, topic: &TopicId, view: &NodeView<'_>) -> Admission;
+
+    /// Whether the policy compares its admission bound with the admissions
+    /// the node has **granted** in the epoch
+    /// ([`NodeView::admitted_count`]), and never with the links still open.
+    ///
+    /// The CIP profile requires it and a node is not put in that profile
+    /// without it: there a link is held in both directions, so a count of
+    /// open links charges the node's own selections and is restored by
+    /// every link a peer closes. `false` unless a policy says otherwise.
+    fn counts_admissions_as_granted(&self) -> bool {
+        false
+    }
+
+    /// The identity the policy was built for, if it holds one of its own
+    /// and verifies the gate of a requested edge with it.
+    ///
+    /// A node of the CIP profile is not built with a policy that answers
+    /// another identity than the node's
+    /// ([`Node::from_parts`](crate::Node::from_parts)). `None` unless a
+    /// policy says otherwise: such a policy reads the node's identity
+    /// from the view alone, or none.
+    fn built_for(&self) -> Option<&PeerId> {
+        None
+    }
 }
 
 /// Whether a verified `Request` from `emitter` on `topic` is membership-valid:
@@ -85,7 +109,7 @@ pub trait ConnectionAcceptanceStrategy: Send + Sync {
 ///
 /// This is a **subscription-registry** check (topic membership), distinct from
 /// **publisher authorization** — the topic-registry concern checked on the
-/// dissemination path (`topic_registry::TopicEntry::is_publisher_authorized`).
+/// dissemination path (`topic_registry::PublicationPolicy::authorises`).
 /// The emitter here is a topic member/subscriber, not a publisher.
 pub(crate) fn is_membership_valid(emitter: &PeerId, topic: &TopicId, view: &NodeView<'_>) -> bool {
     view.subscriptions.contains(topic) && view.is_candidate(topic, emitter)

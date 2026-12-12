@@ -17,7 +17,7 @@ pub(super) mod symmetric;
 
 use std::collections::BTreeMap;
 
-use super::{signed_connection, Effect, NodeState};
+use super::{Effect, NodeState};
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
 use crate::message::{ConnectionAction, ConnectionMessage, HandshakeKind, PlainConnection};
 use crate::peer::PeerId;
@@ -97,20 +97,19 @@ pub(super) fn gate_synced(state: &NodeState, emitter: &PeerId, topic: &TopicId) 
 }
 
 /// The `Accepted` reply to a request this node just admitted, under the
-/// accepting handshake's vocabulary.
+/// accepting handshake's vocabulary, in the node's profile
+/// ([`NodeState::control_message`]).
 pub(super) fn accepted_reply(
     state: &NodeState,
     to: PeerId,
     topic: TopicId,
     kind: HandshakeKind,
 ) -> Vec<Effect> {
-    let message = signed_connection(
-        &state.self_id,
-        state.signer.as_ref(),
-        kind,
-        ConnectionAction::Accepted { topic },
-    );
-    vec![Effect::Send { to, message }]
+    state
+        .control_message(&to, kind, ConnectionAction::Accepted { topic })
+        .map(|message| Effect::Send { to, message })
+        .into_iter()
+        .collect()
 }
 
 /// The two silent refusals (ADR 0025): no reply, leaking nothing to the
@@ -139,8 +138,9 @@ pub(super) fn silent_refusal(
 }
 
 /// The over-capacity refusal (ADR 0025): drop without recording anything, but
-/// send an explicit `Rejected` under the refusing handshake's vocabulary so
-/// the dialer drops its pending entry. Not misbehaviour — no severance.
+/// send an explicit `Rejected` under the refusing handshake's vocabulary, in
+/// the node's profile, so the dialer drops its pending entry. Not
+/// misbehaviour — no severance.
 pub(super) fn reject_over_capacity(
     state: &NodeState,
     emitter: PeerId,
@@ -155,16 +155,14 @@ pub(super) fn reject_over_capacity(
         emitter = %emitter,
         topic = %topic,
     );
-    let message = signed_connection(
-        &state.self_id,
-        state.signer.as_ref(),
-        kind,
-        ConnectionAction::Rejected { topic },
-    );
-    vec![Effect::Send {
-        to: emitter,
-        message,
-    }]
+    state
+        .control_message(&emitter, kind, ConnectionAction::Rejected { topic })
+        .map(|message| Effect::Send {
+            to: emitter,
+            message,
+        })
+        .into_iter()
+        .collect()
 }
 
 /// Promote the dialed entry `key` in `dialed` from `AwaitingAccept` to

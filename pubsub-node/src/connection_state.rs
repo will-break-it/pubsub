@@ -329,6 +329,7 @@ pub(crate) mod test_support {
         let scheme = MockCryptoScheme::with_seed([0u8; 32]);
         let signer = scheme.signer(scheme.keypair_from_alias(publisher).private);
         let plain = PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: topic(topic_id),
             publisher_id: PublisherId::new(signer.public_key()),
             parent_hash: None,

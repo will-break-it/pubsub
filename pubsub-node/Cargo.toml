@@ -2,7 +2,7 @@
 name = "pubsub-node"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 
 [lib]
 
@@ -16,12 +16,21 @@ path = "src/bin/experiments.rs"
 required-features = ["experiments"]
 
 [features]
-experiments = ["dep:serde_json"]
+# The experiments module and its binary. It has no dependency of its own
+# since `serde_json` is one of the crate's.
+experiments = []
+# The reader of a Koios indexer. Not a default feature: a default build has
+# no TLS stack, and a devnet needs none.
+indexer = ["dep:ureq"]
+# SLH-DSA-SHA2-128s (FIPS 205) publisher keys: signing and verification.
+# Not a default feature: the dependency is unaudited (ADR 0065). A build
+# without it still reads version 2 messages and drops them unverified.
+pq-signatures = ["dep:fips205"]
 
 [dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -30,10 +39,21 @@ thiserror = "1"
 rand = "0.8"
 rand_chacha = "0.3"
 sha2 = "0.10"
+blake2 = "0.10"
+minicbor = { version = "0.25", features = ["alloc"] }
+hex = "0.4"
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+bech32 = "0.11"
+zeroize = { version = "1", features = ["derive"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"], optional = true }
+fips205 = { version = "=0.5.0", default-features = false, features = ["slh-dsa-sha2-128s"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 proptest = "1"
+# The paused clock of the runtime, for the tests of the loops that wait.
+tokio = { version = "1", features = ["test-util", "process"] }
 
 [lints.rust]
 rust_2018_idioms = { level = "deny", priority = -1 }
@@ -43,3 +63,13 @@ pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+
+# SLH-DSA signing makes some hundred thousand SHA-256 calls: unoptimised,
+# one signature takes about nine seconds, which the tests that sign cannot
+# afford. Optimising the two crates in the test builds leaves every other
+# crate as it was.
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

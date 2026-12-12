@@ -228,7 +228,12 @@ fn sent_action(effect: &Effect) -> Option<(&PeerId, &ConnectionAction)> {
         Effect::Send { to, message } => message
             .connection_parts()
             .map(|(_, cm)| (to, &cm.plain.action)),
-        Effect::Misbehaved { .. } => None,
+        Effect::Misbehaved { .. }
+        | Effect::Notify(_)
+        | Effect::PublishOutcome { .. }
+        | Effect::Persist(_)
+        | Effect::Sign { .. }
+        | Effect::KeepEpoch(_) => None,
     }
 }
 

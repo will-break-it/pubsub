@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cfe80869cfea388fd7024aa9b744e6f45af9a79792fccc47efff749a69e69755 # shrinks to raw = Raw { deployment: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], cutoff: 0, t_epoch: 1, anchor_epoch: 0, anchor_slot: 0, pending: None, nodes: [], topics: [] }, by = 0

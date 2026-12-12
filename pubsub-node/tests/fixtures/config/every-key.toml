@@ -1,0 +1,123 @@
+# Every key a configuration file can state, each with a value that is not
+# its default, so that a key read into the wrong setting shows.
+
+[node]
+key_file = "keys/node.sk"
+data_dir = "/var/lib/pubsub-node"
+worker_threads = 3
+
+[deployment]
+parameter_script_hash = "0A0B0C0D0E0F101112131415161718191A1B1C1D1E1F202122232425"
+parameter_token = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b.706172616d73"
+
+[chain]
+source = "devnet"
+devnet_dir = "chain"
+devnet_clock = "chain-log"
+poll_interval_ms = 50
+
+[epoch]
+degraded_policy = "freeze"
+redial_interval_slots = 7
+max_hold_epochs = 3
+pinned_epoch = 412
+pinned_snapshot = "abababababababababababababababababababababababababababababababab"
+
+[transport]
+listen = "[::1]:0"
+allow_private_addresses = true
+jitter_seed = 7
+
+[transport.limits]
+max_frame_payload = 300000
+max_pending_inbound = 11
+hello_timeout_ms = 1001
+handshake_timeout_ms = 1002
+connect_timeout_ms = 1003
+dns_timeout_ms = 1004
+max_name_lookups = 5
+dial_budget_ms = 1005
+max_endpoints_per_peer = 3
+max_addrs_per_name = 2
+write_timeout_ms = 1006
+close_drain_ms = 1007
+inbound_window = 99
+control_queue = [12, 300001]
+data_queue = [13, 300002]
+recovery_queue = [14, 300003]
+shutdown_flush_ms = 1008
+dial_queue = [15, 300004]
+dial_queue_age_ms = 1009
+max_sessions = 100
+max_inbound_sessions = 80
+max_pending_per_source = 2
+accept_rate_per_source = [9, 1]
+ping_after_ms = 2001
+dead_after_ms = 6001
+unlinked_grace_ms = 2002
+maintenance_interval_ms = 2003
+stable_after_ms = 2004
+violation_cooloff_ms = 2005
+control_in = [21, 3]
+data_in_frames = [22, 4]
+data_in_bytes = [1000001, 5]
+recovery_request_in = [23, 6]
+recovery_response_in_frames = [24, 7]
+recovery_response_in_bytes = [1000002, 8]
+recovery_out_rate = [1000003, 9]
+
+[profile]
+pick_count = 9
+admission_budget = 23
+adversarial_fraction = "2/10"
+failure_target = "1/100000"
+honest_downtime = "1/20"
+adversary_identities = 7
+confirmation_depth = 4
+population_min = 50
+population_max = 5000
+beacon_bias_bits = 2
+
+[control]
+listen = "tcp:127.0.0.1:4200"
+token_file = "control.token"
+notification_buffer = 64
+
+[[publisher]]
+key_file = "keys/publisher-p0.sk"
+
+[[publisher]]
+key_file = "/etc/pubsub/publisher-p1.sk"
+
+[recovery]
+gap_grace_ticks = 3
+request_timeout_ticks = 11
+range_peers_per_pass = 4
+retry_ticks = 61
+reask_ticks = 1801
+catchup_peers = 2
+catchup_peers_max = 5
+catchup_fallback_ticks = 6
+catchup_refresh_ticks = 601
+catchup_max_pages = 257
+max_inflight_total = 9
+max_inflight_per_peer = 3
+backfill_window = 1025
+gap_horizon_extra_epochs = 2
+max_gaps_per_stream = 65
+max_streams_per_topic = 65537
+default_retention_epochs = 3
+max_retention_epochs = 65
+store_max_bytes = 268435456
+stream_max_bytes = 8388608
+serve_peer_capacity_bytes = 8388609
+serve_peer_refill_bytes = 131072
+serve_global_capacity_bytes = 33554432
+serve_global_refill_bytes = 2097152
+persistence = "tracker-and-bodies"
+snapshot_interval_ticks = 31
+fresh_start = true
+
+[log]
+level = "debug"
+format = "json"

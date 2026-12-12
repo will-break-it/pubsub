@@ -239,7 +239,9 @@ impl Participant {
     /// The node's current epoch nonce.
     #[must_use]
     pub fn epoch_nonce(&self) -> u64 {
-        self.state.epoch_nonce()
+        self.state
+            .epoch_nonce()
+            .expect("an experiment node runs the prototype profile, whose epoch is a nonce")
     }
 }
 

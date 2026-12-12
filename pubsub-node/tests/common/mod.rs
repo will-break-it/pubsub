@@ -3,6 +3,9 @@
 // per-binary `dead_code` warnings here at the module level.
 #![allow(dead_code)]
 
+pub mod cip;
+pub mod procnet;
+
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Once};
@@ -98,6 +101,7 @@ pub fn build_signed_message(
     timestamp: Timestamp,
 ) -> Message {
     let plain = PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic,
         publisher_id: PublisherId::from(signer.public_key()),
         parent_hash,
@@ -564,12 +568,12 @@ pub async fn assert_no_new_deliveries(nodes: &[&Node], window: Duration) {
 pub async fn assert_no_connection_change(node: &Node, window: Duration) {
     fn sorted_upstream(node: &Node) -> Vec<(PeerId, TopicId, LinkState)> {
         let mut up = node.upstream_relays();
-        up.sort_by(|a, b| (a.0.to_string(), a.1.as_str()).cmp(&(b.0.to_string(), b.1.as_str())));
+        up.sort_by(|a, b| (a.0.to_string(), &a.1).cmp(&(b.0.to_string(), &b.1)));
         up
     }
     fn sorted_downstream(node: &Node) -> Vec<(PeerId, TopicId)> {
         let mut down = node.downstream_relays();
-        down.sort_by(|a, b| (a.0.to_string(), a.1.as_str()).cmp(&(b.0.to_string(), b.1.as_str())));
+        down.sort_by(|a, b| (a.0.to_string(), &a.1).cmp(&(b.0.to_string(), &b.1)));
         down
     }
     let up0 = sorted_upstream(node);
@@ -607,10 +611,10 @@ fn matches(
 /// subscription sets.
 pub fn assert_subscriptions(node: &Node, expected: &[TopicId]) {
     let mut got = node.subscriptions();
-    got.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    got.sort();
 
     let mut want: Vec<TopicId> = expected.to_vec();
-    want.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    want.sort();
 
     assert_eq!(
         got, want,

@@ -1,0 +1,32 @@
+# The same node pointed at the Cardano preview network through a Koios
+# indexer. Relative paths are resolved against the directory of this file.
+
+[node]
+key_file = "/etc/pubsub/node.sk"
+data_dir = "/var/lib/pubsub"
+
+[deployment]
+parameter_script_hash = "0a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425"
+parameter_token = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b.706172616d73"
+network_magic = 2
+
+[chain]
+source = "koios"
+indexer_url = "https://preview.koios.rest/api/v1"
+indexer_token_env = "KOIOS_TOKEN"
+
+[transport]
+listen = "0.0.0.0:4100"
+allow_private_addresses = false
+
+[profile]
+pick_count = 10
+admission_budget = 24
+adversarial_fraction = "1/5"
+failure_target = "1/10000"
+honest_downtime = "0/1"
+adversary_identities = "all"
+confirmation_depth = 30
+population_min = 1
+population_max = 40
+beacon_bias_bits = 0
