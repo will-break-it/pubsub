@@ -4736,11 +4736,11 @@ meaning. The feedback is that the CIP say whether a rate limit is per
 publisher or also per link, or give a node a way to tell a message's
 age.
 
-- [ ] T138 [US9] Tests first, failing for the right reason before T139: no new
+- [x] T138 [US9] Tests first, failing for the right reason before T139: no new
       behaviour. Doc tests pass; every test named in `correspondence.md`
       exists (checked by a small test that reads the table and greps the test
       names); all gates.
-- [ ] T139 [US9] Implement. Scope: DESIGN 20 and 21; the constitution's
+- [x] T139 [US9] Implement. Scope: DESIGN 20 and 21; the constitution's
       traceability and analysis-ledger rules. Write `docs/cip-feedback.md`
       (the 35 items), finish `docs/contract-requirements.md`, complete the
       three operator documents, update the README and `specs/ROADMAP.md` and
@@ -4754,7 +4754,7 @@ age.
       `docs/decisions/README.md`, `README.md`, `specs/ROADMAP.md`,
       `specs/IMPLEMENTATION_NOTES.md`,
       `specs/018-cip-reference-node/{correspondence.md,analysis.md}`.
-- [ ] T140 [US9] Gates: `cargo fmt --all -- --check`, `cargo clippy
+- [x] T140 [US9] Gates: `cargo fmt --all -- --check`, `cargo clippy
       --all-targets --all-features -- -D warnings`, `cargo test --all-targets
       --all-features --locked`; the pin test `experiments_pin` is part of the
       run and its digests are not edited. EXP: not touched; the final pin run

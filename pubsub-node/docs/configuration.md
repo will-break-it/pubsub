@@ -28,8 +28,9 @@ The same rules hold for every file:
 Three example files are kept with the tests and are read by them, so they
 stay valid: `tests/fixtures/config/devnet-node.toml` (a devnet),
 `tests/fixtures/config/preview-node.toml` (the Cardano preview network) and
-`tests/fixtures/config/every-key.toml` (every key, with values other than
-the defaults).
+`tests/fixtures/config/every-key.toml` (every key a devnet file can hold,
+with values other than the defaults). The preview file holds the indexer's
+keys but the two `_secondary` ones.
 
 ## A small file
 
@@ -123,8 +124,9 @@ indexers say alike: the blocks, the transactions at the registries, the
 ledger's epoch nonces, and the clock when the node first reads it. Where
 they differ the node holds, as when an indexer does not answer, and goes
 on once they agree again. While they differ on the clock the node is
-starting; once it reads the chain, its status says that the sources
-disagree. It reads as far as the lower of the two tips.
+starting; once it reads the chain, a disagreement shows in its status as
+`"chain":"unavailable"`, and its log says that the sources disagree. It
+reads as far as the lower of the two tips.
 
 The node trusts its indexers for confirmed history: what an indexer
 gives as confirmed is taken as the chain's, as a node that reads a chain
@@ -428,6 +430,9 @@ A file that states `delivery_record` is refused like any unknown key.
 | `level` | `"info"` | `"trace"`, `"debug"`, `"info"`, `"warn"` or `"error"`. |
 | `format` | `"text"` | `"text"` or `"json"`. |
 
+`pubsub-node run --log-level` and `--log-format` take the place of these
+two for one run.
+
 ## Keys and tokens
 
 `pubsub-node key generate --out node.sk` makes a key and writes its secret
@@ -468,6 +473,6 @@ refused.
 | --- | --- |
 | 0 | The command did what it was asked. |
 | 1 | It failed while it ran. |
-| 2 | The command line, the configuration file or a key file cannot be used. |
+| 2 | The command line, the configuration file, a key or token file, a token's environment variable, the permissions of the data directory or of the local interface's directory, the state kept in the data directory or an imported epoch cannot be used; or the deployment the chain names is one the node does not take part in. |
 | 3 | A running node refused what it was asked. |
 | 4 | A running node did not reach what was waited for in the time given. |

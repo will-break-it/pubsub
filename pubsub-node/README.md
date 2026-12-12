@@ -1,6 +1,6 @@
 # pubsub-node
 
-Rust implementation of the Cardano PubSub node — the reference prototype behind the experiments in [CIP-0201](../docs/cip/README.md). It runs the protocol-core state machine deterministically (prototype node and simulator share the same pure transitions), configures the five evaluated dissemination models, and drives the experiment sweeps. The protocol design itself lives in the parent repo under `docs/` and `formal_spec/`.
+Rust implementation of the Cardano PubSub node: the reference implementation of [CIP-0201](../docs/cip/README.md), and the prototype behind its experiments. It runs the protocol-core state machine deterministically (prototype node and simulator share the same pure transitions), configures the five evaluated dissemination models, and drives the experiment sweeps. The protocol design itself lives in the parent repo under `docs/` and `formal_spec/`.
 
 ## Status
 

@@ -55,6 +55,9 @@ pubsub-node run --config ./net/node-0/node.toml
 
 It prints one line, with its identity, the address it listens on and its
 local interface, and runs until it is stopped (Ctrl-C, or SIGTERM).
+`--log-level` and `--log-format` take the place of the file's `[log]` for
+one run, and `--exit-on-stdin-eof` stops the node gracefully when its
+standard input ends, for a supervisor that holds the other end of a pipe.
 
 Or run them all from one command:
 
@@ -81,7 +84,10 @@ and `devnet up` then ends with 1.
 ## Talk to a node
 
 `ctl` uses a running node's local interface. Name the node by its
-configuration file, or by its socket:
+configuration file (`--config`, whose `[control]` table names the
+interface), or by its socket (`--socket unix:<path>` or
+`--socket tcp:<address>:<port>`, with `--token-file <file>` for a TCP
+interface):
 
 ```sh
 pubsub-node ctl --config ./net/node-0/node.toml status
@@ -94,10 +100,10 @@ pubsub-node ctl --config ./net/node-0/node.toml shutdown
 | Command | What it prints |
 | --- | --- |
 | `status [--watch]` | the node's status as one JSON line; with `--watch`, one per change |
-| `wait [--phase P] [--timeout-ms T]` | nothing: it ends when the node is in phase `P` (`starting`, `idle`, `running`, `overrun`, `stopped`; default `running`), waiting for a node that does not listen yet too |
+| `wait [--phase P] [--timeout-ms T]` | nothing: it ends when the node is in phase `P` (`starting`, `idle`, `running`, `overrun`, `stopped`; default `running`), waiting for a node that does not listen yet too; `T` is 30,000 by default |
 | `publish --topic T (--text X \| --hex X \| --file F) [--publisher K] [--retry-ms T]` | the publication's sequence number, hash and the peers it went to |
 | `publish-signed --message-hex X` | the same, for a message signed elsewhere |
-| `subscribe [--topics T,…] [--after C]` | one JSON line per notification |
+| `subscribe [--topics T,…] [--after C]` | one JSON line per notification; `--after` is 0 by default, which replays from the oldest notification the node keeps |
 | `gaps --topic T --publisher K` | the ranges the node misses of a stream |
 | `messages --topic T --publisher K [--first N] [--last M]` | the stream's messages the node holds, at most 64 at a time, and where the rest begins |
 | `equivocation --topic T --publisher K --sequence N` | the two messages the node holds at `N`, if it holds two |
@@ -105,7 +111,8 @@ pubsub-node ctl --config ./net/node-0/node.toml shutdown
 | `snapshot export --out F [--epoch N]` | needs `--config`, and reads the node's data directory rather than the node: writes a kept epoch (the greatest, or `N`) to `F` and prints the epoch and its snapshot's digest. Only a node under `degraded_policy = "freeze"` keeps epochs; see [Frozen epochs](configuration.md#frozen-epochs) |
 
 A node that has not yet asked its peers what they hold of its own
-streams refuses a publication (`catch_up_pending`); `--retry-ms` tries
+streams refuses a publication (`catch_up_pending`), as does a node in no
+epoch (`not_participating`); `--retry-ms` tries
 again whenever the node's status changes, until the time given has
 passed or the node goes away.
 

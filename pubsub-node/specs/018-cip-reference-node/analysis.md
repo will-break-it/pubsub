@@ -6364,3 +6364,83 @@ Gates after the change: formatting clean; clippy clean with all targets,
 with and without all features; 3,184 tests pass with all features and
 2,938 with the default ones, the six of the pin with their recorded
 digests; `cargo check` on Rust 1.85 both ways.
+
+## Addendum 78 — 2026-12-12 (WP39: the consistency pass and its review, F546–F560)
+
+WP39's consistency pass is the correspondence table itself
+(`correspondence.md`), whose names and CIP lines `tests/correspondence.rs`
+holds to the code and the CIP text, and two reviews that read its claims
+and those of the other documents against the code (`1440cf4`). What
+changed is in the commit with these records; the departures are
+`deviations.md`, W39-1 to W39-7.
+
+- **F546 (STATUS; the hold policy)** — the default hold keeps an ended
+  epoch's links, forwarding and re-dials while the chain is unreachable;
+  the table said so at l.412 only. Resolved: l.645 (three rows) and l.604
+  are Partial and name it.
+- **F547 (STATUS; frozen epochs)** — l.744 was Implemented though a frozen
+  epoch is derived from an earlier snapshot. Resolved: Partial.
+- **F548 (STATUS; refusals)** — l.455 and l.477 left out `GapLimit` and
+  the allowance's reserve for a declared gap. Resolved (W31-5, W31-9,
+  W31-14).
+- **F549 (WRONG; the topic identifier)** — l.579 and l.617 named
+  `derive_from_inputs`, which nothing outside tests calls. Resolved:
+  `topic_id::derive` with `read_topic`.
+- **F550 (WEAK; tests)** — l.481, l.617 and l.719 named tests of another
+  rule. Resolved with tests of the rule; l.483's timestamp row says no
+  test varies the timestamp.
+- **F551 (CITATION; validator rows)** — l.532, l.552, l.710 named the
+  wrong section of `contract-requirements.md`; l.643 left out `view`.
+  Resolved.
+- **F552 (NIT; the table)** — l.446's version check is after step 1;
+  l.819's CIP line; the header's rule for code spans; ADR 0064's subject.
+  Resolved.
+- **F553 (WRONG; disagreeing indexers)** — `configuration.md` gave the
+  status a value it has not. Resolved: `"chain":"unavailable"` and the
+  log's reason.
+- **F554 (MISSING; exit codes)** — code 2 has more causes than the table
+  gave. Resolved (with F562).
+- **F555 (MISSING; `ctl` and `run`)** — the socket and token flags,
+  `subscribe`'s and `wait`'s defaults, `not_participating` under
+  `--retry-ms`, and `run`'s log and standard-input flags were not
+  documented. Resolved.
+- **F556 (WRONG; N-043)** — it said the closing section of
+  `cip-feedback.md` listed decisions it does not. Resolved.
+- **F557 (STALE; W42-13)** — the prefix it left was fixed by this package.
+  Resolved: noted there (W39-5).
+- **F558 (NIT; feedback)** — recovery defaults written as constants;
+  item 20's lines; item 22's "refuses to start". Resolved.
+- **F559 (NIT; README and fixtures)** — the README's first line still
+  called the crate a prototype; `every-key.toml` is a devnet file.
+  Resolved.
+- **F560 (LEAK; the prototype's loaders)** — they repeat identifiers and
+  the path. Recorded: the prototype profile's, outside ADR 0060 (W39-6).
+
+The documents found consistent: `local-interface.md` (every request,
+event, status field, refusal code and limit), the configuration tables
+(every key, default and range), `snapshot export`, the decisions index,
+`contract-requirements.md`'s layouts, and `cip-feedback.md`'s constants,
+tags and citations but for F558.
+
+## Addendum 79 — 2026-12-12 (the check of the WP39 fixes: F561–F564, and the final run)
+
+The fixes were checked; the header counts match the rows (50, 12, 26, 3,
+3).
+
+- **F561 (FORMAT; a bare function)** — the l.483 timestamp row named
+  `insert` bare. Resolved: `src/recovery/store.rs::insert`.
+- **F562 (MISSING; exit code 2)** — a token's environment variable and the
+  permissions of the data directory and the interface's directory.
+  Resolved.
+- **F563 (NIT; `not_participating`)** — a stopped node answers it too.
+  Resolved: "a node in no epoch".
+- **F564 (NIT; wrap)** — lines of `cip-feedback.md` past the wrap.
+  Resolved.
+
+The final run, at the commit of these records: formatting clean; clippy
+clean with all targets, with and without all features; 3,187 tests pass
+with all features and 2,941 with the default ones; the doc tests pass;
+`experiments_pin` passes with its six recorded digests, unedited since
+WP01; `cargo check` with and without all features on Rust 1.85. The
+correspondence test passes: 94 rows, every MUST of the Specification
+cited, every named function and test found.

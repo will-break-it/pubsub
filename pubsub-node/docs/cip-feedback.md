@@ -181,12 +181,13 @@ Tip views are folded into the epoch's narrowings topic by topic, so a later view
 key (W15-3). A key listed again under another signature scheme is treated as a revocation and a
 grant (W40-4).
 
-**Feedback.** State that a revocation holds until the next snapshot, even if the key is listed again.
+**Feedback.** State that a revocation holds until the next snapshot, even if the key is listed
+again.
 
 ### 14. Cached messages of a revoked publisher or an ended topic
 
-**Gap.** Revoked keys' messages are rejected (l.473), retention is a MUST (l.483), and recovery after
-topic termination is left open (l.613). Whether such messages are kept and served is not said.
+**Gap.** Revoked keys' messages are rejected (l.473), retention is a MUST (l.483), and recovery
+after topic termination is left open (l.613). Whether such messages are kept and served is not said.
 
 **As built.** Bodies are kept for the retention window; nothing is purged on revocation or topic
 end. Gaps of a revoked publisher are parked and not asked for. A range request for such a stream is
@@ -201,11 +202,12 @@ topic, and specify recovery after termination.
 **Gap.** A missing message that arrives later must be delivered (l.477), and delivery continues past
 gaps (l.455). A node that tracks every missing position forever needs unbounded memory.
 
-**As built.** Per stream, the 1,024 positions below the first message seen are recoverable. At most
-64 missing ranges are tracked; beyond that the lowest is given up. Given-up ranges are remembered, at
-most 64; a position that is forgotten is treated as settled and its message refused. A message
-strictly inside a missing range of a stream at its limit is refused (`GapLimit`) and the position
-stays missing (W31-5, F152). Item 37 describes what a peer can do with this.
+**As built.** Per stream, by default (`[recovery]`), the 1,024 positions below the first message
+seen are recoverable. At most 64 missing ranges are tracked; beyond that the lowest is given up.
+Given-up ranges are remembered, at most 64; a position that is forgotten is treated as settled and
+its message refused. A message strictly inside a missing range of a stream at its limit is refused
+(`GapLimit`) and the position stays missing (W31-5, F152). Item 37 describes what a peer can do with
+this.
 
 **Feedback.** Either bound what a node must track per stream, or state that the obligation is
 unbounded. Say which gives way when the two meet.
@@ -259,8 +261,8 @@ retirement writes `claimable_from = max(e_wait + D, e_last + 1)` as the CIP has 
 ### 20. Whether a withdrawing node may publish on an open topic
 
 **Gap.** On an open topic the key must match "a node identity key recorded in the node registry at
-the epoch's agreed snapshot" (l.449, l.566). Withdrawing entries are excluded from topology (l.719
-and following), but the CIP does not say if they still authorise publication.
+the epoch's agreed snapshot" (l.449, l.566). Withdrawing entries are excluded from topology (l.235,
+l.720), but the CIP does not say if they still authorise publication.
 
 **As built.** Yes, until the entry's output is spent. A withdrawing node is not a topic member
 (`RegistrySnapshot::node_keys`; F98).
@@ -282,8 +284,9 @@ network (the indexer source) it must be at least 10 (`src/config/validate.rs`).
 
 **Gap.** The cutoff must fall strictly before η is determined (l.743). The CIP names no margin.
 
-**As built.** Under the ledger nonce the node refuses to start when `cutoff_margin` is below three
-quarters of the stabilisation window, rounded up (`cutoff_margin_floor`, ADR 0053).
+**As built.** Under the ledger nonce the node refuses the deployment, and stops, when
+`cutoff_margin` is below three quarters of the stabilisation window, rounded up
+(`cutoff_margin_floor`, ADR 0053).
 
 **Feedback.** State the required margin, or the rule it follows from.
 
@@ -315,23 +318,25 @@ keys have one.
 **Gap.** Retention is a MUST (l.483) while payload size and publication rate are undefined (l.831).
 One authorised key can oblige every subscriber to store unbounded data.
 
-**As built.** Each stream (topic, publisher) has an acceptance allowance of 1 MiB that regains 65,792
-bytes per tick. Messages the node knows to be old must leave half of it (W31-9). The node's own
-publications are exempt (W26-1). Byte bounds apply per stream (16 MiB), per topic and in total
-(512 MiB), with retention capped at 64 epochs. A signature longer than 64 bytes counts towards them
-(W41-3). Item 38 describes the limit of this.
+**As built.** Each stream (topic, publisher) has an acceptance allowance of 1 MiB that regains
+65,792 bytes per tick. Messages the node knows to be old must leave half of it (W31-9). The node's
+own publications are exempt (W26-1). Byte bounds apply per stream, per topic and in total, by
+default (`[recovery]`) 16 MiB per stream and 512 MiB in all, with retention capped at 64 epochs. A
+signature longer than 64 bytes counts towards them (W41-3). Item 38 describes the limit of this.
 
 **Feedback.** Define a per-publisher rate or byte allowance per epoch, so that retention can be met.
 
 ### 26. Catch-up peers, and publishing after a restart
 
-**Gap.** "Several" peers (l.465, l.471) has no number or selection rule. The CIP does not say whether
-a node may publish before catch-up, or after a restart that lost its sequence state (l.418, l.469).
+**Gap.** "Several" peers (l.465, l.471) has no number or selection rule. The CIP does not say
+whether a node may publish before catch-up, or after a restart that lost its sequence state (l.418,
+l.469).
 
-**As built.** A round asks 3 peers, up to 6 when answers are missing, the node's own selections
-first. A node with no persisted cursor numbers nothing until a round has "sufficed": enough peers,
-its own selections among them, showed what they hold of its streams (W33-11). Otherwise only
-`fresh_start` opens it, and only once a round has ended. A refresh round runs every 600 ticks.
+**As built.** A round asks 3 peers, up to 6 when answers are missing (both defaults of
+`[recovery]`), the node's own selections first. A node with no persisted cursor numbers nothing
+until a round has "sufficed": enough peers, its own selections among them, showed what they hold of
+its streams (W33-11). Otherwise only `fresh_start` opens it, and only once a round has ended. A
+refresh round runs every 600 ticks by default.
 
 **Feedback.** Give a number of peers and recommend preferring self-selected links. State the
 publisher's obligation to keep durable sequence state.
@@ -454,9 +459,9 @@ stream meet here, and a peer that is not the publisher can drive the bound.
 
 **As built.** Fills inside a range no longer give anything up (W31-5, F152). One route stays: a peer
 that brings a stream's messages above the head in ascending order, skipping one position each time,
-reveals one range each. Beyond 64 the lowest is given up; beyond 64 given-up ranges the lowest is
-forgotten, and the genuine message for it is refused when it arrives. Closing this means stopping
-the stream's head or keeping an unbounded record.
+reveals one range each. Beyond 64 (the default) the lowest is given up; beyond 64 given-up ranges
+the lowest is forgotten, and the genuine message for it is refused when it arrives. Closing this
+means stopping the stream's head or keeping an unbounded record.
 
 **Feedback.** Say which gives way, late delivery or the bound, or give the bound.
 
@@ -522,9 +527,9 @@ the last snapshot during a long outage, which l.1170 leaves open.
 
 **As built.** Opt-in `freeze` (ADR 0066). After the hold, the node installs frozen epochs with the
 last chain snapshot and `η(i) = SHA-256(LP("pubsub/frozen-eta/v1") ‖ LP(deployment) ‖ LP(η(i−1)) ‖
-be64(i))`. The deployment and the previous η are length-prefixed because η is 1 to 64 bytes
-(W43-2). Chain inputs replace a frozen epoch as they return. A pinned checkpoint takes no chain input
-at all (W43-3).
+be64(i))`. The deployment and the previous η are length-prefixed because η is 1 to 64 bytes (W43-2).
+Chain inputs replace a frozen epoch as they return. A pinned checkpoint takes no chain input at all
+(W43-3).
 
 **Feedback.** A change would state an exception to l.645, the ratchet with every input
 length-prefixed, the tag as a protocol tag, and how nodes agree on the base.

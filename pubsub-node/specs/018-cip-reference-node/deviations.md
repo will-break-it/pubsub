@@ -11977,7 +11977,8 @@ run found a response of three messages near the shortest length costing
 
 - `Bech32Error::WrongPrefix` repeats the prefix of the input outside the
   key text parser: the peer list, the devnet's node names and the key
-  file reader (which strips it for unknown prefixes). WP39's.
+  file reader (which strips it for unknown prefixes). WP39's. (Fixed by
+  WP39, W39-5.)
 - `key show` in a build without the feature refuses an SLH-DSA file; its
   public key is in it and could be shown.
 - The experiments driver lets `Effect::Sign` go; the prototype profile
@@ -12184,3 +12185,121 @@ back, so it shows only as a later slot; the comparison itself is tested),
 and the freeze floor's guard against the base (no reachable state tells
 it). What each point was and what changed is in `analysis.md`, addenda 76
 (F521 to F535) and 77 (F536 to F545).
+
+## WP39 — Documentation and correspondence update
+
+Starting commit `85a0ede`. DESIGN 20 and 21; the constitution's
+traceability and analysis-ledger rules. Commits `1440cf4` (the package)
+and the review's fixes with these records. The experiments pin passes
+unedited with its recorded digests.
+
+### W39-1 — where the correspondence is, and how it is held
+
+The table of every CIP MUST is `specs/018-cip-reference-node/correspondence.md`.
+`docs/cip-correspondence.md`, the prototype's table pinned to an earlier
+commit, is kept as it is: it describes the prototype profile, and the
+README says so. The new table names each function and test as
+`PATH::NAME`. `tests/correspondence.rs` checks that every name is a
+function in the file named, that every row cites a line of the CIP's
+Specification that holds a MUST, and that every such line but the one
+defining the key words is cited. PLAN's test "greps the test names"; this
+one checks the CIP side as well, so a MUST added to the CIP text fails it.
+
+### W39-2 — the table's statuses
+
+Each row says whether the rule is implemented, implemented in part (the
+departure named), a validator rule (the section of
+`contract-requirements.md` named), a deployment rule, or not applicable.
+94 rows: 50 implemented, 12 in part, 26 validator rules, 3 deployment
+rules, 3 not applicable, none not implemented. The departures in part are
+those the design chose: the hold policy keeps an ended epoch's links
+(ADR 0052), the freeze policy derives epochs from an earlier snapshot
+(ADR 0066), the record of given-up positions is bounded and verified
+messages can be refused by the stream's limits (DESIGN 20, items 15 and
+25), the byte bounds evict bodies early. l.424 (the timestamp not relied
+on for ordering) names no test: nothing reads the timestamp to test.
+
+### W39-3 — the CIP feedback as built
+
+`docs/cip-feedback.md` has the 35 items of DESIGN 20 and eight more
+(the registration proof as a bearer token, the two beside items 15 and
+25, CIP-0206's identifier 0, the sequence number read again, and what a
+CIP change for signature schemes and for frozen-snapshot mode would say,
+with the unanalysed attacker of F-D5). Each says what was built, which
+in eleven items is not DESIGN 20's wording: 5 (the publisher entry with
+`alg_id`, snapshot layout v2), 9 (the largest message, 73,522 bytes), 11
+(a third policy, freeze, in `[epoch]`), 13 (tip views folded, a change of
+scheme a revocation), 15 (`GapLimit`), 16 (16 hash pairs per stream), 21
+(the confirmation depth required, with no default), 24 (SLH-DSA keys as
+their CIP-0206 object), 25 (the reserve for old messages, the node's own
+publications exempt), 26 (a round that sufficed, `fresh_start` after a
+round), 27 (selections kept when a session is lost). The cited Wnn-k
+entries are the departures.
+
+### W39-4 — what the records say that was not built
+
+Found while the documents were checked against the code; corrected where
+the record is this feature's own document, recorded here otherwise.
+
+- ADR 0065 said a key listed again under another scheme keeps the
+  snapshot's scheme until the next epoch. W40-4 and the code refuse it.
+  The ADR's item is corrected.
+- DESIGN 21, item 8 gives the confirmation depth a default of 30. The
+  configuration requires it, with no default; the floor of 10 applies to
+  an indexer source. DESIGN is not edited.
+- DESIGN 20, item 32 cites l.588-593 for a Request of an epoch not
+  installed; the text is at l.399, l.407 and l.414. The feedback cites
+  those.
+- DESIGN 8, ADRs 0049, 0055 and 0060 and `design/recovery.md` give 65,728
+  bytes and a request line of 140,000; W41-2 and W41-4 record the values
+  built.
+- Appendix A, G14 says acceptance resumes once a re-addition is confirmed,
+  and G13 recommends active entries only for publication; the build makes
+  the narrowing sticky (DESIGN 20, item 13) and lets a withdrawing entry
+  publish (item 20).
+- The task's note for this package says the operator documents describe
+  a `[degraded]` table; the settings are in `[epoch]` (W43-1), as the
+  documents say.
+
+### W39-5 — the prefix a refusal names
+
+W42-13 left `Bech32Error::WrongPrefix` repeating the prefix of its input
+(all of a string before its last `1`, so most of a damaged or crafted
+input) wherever a key's text is read: the peer list, the devnet's node
+names, the key file reader. The variant now holds the prefix found only
+if it is one of the crate's two (`found: Option<&'static str>`), and says
+"another" otherwise. The key file reader, which dropped
+other prefixes itself, matches the `None`.
+
+### W39-6 — what is left
+
+- T133a, the reader against a running indexer, is open; it gates the
+  first use on a public network (`docs/configuration.md` says so).
+- The Koios process scenario `koios_configuration` (W30-2) is not built:
+  it needs a stand-in that serves a devnet's chain over the indexer's
+  interface. The final review leaves it open (N-043), and the reader's
+  unit and stub tests stand for it.
+- The prototype command's registry loaders repeat node and topic
+  identifiers and the file's path in their errors. They are the
+  prototype profile's, outside ADR 0060, which is the node's.
+- `key show` without `pq-signatures` refuses an SLH-DSA file (W42-13).
+- l.702's second sentence (a validator accepts a topic created in the
+  same transaction) has neither code nor a test: it is the validators'.
+- What is open beyond the implementation is `specs/IMPLEMENTATION_NOTES.md`,
+  N-043.
+
+### W39-7 — the review
+
+The review read every row of the table against the code: 76 of 94 were
+right. The hold policy's departure was named in one row of four it
+touches; frozen-snapshot mode was missing from l.744; the refusals of
+l.455 and l.477 were incomplete; two rows named a function with no
+production caller; four tests checked something beside the rule; four
+validator citations named the wrong section. The documents were read
+against the code: the status of disagreeing indexers, the exit code 2's
+causes, `ctl`'s socket flags and defaults, `run`'s log flags, N-043's
+list, and recovery defaults written as constants. The check confirmed
+the fixes and found a function named bare in the Notes, the exit code
+row still incomplete, and lines past the wrap. What each point was is in
+`analysis.md`, addenda 78 (F546 to F560) and 79 (F561 to F564).
+
