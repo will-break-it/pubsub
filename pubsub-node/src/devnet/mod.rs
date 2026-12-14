@@ -576,6 +576,15 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, DevnetError> {
     manifest.node_registry()?;
     manifest.topic_registry()?;
     manifest.operator()?;
+    // The nodes are found by their index: each stands at its own place.
+    if manifest
+        .nodes
+        .iter()
+        .enumerate()
+        .any(|(place, node)| usize::from(node.index) != place)
+    {
+        return Err(DevnetError::Manifest("nodes.index"));
+    }
     Ok(manifest)
 }
 

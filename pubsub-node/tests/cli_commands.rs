@@ -1141,7 +1141,7 @@ mod up {
     use std::process::{Child, Stdio};
     use std::time::Instant;
 
-    use super::{binary, run, stderr, stdout, PATIENCE};
+    use super::{binary, run, run_in, stderr, stdout, PATIENCE};
 
     fn text(path: &Path) -> &str {
         path.to_str().expect("UTF-8")
@@ -1322,6 +1322,71 @@ mod up {
         assert_eq!(ended.code(), Some(1), "{err}");
         assert!(err.contains("node 1 stopped by itself"), "{err}");
         assert!(err.contains("every node has stopped"), "{err}");
+    }
+
+    // A devnet named by a relative directory, as the guide names it, runs
+    // its nodes: their files are found from the devnet's directory.
+    #[test]
+    fn up_runs_a_devnet_named_by_a_relative_directory() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let init = run_in(
+            root.path(),
+            &[
+                "devnet",
+                "init",
+                "--dir",
+                "./net",
+                "--nodes",
+                "1",
+                "--clock",
+                "chain-log",
+                "--base-port",
+                "0",
+                "--seed",
+                "9",
+            ],
+        );
+        assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+        let mut up = Up(binary()
+            .args(["devnet", "up", "--dir", "./net"])
+            .current_dir(root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("`devnet up` starts"));
+        let mut lines = BufReader::new(up.0.stdout.take().expect("its output")).lines();
+        let first = lines.next().expect("a line").expect("UTF-8");
+        assert!(first.starts_with("node 0 pubsub1"), "{first}");
+        let ready = lines.next().expect("a line").expect("UTF-8");
+        assert!(ready.starts_with("1 node(s) run"), "{ready}");
+    }
+
+    // A manifest edited so that a node's index is not its place is refused
+    // as a manifest that cannot be used, not followed into a panic.
+    #[test]
+    fn up_refuses_a_manifest_whose_indices_are_out_of_place() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let dir = root.path().join("net");
+        let init = run(&[
+            "devnet",
+            "init",
+            "--dir",
+            text(&dir),
+            "--nodes",
+            "2",
+            "--base-port",
+            "0",
+        ]);
+        assert_eq!(init.status.code(), Some(0), "{}", stderr(&init));
+        let manifest = dir.join("devnet.toml");
+        let edited = std::fs::read_to_string(&manifest)
+            .expect("the manifest")
+            .replace("index = 1", "index = 5");
+        std::fs::write(&manifest, edited).expect("written");
+        let refused = run(&["devnet", "up", "--dir", text(&dir)]);
+        assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+        assert!(!dir.join("node-0/node.log").exists(), "no node was started");
     }
 
     // A node `--only` names that the devnet does not have is a usage
@@ -1587,6 +1652,40 @@ mod ctl {
 
         let shutdown = ctl(&node, &["shutdown"]);
         assert_eq!(shutdown.status.code(), Some(0), "{}", stderr(&shutdown));
+    }
+
+    // What listens and closes each connection before it answers (as a
+    // node that has just bound its socket closes what came too early) is
+    // waited past: `wait` ends at its deadline, not with a failure.
+    #[cfg(unix)]
+    #[test]
+    fn wait_waits_past_connections_closed_before_an_answer() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let path = root.path().join("node.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bound");
+        let closing = std::thread::spawn(move || {
+            let mut closed = 0_u32;
+            for connection in listener.incoming() {
+                drop(connection);
+                closed += 1;
+                if closed >= 2 {
+                    break;
+                }
+            }
+        });
+        let socket = format!("unix:{}", text(&path));
+        let waited = run(&[
+            "ctl",
+            "--socket",
+            &socket,
+            "wait",
+            "--phase",
+            "running",
+            "--timeout-ms",
+            "1500",
+        ]);
+        assert_eq!(waited.status.code(), Some(4), "{}", stderr(&waited));
+        closing.join().expect("the listener ends");
     }
 
     #[test]

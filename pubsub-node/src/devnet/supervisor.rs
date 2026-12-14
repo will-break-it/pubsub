@@ -261,7 +261,10 @@ fn start(
         .arg("run")
         .arg("--exit-on-stdin-eof")
         .arg("--config")
-        .arg(dir.join(&entry.config))
+        // The node runs in the devnet's directory, which the manifest's
+        // paths are relative to; a relative `dir` is relative to here, not
+        // to there.
+        .arg(&entry.config)
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -369,21 +369,29 @@ async fn connect(args: &CtlArgs) -> Result<ControlClient, CtlError> {
     .map_err(CtlError::from)
 }
 
-/// Connects, and while nothing listens where the node will (it has not
-/// bound its interface yet), tries again. The caller bounds the time.
-async fn connect_when_listening(args: &CtlArgs) -> Result<ControlClient, CtlError> {
+/// Connects and watches the node's status. While nothing listens where
+/// the node will (it has not bound its interface yet), or what listens
+/// closes the connection before it answers (a node that has just bound its
+/// socket closes what came before the socket was narrowed to its owner),
+/// tries again. The caller bounds the time.
+async fn watch_when_listening(args: &CtlArgs) -> Result<crate::control::StatusStream, CtlError> {
     loop {
-        match connect(args).await {
+        let watched = async { Ok::<_, CtlError>(connect(args).await?.watch_status().await?) };
+        match watched.await {
+            Err(CtlError::Client(ClientError::Closed)) => {}
             Err(CtlError::Client(ClientError::Io(error)))
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                tokio::time::sleep(WAIT_RETRY).await;
-            }
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) => {}
             other => return other,
         }
+        tokio::time::sleep(WAIT_RETRY).await;
     }
 }
 
@@ -466,7 +474,7 @@ async fn ctl(args: &CtlArgs, out: &mut dyn Write) -> Result<(), CtlError> {
         } => {
             let want = phase(want)?;
             let reached = async {
-                let mut stream = connect_when_listening(args).await?.watch_status().await?;
+                let mut stream = watch_when_listening(args).await?;
                 while let Some(status) = stream.next().await? {
                     if status.phase == want {
                         return Ok(());

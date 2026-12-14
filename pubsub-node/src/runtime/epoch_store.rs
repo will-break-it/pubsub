@@ -118,8 +118,10 @@ impl EpochStore {
     }
 
     /// Keeps `inputs`, in place of any file of the same epoch, and lets go
-    /// of the files beyond the [`KEPT_EPOCHS`] greatest epochs. The pinned
-    /// epoch's file is kept whatever its place.
+    /// of the files beyond the [`KEPT_EPOCHS`] greatest epochs. Only the
+    /// sound files of the deployment of `inputs` are counted and let go:
+    /// a file that is not one is left as it is. The file just kept, and
+    /// the pinned epoch's, are kept whatever their place.
     ///
     /// # Errors
     ///
@@ -130,11 +132,19 @@ impl EpochStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no layout"))?;
         let name = epoch_file_name(inputs.index, &inputs.snapshot.digest);
         self.replace(&name, &bytes)?;
-        let mut epochs: Vec<(EpochIndex, String)> = self.epoch_files()?;
-        epochs.sort();
+        let epochs: Vec<(EpochIndex, String)> = self
+            .load(&inputs.snapshot.deployment)?
+            .iter()
+            .map(|kept| {
+                (
+                    kept.index,
+                    epoch_file_name(kept.index, &kept.snapshot.digest),
+                )
+            })
+            .collect();
+        // `load` gives the greatest first.
         let kept: BTreeSet<EpochIndex> = epochs
             .iter()
-            .rev()
             .map(|(index, _)| *index)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -145,12 +155,12 @@ impl EpochStore {
             .pinned
             .map(|(index, digest)| epoch_file_name(index, &digest));
         for (index, file) in epochs {
-            if pinned.as_ref() == Some(&file) {
+            if file == name || pinned.as_ref() == Some(&file) {
                 continue;
             }
             // Another file of the epoch just kept is of a snapshot the
             // chain no longer gives it.
-            if !kept.contains(&index) || (index == inputs.index && file != name) {
+            if !kept.contains(&index) || index == inputs.index {
                 remove_if_present(&self.dir.join(file))?;
             }
         }

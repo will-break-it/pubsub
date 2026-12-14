@@ -220,6 +220,54 @@ fn a_file_whose_digest_does_not_verify_is_passed_over() {
     assert_eq!(indexes(&store.load(&deployment()).expect("loaded")), [4]);
 }
 
+// What is not a sound epoch of the node's deployment takes no place among
+// the kept: four files of greater epochs, unsound or of another
+// deployment, neither push out the epoch just kept nor are they removed.
+#[test]
+fn unsound_and_foreign_files_take_no_place_among_the_kept() {
+    let (_dir, store) = store();
+    let foreign = DeploymentId::from_script_hash([1; 28]);
+    for index in [20, 21] {
+        store
+            .keep(&inputs_on(index, snapshot_of(foreign, 50)))
+            .expect("kept");
+    }
+    for index in [22_u64, 23] {
+        let name = epoch_file_name(EpochIndex::new(index), &[7; 32]);
+        fs::write(store.dir.join(name), b"not an epoch").expect("written");
+    }
+    let before: Vec<String> = files(&store);
+    let kept = inputs(3);
+    store.keep(&kept).expect("kept");
+    let loaded = store.load(&deployment()).expect("loaded");
+    assert_eq!(indexes(&loaded), [3]);
+    // The others are left as they were.
+    let after = files(&store);
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(before.iter().all(|name| after.contains(name)));
+}
+
+// The file just kept is never the one let go, though four greater epochs
+// are kept.
+#[test]
+fn the_epoch_just_kept_is_never_let_go() {
+    let (_dir, store) = store();
+    for index in [5, 6, 7, 8] {
+        store.keep(&inputs(index)).expect("kept");
+    }
+    store.keep(&inputs(2)).expect("kept");
+    assert_eq!(
+        indexes(&store.load(&deployment()).expect("loaded")),
+        [8, 7, 6, 5, 2]
+    );
+    // The next keep lets it go.
+    store.keep(&inputs(9)).expect("kept");
+    assert_eq!(
+        indexes(&store.load(&deployment()).expect("loaded")),
+        [9, 8, 7, 6]
+    );
+}
+
 #[test]
 fn another_deployments_epoch_is_passed_over_and_not_imported() {
     let (_dir, store) = store();
@@ -288,8 +336,12 @@ fn the_pinned_epoch_is_never_let_go() {
     store
         .keep(&inputs_on(2, snapshot_of(deployment(), 51)))
         .expect("kept");
+    // The file just kept stays until the next keep; the pinned one stays.
     let loaded = store.load(&deployment()).expect("loaded");
-    assert_eq!(indexes(&loaded), [8, 7, 6, 5, 2]);
+    assert_eq!(indexes(&loaded), [8, 7, 6, 5, 2, 2]);
+    store.keep(&inputs(9)).expect("kept");
+    let loaded = store.load(&deployment()).expect("loaded");
+    assert_eq!(indexes(&loaded), [9, 8, 7, 6, 2]);
     assert!(loaded.iter().any(|inputs| same(inputs, &two)));
 }
 
