@@ -3168,6 +3168,22 @@ fn a_chain_shorter_than_what_was_read_is_not_read_until_it_is_as_long() {
 }
 
 #[test]
+fn a_shorter_chain_that_replaced_a_block_read_before_is_a_deep_rollback_at_once() {
+    let (mut world, given) = given_epoch_three();
+    world.block(990, Vec::new());
+    assert_eq!(world.poll().len(), 1);
+    world.block(995, Vec::new());
+    assert_eq!(world.poll().len(), 1);
+
+    // Blocks 3 and 4 go, and another block takes the place of block 3:
+    // the source has not reached what was read, but at the horizon of an
+    // earlier poll its history is not the one read.
+    world.source.chain().rollback_to(2);
+    let b3 = world.block(991, Vec::new());
+    assert_eq!(world.poll(), vec![rolled_back(4), healthy(b3), given]);
+}
+
+#[test]
 fn a_source_that_lags_behind_and_catches_up_lets_nothing_go() {
     let (mut world, _) = given_epoch_three();
     let b3 = world.block(990, Vec::new());

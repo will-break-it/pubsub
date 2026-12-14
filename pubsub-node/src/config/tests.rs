@@ -96,6 +96,7 @@ fn deployment_profile(confirmation_depth: u64) -> ProfileSection {
 fn default_recovery() -> RecoveryConfig {
     RecoveryConfig {
         delivery_record: DeliveryRecord::NotificationsOnly,
+        persistence: PersistenceMode::TrackerOnly,
         ..RecoveryConfig::default()
     }
 }

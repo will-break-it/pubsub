@@ -182,11 +182,14 @@ impl Profile {
     /// `plain` signed by `signer` under this profile.
     ///
     /// `None` when `signer` does not hold the key `plain` names as its
-    /// publisher, or when the message has no form in this profile (see
+    /// publisher or does not sign under the scheme `plain` names, or when
+    /// the message has no form in this profile (see
     /// [`message_hash`](Self::message_hash)).
     #[must_use]
     pub fn sign_message(&self, signer: &dyn Signer, plain: PlainMessage) -> Option<SignedMessage> {
-        if signer.public_key() != *plain.publisher_id.as_public_key() {
+        if signer.public_key() != *plain.publisher_id.as_public_key()
+            || signer.scheme() != plain.scheme
+        {
             return None;
         }
         let preimage = self.message_preimage(&plain)?;
@@ -429,6 +432,16 @@ mod tests {
         assert!(Profile::Prototype
             .sign_message(&TestSigner::new(alice.private), plain)
             .is_some());
+    }
+
+    #[test]
+    fn a_signer_of_another_scheme_than_the_message_names_signs_nothing() {
+        let signer = Ed25519Signer::from_seed(&array(VECTOR_SEED));
+        let plain = PlainMessage {
+            scheme: crate::SignatureScheme::SlhDsaSha2_128s,
+            ..vector_message()
+        };
+        assert_eq!(cip_profile(7).sign_message(&signer, plain), None);
     }
 
     #[test]

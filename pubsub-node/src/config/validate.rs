@@ -1026,6 +1026,10 @@ fn recovery_config(raw: &RawRecovery) -> Result<RecoveryConfig, ConfigError> {
         // Nothing bounds the list of received deliveries, so no node that
         // is configured by a file keeps one.
         delivery_record: DeliveryRecord::NotificationsOnly,
+        // A node that keeps where its own streams stand continues them
+        // after a restart; one that keeps nothing may have to learn it
+        // from peers that no longer hold its last message.
+        persistence: PersistenceMode::TrackerOnly,
         ..RecoveryConfig::default()
     };
 

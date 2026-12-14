@@ -199,6 +199,11 @@ pub const EPOCHS_KEPT_BEHIND: u64 = 4;
 /// if what was read names credentials that were not watched.
 const FETCHES_OF_ONE_RANGE: usize = 2;
 
+/// How many horizons of earlier polls the follower remembers, to tell a
+/// source behind its horizon that agrees with what was read from one
+/// whose history changed.
+const HORIZONS_REMEMBERED: usize = 64;
+
 /// How a follower reads the chain.
 #[derive(Clone, Debug)]
 pub struct FollowerConfig {
@@ -270,6 +275,9 @@ pub struct FollowerCore {
     /// The last confirmed block read. `None` before the first poll and
     /// while the chain is read again from its start.
     horizon: Option<BlockRef>,
+    /// The horizons of the polls since the chain was last read from its
+    /// start, oldest first, [`HORIZONS_REMEMBERED`] at most.
+    horizons: VecDeque<BlockRef>,
     /// How many blocks one range of transactions spans at most, and how
     /// many windows of that width the source has answered in a row: `None`
     /// until the source refused a range as too large. The width halves at
@@ -413,6 +421,11 @@ impl From<ChainError> for Interrupted {
     }
 }
 
+/// What a source behind the blocks already read is.
+fn behind() -> Interrupted {
+    Interrupted::Unavailable("the source is behind the blocks already read".to_owned())
+}
+
 /// The block at `height`, which the follower is about to take as
 /// confirmed above the block at `after` in slot `floor`: the source
 /// has to give the height asked for, in a slot not before `floor`.
@@ -521,6 +534,7 @@ impl FollowerCore {
             nonces: nonces.map(|nonces| SharedNonces(Arc::new(Mutex::new(nonces)))),
             beacon: None,
             horizon: None,
+            horizons: VecDeque::new(),
             window: None,
             checked: None,
             refused: false,
@@ -580,24 +594,42 @@ impl FollowerCore {
         let target = tip.height.saturating_sub(self.config.confirmation_depth);
 
         if let Some(read) = self.horizon {
-            if tip.height < read.height {
-                // A source behind what was read says nothing of it: an
-                // indexer that lags, or a chain that has not yet grown
-                // back. Whatever took the place of the blocks read is
-                // found once it is as long again.
-                return Err(Interrupted::Unavailable(
-                    "the source is behind the blocks already read".to_owned(),
-                ));
-            }
-            if source.block_at(read.height)?.hash != read.hash {
+            // A source behind what was read is measured by the latest
+            // horizon it has reached: one that agrees with it lags, and
+            // says nothing of the blocks above. One that it has not
+            // reached says nothing either; whatever took the place of the
+            // blocks read is found once the chain is as long again.
+            let measure = if tip.height < read.height {
+                let Some(reached) = self
+                    .horizons
+                    .iter()
+                    .rev()
+                    .find(|seen| seen.height <= tip.height)
+                    .copied()
+                else {
+                    return Err(behind());
+                };
+                reached
+            } else {
+                read
+            };
+            if source.block_at(measure.height)?.hash != measure.hash {
                 self.forget();
                 out.push(FollowerOutput::Status(ChainStatus::DeepRollback {
                     height: read.height,
                 }));
+            } else if measure != read {
+                return Err(behind());
             }
         }
 
         let horizon = self.ingest(source, target, out)?;
+        if self.horizons.back() != Some(&horizon) {
+            if self.horizons.len() == HORIZONS_REMEMBERED {
+                self.horizons.pop_front();
+            }
+            self.horizons.push_back(horizon);
+        }
         if let Some(reason) = self.check_deployment(source)? {
             self.refused = true;
             out.push(FollowerOutput::Refused(reason));
@@ -651,6 +683,7 @@ impl FollowerCore {
     /// nonces it has read.
     fn forget(&mut self) {
         self.horizon = None;
+        self.horizons.clear();
         self.index = RegistryIndex::new(self.config.deployment.clone(), Arc::clone(&self.rules));
         self.parameters = Err(ViewError::ParameterAbsent);
         self.cursor = Cursor::new(&self.config, &self.rules);

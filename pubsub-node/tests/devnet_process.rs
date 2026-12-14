@@ -1079,6 +1079,7 @@ async fn publisher_restart_keeps_sequence() {
 async fn publisher_restart_without_persistence_catches_up_first() {
     let mut net = ProcNet::create(spec(3, 63));
     let topic = net.topic("t0");
+    net.persist(0, "off");
     net.start_all().await;
     net.rotate().await;
     net.await_full_mesh(topic, &[0, 1, 2]).await;

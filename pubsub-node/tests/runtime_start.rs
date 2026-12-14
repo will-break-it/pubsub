@@ -974,6 +974,13 @@ fn keeping(devnet: &Devnet, n: u8) -> NodeConfig {
     config
 }
 
+/// Node `n`'s configuration with its recovery state kept nowhere.
+fn keeping_nothing(devnet: &Devnet, n: u8) -> NodeConfig {
+    let mut config = devnet.config(n);
+    config.recovery.persistence = pubsub_node::PersistenceMode::Off;
+    config
+}
+
 // A node that keeps its recovery state opens it in its data directory,
 // writes its place in each stream it publishes on there, and leaves its
 // tracker there at shutdown; restarted on that directory, it goes on
@@ -1097,7 +1104,7 @@ async fn a_node_that_keeps_nothing_does_not_start_on_kept_cursors() {
         .await
         .expect("it starts");
     node.shutdown().await;
-    let node = runtime::start(devnet.config(0))
+    let node = runtime::start(keeping_nothing(&devnet, 0))
         .await
         .expect("no cursor is kept: it starts keeping nothing");
     node.shutdown().await;
@@ -1114,7 +1121,7 @@ async fn a_node_that_keeps_nothing_does_not_start_on_kept_cursors() {
         persist::encode_cursor(&cursor),
     )
     .expect("a cursor");
-    let Err(refused) = runtime::start(devnet.config(0)).await else {
+    let Err(refused) = runtime::start(keeping_nothing(&devnet, 0)).await else {
         panic!("the start is refused");
     };
     assert!(
@@ -1128,7 +1135,7 @@ async fn a_node_that_keeps_nothing_does_not_start_on_kept_cursors() {
         devnet.node_dir(0).join("set-aside"),
     )
     .expect("moved away");
-    let node = runtime::start(devnet.config(0))
+    let node = runtime::start(keeping_nothing(&devnet, 0))
         .await
         .expect("it starts keeping nothing");
     node.shutdown().await;

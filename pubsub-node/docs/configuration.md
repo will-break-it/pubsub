@@ -81,6 +81,11 @@ opened when the node starts, not when the configuration is read.
 `data_dir` is not the path of a secret key file, neither `key_file` nor
 the `key_file` of a `[[publisher]]` table.
 
+On Unix a running node holds a lock on `<data_dir>/node.lock` until it
+has stopped, its last state written. A second node on the same data
+directory does not start while it is held, and exits with code 1. On
+other systems no lock is taken: run one node on a data directory.
+
 ## `[deployment]`
 
 | Key | Required | Takes |
@@ -388,7 +393,7 @@ complete epochs.
 | `serve_peer_refill_bytes` | 65,536 | What one peer's allowance regains in a tick. |
 | `serve_global_capacity_bytes` | 16,777,216 | The most all peers together can be served at once. Twice the smallest capacity of one peer at the least. |
 | `serve_global_refill_bytes` | 1,048,576 | What the allowance of all peers regains in a tick. |
-| `persistence` | `"off"` | What is written to disk: `"off"`, `"tracker-only"` or `"tracker-and-bodies"`. |
+| `persistence` | `"tracker-only"` | What is written to disk: `"off"`, `"tracker-only"` or `"tracker-and-bodies"`. |
 | `snapshot_interval_ticks` | 30 | How often the sequence tracking is written while it has changed. |
 | `fresh_start` | `false` | `true` is your statement that the keys of this node have never published in this deployment. Without it a node that has no record of its own publications does not publish until its peers have told it where it stood. |
 
@@ -413,11 +418,14 @@ its stream stood, and must learn it from its peers before it publishes
 `tracker.snapshot.corrupt` and the node starts without it; a message or
 evidence record cut short by a crash is dropped.
 
-A node with `persistence = "off"` does not start on a data directory that
-holds where an earlier run's streams stood, because a later run that keeps
-its state would go on from there; move `recovery` away first. A node that
-can no longer write where its stream stands stops; one that cannot write
-the rest goes on and reports `persistence_degraded`.
+A node with `persistence = "off"` keeps nothing: restarted, it learns
+where its own streams stood from its peers before it publishes, and once
+they no longer hold its last message it may number its streams from 0
+again. It does not start on a data directory that holds where an earlier
+run's streams stood, because a later run that keeps its state would go on
+from there; move `recovery` away first. A node that can no longer write
+where its stream stands stops; one that cannot write the rest goes on and
+reports `persistence_degraded`.
 
 Whether a node keeps a list of everything it received is not a setting: a
 node started from a file never keeps one, because nothing would bound it.
@@ -472,7 +480,7 @@ refused.
 | Code | Meaning |
 | --- | --- |
 | 0 | The command did what it was asked. |
-| 1 | It failed while it ran. |
+| 1 | It failed while it ran, or another node runs on its data directory. |
 | 2 | The command line, the configuration file, a key or token file, a token's environment variable, the permissions of the data directory or of the local interface's directory, the state kept in the data directory or an imported epoch cannot be used; or the deployment the chain names is one the node does not take part in. |
 | 3 | A running node refused what it was asked. |
 | 4 | A running node did not reach what was waited for in the time given. |
