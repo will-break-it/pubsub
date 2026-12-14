@@ -74,7 +74,12 @@ fn taken(answer: rustix::io::Result<()>) -> Result<bool, LockError> {
     match answer {
         Ok(()) => Ok(true),
         Err(Errno::WOULDBLOCK) => Err(LockError::Held),
-        Err(Errno::NOLCK | Errno::OPNOTSUPP | Errno::NOSYS) => Ok(false),
+        // `NOTSUP` is `OPNOTSUPP` on Linux, and another number elsewhere.
+        Err(none)
+            if [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::NOSYS].contains(&none) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(LockError::Io(error.into())),
     }
 }
@@ -100,7 +105,7 @@ mod tests {
             taken(Err(Errno::WOULDBLOCK)),
             Err(LockError::Held)
         ));
-        for none in [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOSYS] {
+        for none in [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOTSUP, Errno::NOSYS] {
             assert!(matches!(taken(Err(none)), Ok(false)), "{none:?}");
         }
         assert!(matches!(taken(Err(Errno::IO)), Err(LockError::Io(_))));

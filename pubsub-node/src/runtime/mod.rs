@@ -550,7 +550,9 @@ impl RunningNode {
     /// As [`shutdown`](Self::shutdown), unless a signal comes while it
     /// runs: then it gives up at once, and returns `false`. A second
     /// signal is the operator's word that the graceful way takes too
-    /// long.
+    /// long. Given up, the node may still be writing, and its data
+    /// directory stays locked until the process ends: no node starts on
+    /// it in this process.
     pub async fn shutdown_unless_signalled(self) -> bool {
         let Self {
             node,

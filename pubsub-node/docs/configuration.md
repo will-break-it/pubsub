@@ -84,7 +84,9 @@ the `key_file` of a `[[publisher]]` table.
 On Unix a running node holds a lock on `<data_dir>/node.lock` until it
 has stopped, its last state written. A second node on the same data
 directory does not start while it is held, and exits with code 1. On
-other systems no lock is taken: run one node on a data directory.
+other systems, and on a file system that gives no locks (some network
+and user-space ones), no lock is taken and the node says so in its log:
+run one node on a data directory.
 
 ## `[deployment]`
 
