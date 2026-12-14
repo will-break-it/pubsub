@@ -588,29 +588,174 @@ async fn publish(
 ) -> Result<crate::control::Published, CtlError> {
     let mut client = connect(args).await?;
     let first = client.publish(topic, payload, publisher).await;
-    let retried = |result: &Result<_, ClientError>| matches!(result, Err(error) if error.code().is_some_and(|code| RETRIED.contains(&code)));
     if retry_ms == 0 || !retried(&first) {
         return Ok(first?);
     }
-    let again = async {
-        // Each change of the node's status (its slot moves with every
-        // tick) is a moment the refusal may have been lifted.
-        let mut status = connect(args).await?.watch_status().await?;
-        let mut last = first;
-        loop {
-            if status.next().await?.is_none() {
-                // The node went away: its last word is the refusal.
-                return Ok(last?);
-            }
-            last = client.publish(topic, payload, publisher).await;
-            if !retried(&last) {
-                return Ok(last?);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(retry_ms);
+    let watch = async { Ok::<_, CtlError>(connect(args).await?.watch_status().await?) };
+    let Ok(status) = tokio::time::timeout_at(deadline, watch).await else {
+        return Err(PUBLISH_LATE);
+    };
+    let mut attempts = Publishing {
+        client,
+        status: status?,
+        topic,
+        payload,
+        publisher,
+    };
+    retry_until(deadline, first, &mut attempts).await
+}
+
+/// The refusals of `publish` that time can lift.
+fn retried<T>(result: &Result<T, ClientError>) -> bool {
+    matches!(result, Err(error) if error.code().is_some_and(|code| RETRIED.contains(&code)))
+}
+
+/// What `publish --retry-ms` says at its deadline.
+const PUBLISH_LATE: CtlError = CtlError::Timeout("the node did not take the publication in time");
+
+/// A request that is tried again at each change of something watched.
+trait Attempts {
+    /// What a request that succeeds answers.
+    type Answer;
+    /// Resolves at the next change: `false` if nothing will change again.
+    async fn changed(&mut self) -> Result<bool, CtlError>;
+    /// Makes the request once.
+    async fn attempt(&mut self) -> Result<Self::Answer, ClientError>;
+}
+
+/// The publication of `publish`, tried at each change of the node's
+/// status (its slot moves with every tick): each is a moment the refusal
+/// may have been lifted.
+struct Publishing<'a> {
+    client: ControlClient,
+    status: crate::control::StatusStream,
+    topic: [u8; 32],
+    payload: &'a [u8],
+    publisher: Option<[u8; 32]>,
+}
+
+impl Attempts for Publishing<'_> {
+    type Answer = crate::control::Published;
+
+    async fn changed(&mut self) -> Result<bool, CtlError> {
+        Ok(self.status.next().await?.is_some())
+    }
+
+    async fn attempt(&mut self) -> Result<Self::Answer, ClientError> {
+        self.client
+            .publish(self.topic, self.payload, self.publisher)
+            .await
+    }
+}
+
+/// Tries `attempts` again at each change while it is refused as time can
+/// lift, until `deadline`. The wait for a change ends at the deadline; a
+/// request that is under way does not: the node may already have done
+/// what it asks, and its answer is what is said.
+async fn retry_until<A: Attempts>(
+    deadline: tokio::time::Instant,
+    first: Result<A::Answer, ClientError>,
+    attempts: &mut A,
+) -> Result<A::Answer, CtlError> {
+    let mut last = first;
+    loop {
+        let Ok(changed) = tokio::time::timeout_at(deadline, attempts.changed()).await else {
+            return Err(PUBLISH_LATE);
+        };
+        if !changed? {
+            // The node went away: its last word is the refusal.
+            return Ok(last?);
+        }
+        last = attempts.attempt().await;
+        if !retried(&last) {
+            return Ok(last?);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Attempts whose changes and answers come after the delays given.
+    struct Scripted {
+        /// How long until each change; `None`: no change comes, ever.
+        changes: Vec<Option<Duration>>,
+        /// How long each request takes, and its answer.
+        answers: Vec<(Duration, Result<u32, ClientError>)>,
+    }
+
+    impl Attempts for Scripted {
+        type Answer = u32;
+
+        async fn changed(&mut self) -> Result<bool, CtlError> {
+            match self.changes.remove(0) {
+                Some(after) => {
+                    tokio::time::sleep(after).await;
+                    Ok(true)
+                }
+                None => std::future::pending().await,
             }
         }
-    };
-    tokio::time::timeout(Duration::from_millis(retry_ms), again)
-        .await
-        .unwrap_or(Err(CtlError::Timeout(
-            "the node did not take the publication in time",
-        )))
+
+        async fn attempt(&mut self) -> Result<u32, ClientError> {
+            let (takes, answer) = self.answers.remove(0);
+            tokio::time::sleep(takes).await;
+            answer
+        }
+    }
+
+    fn pending() -> Result<u32, ClientError> {
+        Err(ClientError::Refused {
+            code: "catch_up_pending".to_owned(),
+            message: String::new(),
+        })
+    }
+
+    // A request under way at the deadline is not cut off: the node took
+    // the publication, and that is what is said.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_under_way_at_the_deadline_is_answered() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut attempts = Scripted {
+            changes: vec![Some(Duration::from_millis(900))],
+            answers: vec![(Duration::from_secs(5), Ok(7))],
+        };
+        let answer = retry_until(deadline, pending(), &mut attempts).await;
+        assert!(matches!(answer, Ok(7)), "{answer:?}");
+    }
+
+    // Waiting for a change ends at the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn no_change_before_the_deadline_is_a_timeout() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut attempts = Scripted {
+            changes: vec![Some(Duration::from_millis(10)), None],
+            answers: vec![(Duration::from_millis(10), pending())],
+        };
+        let answer = retry_until(deadline, pending(), &mut attempts).await;
+        assert!(matches!(answer, Err(CtlError::Timeout(_))), "{answer:?}");
+    }
+
+    // A refusal time does not lift ends the retries at once.
+    #[tokio::test(start_paused = true)]
+    async fn another_refusal_ends_the_retries() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut attempts = Scripted {
+            changes: vec![Some(Duration::ZERO)],
+            answers: vec![(
+                Duration::ZERO,
+                Err(ClientError::Refused {
+                    code: "unknown_topic".to_owned(),
+                    message: String::new(),
+                }),
+            )],
+        };
+        let answer = retry_until(deadline, pending(), &mut attempts).await;
+        assert!(
+            matches!(&answer, Err(CtlError::Refused { code, .. }) if code == "unknown_topic"),
+            "{answer:?}"
+        );
+    }
 }

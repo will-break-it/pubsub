@@ -32,6 +32,7 @@
 
 pub mod epoch_store;
 pub mod hub;
+pub mod lock;
 pub mod signals;
 
 pub use hub::{NotificationHub, DEFAULT_RING_BYTES};
@@ -53,7 +54,7 @@ use crate::chain::{
 use crate::config::{ChainSection, ControlAddr, DevnetClockKind, NodeConfig};
 use crate::control::{
     ClientError, ControlClient, ControlError, ControlServer, ServerParts, ShellStatus,
-    ShellStatusSource,
+    ShellStatusSource, TokenFileError,
 };
 use crate::crypto::keyfile::{self, KeyFileError};
 #[cfg(feature = "indexer")]
@@ -111,6 +112,10 @@ pub enum RuntimeError {
          (`control.listen`) answered"
     )]
     AlreadyRunning,
+    /// Another process holds the data directory's lock: a node runs on it,
+    /// or one that stops is still writing its last state.
+    #[error("a node is already running on this data directory: it holds the directory's lock")]
+    DataDirInUse,
     /// Something listens at the local interface's socket and is not a node
     /// of this version. It is left as it is.
     #[error(
@@ -245,9 +250,23 @@ impl RuntimeError {
             | Self::Import { .. }
             | Self::Unsupported(_)
             | Self::Strategy(_) => crate::cli::EXIT_USAGE,
+            // What the configuration points the local interface at cannot
+            // be used: the token file, or a kind of address this platform
+            // has not.
+            Self::Control(
+                ControlError::Token(
+                    TokenFileError::Io { .. }
+                    | TokenFileError::Permissions { .. }
+                    | TokenFileError::SecretKey
+                    | TokenFileError::NotAToken,
+                )
+                | ControlError::NoTokenFile
+                | ControlError::NoUnixSockets,
+            ) => crate::cli::EXIT_USAGE,
             #[cfg(feature = "indexer")]
             Self::Indexer(_) => crate::cli::EXIT_USAGE,
             Self::AlreadyRunning
+            | Self::DataDirInUse
             | Self::ControlInUse
             | Self::DataDir { .. }
             | Self::ControlSocket { .. }
@@ -427,6 +446,8 @@ pub struct RunningNode {
     terminate: signals::Terminate,
     /// Why the chain reader refused the deployment, once it did.
     refused: tokio::sync::watch::Receiver<Option<String>>,
+    /// The data directory's lock, released once the node has stopped.
+    lock: lock::DataDirLock,
 }
 
 impl RunningNode {
@@ -536,6 +557,7 @@ impl RunningNode {
             server,
             network,
             mut terminate,
+            lock,
             ..
         } = self;
         let graceful = async {
@@ -547,6 +569,8 @@ impl RunningNode {
             () = terminate.recv() => false,
         };
         drop(network);
+        // The node's last state is written: another may have the directory.
+        drop(lock);
         done
     }
 }
@@ -716,6 +740,18 @@ pub async fn start_with(
     // 2. The data directory, and the check that no node runs on it.
     prepare_data_dir(&config.node.data_dir)?;
     check_single_instance(&config.control.listen).await?;
+    // The socket finds a node that answers on it; the lock finds every
+    // other: one whose local interface is on TCP, or on another socket,
+    // or one that stops and has removed its socket but not yet written
+    // its last state. It is taken before anything in the directory is
+    // touched, and held until the node has stopped.
+    let lock = lock::DataDirLock::acquire(&config.node.data_dir).map_err(|error| match error {
+        lock::LockError::Held => RuntimeError::DataDirInUse,
+        lock::LockError::Io(source) => RuntimeError::DataDir {
+            what: "its lock cannot be taken",
+            source,
+        },
+    })?;
 
     // 3. The deployment.
     let deployment = DeploymentId::from_script_hash(config.deployment.parameter_script_hash);
@@ -961,6 +997,7 @@ pub async fn start_with(
         starting,
         terminate,
         refused,
+        lock,
     })
 }
 

@@ -460,6 +460,87 @@ async fn a_second_instance_on_the_same_data_directory_is_already_running() {
     first.shutdown().await;
 }
 
+// A node whose local interface is on TCP has no socket a second node
+// could find: the data directory's lock keeps the second off, before it
+// touches the first one's state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_instance_with_a_tcp_interface_does_not_start() {
+    let devnet = Devnet::new();
+    let tcp = |mut config: NodeConfig| {
+        config.control.listen = ControlAddr::Tcp(
+            config::LoopbackAddr::new("127.0.0.1:0".parse().expect("an address"))
+                .expect("loopback"),
+        );
+        config.control.token_file = Some(config.node.data_dir.join("control.token"));
+        config
+    };
+    let first = runtime::start(tcp(devnet.config(0)))
+        .await
+        .expect("the first starts");
+    let second = runtime::start(tcp(devnet.config(0))).await;
+    assert!(
+        matches!(second, Err(RuntimeError::DataDirInUse)),
+        "{:?}",
+        second.err()
+    );
+    first.shutdown().await;
+    // Once the first has stopped, the directory is free.
+    let third = runtime::start(tcp(devnet.config(0)))
+        .await
+        .expect("the directory is free");
+    third.shutdown().await;
+}
+
+// A node that stops removes its socket before it has written its last
+// state: a node started then finds no socket, and the lock keeps it off
+// until the first has stopped.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_stops_holds_its_directory_until_it_has_stopped() {
+    let devnet = Devnet::new();
+    let first = runtime::start(devnet.config(0))
+        .await
+        .expect("the first starts");
+    // What a stop does first: the socket goes.
+    std::fs::remove_file(socket_path(&first)).expect("the socket is removed");
+    let second = runtime::start(devnet.config(0)).await;
+    assert!(
+        matches!(second, Err(RuntimeError::DataDirInUse)),
+        "{:?}",
+        second.err()
+    );
+    first.shutdown().await;
+    let third = runtime::start(devnet.config(0))
+        .await
+        .expect("the directory is free once the first has stopped");
+    third.shutdown().await;
+}
+
+// A token file that cannot be used is the configuration's fault: `run`
+// says so as it does of a key file, with the exit code of a usage error.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unusable_token_file_is_a_usage_error() {
+    let devnet = Devnet::new();
+    let mut config = devnet.config(0);
+    let token = devnet.node_dir(0).join("control.token");
+    std::fs::write(&token, b"not a token").expect("written");
+    set_mode(&token, 0o600);
+    config.control.listen = ControlAddr::Tcp(
+        config::LoopbackAddr::new("127.0.0.1:0".parse().expect("an address")).expect("loopback"),
+    );
+    config.control.token_file = Some(token);
+    let error = runtime::start(config).await.err().expect("refused");
+    assert!(
+        matches!(
+            error,
+            RuntimeError::Control(pubsub_node::control::ControlError::Token(_))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 2);
+}
+
 // A socket left by a node that was killed answers nobody: it is removed,
 // and the node starts.
 #[cfg(unix)]
@@ -773,6 +854,13 @@ fn each_runtime_error_maps_to_its_exit_code() {
         },
         RuntimeError::Unsupported("not built"),
         RuntimeError::Strategy(strategy),
+        RuntimeError::Control(pubsub_node::control::ControlError::Token(
+            pubsub_node::control::TokenFileError::NotAToken,
+        )),
+        RuntimeError::Control(pubsub_node::control::ControlError::Token(
+            pubsub_node::control::TokenFileError::Permissions { mode: 0o644 },
+        )),
+        RuntimeError::Control(pubsub_node::control::ControlError::NoTokenFile),
     ];
     #[cfg(feature = "indexer")]
     usage.push(RuntimeError::Indexer(
@@ -783,6 +871,7 @@ fn each_runtime_error_maps_to_its_exit_code() {
     }
     let failure = [
         RuntimeError::AlreadyRunning,
+        RuntimeError::DataDirInUse,
         RuntimeError::ControlInUse,
         RuntimeError::DataDir {
             what: "cannot be created",
