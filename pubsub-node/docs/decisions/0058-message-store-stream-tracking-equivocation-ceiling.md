@@ -579,3 +579,12 @@ this one (ADR 0060).
 - **A flat map by stream key with scans** for the largest stream and the
   earliest expiry. Simpler, and linear in a topic's publishers for every
   insertion into a full topic.
+
+## As built by the PR 5 review fixes
+
+The node numbers above every message under its key it has seen verified,
+accepted or not, and two contents seen at its head block its next
+publication. The positions up to which it published every message
+itself are never missing in its own streams, whatever brings a message
+of them, so a crash before a tracker snapshot leaves no gap.
+`deviations.md`, R5-5.

@@ -6444,3 +6444,102 @@ with all features and 2,941 with the default ones; the doc tests pass;
 WP01; `cargo check` with and without all features on Rust 1.85. The
 correspondence test passes: 94 rows, every MUST of the Specification
 cited, every named function and test found.
+
+## Addendum 80 — 2026-12-14 (the reviews of PR 5: F565–F598)
+
+Two reviews of PR 5 at 97f6647, and a review of the fixes. Each point
+below names the deviation it is recorded under (`deviations.md`, PR 5
+review fixes).
+
+- **F565 (BUG; runtime)** — a restart right after `ctl shutdown` could
+  run two processes on one data directory. Resolved: the data directory's
+  lock (R5-1).
+- **F566 (BUG; runtime)** — a local interface on TCP let a second node
+  start on the directory. Resolved (R5-1).
+- **F567 (WRONG; exit codes)** — an unusable token file was exit 1.
+  Resolved: exit 2 (R5-2).
+- **F568 (BUG; `ctl publish`)** — `--retry-ms` also cut short the
+  publication it retried. Resolved (R5-2).
+- **F569 (BUG; `ctl wait`)** — a connection closed during start-up ended
+  `wait` with exit 1. Resolved (R5-2).
+- **F570 (BUG; devnet)** — `devnet up --dir ./net` started no node.
+  Resolved (R5-2).
+- **F571 (MISSING; devnet)** — a manifest with indices out of place was
+  taken. Resolved (R5-2).
+- **F572 (BUG; epoch store)** — `keep` let go of files of other
+  deployments, unsound files, and could let go of the file just kept.
+  Resolved (R5-3).
+- **F573 (BUG; transport)** — a short `ping_after` dropped idle sessions
+  to peers on default settings. Resolved: the 5 s floor (R5-4).
+- **F574 (RACE; transport)** — a session installed while its peer was
+  being cooled off survived the cool-off. Resolved, untested (R5-4).
+- **F575 (RISK; transport)** — one IPv6 /48 could take every handshake
+  place. Resolved: the crowded network gives way (R5-4).
+- **F576 (NIT; transport)** — a duplicate address was dialled twice.
+  Resolved (R5-4).
+- **F577 (BUG; recovery)** — a restarted publisher that learnt its head
+  from a peer published nothing once the head's body expired. Resolved:
+  `own_seen` (R5-5).
+- **F578 (BUG; recovery)** — an own head refused by the acceptance point
+  was numbered over. Resolved (R5-5).
+- **F579 (BUG; recovery)** — a restore took a second content at a
+  position for a first. Resolved (R5-5).
+- **F580 (BUG; recovery)** — after a crash before a tracker snapshot the
+  node reported gaps in its own stream. Resolved (R5-5).
+- **F581 (LIMIT; recovery)** — an upstream peer can make a node give up
+  positions above its head by the count rule. Recorded (R5-5).
+- **F582 (DESIGN; recovery)** — with persistence off a publisher
+  restarted after its bodies expired at its peers starts again at 0.
+  Resolved by the operator's choice: tracker-only by default (R5-6).
+- **F583 (RACE; chain)** — a fork switch between the horizon check and a
+  range's read was taken for the chain. Resolved (R5-7).
+- **F584 (BUG; chain)** — a lagging indexer was a deep rollback.
+  Resolved (R5-7).
+- **F585 (DESIGN; chain)** — a failed later range leaves earlier ones
+  applied. Recorded as designed (R5-7).
+- **F586 (BUG; Koios)** — indexers that order an output's tokens
+  differently disagreed. Resolved (R5-7).
+- **F587 (BUG; frozen mode)** — returning to the chain's epoch of the
+  frozen index dropped links silently. Resolved: `Terminated` (R5-8).
+- **F588 (BUG; frozen mode)** — the chain's prepared inputs, tip views
+  and statuses for the frozen index changed or dropped the frozen
+  epoch's narrowings. Resolved (R5-8).
+- **F589 (BUG; frozen mode)** — prepared inputs could install an index
+  below the frozen one. Resolved (R5-8).
+- **F590 (BUG; frozen mode)** — a chain status before the first tick
+  froze a restarted node at slot 0. Resolved (R5-8).
+- **F591 (NIT; signing)** — `sign_message` did not compare schemes.
+  Resolved (R5-9).
+- **F592 (NIT; transport)** — frames moved onto a new session ignore a
+  full control queue. Recorded (R5-4).
+- The review of the fixes:
+- **F593 (BUG; recovery)** — a peer bringing the own head first after a
+  crash still left a gap. Resolved (R5-5).
+- **F594 (BUG; recovery)** — a refused own head above the cursor blocked
+  publication for good: the round followed only the accepted head.
+  Resolved (R5-5).
+- **F595 (DOC; transport)** — `MIN_PING_AFTER` split `Rate`'s doc
+  comment. Resolved.
+- **F596 (RISK; runtime)** — file systems with no locks refused the
+  start; the stale-socket check ran before the lock; a shutdown given up
+  released the lock while writes could go on. Resolved (R5-1).
+- **F597 (RISK; `ctl wait`)** — what closes every connection was waited
+  on until the deadline. Resolved (R5-2).
+- **F598 (RISK; epoch store)** — `keep` reads every kept file. Recorded
+  (R5-3).
+
+## Addendum 81 — 2026-12-14 (the check of the review fixes: F599–F601)
+
+- **F599 (BUG; recovery)** — following a head moved the cursor the node
+  took for its own run, hiding positions it never received. Resolved: a
+  separate run mark (R5-5).
+- **F600 (RISK; runtime)** — `ENOTSUP` off Linux. Resolved (R5-1).
+- **F601 (DOC)** — W28-9's `AlreadyRunning`, the unlocked file system and
+  the lock kept after a given-up shutdown were not written down.
+  Resolved (R5-1, `configuration.md`).
+
+The final run, at the commit of these records: formatting clean; clippy
+clean with all targets, with and without all features; 3,221 tests pass
+with all features and 2,974 with the default ones; the doc tests pass;
+`experiments_pin` passes, unedited; `cargo check` with and without all
+features on Rust 1.85.

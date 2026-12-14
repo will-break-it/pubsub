@@ -12303,3 +12303,132 @@ the fixes and found a function named bare in the Notes, the exit code
 row still incomplete, and lines past the wrap. What each point was is in
 `analysis.md`, addenda 78 (F546 to F560) and 79 (F561 to F564).
 
+
+## PR 5 review fixes
+
+Two reviews of PR 5 (WP28 to WP43) found the points below; each was
+reproduced by a test before its fix where a test could reproduce it, and
+each fix was checked by undoing it. A review of the fixes and a check of
+that review's fixes followed. What each point was is in `analysis.md`,
+addenda 80 and 81.
+
+### R5-1 — the data directory's lock
+
+`src/runtime/lock.rs`. A node takes an exclusive `flock` on
+`<data_dir>/node.lock` before anything in the directory is touched, the
+local interface's socket check included, and holds it until it has
+stopped and written its last state. A second node on the directory is
+`DataDirInUse` (exit 1), whatever its local interface: W28-9's "a
+second instance on the same directory is `AlreadyRunning`" is now
+`DataDirInUse`, and `AlreadyRunning` is left to a node on another
+directory that would listen on a running node's socket. DESIGN names the
+socket check only. Limits: off Unix, and on a file system that gives no
+locks (`ENOLCK`, `EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`), no lock is taken and
+the node logs `data_dir_unlocked`; a shutdown given up at a second
+signal keeps the lock until the process ends, so no node starts on the
+directory in that process.
+
+### R5-2 — `ctl` and the devnet
+
+An unusable token file is a usage error (exit 2). `ctl publish
+--retry-ms` bounds only the wait for a status change. `ctl wait` tries
+again while nothing listens, and past at most ten connections in a row
+closed before an answer (a node that has just bound its socket); more
+fail. `devnet up --dir` takes a relative directory; a manifest whose
+node indices are out of place is refused.
+
+### R5-3 — the epoch store keeps only its own
+
+`EpochStore::keep` counts and lets go only the sound files of its
+deployment, and never the file just kept or the pinned one. A file of
+another deployment, or one that is not sound, is left as it is; a
+directory reused across deployments keeps at most `KEPT_EPOCHS` of each.
+Each `keep` reads the kept files; there are a handful.
+
+### R5-4 — transport
+
+- `ping_after` below 5 s (`MIN_PING_AFTER`) is refused: a peer on
+  default settings answers one Ping in that time, and a session that
+  pings sooner waits past `dead_after` with nothing else to hear.
+- A violation cools the peer off and closes its session under the table
+  lock, and an install checks the cool-off under the same lock. The race
+  this closes is between threads and has no deterministic test.
+- When the handshake queue is full, the oldest place of the most crowded
+  network (an IPv4 /24, an IPv6 /48) gives way, not the oldest overall.
+- An address a peer lists twice is tried once in a dial.
+- Recorded, not changed: frames moved onto a session at its install that
+  overflow its control queue are counted dropped and do not close it, the
+  peer having had no chance to read.
+
+### R5-5 — the node's own streams
+
+- The node numbers above every message under its key it has seen
+  verified, accepted or not (`own_seen`), and two contents seen at its
+  head block its next publication (`OwnEquivocation`). A round that has
+  sufficed moves its place to the greater of the head accepted and the
+  head seen, if one content is known there.
+- Restored bodies keep a second content at a position as one.
+- Recovery keeps, per own stream, the position up to which the node
+  published every message itself (from its first, or from a restored
+  cursor). Those positions are never missing, whatever brings a message
+  of the stream; a place taken up by following a head ends the run, so
+  positions the node never received stay missing. Limit: a restored
+  cursor is taken for such a run, though a node may have followed a head
+  before it was written.
+- Recorded, not changed: an upstream peer that sends every other
+  position above the node's head can make it give positions up by the
+  count rule before catch-up answers; the tracker's module doc says so.
+
+### R5-6 — `recovery.persistence` defaults to `"tracker-only"`
+
+DESIGN `recovery.md` R17 makes `"off"` the default. A node configured by
+a file now keeps its tracker and cursors by default: restarted with
+nothing kept, a publisher learns its place from its peers, and once they
+no longer hold its last message it may number its stream from 0 again,
+a second content for each position it reuses. The library's
+`RecoveryConfig::default()` stays `Off`. The operator chose this on the
+review (option "Default persistence to tracker-only").
+
+### R5-7 — the chain follower
+
+- After each range read, its end block and the horizon block are read
+  again; a change is a deep rollback, so a fork switch between the check
+  of the horizon and the read of a range is not taken for the chain.
+- A source whose tip is below the horizon is measured by the latest
+  horizon of an earlier poll it has reached (64 are kept): a history
+  that differs there is a deep rollback at once; otherwise the source
+  lags, and is unavailable. One that has reached none is unavailable
+  until the chain is as long again. Earlier a shorter chain was always a
+  deep rollback, and a lagging indexer made the node read the chain
+  from its start.
+- A range that fails after earlier ones in a poll leaves those applied:
+  what was read stays read, and the recheck makes sure each belonged to
+  the chain when it was read.
+- The Koios reader sorts an output's tokens, so indexers that order them
+  differently agree.
+
+### R5-8 — frozen-snapshot mode
+
+- A chain install of the frozen epoch's own index sends `Terminated` for
+  every link it drops, before its dials: a peer checks a link message by
+  its index alone. Limit: until a peer's reader gives it the chain's
+  epoch, a request it makes under its frozen epoch passes the check at a
+  node on the chain's epoch of the same index; the wire carries no
+  digest.
+- The narrowings in force are held apart from a prepared epoch's, which
+  travel in its inputs: inputs, tip views and statuses for the chain's
+  epoch of the frozen index no longer change the frozen epoch's.
+- Prepared inputs whose index a frozen epoch has passed are dropped when
+  due: the node never goes back to an index.
+- A restarted node does not freeze before the clock has told it a slot.
+
+### R5-9 — signing
+
+`Profile::sign_message` signs nothing for a signer of another scheme than
+the message names.
+
+### R5-10 — what is left
+
+- A review reported that a one-node devnet made with
+  `devnet init --epoch-slots 10` can stay `catch_up_pending`. It was not
+  looked into in this round.

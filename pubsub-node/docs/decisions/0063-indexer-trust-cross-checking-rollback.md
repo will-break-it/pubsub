@@ -161,3 +161,12 @@ design documents; in short:
 - **Holding the node on a broken deployment, as before.** Rejected: such a
   deployment does not become sound by waiting; a node that holds says so
   only in its status, where a refusal and an exit code reach the operator.
+
+## As built by the PR 5 review fixes
+
+The follower reads again the ends of every range it read and the
+horizon; a change is a deep rollback. A source behind the horizon is
+measured at the latest earlier horizon it has reached: a history that
+differs there is a deep rollback, otherwise the source lags and is
+unavailable. The Koios reader sorts an output's tokens. `deviations.md`,
+R5-7.

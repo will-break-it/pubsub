@@ -1129,3 +1129,11 @@ from a stale place. The review and its check are `analysis.md`, addenda
 - **Signed requests.** A session is authenticated (ADR 0057) and a request
   is honoured only from a linked peer; a signature would add a verification
   per request to what an adversary can ask of a node.
+
+## As built by the PR 5 review fixes
+
+A catch-up round that has sufficed moves the node's place in its own
+stream to the greater of the head it accepted and the head it saw under
+its key, if it knows one content there. Restored bodies keep a second
+content at a position as one. A file-configured node keeps its tracker
+by default. `deviations.md`, R5-5 and R5-6.

@@ -143,3 +143,14 @@ the CIP.
   kept epoch until the poll ends.
 - The settings live in `[epoch]` with the other degraded-mode settings,
   not in a `[degraded]` table as appendix F writes them.
+
+## As built by the PR 5 review fixes
+
+- A chain install of the frozen epoch's own index tells each peer of the
+  links it drops (`Terminated`), before its dials.
+- The narrowings in force are held apart from a prepared epoch's, so
+  what the chain says of its epoch of the frozen index does not change
+  the frozen epoch's.
+- Prepared inputs whose index a frozen epoch has passed are dropped, and
+  a restarted node does not freeze before its clock has told a slot.
+  `deviations.md`, R5-8.

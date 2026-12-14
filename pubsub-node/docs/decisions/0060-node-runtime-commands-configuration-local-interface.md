@@ -728,3 +728,17 @@ log. `devnet` and `ctl` are commands of the binary (ADR 0061).
   after the merge with WP24, and the fixtures would have to change twice.
 - **Building the `TcpConfig` in the configuration.** Its remaining fields
   arrive with WP24, and the runtime is what binds the transport.
+
+## As built by the PR 5 review fixes
+
+- A running node holds an exclusive lock on `<data_dir>/node.lock` from
+  before it touches the directory until it has stopped and written its
+  last state; a second node on the directory exits 1 (`DataDirInUse`).
+  Off Unix, and on a file system with no locks, none is taken and the
+  node logs so. `deviations.md`, R5-1.
+- An unusable token file is exit 2. `ctl wait` waits past a few
+  connections closed during a node's start, and fails on more; `ctl
+  publish --retry-ms` bounds only the wait for a status change.
+  `devnet up --dir` takes a relative directory. R5-2.
+- A file that states no `recovery.persistence` keeps the tracker
+  (`"tracker-only"`), where DESIGN R17 keeps nothing. R5-6.
