@@ -632,3 +632,22 @@ fn a_third_content_is_refused_after_a_restart() {
     assert_eq!(outcome, Err(DropCause::SequenceConflict), "restarted node");
     assert!(notifications(&effects).is_empty());
 }
+
+// A node that crashed after publishing, before its tracker snapshot said
+// so, goes on from its cursor and reports no gap in its own stream: it
+// published every position up to the cursor itself.
+#[test]
+fn a_crash_before_the_snapshot_leaves_no_gap_in_the_nodes_own_stream() {
+    let mut kept = MemoryPersistence::new();
+    let mut state = node(settings(PersistenceMode::TrackerOnly));
+    apply_keeping(&mut state, &mut kept, Event::Shutdown);
+    let mut state = restarted(settings(PersistenceMode::TrackerOnly), kept.restored()).0;
+    for payload in [&b"one"[..], b"two", b"three"] {
+        apply_keeping(&mut state, &mut kept, local(payload));
+    }
+    // The process ends here, before the next snapshot.
+    let (mut after, _) = restarted(settings(PersistenceMode::TrackerOnly), kept.restored());
+    assert_eq!(next(&after, NODE).map(|(next, _)| next), Ok(3));
+    apply_keeping(&mut after, &mut kept, local(b"four"));
+    assert_eq!(after.gap_report(&stream_of(NODE)), Vec::new());
+}

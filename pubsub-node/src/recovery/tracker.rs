@@ -52,6 +52,17 @@
 //! therefore not make a node give positions up by bringing every other
 //! message of a range.
 //!
+//! Above the head it can. Each message it brings there that skips a
+//! position reveals one more range, and of more than `max_gaps` the count
+//! rule gives the lowest up: a peer that brings every other message of a
+//! publisher's stream ahead of the node's catch-up makes the node give up
+//! all but the last `max_gaps` of the positions it skipped. That is the
+//! price of a bound on the ranges that does not depend on what peers send:
+//! a message above the head is the stream's present, and is not refused
+//! for what it reveals. A given-up position is still taken, marked late,
+//! while its range is among the `max_gaps` the record of given-up ranges
+//! keeps.
+//!
 //! A topic that ended for the node ends its streams ([`StreamTrack::end`]):
 //! the floor passes the head and every missing position is given up.
 //!
@@ -309,6 +320,35 @@ impl StreamTrack {
         let revealed = sequence.checked_sub(1).map(|last| (0, last));
         let events = track.reveal(revealed, now, immediate, limits);
         (track, events)
+    }
+
+    /// A track that begins at `sequence`, of a stream the node published
+    /// every position of up to there itself: nothing below is missing.
+    pub(crate) fn begin_published(
+        sequence: u64,
+        now: Tick,
+        limits: &TrackLimits,
+    ) -> (Self, Vec<TrackEvent>) {
+        let (mut track, _) = Self::begin(0, now, false, limits);
+        let events = track.publish_through(sequence, now, limits);
+        (track, events)
+    }
+
+    /// The node published every position up to `sequence` itself, in
+    /// order, as its cursor says: the head moves there, and nothing between
+    /// is missing. Nothing changes for a sequence number that is not above
+    /// the head.
+    pub(crate) fn publish_through(
+        &mut self,
+        sequence: u64,
+        now: Tick,
+        limits: &TrackLimits,
+    ) -> Vec<TrackEvent> {
+        if sequence <= self.head {
+            return Vec::new();
+        }
+        self.head = sequence;
+        self.reveal(None, now, false, limits)
     }
 
     /// Take a message above the head: the head moves to `sequence` and the

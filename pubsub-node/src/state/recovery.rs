@@ -339,6 +339,7 @@ struct Decision {
 /// as it was.
 ///
 /// The caller forwards every message this accepts.
+#[allow(clippy::too_many_lines)] // The steps of an acceptance, in order.
 pub(crate) fn accept(
     state: &mut NodeState,
     message: &SignedMessage,
@@ -359,8 +360,7 @@ pub(crate) fn accept(
     let sequence = message.plain.sequence;
     let own = is_own(&state.self_id, &state.local_signers, &stream);
     if own {
-        // Whatever the acceptance point makes of it, the node signed it.
-        recovery.saw_own(&stream, sequence, &hash);
+        recovery.saw_own(&stream, sequence, &hash); // Taken or not, it signed it.
     }
 
     let decision = decide(recovery, message, &hash, source, own)?;
@@ -374,7 +374,13 @@ pub(crate) fn accept(
         );
     }
     let retention = recovery.config.retention_for(topic_retention);
-    let how = Recorded::of(source, first_epoch, retention);
+    let how = Recorded {
+        published_through: (source == DeliverySource::Publish && own)
+            .then(|| recovery.published_through(&stream))
+            .flatten()
+            .filter(|through| *through < sequence),
+        ..Recorded::of(source, first_epoch, retention)
+    };
     let events = record(recovery, message, &hash, &decision, how);
     recovery.dirty = true;
     let edges = check_edges(&mut recovery.store, message, &hash);
@@ -624,6 +630,10 @@ struct Recorded {
     first_epoch: EpochIndex,
     /// The retention of its topic, clamped.
     retention: u64,
+    /// Of a publication made at the node on a stream it published on
+    /// before: the last position it published at. Every position up to it
+    /// is the node's own, and none is missing.
+    published_through: Option<u64>,
 }
 
 impl Recorded {
@@ -637,6 +647,7 @@ impl Recorded {
             charged: source != DeliverySource::Publish,
             first_epoch,
             retention,
+            published_through: None,
         }
     }
 }
@@ -657,6 +668,7 @@ fn record(
         charged,
         first_epoch,
         retention,
+        published_through,
     } = how;
     let stream = StreamKey::of(message);
     let sequence = message.plain.sequence;
@@ -690,13 +702,25 @@ fn record(
 
     let mut events = Vec::new();
     if decision.class == SlotClass::New {
-        let (track, revealed) = StreamTrack::begin(sequence, now, immediate, &limits);
+        let (track, revealed) = match published_through {
+            Some(through) => {
+                let (mut track, mut revealed) = StreamTrack::begin_published(through, now, &limits);
+                revealed.extend(track.advance(sequence, now, immediate, &limits));
+                (track, revealed)
+            }
+            None => StreamTrack::begin(sequence, now, immediate, &limits),
+        };
         events = revealed;
         recovery.tracks.insert(&stream, track);
     }
     recovery.tracks.accept_on(&stream, |track| {
         match decision.class {
-            SlotClass::Ahead => events = track.advance(sequence, now, immediate, &limits),
+            SlotClass::Ahead => {
+                if let Some(through) = published_through {
+                    events = track.publish_through(through, now, &limits);
+                }
+                events.extend(track.advance(sequence, now, immediate, &limits));
+            }
             SlotClass::Missing { .. } => events = track.fill(sequence, &limits),
             SlotClass::Abandoned => {
                 track.take_abandoned(sequence, &limits);
@@ -1023,6 +1047,7 @@ fn restore_body(
             charged: false,
             first_epoch,
             retention,
+            published_through: None,
         },
     );
     recovery.store.contains(&hash)

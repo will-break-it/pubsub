@@ -547,6 +547,13 @@ impl Recovery {
         })
     }
 
+    /// The last position the node published at on `stream`, in this
+    /// process or before it was restarted: every position up to it is one
+    /// the node published itself.
+    pub(crate) fn published_through(&self, stream: &StreamKey) -> Option<u64> {
+        self.cursors.get(stream).map(|cursor| cursor.sequence)
+    }
+
     /// Where the stream stands that the node published on, if it did in
     /// this process or before it was restarted.
     #[cfg(test)]
