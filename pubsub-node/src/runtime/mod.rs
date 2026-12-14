@@ -569,8 +569,15 @@ impl RunningNode {
             () = terminate.recv() => false,
         };
         drop(network);
-        // The node's last state is written: another may have the directory.
-        drop(lock);
+        if done {
+            // The node's last state is written: another may have the
+            // directory.
+            drop(lock);
+        } else {
+            // Given up half-way, the node may still be writing: the lock
+            // goes when the process ends.
+            std::mem::forget(lock);
+        }
         done
     }
 }
@@ -739,12 +746,13 @@ pub async fn start_with(
 
     // 2. The data directory, and the check that no node runs on it.
     prepare_data_dir(&config.node.data_dir)?;
-    check_single_instance(&config.control.listen).await?;
-    // The socket finds a node that answers on it; the lock finds every
-    // other: one whose local interface is on TCP, or on another socket,
-    // or one that stops and has removed its socket but not yet written
-    // its last state. It is taken before anything in the directory is
-    // touched, and held until the node has stopped.
+    // The lock finds every node on the directory: one whose local
+    // interface is on TCP, or on another socket, or one that stops and
+    // has removed its socket but not yet written its last state. It is
+    // taken before anything in the directory is touched, a socket the
+    // check below finds stale among them, and held until the node has
+    // stopped. The socket's check finds a node on another directory that
+    // answers on the same socket.
     let lock = lock::DataDirLock::acquire(&config.node.data_dir).map_err(|error| match error {
         lock::LockError::Held => RuntimeError::DataDirInUse,
         lock::LockError::Io(source) => RuntimeError::DataDir {
@@ -752,6 +760,14 @@ pub async fn start_with(
             source,
         },
     })?;
+    if !lock.is_held() {
+        tracing::warn!(
+            target: "pubsub_node::runtime",
+            event = "data_dir_unlocked",
+            "the data directory cannot be locked here; run one node on it"
+        );
+    }
+    check_single_instance(&config.control.listen).await?;
 
     // 3. The deployment.
     let deployment = DeploymentId::from_script_hash(config.deployment.parameter_script_hash);

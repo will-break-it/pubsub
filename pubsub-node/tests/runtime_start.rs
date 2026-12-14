@@ -437,8 +437,8 @@ async fn while_the_clock_anchor_is_unavailable_the_node_is_starting_and_answers(
     node.shutdown().await;
 }
 
-// A second node on the same data directory finds the first through its
-// local interface, and does not start.
+// A second node on the same data directory finds the first by the
+// directory's lock, before it looks at the socket, and does not start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_instance_on_the_same_data_directory_is_already_running() {
     let devnet = Devnet::new();
@@ -447,11 +447,38 @@ async fn a_second_instance_on_the_same_data_directory_is_already_running() {
         .expect("the first starts");
     let second = runtime::start(devnet.config(0)).await;
     assert!(
-        matches!(second, Err(RuntimeError::AlreadyRunning)),
+        matches!(second, Err(RuntimeError::DataDirInUse)),
         "{:?}",
         second.err()
     );
     // The first is untouched, and answers.
+    client(&first)
+        .await
+        .hello()
+        .await
+        .expect("the first answers");
+    first.shutdown().await;
+}
+
+// A node on another data directory, told to listen on the socket of a
+// node that runs, finds that node answering there and does not start.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_on_another_directory_does_not_take_the_socket_of_one_that_runs() {
+    let devnet = Devnet::new();
+    let first_config = devnet.config(0);
+    let first_socket = first_config.control.listen.clone();
+    let first = runtime::start(first_config)
+        .await
+        .expect("the first starts");
+    let mut other = devnet.config(1);
+    other.control.listen = first_socket;
+    let second = runtime::start(other).await;
+    assert!(
+        matches!(second, Err(RuntimeError::AlreadyRunning)),
+        "{:?}",
+        second.err()
+    );
     client(&first)
         .await
         .hello()

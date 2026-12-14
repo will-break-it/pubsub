@@ -405,14 +405,28 @@ impl Recovery {
         if !asked {
             return Err(PublishBlocked::CatchUpPending);
         }
-        // The head the node knows, of what it accepted and of what it saw
-        // under its key: the greater, and at the same position, both.
+        let Some((head, contents)) = self.known_head(stream) else {
+            return Ok((0, None));
+        };
+        match contents.as_slice() {
+            [] => Err(PublishBlocked::CatchUpPending),
+            [only] => after(head, only.clone()),
+            _ => Err(PublishBlocked::OwnEquivocation),
+        }
+    }
+
+    /// The head of `stream` the node knows, of what it accepted and of
+    /// what it saw under its key: the greater, with the contents known
+    /// there, both kinds at the same position. `None` for a stream it
+    /// knows nothing of.
+    fn known_head(&self, stream: &StreamKey) -> Option<(u64, Vec<MessageHash>)> {
         let tracked = self
             .tracks
             .get(stream)
             .map(|track| (track.head(), self.head_contents(stream, track)));
-        let (head, contents) = match (tracked, seen) {
-            (None, None) => return Ok((0, None)),
+        let seen = self.own_seen.get(stream);
+        Some(match (tracked, seen) {
+            (None, None) => return None,
             (Some(tracked), None) => tracked,
             (None, Some(seen)) => (seen.sequence, seen.hashes.clone()),
             (Some((head, _)), Some(seen)) if seen.sequence > head => {
@@ -428,12 +442,7 @@ impl Recovery {
                 }
                 (head, contents)
             }
-        };
-        match contents.as_slice() {
-            [] => Err(PublishBlocked::CatchUpPending),
-            [only] => after(head, only.clone()),
-            _ => Err(PublishBlocked::OwnEquivocation),
-        }
+        })
     }
 
     /// A message at `sequence` of `stream`, a stream under a key the node
@@ -468,7 +477,9 @@ impl Recovery {
     /// A catch-up round on `topic` has sufficed: every
     /// stream of the topic the node numbers, whose head is above the last
     /// message the node published on it, continues after that head, if
-    /// the node knows exactly one message there.
+    /// the node knows exactly one message there. The head is the greater
+    /// of what the node accepted and what it saw under its key, accepted
+    /// or not.
     ///
     /// A message under the node's key above its own last publication
     /// blocks the next ([`next_publication`](Self::next_publication)):
@@ -486,12 +497,12 @@ impl Recovery {
             .iter()
             .filter(|(stream, _)| stream.topic == *topic)
             .filter_map(|(stream, cursor)| {
-                let track = self.tracks.get(stream)?;
-                if track.head() <= cursor.sequence {
+                let (head, contents) = self.known_head(stream)?;
+                if head <= cursor.sequence {
                     return None;
                 }
-                match self.head_contents(stream, track).as_slice() {
-                    [only] => Some((stream.clone(), cursor.sequence, track.head(), only.clone())),
+                match contents.as_slice() {
+                    [only] => Some((stream.clone(), cursor.sequence, head, only.clone())),
                     _ => None,
                 }
             })
@@ -592,6 +603,44 @@ mod tests {
     };
     use crate::cip::message::{MAX_ENCODED_LEN, MAX_ENCODED_LEN_V2};
     use crate::crypto::scheme::SignatureScheme;
+    use crate::crypto::{MessageHash, PublicKey};
+    use crate::message::PublisherId;
+    use crate::topic::TopicId;
+
+    use super::{PublishBlocked, Recovery, RecoveryConfig, StreamKey};
+
+    // A message under the node's key above its last publication blocks
+    // the next, whether or not it was accepted. When a round has sufficed
+    // the node goes on after the head it saw, if it saw one content there;
+    // two stay a block.
+    #[test]
+    fn a_round_that_sufficed_moves_the_place_to_the_own_head_seen_above_it() {
+        let hash = |byte: u8| MessageHash::new([byte; 32]);
+        let mut recovery = Recovery::new(RecoveryConfig::default());
+        let stream = StreamKey {
+            topic: TopicId::from_id([1; 32]),
+            publisher: PublisherId::new(PublicKey::new(vec![2; 32])),
+        };
+        recovery.note_publication(&stream, 0, hash(0));
+        recovery.saw_own(&stream, 5, &hash(5));
+        assert_eq!(
+            recovery.next_publication(&stream),
+            Err(PublishBlocked::OwnEquivocation)
+        );
+        assert_eq!(
+            recovery.follow_heads(&stream.topic),
+            vec![(stream.clone(), 0, 5)]
+        );
+        assert_eq!(recovery.next_publication(&stream), Ok((6, Some(hash(5)))));
+
+        recovery.saw_own(&stream, 7, &hash(7));
+        recovery.saw_own(&stream, 7, &hash(8));
+        assert!(recovery.follow_heads(&stream.topic).is_empty());
+        assert_eq!(
+            recovery.next_publication(&stream),
+            Err(PublishBlocked::OwnEquivocation)
+        );
+    }
 
     // Both ends of an exchange must hold the same values, so they are
     // written out here a second time.

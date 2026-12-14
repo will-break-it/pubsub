@@ -369,28 +369,46 @@ async fn connect(args: &CtlArgs) -> Result<ControlClient, CtlError> {
     .map_err(CtlError::from)
 }
 
+/// How many connections in a row `wait` lets close before an answer: a
+/// node that has just bound its socket closes those that came before the
+/// socket was narrowed to its owner, a few at most.
+const CLOSED_RETRIES: u32 = 10;
+
 /// Connects and watches the node's status. While nothing listens where
-/// the node will (it has not bound its interface yet), or what listens
-/// closes the connection before it answers (a node that has just bound its
-/// socket closes what came before the socket was narrowed to its owner),
-/// tries again. The caller bounds the time.
+/// the node will (it has not bound its interface yet), tries again. What
+/// listens and closes the connection before it answers (a node that has
+/// just bound its socket) is tried again [`CLOSED_RETRIES`] times in a
+/// row. The caller bounds the time.
 async fn watch_when_listening(args: &CtlArgs) -> Result<crate::control::StatusStream, CtlError> {
+    use std::io::ErrorKind;
+    let mut closed = 0_u32;
     loop {
         let watched = async { Ok::<_, CtlError>(connect(args).await?.watch_status().await?) };
-        match watched.await {
-            Err(CtlError::Client(ClientError::Closed)) => {}
+        let closed_early = match watched.await {
             Err(CtlError::Client(ClientError::Io(error)))
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::NotFound
-                        | std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::UnexpectedEof
-                ) => {}
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                false
+            }
+            Err(CtlError::Client(ClientError::Closed)) if closed < CLOSED_RETRIES => true,
+            Err(CtlError::Client(ClientError::Io(error)))
+                if closed < CLOSED_RETRIES
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                    ) =>
+            {
+                true
+            }
             other => return other,
-        }
+        };
+        closed = if closed_early { closed + 1 } else { 0 };
         tokio::time::sleep(WAIT_RETRY).await;
     }
 }

@@ -30,6 +30,7 @@ pub enum LockError {
 #[derive(Debug)]
 pub struct DataDirLock {
     _file: File,
+    held: bool,
 }
 
 impl DataDirLock {
@@ -43,17 +44,37 @@ impl DataDirLock {
             options.mode(0o600);
         }
         let file = options.open(dir.join(LOCK_FILE)).map_err(LockError::Io)?;
-        lock(&file)?;
-        Ok(Self { _file: file })
+        let held = lock(&file)?;
+        Ok(Self { _file: file, held })
+    }
+
+    /// Whether the directory is locked. It is not where the system or the
+    /// file system has no locks to give: there the node runs as it did
+    /// before it took one, and only the local interface's check stands
+    /// between two nodes.
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.held
     }
 }
 
+/// Locks `file`; `false` if the file system has no locks to give.
 #[cfg(unix)]
-fn lock(file: &File) -> Result<(), LockError> {
+fn lock(file: &File) -> Result<bool, LockError> {
     use rustix::fs::{flock, FlockOperation};
-    match flock(file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(()),
-        Err(error) if error == rustix::io::Errno::WOULDBLOCK => Err(LockError::Held),
+    taken(flock(file, FlockOperation::NonBlockingLockExclusive))
+}
+
+/// What the answer to a lock request says: taken, `Ok(true)`; none to
+/// give on this file system (a network or user-space one may have none),
+/// `Ok(false)`; another process holds it, or something else failed.
+#[cfg(unix)]
+fn taken(answer: rustix::io::Result<()>) -> Result<bool, LockError> {
+    use rustix::io::Errno;
+    match answer {
+        Ok(()) => Ok(true),
+        Err(Errno::WOULDBLOCK) => Err(LockError::Held),
+        Err(Errno::NOLCK | Errno::OPNOTSUPP | Errno::NOSYS) => Ok(false),
         Err(error) => Err(LockError::Io(error.into())),
     }
 }
@@ -62,13 +83,28 @@ fn lock(file: &File) -> Result<(), LockError> {
 /// all there is (`deviations.md`, R5-1).
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-fn lock(_file: &File) -> Result<(), LockError> {
-    Ok(())
+fn lock(_file: &File) -> Result<bool, LockError> {
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_system_with_no_locks_to_give_leaves_the_directory_unlocked() {
+        use rustix::io::Errno;
+        assert!(matches!(taken(Ok(())), Ok(true)));
+        assert!(matches!(
+            taken(Err(Errno::WOULDBLOCK)),
+            Err(LockError::Held)
+        ));
+        for none in [Errno::NOLCK, Errno::OPNOTSUPP, Errno::NOSYS] {
+            assert!(matches!(taken(Err(none)), Ok(false)), "{none:?}");
+        }
+        assert!(matches!(taken(Err(Errno::IO)), Err(LockError::Io(_))));
+    }
 
     #[test]
     fn a_second_lock_on_the_same_directory_is_refused_until_the_first_goes() {

@@ -1688,6 +1688,36 @@ mod ctl {
         closing.join().expect("the listener ends");
     }
 
+    // What closes every connection for as long as `wait` tries is not a
+    // node that is starting: `wait` fails, well before its deadline.
+    #[cfg(unix)]
+    #[test]
+    fn wait_fails_on_what_closes_every_connection() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let path = root.path().join("node.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bound");
+        // It closes connections until the test process ends.
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                drop(connection);
+            }
+        });
+        let socket = format!("unix:{}", text(&path));
+        let began = std::time::Instant::now();
+        let waited = run(&[
+            "ctl",
+            "--socket",
+            &socket,
+            "wait",
+            "--phase",
+            "running",
+            "--timeout-ms",
+            "20000",
+        ]);
+        assert_eq!(waited.status.code(), Some(1), "{}", stderr(&waited));
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+    }
+
     #[test]
     fn ctl_with_no_node_is_exit_code_1_and_without_an_address_exit_code_2() {
         let root = tempfile::tempdir().expect("a temporary directory");

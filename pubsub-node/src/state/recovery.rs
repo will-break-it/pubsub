@@ -375,10 +375,9 @@ pub(crate) fn accept(
     }
     let retention = recovery.config.retention_for(topic_retention);
     let how = Recorded {
-        published_through: (source == DeliverySource::Publish && own)
-            .then(|| recovery.published_through(&stream))
-            .flatten()
-            .filter(|through| *through < sequence),
+        // Whatever brought it: a peer may bring the node's own messages
+        // back before it publishes again.
+        published_through: own.then(|| recovery.published_through(&stream)).flatten(),
         ..Recorded::of(source, first_epoch, retention)
     };
     let events = record(recovery, message, &hash, &decision, how);
@@ -630,9 +629,9 @@ struct Recorded {
     first_epoch: EpochIndex,
     /// The retention of its topic, clamped.
     retention: u64,
-    /// Of a publication made at the node on a stream it published on
-    /// before: the last position it published at. Every position up to it
-    /// is the node's own, and none is missing.
+    /// Of a message on a stream the node published on before: the last
+    /// position it published at. Every position up to it is the node's
+    /// own, and none is missing.
     published_through: Option<u64>,
 }
 
@@ -703,6 +702,9 @@ fn record(
     let mut events = Vec::new();
     if decision.class == SlotClass::New {
         let (track, revealed) = match published_through {
+            // Below the cursor the position is one the node published:
+            // the track begins at the cursor, and the message takes its
+            // place below the head.
             Some(through) => {
                 let (mut track, mut revealed) = StreamTrack::begin_published(through, now, &limits);
                 revealed.extend(track.advance(sequence, now, immediate, &limits));

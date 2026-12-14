@@ -651,3 +651,30 @@ fn a_crash_before_the_snapshot_leaves_no_gap_in_the_nodes_own_stream() {
     apply_keeping(&mut after, &mut kept, local(b"four"));
     assert_eq!(after.gap_report(&stream_of(NODE)), Vec::new());
 }
+
+// The same, when a peer brings the node's own messages back before it
+// publishes again: the head first, then one below it. The positions up to
+// the cursor are the node's own whatever brought them.
+#[test]
+fn a_crash_before_the_snapshot_leaves_no_gap_when_a_peer_brings_the_head_first() {
+    let mut kept = MemoryPersistence::new();
+    let mut state = node(settings(PersistenceMode::TrackerOnly));
+    apply_keeping(&mut state, &mut kept, Event::Shutdown);
+    let mut state = restarted(settings(PersistenceMode::TrackerOnly), kept.restored()).0;
+    let mut published = Vec::new();
+    for payload in [&b"one"[..], b"two", b"three"] {
+        let effects = apply_keeping(&mut state, &mut kept, local(payload));
+        let (_, message) = signed_sends(&effects)
+            .into_iter()
+            .next()
+            .expect("the publication is sent");
+        published.push(message);
+    }
+    // The process ends here, before the next snapshot.
+    let (mut after, _) = restarted(settings(PersistenceMode::TrackerOnly), kept.restored());
+    apply(&mut after, super::cip_message::delivery(1, &published[2]));
+    assert_eq!(after.gap_report(&stream_of(NODE)), Vec::new());
+    apply(&mut after, super::cip_message::delivery(2, &published[0]));
+    apply_keeping(&mut after, &mut kept, local(b"four"));
+    assert_eq!(after.gap_report(&stream_of(NODE)), Vec::new());
+}

@@ -32,13 +32,13 @@ pub struct QueueBound {
     pub bytes: usize,
 }
 
-/// How much of something may happen in a given time: `burst` at once, and
 /// The shortest `ping_after` a session may have and still be answered by a
 /// peer on default settings, which answers one Ping in this time
 /// (`ping_in`). A session that pings sooner outruns the answers and, with
 /// nothing else to hear, waits past `dead_after`.
 pub const MIN_PING_AFTER: Duration = Duration::from_secs(5);
 
+/// How much of something may happen in a given time: `burst` at once, and
 /// `refill` more in every `per`, accrued evenly, up to `burst` again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rate {
