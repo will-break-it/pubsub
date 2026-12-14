@@ -1572,6 +1572,9 @@ fn watched_outputs(
                 quantity: asset.quantity.0,
             });
         }
+        // In one order whatever the indexer's, so that two indexers read
+        // side by side agree on an output whose tokens they list in turn.
+        tokens.sort_by(|a, b| (a.policy, &a.name).cmp(&(b.policy, &b.name)));
         let inline_datum = match row.inline_datum {
             None => None,
             Some(datum) if datum.bytes.len() > MAX_DATUM_LEN.saturating_mul(2) => None,

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 356d563c17866c1e9b0dc2cfb2430b0938091d053936b0bb0fabc3e027615e7e # shrinks to turns = [Change(Change { gap: 0, second: false, policy: None, poll: false }), Change(Change { gap: 0, second: false, policy: None, poll: true }), Replace { blocks: 2 }, Change(Change { gap: 0, second: false, policy: None, poll: true })]
+cc 84dd7b86f816e8d8ebee11c316287951876a9e2ebb202aff8ac3e7521b7b6f8f # shrinks to turns = [Change(Change { gap: 0, second: false, policy: None, poll: false }), Change(Change { gap: 0, second: false, policy: None, poll: true }), Replace { blocks: 2 }]

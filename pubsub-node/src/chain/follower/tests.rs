@@ -317,6 +317,9 @@ struct Script {
     /// Once this many ranges of transactions are answered, the source says
     /// that its history changed from the height given.
     rolled_back_after: Option<(usize, u64)>,
+    /// The source names as its tip the block this many below it, as an
+    /// indexer that lags behind the chain does.
+    lag: u64,
 }
 
 const AWAY: &str = "the source is away";
@@ -369,6 +372,11 @@ impl Source {
         self.script().fault = Some((question, fault));
     }
 
+    /// From here on the source names as its tip the block `by` below it.
+    fn lag(&self, by: u64) {
+        self.script().lag = by;
+    }
+
     fn recover(&self) {
         let mut script = self.script();
         script.fault = None;
@@ -401,7 +409,13 @@ impl ChainSource for Source {
 
     fn tip(&mut self) -> Result<BlockRef, ChainError> {
         self.ask(Asked::Tip, Question::Tip)?;
-        self.chain().tip()
+        let lag = self.script().lag;
+        let mut chain = self.chain();
+        let tip = chain.tip()?;
+        match lag {
+            0 => Ok(tip),
+            lag => chain.block_at(tip.height.saturating_sub(lag)),
+        }
     }
 
     fn block_at(&mut self, height: u64) -> Result<BlockRef, ChainError> {
@@ -3130,21 +3144,45 @@ fn after_a_deep_rollback_that_changes_nothing_the_inputs_are_given_again() {
 }
 
 #[test]
-fn a_chain_shorter_than_what_was_read_is_a_deep_rollback() {
+fn a_chain_shorter_than_what_was_read_is_not_read_until_it_is_as_long() {
     let (mut world, given) = given_epoch_three();
     world.block(990, Vec::new());
     assert_eq!(world.poll().len(), 1);
 
-    // Blocks 2 and 3 go and nothing has taken their place yet. The cutoff
-    // of epoch 3 is not final any more: nothing is said of the epoch, and
-    // neither its keys nor the addresses are taken back.
+    // Blocks 2 and 3 go and nothing has taken their place yet: a source
+    // that lags behind says as much. Nothing read is let go, and nothing
+    // is said of the epoch.
     world.source.chain().rollback_to(1);
-    let b1 = world.source.chain().tip().expect("a tip");
-    assert_eq!(world.poll(), vec![rolled_back(3), healthy(b1)]);
-    assert_eq!(world.poll(), vec![healthy(b1)]);
+    let behind = world.poll();
+    assert!(
+        matches!(behind.as_slice(), [one] if is_unavailable(one)),
+        "{behind:?}"
+    );
+    assert_eq!(world.poll(), behind);
 
-    let b2 = world.block(986, Vec::new());
-    assert_eq!(world.poll(), vec![healthy(b2), given]);
+    // Once the chain is as long again, what took the place of the blocks
+    // read is a deep rollback.
+    world.block(986, Vec::new());
+    let b3 = world.block(991, Vec::new());
+    assert_eq!(world.poll(), vec![rolled_back(3), healthy(b3), given]);
+}
+
+#[test]
+fn a_source_that_lags_behind_and_catches_up_lets_nothing_go() {
+    let (mut world, _) = given_epoch_three();
+    let b3 = world.block(990, Vec::new());
+    assert_eq!(world.poll(), vec![healthy(b3)]);
+
+    // The same blocks, given again once the source has caught up: the
+    // follower goes on from where it was, and gives the epoch no more.
+    world.source.lag(2);
+    let behind = world.poll();
+    assert!(
+        matches!(behind.as_slice(), [one] if is_unavailable(one)),
+        "{behind:?}"
+    );
+    world.source.lag(0);
+    assert_eq!(world.poll(), vec![healthy(b3)]);
 }
 
 #[test]
@@ -3490,9 +3528,10 @@ fn an_epoch_the_schedule_no_longer_places_has_diverged_if_its_cutoff_reads_other
     let (mut world, _, _) = given_before_the_schedule_was_anchored_anew();
     world.source.chain().rollback_to(0);
     world.block(990, vec![genesis_with(&promoted())]);
-    let b2 = world.block(1090, Vec::new());
+    world.block(1090, Vec::new());
+    let b3 = world.block(1091, Vec::new());
     let outputs = world.poll();
-    assert_eq!(outputs[..3], [rolled_back(3), healthy(b2), diverged(3)]);
+    assert_eq!(outputs[..3], [rolled_back(3), healthy(b3), diverged(3)]);
     assert_eq!(epochs_given(&outputs), vec![4]);
     assert!(!world.poll().contains(&diverged(3)));
 }
@@ -3844,6 +3883,9 @@ proptest! {
                     Seen::Status(ChainStatus::Healthy { .. } | ChainStatus::DeepRollback { .. })
                     | Seen::Addresses(_)
                     | Seen::Keys(_) => {}
+                    // A poll while the chain is shorter than what was read.
+                    Seen::Status(ChainStatus::Unavailable { reason })
+                        if reason.contains("behind") => {}
                     Seen::Status(other) => prop_assert!(false, "{other:?}"),
                     Seen::Refused(reason) => prop_assert!(false, "{reason}"),
                 }
@@ -3858,6 +3900,8 @@ proptest! {
             entries: [Some((0xd0, 1)), Some((0xd1, 0))],
             confirmed: None,
         }];
+        // The latest slot and the greatest height any block had.
+        let (mut highest_slot, mut highest_height) = (986, 0);
         for (turn, id) in turns.iter().zip(0x60_u8..) {
             match turn {
                 Turn::Change(change) => {
@@ -3880,7 +3924,9 @@ proptest! {
                         }
                         None => (Vec::new(), None),
                     };
-                    world.block(slot, txs);
+                    let block = world.block(slot, txs);
+                    highest_slot = highest_slot.max(slot);
+                    highest_height = highest_height.max(block.height);
                     chain.push(Standing { slot, entries, confirmed });
                     if change.poll {
                         take(world.poll_told(1050))?;
@@ -3893,10 +3939,17 @@ proptest! {
                 }
             }
         }
-        // A last block, in a slot of its own so that it is no block that
-        // was there before.
-        let last = chain.last().expect("the third block").slot;
-        world.block(last + 41, Vec::new());
+        // Last blocks, in slots of their own so that they are no blocks
+        // that were there before, as many as make the chain longer than
+        // any it was: a chain that takes the place of another is longer.
+        let mut slot = highest_slot;
+        loop {
+            slot += 1;
+            let block = world.block(slot, Vec::new());
+            if block.height > highest_height {
+                break;
+            }
+        }
         take(world.poll_told(1050))?;
 
         let mut expected = Narrowings::new();

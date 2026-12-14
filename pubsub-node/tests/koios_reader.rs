@@ -637,6 +637,42 @@ fn the_outputs_and_tokens_kept_of_one_transaction_are_bounded_by_its_greatest_le
     assert!(matches!(error, ChainError::Malformed(_)), "{error}");
 }
 
+/// Two indexers may list an output's tokens in different orders: the
+/// reader gives them in one order, the policy's and then the name's, so
+/// that two readings of one output are equal and two indexers read side by
+/// side agree on it.
+#[test]
+fn an_outputs_tokens_are_read_in_one_order_whatever_the_indexers() {
+    let listed = |reversed: bool| {
+        edited("tx_info.json", 0, move |row| {
+            let asset = row["outputs"][0]["asset_list"][0].clone();
+            let mut assets: Vec<Value> = ["01", "02", "03"]
+                .iter()
+                .map(|name| {
+                    let mut asset = asset.clone();
+                    asset["asset_name"] = json!(name);
+                    asset
+                })
+                .collect();
+            if reversed {
+                assets.reverse();
+            }
+            row["outputs"][0]["asset_list"] = Value::Array(assets);
+        })
+    };
+    let stub = Stub::serve(fixtures_but("/tx_info", listed(false)));
+    let ascending = read_recorded(&stub).expect("the transactions");
+    let stub = Stub::serve(fixtures_but("/tx_info", listed(true)));
+    let descending = read_recorded(&stub).expect("the transactions");
+    assert_eq!(ascending, descending);
+    let names: Vec<Vec<u8>> = ascending[0].outputs[0]
+        .tokens
+        .iter()
+        .map(|token| token.name.clone())
+        .collect();
+    assert_eq!(names, [vec![1], vec![2], vec![3]]);
+}
+
 /// A token's name is at most 32 bytes, the ledger's limit, or no name.
 #[test]
 fn a_token_name_is_read_up_to_its_length_on_the_ledger() {

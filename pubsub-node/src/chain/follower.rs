@@ -580,7 +580,16 @@ impl FollowerCore {
         let target = tip.height.saturating_sub(self.config.confirmation_depth);
 
         if let Some(read) = self.horizon {
-            if tip.height < read.height || source.block_at(read.height)?.hash != read.hash {
+            if tip.height < read.height {
+                // A source behind what was read says nothing of it: an
+                // indexer that lags, or a chain that has not yet grown
+                // back. Whatever took the place of the blocks read is
+                // found once it is as long again.
+                return Err(Interrupted::Unavailable(
+                    "the source is behind the blocks already read".to_owned(),
+                ));
+            }
+            if source.block_at(read.height)?.hash != read.hash {
                 self.forget();
                 out.push(FollowerOutput::Status(ChainStatus::DeepRollback {
                     height: read.height,
@@ -701,7 +710,23 @@ impl FollowerCore {
             let upto = from + width;
             let block = confirmed_block(source, upto, from, floor)?;
             if upto > from {
-                match self.fetch(source, from, upto, floor, block.slot) {
+                let fetched = self.fetch(source, from, upto, floor, block.slot);
+                // The source may have switched forks since the horizon was
+                // looked at, or since the window's last block was: the
+                // window is taken only if both ends are still the blocks
+                // they were, and otherwise the chain is read again.
+                if fetched.is_ok() {
+                    let below = self.horizon.filter(|read| read.height == from);
+                    let moved = source.block_at(upto)?.hash != block.hash
+                        || match below {
+                            Some(read) => source.block_at(read.height)?.hash != read.hash,
+                            None => false,
+                        };
+                    if moved {
+                        return Err(Interrupted::RolledBack(from));
+                    }
+                }
+                match fetched {
                     Ok(Some((index, ingested))) => {
                         self.index = index;
                         self.take_in(ingested);
