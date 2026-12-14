@@ -19,8 +19,9 @@
 //! The four messages of the recovery exchange have an encoding under the
 //! same conditions: a topic that is a 32-byte identifier, and for each
 //! message they carry what a published message needs. The publisher a
-//! range request names is parsed in both directions, like the emitter of
-//! a link message: requests are few. The two bounds of the catch-up
+//! range request names is 32 bytes in both directions, and is not parsed:
+//! the stream may be of a publisher of another scheme, whose key is not
+//! an Ed25519 point. The two bounds of the catch-up
 //! exchange, `after` and `next`, are not keys but places in the order of
 //! keys, and a requester may name one that is the key of nobody; they are
 //! 32 bytes and are not parsed. A recovery message beyond a limit of the
@@ -70,7 +71,7 @@ const SCHEME_SIGNATURE_LEN: WireError =
 ///
 /// [`WireError::NotEncodable`] for a value of the prototype profile, for
 /// a link message whose emitter is not a valid Ed25519 key and for a range
-/// request whose publisher is not one; and [`WireError::TooLarge`] for a
+/// request whose publisher is not 32 bytes; and [`WireError::TooLarge`] for a
 /// payload above [`MAX_MESSAGE_PAYLOAD`](super::MAX_MESSAGE_PAYLOAD),
 /// also of a message a recovery response carries: neither would a peer
 /// accept. A recovery message whose parts all have a wire value and
@@ -236,10 +237,10 @@ fn check_payload_len(len: usize) -> Result<(), WireError> {
 /// The message of the core a wire value stands for, in the representation
 /// of the CIP profile.
 ///
-/// The emitter of a link message, the publisher of a published message,
-/// also of one a recovery response carries, and the publisher a range
-/// request names must be valid Ed25519 public keys, else
-/// [`WireError::BadValue`]. A recovery body that breaks a rule of the
+/// The emitter of a link message, and the Ed25519 publisher of a
+/// published message, also of one a recovery response carries, must be
+/// valid Ed25519 public keys, else [`WireError::BadValue`]; the publisher
+/// a range request names is any 32 bytes. A recovery body that breaks a rule of the
 /// exchange, which [`decode`](super::decode) never yields, is refused
 /// with the error its reader has for its encoding. A
 /// parent hash of 32 zero bytes is no parent. A payload above

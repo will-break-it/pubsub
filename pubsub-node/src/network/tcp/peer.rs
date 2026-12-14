@@ -954,15 +954,7 @@ impl Drop for Running {
 /// peer that is left alone after a violation is dropped, and of every
 /// other the table of sessions decides.
 fn take_or_drop(shared: &Shared, peer: &PeerId, session: SessionHandle) -> Installed {
-    if !shared.is_cooling(peer) {
-        return shared.install(peer, session);
-    }
-    if session.dialled {
-        // The dial this session came of is over, and what waited for it
-        // is not written to a peer that is left alone.
-        shared.dial_failed(peer, "cooling_off", None);
-    }
-    Installed::Dropped
+    shared.install(peer, session)
 }
 
 /// Runs the session that a completed handshake gave, until it ends.
@@ -1089,6 +1081,12 @@ pub(super) async fn run_session<S>(
     // session this node closed, and one that ended on a tag that failed,
     // is held against nobody.
     let by_the_peer = matches!(end, End::Lost | End::ClosedByPeer);
+    if end == End::Violation {
+        // What the session's reader found, before the session stops being
+        // held: no session of the peer is taken in between. What the
+        // node's state reported started its own.
+        shared.violated(&peer, source);
+    }
     let unwritten = shared.session_ended(&peer, number, by_the_peer);
     let said = match end {
         End::Violation => Some(CloseReason::Violation),
@@ -1101,11 +1099,6 @@ pub(super) async fn run_session<S>(
     }
     if said == Some(CloseReason::Violation) {
         shared.stats.violations.add();
-    }
-    if end == End::Violation {
-        // What the session's reader found. What the node's state
-        // reported started its own.
-        shared.cool_off(&peer, source);
     }
     if let Some(reason) = said {
         part(&shared, &mut reader, &mut writer, reason, say_by).await;

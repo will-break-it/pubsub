@@ -228,7 +228,7 @@ fn every_key_limits() -> TransportLimits {
     limits.max_inbound_sessions = 80;
     limits.max_pending_per_source = 2;
     limits.accept_rate_per_source = Rate::per_second(9, 1);
-    limits.ping_after = ms(2_001);
+    limits.ping_after = ms(5_001);
     limits.dead_after = ms(6_001);
     limits.unlinked_grace = ms(2_002);
     limits.maintenance_interval = ms(2_003);
@@ -1225,7 +1225,7 @@ fn every_limit_is_held_to_its_range() {
         // states: each end of the range with the other time beside it.
         let (low, high) = match key {
             "ping_after_ms" => (
-                limit(key, 1.into()),
+                limit(key, 5_000.into()),
                 with(
                     &limit(key, (day - 1).into()),
                     &["transport", "limits", "dead_after_ms"],
@@ -1234,9 +1234,9 @@ fn every_limit_is_held_to_its_range() {
             ),
             "dead_after_ms" => (
                 with(
-                    &limit(key, 2.into()),
+                    &limit(key, 5_001.into()),
                     &["transport", "limits", "ping_after_ms"],
-                    1,
+                    5_000,
                 ),
                 limit(key, day.into()),
             ),
@@ -1514,10 +1514,25 @@ fn two_limits_stated_together_are_in_order() {
         ("max_inbound_sessions", 10),
     ]));
     assert_eq!(
-        invalid(&limits(&[("ping_after_ms", 500), ("dead_after_ms", 500)])),
+        invalid(&limits(&[
+            ("ping_after_ms", 5_000),
+            ("dead_after_ms", 5_000)
+        ])),
         "transport.limits.dead_after_ms"
     );
-    accepted(&limits(&[("ping_after_ms", 500), ("dead_after_ms", 501)]));
+    accepted(&limits(&[
+        ("ping_after_ms", 5_000),
+        ("dead_after_ms", 5_001),
+    ]));
+    // A session that pings sooner than a peer on default settings answers
+    // is not answered, and is given up.
+    assert_eq!(
+        invalid(&limits(&[
+            ("ping_after_ms", 4_999),
+            ("dead_after_ms", 60_000)
+        ])),
+        "transport.limits.ping_after_ms"
+    );
     // One of the two stated is held to the default of the other: the
     // transport uses that default.
     let defaults = TransportLimits::default();
@@ -2771,14 +2786,14 @@ fn arb_session_limits() -> impl Strategy<Value = TransportLimits> {
                 limits.max_sessions = counts.0.max(counts.1);
                 limits.max_inbound_sessions = counts.0.min(counts.1);
                 limits.max_pending_per_source = counts.2;
-                let (mut ping, mut dead) = (times[0].min(times[1]), times[0].max(times[1]));
-                if ping == dead {
-                    if ping > Duration::from_millis(1) {
-                        ping -= Duration::from_millis(1);
-                    } else {
-                        dead += Duration::from_millis(1);
-                    }
-                }
+                // A Ping no sooner than a peer on default settings
+                // answers one, and the session given up after it.
+                let floor = crate::network::MIN_PING_AFTER;
+                let (ping, dead) = (times[0].min(times[1]), times[0].max(times[1]));
+                let ping = ping
+                    .max(floor)
+                    .min(Duration::from_millis(MAX_SETTING_MS - 1));
+                let dead = dead.max(ping + Duration::from_millis(1));
                 limits.ping_after = ping;
                 limits.dead_after = dead;
                 limits.unlinked_grace = times[2];

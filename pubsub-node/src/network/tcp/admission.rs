@@ -54,6 +54,21 @@ impl Source {
             }
         }
     }
+
+    /// The wider network the source is in, as eviction counts it: an
+    /// IPv4 /24, an IPv6 /48. One party is commonly given that much, and
+    /// holds as many sources as it has addresses (a /48 holds 65,536
+    /// /64s).
+    fn network(self) -> [u8; 6] {
+        match self {
+            Self::V4([a, b, c, _]) => [4, a, b, c, 0, 0],
+            Self::V6(prefix) => {
+                let mut network = [0; 6];
+                network.copy_from_slice(&prefix[..6]);
+                network
+            }
+        }
+    }
 }
 
 /// One connection whose handshake is under way.
@@ -68,9 +83,12 @@ struct Place<T> {
 /// The connections whose handshake is under way, oldest first.
 ///
 /// A connection has a place from the moment it is accepted until its
-/// handshake ends. The table holds so many; when it is full the oldest
+/// handshake ends. The table holds so many; when it is full one of them
 /// loses its place to the newest, so that connections which never
-/// complete a handshake cannot keep out those that would. A source has so
+/// complete a handshake cannot keep out those that would: the oldest of
+/// those of the wider network ([`Source::network`]) that holds the most,
+/// the newest counted. One party's many sources so give way to each
+/// other before they push out anyone else's. A source has so
 /// many places and no more: a connection beyond that is refused, and
 /// evicts nobody. Of the connections of one source that claim one
 /// identity so many are answered at once: one more takes the place of the
@@ -123,10 +141,10 @@ impl<T> Pending<T> {
         }
         let mut evicted = None;
         while self.places.len() >= at_most {
-            let Some((_, oldest)) = self.places.pop_first() else {
+            let Some(victim) = self.crowded(source) else {
                 break;
             };
-            evicted = Some(oldest.evict);
+            evicted = self.places.remove(&victim).map(|place| place.evict);
         }
         let id = self.next;
         self.next = self.next.wrapping_add(1);
@@ -139,6 +157,22 @@ impl<T> Pending<T> {
             },
         );
         Entered::Placed { id, evicted }
+    }
+
+    /// The place to give up for a connection from `newcomer`: the oldest
+    /// of the wider network that holds the most places, the newcomer
+    /// counted with its own.
+    fn crowded(&self, newcomer: Source) -> Option<u64> {
+        let mut held: BTreeMap<[u8; 6], usize> = BTreeMap::new();
+        *held.entry(newcomer.network()).or_default() += 1;
+        for place in self.places.values() {
+            *held.entry(place.source.network()).or_default() += 1;
+        }
+        let most = held.values().copied().max()?;
+        self.places
+            .iter()
+            .find(|(_, place)| held.get(&place.source.network()) == Some(&most))
+            .map(|(id, _)| *id)
     }
 
     /// The connection at place `id` claims `identity`, and the node means
@@ -627,6 +661,38 @@ mod tests {
         );
         pending.leave(first);
         assert!(enter(&mut pending, source(1), 4).is_some());
+    }
+
+    // The sources of one wider network (an IPv6 /48) give way to each
+    // other before they push out a connection from elsewhere: a table full
+    // of one /48's /64s keeps the two older connections from elsewhere,
+    // whoever is oldest.
+    #[test]
+    fn a_crowded_network_gives_way_before_anyone_else() {
+        let v6 = |subnet: u8| Source::V6([0x20, 0x01, 0x0d, 0xb8, 0, 7, 0, subnet]);
+        let mut pending = Pending::default();
+        enter(&mut pending, source(1), 100).expect("placed");
+        enter(
+            &mut pending,
+            Source::V6([0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 1]),
+            101,
+        )
+        .expect("placed");
+        let mut evicted = Vec::new();
+        for subnet in 0..20 {
+            let (_, lost) = enter(&mut pending, v6(subnet), u32::from(subnet)).expect("placed");
+            evicted.extend(lost);
+        }
+        assert_eq!(pending.len(), 4);
+        assert!(
+            !evicted.contains(&100) && !evicted.contains(&101),
+            "{evicted:?}"
+        );
+        // Of the crowded network, the oldest went first.
+        assert_eq!(evicted[..3], [0, 1, 2]);
+        // An IPv4 /24 is one network as well.
+        assert_eq!(source(1).network(), source(200).network());
+        assert_ne!(source(1).network(), Source::V4([192, 0, 3, 1]).network());
     }
 
     // A table of no place and a source with no place take nothing.

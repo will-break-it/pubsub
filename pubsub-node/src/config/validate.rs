@@ -25,7 +25,7 @@ use super::{
 use crate::chain::Hash28;
 use crate::epoch::{DegradedPolicy, EpochIndex};
 use crate::error::ConfigError;
-use crate::network::{QueueBound, Rate, TransportLimits};
+use crate::network::{QueueBound, Rate, TransportLimits, MIN_PING_AFTER};
 use crate::recovery::{DeliveryRecord, PersistenceMode, RecoveryConfig};
 use crate::state::{EpochConfig, EpochPin, PopulationRange};
 use crate::wire::MAX_FRAME_PAYLOAD;
@@ -731,6 +731,16 @@ fn transport_limits(raw: &RawLimits) -> Result<TransportLimits, ConfigError> {
             ),
             ("must be above", "must be below"),
             ": a session is pinged before it is given up",
+        ));
+    }
+    if limits.ping_after < MIN_PING_AFTER {
+        return Err(invalid(
+            limit_key!(ping_after_ms),
+            format!(
+                "must not be below {} ms: a peer on default settings answers one Ping in that \
+                 time, and a session that pings sooner is not answered and is given up",
+                MIN_PING_AFTER.as_millis()
+            ),
         ));
     }
     Ok(limits)

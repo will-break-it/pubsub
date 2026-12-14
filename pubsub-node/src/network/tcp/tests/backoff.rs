@@ -231,6 +231,25 @@ async fn a_wait_is_kept_for_each_address_of_each_peer() {
     assert_eq!((stats.dials_failed, stats.dropped_outbound_backoff), (0, 0));
 }
 
+// An address the registry lists twice for a peer is tried once in a
+// dial: the second listing is passed over, and the peer is reached at
+// its next endpoint.
+#[tokio::test(start_paused = true)]
+async fn an_address_listed_twice_is_tried_once_in_a_dial() {
+    let world = World::new();
+    let a = world.start_with(1, no_session_is_too_short);
+    let (twice, other) = (addr(20), addr(21));
+    world
+        .registry
+        .set(2, vec![endpoint(twice), endpoint(twice), endpoint(other)]);
+    let somebody_else = world.net.listen(twice);
+    let two = world.net.listen(other);
+    a.send(&identity(2), &link_message(1, 2)).await;
+    accept_and_close(&somebody_else).await;
+    let _raw = accept_as(&two, 2).await;
+    assert_eq!(connects_to(&world, twice), 1);
+}
+
 // A name that did not resolve is not asked for again while it waits,
 // and the peer is reached at its other endpoint meanwhile; when the
 // wait is over the name is asked for again.

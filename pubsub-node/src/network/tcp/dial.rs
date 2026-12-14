@@ -552,7 +552,8 @@ async fn addresses_of(
 
 /// One pass over the endpoints of `peer`, in the registry's order: the
 /// first address that may be dialled, does not wait after a failure,
-/// opens, and completes the handshake under `peer`'s identity wins.
+/// opens, and completes the handshake under `peer`'s identity wins. An
+/// address is tried once in a pass, however often it is listed.
 /// `attempts` is told what was tried and what came of it.
 ///
 /// An address that may not be dialled is not remembered: whether it may
@@ -565,6 +566,9 @@ async fn reach<F: Fabric>(
 ) -> Option<(F::Stream, SessionKeys)> {
     let endpoints = shared.directory.endpoints(peer);
     let looked_at = shared.limits.max_endpoints_per_peer.min(endpoints.len());
+    // An address listed twice, or that two names resolve to, is tried
+    // once in a pass.
+    let mut tried_here = std::collections::BTreeSet::new();
     for (nth, endpoint) in endpoints.iter().take(looked_at).enumerate() {
         let endpoints_follow = nth.saturating_add(1) < looked_at;
         attempts.more_to_look_at = endpoints_follow;
@@ -579,6 +583,9 @@ async fn reach<F: Fabric>(
                     %addr,
                     "dial.address_refused",
                 );
+                continue;
+            }
+            if !tried_here.insert(addr) {
                 continue;
             }
             let tried = Unreached::Address(peer.clone(), addr);

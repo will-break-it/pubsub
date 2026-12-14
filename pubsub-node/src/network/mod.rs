@@ -37,6 +37,7 @@ pub use directory::{PeerDirectory, SessionPolicy};
 pub use in_memory::InMemoryNetwork;
 pub use tcp::{
     QueueBound, Rate, TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats,
+    MIN_PING_AFTER,
 };
 
 /// Network-layer routing wrapper: carries a [`Message`] from a sender's

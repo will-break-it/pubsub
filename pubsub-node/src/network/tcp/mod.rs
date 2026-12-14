@@ -78,9 +78,8 @@ use tokio::time::{sleep_until, timeout_at, Instant};
 use self::admission::{Book, Cooled, Entered, Source};
 use self::dial::Resolver;
 use self::fabric::{Fabric, TcpFabric};
-use self::frame::CloseReason;
 use self::limits::{Counters, TokenBucket};
-pub use self::limits::{QueueBound, Rate, TransportLimits, TransportStats};
+pub use self::limits::{QueueBound, Rate, TransportLimits, TransportStats, MIN_PING_AFTER};
 use self::manager::Table;
 use self::peer::{accept_session, deadline, run_session, Lane, Refused};
 use super::{
@@ -415,8 +414,7 @@ impl TcpSender {
     /// `Close(Violation)`, and the peer is left alone for a while
     /// ([`violation_cooloff`](TransportLimits::violation_cooloff)).
     pub(crate) fn report_violation(&self, peer: &PeerId) {
-        let source = self.shared.close_session(peer, CloseReason::Violation);
-        self.shared.cool_off(peer, source);
+        self.shared.violated(peer, None);
     }
 
     /// Shuts the network down, giving what the node has handed it the time
@@ -619,9 +617,9 @@ impl Shared {
     }
 
     /// `peer` wrote something malformed under its own key, or the node's
-    /// state reported it: it is left alone for a while, and so is where
-    /// its connection came from, if it opened it.
-    fn cool_off(&self, peer: &PeerId, source: Option<Source>) {
+    /// state reported it: it is left alone for a while, and so are the
+    /// sources its connections came from, of those it opened.
+    fn cool_off(&self, peer: &PeerId, source: Option<Source>, also: Option<Source>) {
         let now = self.now_ms();
         let cooloff = self.limits.violation_cooloff.as_millis();
         let until = now.saturating_add(u64::try_from(cooloff).unwrap_or(u64::MAX));
@@ -629,7 +627,7 @@ impl Shared {
         let mut book = self.book();
         let whom = Cooled::Identity(peer.clone());
         book.cooling.start(whom, until, now, at_most);
-        if let Some(source) = source {
+        for source in [source, also].into_iter().flatten() {
             book.cooling
                 .start(Cooled::Source(source), until, now, at_most);
         }

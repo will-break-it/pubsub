@@ -260,7 +260,7 @@ default in place. A count is 1 at the least, except the frame size.
 | `max_inbound_sessions` | 384 | Sessions a peer opened. At most 65,536, and not above `max_sessions`. |
 | `max_pending_per_source` | 4 | Unfinished inbound handshakes from one address. At most 65,536. A devnet, whose nodes all come from one address, raises it. |
 | `accept_rate_per_source` | `[16, 2]` | Inbound connections from one address. A devnet raises it too. |
-| `ping_after_ms` | 20,000 | The silence after which a session is pinged. |
+| `ping_after_ms` | 20,000 | The silence after which a session is pinged. At least 5,000: a peer on default settings answers one Ping in 5 s, and a session that pings sooner is not answered and is given up. |
 | `dead_after_ms` | 60,000 | The silence after which a session is given up. Above `ping_after_ms`. |
 | `unlinked_grace_ms` | 60,000 | The time a session without a link is kept. |
 | `maintenance_interval_ms` | 5,000 | The time between two passes over the sessions. |

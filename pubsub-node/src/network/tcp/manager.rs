@@ -485,6 +485,18 @@ impl Shared {
             self.stats.sessions_refused.add();
             return Installed::Refused(CloseReason::Shutdown);
         }
+        // Under the table's lock, which a violation's cool-off is started
+        // under: a cool-off started before is seen here, and one started
+        // after finds this session held, and closes it.
+        if self.is_cooling(peer) {
+            drop(table);
+            if session.dialled {
+                // The dial this session came of is over, and what waited
+                // for it is not written to a peer that is left alone.
+                self.dial_failed(peer, "cooling_off", None);
+            }
+            return Installed::Dropped;
+        }
         if self.wants_room(&table, peer, session.dialled) {
             let room = self.make_room(&mut table, peer, session.dialled, linked, now_ms);
             if let Room::None(not_taken) = room {
@@ -673,15 +685,27 @@ impl Shared {
         unwritten
     }
 
-    /// Has the session with `peer`, if there is one, closed with `reason`.
-    /// Returns where its connection came from, of a session the peer
-    /// opened.
-    pub(super) fn close_session(&self, peer: &PeerId, reason: CloseReason) -> Option<Source> {
+    /// `peer` broke the rules: it is left alone for a while, and so is
+    /// `source`, where a connection of its came from, and where the
+    /// session the node holds with it came from; that session, if there
+    /// is one, is closed with `Close(Violation)`. All of it under the
+    /// table's lock, which a session is taken under: no session of the
+    /// peer is taken between the close and the cool-off.
+    pub(super) fn violated(&self, peer: &PeerId, source: Option<Source>) {
         let table = self.table();
-        let entry = table.peers.get(peer);
-        let session = entry.and_then(|entry| entry.session.as_ref())?;
-        session.close(reason);
-        session.source
+        let held = table
+            .peers
+            .get(peer)
+            .and_then(|entry| entry.session.as_ref());
+        let held_source = held.and_then(|session| session.source);
+        self.cool_off(
+            peer,
+            source,
+            held_source.filter(|held| Some(*held) != source),
+        );
+        if let Some(session) = held {
+            session.close(CloseReason::Violation);
+        }
     }
 
     /// Closes, with `Close(Unlinked)`, the sessions held with peers the

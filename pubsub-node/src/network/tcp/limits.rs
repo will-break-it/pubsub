@@ -33,6 +33,12 @@ pub struct QueueBound {
 }
 
 /// How much of something may happen in a given time: `burst` at once, and
+/// The shortest `ping_after` a session may have and still be answered by a
+/// peer on default settings, which answers one Ping in this time
+/// (`ping_in`). A session that pings sooner outruns the answers and, with
+/// nothing else to hear, waits past `dead_after`.
+pub const MIN_PING_AFTER: Duration = Duration::from_secs(5);
+
 /// `refill` more in every `per`, accrued evenly, up to `burst` again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rate {
@@ -409,6 +415,8 @@ impl Default for TransportLimits {
             recovery_response_in_frames: Rate::per_second(2, 16),
             recovery_response_in_bytes: Rate::per_second(2 * LARGEST_RESPONSE, 4 * MIB),
             ping_in: Rate {
+                // One in `MIN_PING_AFTER`: what a peer's Pings may come at
+                // and be answered.
                 burst: 4,
                 refill: 1,
                 per: Duration::from_secs(5),
@@ -787,6 +795,11 @@ mod tests {
             rate(2 * (262_144 + 1_024), 4_194_304, second)
         );
         assert_eq!(limits.ping_in, rate(4, 1, 5 * second));
+        // A session pings no sooner than a peer on these settings answers.
+        assert_eq!(
+            limits.ping_in.per / u32::try_from(limits.ping_in.refill).expect("small"),
+            super::MIN_PING_AFTER
+        );
         assert_eq!(limits.unknown_kind_in, rate(1_024, 1_024, 60 * second));
         assert_eq!(limits.recovery_out_rate, rate(8_388_608, 4_194_304, second));
         assert_eq!(limits.accept_rate_per_source, rate(16, 2, second));
