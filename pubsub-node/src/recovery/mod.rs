@@ -233,6 +233,15 @@ pub(crate) struct Recovery {
     /// for each topic and key the node published under, and the keys are
     /// the node's own and the topics those it subscribed to.
     cursors: BTreeMap<StreamKey, PublisherCursor>,
+    /// The greatest position of each stream under a key the node signs
+    /// with at which it saw a message whose signature verified, accepted
+    /// or not, with the contents seen there (two at most are kept).
+    ///
+    /// The node signed what it saw there, so it numbers above it: a
+    /// message the acceptance point refused (for the stream's allowance,
+    /// say, which a peer replaying the node's older messages used up) is
+    /// as much the node's as one it took.
+    own_seen: BTreeMap<StreamKey, OwnSeen>,
     /// The node as the one that asks: its catch-up rounds, the requests
     /// it has pending and the peers it asks nothing more in this epoch.
     pub(crate) requester: Requester,
@@ -254,6 +263,14 @@ pub(crate) struct Recovery {
     pub(crate) stale_bodies: bool,
 }
 
+/// The greatest position of a stream of the node's own at which it saw a
+/// message, and what it saw there.
+#[derive(Clone, Debug)]
+struct OwnSeen {
+    sequence: u64,
+    hashes: Vec<MessageHash>,
+}
+
 impl Recovery {
     /// The recovery state of a node that has accepted nothing, with a store
     /// bounded as `config` says.
@@ -267,6 +284,7 @@ impl Recovery {
             serve,
             now: 0,
             cursors: BTreeMap::new(),
+            own_seen: BTreeMap::new(),
             requester: Requester::default(),
             dirty: false,
             last_snapshot: 0,
@@ -367,11 +385,13 @@ impl Recovery {
                 .map(|next| (next, Some(hash)))
                 .ok_or(PublishBlocked::SequenceExhausted)
         };
+        let seen = self.own_seen.get(stream);
         if let Some(cursor) = self.cursors.get(stream) {
             let above = self
                 .tracks
                 .get(stream)
-                .is_some_and(|track| track.head() > cursor.sequence);
+                .is_some_and(|track| track.head() > cursor.sequence)
+                || seen.is_some_and(|seen| seen.sequence > cursor.sequence);
             if above {
                 return Err(PublishBlocked::OwnEquivocation);
             }
@@ -385,13 +405,53 @@ impl Recovery {
         if !asked {
             return Err(PublishBlocked::CatchUpPending);
         }
-        let Some(track) = self.tracks.get(stream) else {
-            return Ok((0, None));
+        // The head the node knows, of what it accepted and of what it saw
+        // under its key: the greater, and at the same position, both.
+        let tracked = self
+            .tracks
+            .get(stream)
+            .map(|track| (track.head(), self.head_contents(stream, track)));
+        let (head, contents) = match (tracked, seen) {
+            (None, None) => return Ok((0, None)),
+            (Some(tracked), None) => tracked,
+            (None, Some(seen)) => (seen.sequence, seen.hashes.clone()),
+            (Some((head, _)), Some(seen)) if seen.sequence > head => {
+                (seen.sequence, seen.hashes.clone())
+            }
+            (Some((head, mut contents)), Some(seen)) => {
+                if seen.sequence == head {
+                    for hash in &seen.hashes {
+                        if !contents.contains(hash) {
+                            contents.push(hash.clone());
+                        }
+                    }
+                }
+                (head, contents)
+            }
         };
-        match self.head_contents(stream, track).as_slice() {
+        match contents.as_slice() {
             [] => Err(PublishBlocked::CatchUpPending),
-            [only] => after(track.head(), only.clone()),
+            [only] => after(head, only.clone()),
             _ => Err(PublishBlocked::OwnEquivocation),
+        }
+    }
+
+    /// A message at `sequence` of `stream`, a stream under a key the node
+    /// signs with, verified: the node numbers above it, accepted or not.
+    pub(crate) fn saw_own(&mut self, stream: &StreamKey, sequence: u64, hash: &MessageHash) {
+        let seen = self
+            .own_seen
+            .entry(stream.clone())
+            .or_insert_with(|| OwnSeen {
+                sequence,
+                hashes: Vec::new(),
+            });
+        if sequence > seen.sequence {
+            seen.sequence = sequence;
+            seen.hashes.clear();
+        }
+        if sequence == seen.sequence && seen.hashes.len() < 2 && !seen.hashes.contains(hash) {
+            seen.hashes.push(hash.clone());
         }
     }
 

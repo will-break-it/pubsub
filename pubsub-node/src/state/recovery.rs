@@ -358,6 +358,10 @@ pub(crate) fn accept(
     let stream = StreamKey::of(message);
     let sequence = message.plain.sequence;
     let own = is_own(&state.self_id, &state.local_signers, &stream);
+    if own {
+        // Whatever the acceptance point makes of it, the node signed it.
+        recovery.saw_own(&stream, sequence, &hash);
+    }
 
     let decision = decide(recovery, message, &hash, source, own)?;
     for (publisher, head) in &decision.displaced {
@@ -895,10 +899,22 @@ fn restore(
             }
         }
     }
+    // The contents written at each position before the body at hand, held
+    // still or not: a body written after one whose time is over since is
+    // its second content, as it was when it was accepted.
+    let mut written: BTreeMap<(StreamKey, u64), Vec<MessageHash>> = BTreeMap::new();
     let mut bodies = 0_usize;
     for (first_epoch, message) in restored.bodies {
-        if restore_body(state, recovery, first_epoch, &message, current) {
+        let at = written
+            .entry((StreamKey::of(&message), message.plain.sequence))
+            .or_default();
+        if restore_body(state, recovery, first_epoch, &message, current, at) {
             bodies = bodies.saturating_add(1);
+        }
+        if let Some(hash) = state.profile.message_hash(&message.plain) {
+            if !at.contains(&hash) {
+                at.push(hash);
+            }
         }
     }
     tracing::info!(
@@ -918,6 +934,7 @@ fn restore_body(
     first_epoch: EpochIndex,
     message: &SignedMessage,
     current: EpochIndex,
+    written: &[MessageHash],
 ) -> bool {
     let stream = StreamKey::of(message);
     let sequence = message.plain.sequence;
@@ -941,7 +958,29 @@ fn restore_body(
         return false;
     }
     let first = match recovery.store.verdict(&stream, sequence, &hash) {
-        SlotVerdict::First => None,
+        SlotVerdict::First => {
+            // The store holds nothing there; what the track remembers of
+            // the position, and the bodies written there before this one
+            // that it did not take, still say what was accepted at it, as
+            // they would to a node that had kept running.
+            let mut others: Vec<MessageHash> = recovery
+                .tracks
+                .get(&stream)
+                .and_then(|track| track.contents(sequence))
+                .map(Contents::hashes)
+                .unwrap_or_default();
+            for other in written {
+                if !others.contains(other) {
+                    others.push(other.clone());
+                }
+            }
+            others.retain(|other| *other != hash);
+            match others.as_slice() {
+                [] => None,
+                [other] => Some(other.clone()),
+                _ => return false,
+            }
+        }
         SlotVerdict::Conflict { other } => Some(other),
         SlotVerdict::Duplicate | SlotVerdict::Excess => return false,
     };

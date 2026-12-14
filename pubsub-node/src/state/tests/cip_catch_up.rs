@@ -3491,3 +3491,100 @@ fn the_round_after_an_answered_one_asks_whom_the_secret_names() {
     quiet(&mut state, START + 22, START + 40);
     assert_eq!(asked(&at(&mut state, START + 41)).len(), 1);
 }
+
+// ---- What a round shows of the node's own stream ---------------------------
+
+/// `count` messages of node `publisher` from sequence number 0, each of the
+/// largest payload and naming the one before as its parent.
+fn chained_large(publisher: u16, count: u64) -> Vec<SignedMessage> {
+    let mut chain: Vec<SignedMessage> = Vec::new();
+    for sequence in 0..count {
+        let byte = u8::try_from(sequence % 251).expect("a byte");
+        let payload = vec![byte; crate::cip::message::MAX_PAYLOAD_LEN];
+        let next = PlainMessage {
+            parent_hash: chain.last().map(hash_of),
+            ..plain(publisher, topic_t(), sequence, &payload)
+        };
+        chain.push(sign(publisher, next));
+    }
+    chain
+}
+
+/// A node restarted without its record, whose round showed its own head
+/// (16) while a peer replaying its older messages (0 to 14) had used up
+/// the stream's allowance: the head was refused.
+fn own_head_refused() -> (Mesh, Vec<SignedMessage>) {
+    let chain = chained_large(NODE, 17);
+    let mut serving = responder(1, RecoveryConfig::default(), &[NODE, 2]);
+    for held in &chain {
+        hold(&mut serving, 2, std::slice::from_ref(held));
+        super::cip_message::pass_ticks(&mut serving, 2);
+    }
+    let restarted = asker_of(NODE, asking(1), &[1, 2], &[1]);
+    let mut mesh = Mesh::of([(NODE, restarted), (1, serving)]);
+    assert_eq!(mesh.publish(NODE, b"too early").0, pending());
+    let effects = at(mesh.node(NODE), START + 1);
+    assert_eq!(asked(&effects), [1]);
+    for old in &chain[..15] {
+        let effects = apply(mesh.node(NODE), super::cip_message::delivery(2, old));
+        assert!(delivered(&effects).contains(old));
+    }
+    mesh.carry(NODE, effects);
+    assert_eq!(
+        gate(mesh.node(NODE), &topic_t()),
+        crate::recovery::Gate::Answered
+    );
+    let taken: Vec<u64> = mesh
+        .deliveries(NODE)
+        .into_iter()
+        .filter(|d| d.source == DeliverySource::CatchUp)
+        .map(|d| d.message.plain.sequence)
+        .collect();
+    assert_eq!(taken, [] as [u64; 0], "the head was refused");
+    (mesh, chain)
+}
+
+// A node restarted without its record learns its own head from a round.
+// When the head is refused (here, for the stream's allowance), the node
+// still numbers above it: it signed that message, and a publication at
+// or below it would be a second content of its own.
+#[test]
+fn an_own_head_refused_by_the_acceptance_point_is_still_numbered_above() {
+    let (mut mesh, chain) = own_head_refused();
+    let (outcome, made) = mesh.publish(NODE, b"after the head");
+    let made = made.expect("accepted");
+    assert!(
+        matches!(outcome, PublishOutcome::Accepted { sequence: 17, .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(made.plain.parent_hash, Some(hash_of(&chain[16])));
+    assert!(
+        !mesh
+            .told_to(1)
+            .iter()
+            .any(|n| matches!(n, AppNotification::Equivocation { .. })),
+        "no second content"
+    );
+}
+
+// Two contents of the node's own at its head, refused or not, block its
+// next publication: it cannot tell which its stream goes on from.
+#[test]
+fn a_refused_second_own_content_at_the_head_blocks_the_next_publication() {
+    let (mut mesh, chain) = own_head_refused();
+    let other = sign(
+        NODE,
+        PlainMessage {
+            parent_hash: Some(hash_of(&chain[15])),
+            ..plain(
+                NODE,
+                topic_t(),
+                16,
+                &vec![0xee; crate::cip::message::MAX_PAYLOAD_LEN],
+            )
+        },
+    );
+    let effects = apply(mesh.node(NODE), super::cip_message::delivery(2, &other));
+    assert!(!delivered(&effects).contains(&other), "refused as well");
+    assert_eq!(mesh.publish(NODE, b"after the head").0, own_equivocation());
+}

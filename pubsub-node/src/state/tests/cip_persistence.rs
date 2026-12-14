@@ -559,3 +559,76 @@ fn a_node_that_keeps_nothing_asks_for_nothing() {
     apply_keeping(&mut state, &mut kept, Event::Shutdown);
     assert_eq!(kept.ops(), Vec::new());
 }
+
+// After a crash between the acceptance of a second content and the next
+// snapshot, a node restarted once the first content has expired refuses a
+// third content at the position, as the node that kept running does: the
+// second body was written after the first, and is restored as the second.
+#[test]
+fn a_third_content_is_refused_after_a_restart() {
+    let epoch = super::cip_message::EPOCH;
+    let config = settings(PersistenceMode::TrackerAndBodies);
+    let first = message(4, 0, b"first");
+    let second = message(4, 0, b"second");
+    let third = message(4, 0, b"third");
+
+    let mut kept = MemoryPersistence::new();
+    let mut state = node(config.clone());
+    let effects = apply_keeping(
+        &mut state,
+        &mut kept,
+        super::cip_message::delivery(1, &first),
+    );
+    assert!(
+        !notifications(&effects).is_empty(),
+        "the first content is accepted"
+    );
+    for later in [epoch + 1, epoch + 2] {
+        let effects = install_effects(&mut state, later, snapshot_of(&[topic_t()]), &[1, 2, 3]);
+        for op in persisted(&effects) {
+            kept.apply(op).expect("kept in memory");
+        }
+    }
+    let effects = apply_keeping(
+        &mut state,
+        &mut kept,
+        super::cip_message::delivery(1, &second),
+    );
+    assert!(
+        notifications(&effects)
+            .iter()
+            .any(|n| matches!(n, AppNotification::Equivocation { .. })),
+        "the second content is accepted as one"
+    );
+    // The process ends here, before the next snapshot.
+    let restored = kept.restored();
+    assert_eq!(restored.bodies.len(), 2, "both bodies were written");
+
+    // The node that kept running holds the ceiling after the first
+    // content's body expired.
+    install_effects(&mut state, epoch + 3, snapshot_of(&[topic_t()]), &[1, 2, 3]);
+    assert!(
+        !store(&state).contains(&hash_of(&first)),
+        "the first expired"
+    );
+    assert!(store(&state).contains(&hash_of(&second)));
+    let (outcome, _) = receive(&mut state, 2, &third);
+    assert_eq!(outcome, Err(DropCause::SequenceConflict), "running node");
+
+    // The node restarted on what it kept.
+    let mut after = cip_state_of(
+        Arc::new(Ed25519Verifier),
+        Arc::new(cip_signer(NODE)),
+        super::cip_message::strategies_of(NODE),
+        CipParts {
+            restored,
+            ..cip_parts(config)
+        },
+    );
+    install_effects(&mut after, epoch + 3, snapshot_of(&[topic_t()]), &[1, 2, 3]);
+    assert!(!store(&after).contains(&hash_of(&first)));
+    assert!(store(&after).contains(&hash_of(&second)));
+    let (outcome, effects) = receive(&mut after, 2, &third);
+    assert_eq!(outcome, Err(DropCause::SequenceConflict), "restarted node");
+    assert!(notifications(&effects).is_empty());
+}

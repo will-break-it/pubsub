@@ -607,11 +607,12 @@ fn the_last_sequence_number_has_no_successor() {
     );
 }
 
-// A node that knows where a stream stands and no longer knows the message
-// there cannot name the parent of its next publication. Here a peer
-// brought the node's own earlier message, and its body has expired since.
+// A node that saw its own message at the head of its stream names it as
+// the parent of its next publication after the body has expired: it
+// remembers what it saw under its key for as long as it runs. Here a peer
+// brought the node's own earlier message.
 #[test]
-fn a_head_the_node_no_longer_knows_blocks_the_publication() {
+fn a_head_of_the_nodes_own_is_named_after_its_body_expired() {
     let mut state = node(RecoveryConfig::default());
     let earlier = message(NODE, 3, b"earlier");
     assert_eq!(receive(&mut state, 1, &earlier).0, Ok(()));
@@ -623,12 +624,7 @@ fn a_head_the_node_no_longer_knows_blocks_the_publication() {
         assert!(later < EPOCH + 10, "the body expires");
         install(&mut state, later);
     }
-    assert_eq!(next(&state, NODE), Err(PublishBlocked::CatchUpPending));
-    assert_refused(
-        &mut state,
-        local(b"x"),
-        PublishRejection::Blocked(PublishBlocked::CatchUpPending),
-    );
+    assert_eq!(next(&state, NODE), Ok((4, Some(hash_of(&earlier)))));
 }
 
 // ---- the keys a node signs with --------------------------------------------
@@ -1006,9 +1002,10 @@ fn a_spent_acceptance_allowance_does_not_keep_the_node_from_publishing() {
         Err(DropCause::RateLimited)
     );
 
+    // The node signed the message it refused: it numbers above it.
     let payload = greatest_payload();
-    let mut parent = Some(hash_of(&largest(NODE, 14)));
-    for sequence in 15..35 {
+    let mut parent = Some(hash_of(&largest(NODE, 15)));
+    for sequence in 16..35 {
         let next = built(NODE, sequence, parent.take(), &payload);
         assert_accepted(&mut state, local(&payload), &next, &[1, 2, 3]);
         parent = Some(hash_of(&next));
@@ -1121,9 +1118,12 @@ fn a_stream_of_a_key_the_node_signs_with_makes_no_room() {
     assert_eq!(receive(&mut state, 1, &message(3, 0, b"three")).0, Ok(()));
     assert!(tracked(&state, 6) && tracked(&state, 3));
     assert!(!tracked(&state, 4) && !tracked(&state, 5));
-    // The node still knows that the stream has a message, though no
-    // longer which.
-    assert_eq!(next(&state, 6), Err(PublishBlocked::CatchUpPending));
+    // The node still knows which message is at the head: it saw it under
+    // its key.
+    assert_eq!(
+        next(&state, 6),
+        Ok((1, Some(hash_of(&message(6, 0, b"six")))))
+    );
 }
 
 // ---- the answer as a name --------------------------------------------------
