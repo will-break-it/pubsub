@@ -183,18 +183,22 @@ pub(crate) struct EpochState {
     config: Option<EpochConfig>,
     /// The greatest slot the slot clock has told.
     now: Slot,
+    /// Whether the slot clock has told a slot yet: until it has, `now` is
+    /// no slot of the clock's.
+    clock_told: bool,
     phase: EpochPhase,
     current: Option<CurrentEpoch>,
     /// The epochs the reader prepared and the node has not reached, by
     /// index: every index is above the current one, and there are at most
     /// [`MAX_PREPARED`].
     prepared: BTreeMap<EpochIndex, Box<EpochInputs>>,
-    /// What is left of each topic's publication policy at the chain tip,
-    /// for the current epoch and the prepared ones, by index. A prepared
-    /// epoch's map comes with its inputs and is replaced by every tip view
-    /// that names the epoch; the current epoch's is in force, and every
-    /// tip view that names it narrows it further.
-    narrowings: BTreeMap<EpochIndex, Arc<Narrowings>>,
+    /// What is left of each topic's publication policy at the chain tip in
+    /// the current epoch: in force, and narrowed further by every tip view
+    /// that names the epoch. A prepared epoch's are in its inputs, replaced
+    /// by every tip view that names it, and held apart from these until it
+    /// is installed: a frozen epoch and the chain's prepared epoch of the
+    /// same index have narrowings of their own.
+    in_force: Arc<Narrowings>,
     /// The slot from which the next dial pass of the epoch is due.
     next_dial: Slot,
     /// How many dial passes of the epoch were scheduled: the place in
@@ -299,7 +303,8 @@ impl EpochState {
             phase: EpochPhase::Idle,
             current: None,
             prepared: BTreeMap::new(),
-            narrowings: BTreeMap::new(),
+            in_force: Arc::default(),
+            clock_told: false,
             next_dial: Slot(0),
             dial_passes: 0,
             unreadable: None,
@@ -401,14 +406,18 @@ impl EpochState {
     /// the topic was confirmed since the epoch's cutoff, and in a state
     /// that installed no epoch.
     pub(super) fn narrowing(&self, topic: &TopicId) -> Option<&TipNarrowing> {
-        let current = self.current.as_ref()?;
-        self.narrowings.get(&current.index)?.get(topic)
+        self.current.as_ref()?;
+        self.in_force.get(topic)
     }
 
-    /// The epochs whose narrowings the engine holds, in ascending order.
+    /// The epochs whose narrowings the engine holds, in ascending order:
+    /// the current one's and the prepared ones'.
     #[cfg(test)]
     pub(super) fn narrowed_epochs(&self) -> impl Iterator<Item = EpochIndex> + '_ {
-        self.narrowings.keys().copied()
+        self.current
+            .iter()
+            .map(|current| current.index)
+            .chain(self.prepared.keys().copied())
     }
 
     /// The slots from the dial pass being scheduled to the one after it.
@@ -436,6 +445,7 @@ impl EpochState {
 pub(super) fn handle_slot_tick(state: &mut NodeState, slot: Slot) -> Vec<Effect> {
     let engine = &mut state.epoch_state;
     engine.now = engine.now.max(slot);
+    engine.clock_told = true;
     let now = engine.now;
     let mut effects = advance(state);
     effects.extend(recovery::on_tick(state, now.0));
@@ -472,9 +482,6 @@ pub(super) fn handle_epoch_inputs(state: &mut NodeState, inputs: Box<EpochInputs
     let engine = &mut state.epoch_state;
     let (index, start_slot) = (inputs.index, inputs.start_slot);
     let digest = hex::encode(inputs.snapshot.digest);
-    engine
-        .narrowings
-        .insert(index, Arc::clone(&inputs.narrowings));
     let replaced = engine.prepared.insert(index, inputs).is_some();
     tracing::info!(
         target: "pubsub_node::node",
@@ -487,7 +494,6 @@ pub(super) fn handle_epoch_inputs(state: &mut NodeState, inputs: Box<EpochInputs
     );
     while engine.prepared.len() > MAX_PREPARED {
         if let Some((index, _)) = engine.prepared.pop_first() {
-            engine.narrowings.remove(&index);
             tracing::warn!(
                 target: "pubsub_node::node",
                 event = "epoch_inputs_dropped",
@@ -543,12 +549,35 @@ fn refuse_inputs(state: &NodeState, inputs: &EpochInputs) -> Option<InputsRefusa
 fn advance(state: &mut NodeState) -> Vec<Effect> {
     let engine = &mut state.epoch_state;
     let now = engine.now;
+    // Inputs kept while the node was in an epoch before a frozen one it
+    // entered since may be of an index that epoch has passed: they are
+    // let go when they are due, for the node never goes back to an index.
+    let behind = |index: EpochIndex| {
+        engine.current.as_ref().is_some_and(|current| {
+            index < current.index || (index == current.index && engine.frozen.is_none())
+        })
+    };
     let due = engine
         .prepared
         .iter()
         .rev()
         .find(|(_, inputs)| inputs.start_slot <= now)
         .map(|(index, _)| *index);
+    if let Some(index) = due.filter(|index| behind(*index)) {
+        let ahead = engine.prepared.split_off(&index);
+        let behind = std::mem::replace(&mut engine.prepared, ahead);
+        let passed = engine.prepared.pop_first().map(|(index, _)| index);
+        for index in behind.keys().copied().chain(passed) {
+            tracing::warn!(
+                target: "pubsub_node::node",
+                event = "epoch_inputs_dropped",
+                cause = "not_ahead",
+                self_id = %state.self_id,
+                epoch = %index,
+            );
+        }
+        return advance(state);
+    }
     if let Some(index) = due {
         let mut from_due = engine.prepared.split_off(&index);
         if let Some((_, inputs)) = from_due.pop_first() {
@@ -565,17 +594,16 @@ fn advance(state: &mut NodeState) -> Vec<Effect> {
                     installed = %index,
                 );
             }
-            let (dials, told) = install_epoch(state, *inputs, Origin::Chain);
+            let (Installed { notices, dials }, told) = install_epoch(state, *inputs, Origin::Chain);
             // An epoch installed after its end is under rule 2 at once:
             // stopped, it asks nobody for a link; frozen, it asks for the
             // links of the frozen epoch.
             let frozen = overrun_or_stop(state);
             let stopped = matches!(state.epoch_state.phase, EpochPhase::Stopped { .. });
-            let mut effects = if frozen.is_none() && !stopped {
-                dials
-            } else {
-                Vec::new()
-            };
+            let mut effects = notices;
+            if frozen.is_none() && !stopped {
+                effects.extend(dials);
+            }
             effects.extend(told);
             // What the install does to the node's streams the application
             // is told in either case.
@@ -643,15 +671,15 @@ enum Origin {
 }
 
 /// Install `inputs` ([`install_epoch_parts`]) and say what changed of the
-/// node's frozen-snapshot mode. Returns the effects of the epoch's first
-/// dial pass, then those that tell: an install from the chain is kept as
+/// node's frozen-snapshot mode. Returns what the install sends, then the
+/// effects that tell: an install from the chain is kept as
 /// the base of frozen epochs ([`Effect::KeepEpoch`]), and entering or
 /// leaving frozen-snapshot mode is told to the application.
 fn install_epoch(
     state: &mut NodeState,
     inputs: EpochInputs,
     origin: Origin,
-) -> (Vec<Effect>, Vec<Effect>) {
+) -> (Installed, Vec<Effect>) {
     let (index, start_slot, end_slot) = (inputs.index, inputs.start_slot, inputs.end_slot);
     let (eta, snapshot) = (inputs.eta, Arc::clone(&inputs.snapshot));
     let dials = install_epoch_parts(state, inputs, matches!(origin, Origin::Frozen { .. }));
@@ -660,11 +688,7 @@ fn install_epoch(
     let mut told = Vec::new();
     match origin {
         Origin::Chain => {
-            let narrowings = engine
-                .narrowings
-                .get(&index)
-                .map(Arc::clone)
-                .unwrap_or_default();
+            let narrowings = Arc::clone(&engine.in_force);
             let base = EpochInputs {
                 index,
                 start_slot,
@@ -745,8 +769,9 @@ fn install_epoch(
 ///    the chain tip are in force, and those of earlier epochs are let go.
 /// 7. The dial retries are scheduled from the current slot.
 /// 8. The first dial pass of the epoch is made; its requests are the
-///    effects.
-fn install_epoch_parts(state: &mut NodeState, inputs: EpochInputs, frozen: bool) -> Vec<Effect> {
+///    effects, after a `Terminated` for each link dropped in 1 if the
+///    epoch has the index of the one it replaces.
+fn install_epoch_parts(state: &mut NodeState, inputs: EpochInputs, frozen: bool) -> Installed {
     // Taken apart by name, so that a part added later cannot be left out.
     let EpochInputs {
         index,
@@ -757,6 +782,18 @@ fn install_epoch_parts(state: &mut NodeState, inputs: EpochInputs, frozen: bool)
         narrowings,
     } = inputs;
 
+    // A node that goes over from a frozen epoch to the chain's of the
+    // same index tells its peers of the links it drops: a peer checks a
+    // link message by its index alone, and would hold the links on as
+    // links of the epoch the node is in.
+    let notices = if state
+        .epoch_context()
+        .is_some_and(|context| context.index == index)
+    {
+        super::terminations(state)
+    } else {
+        Vec::new()
+    };
     state.upstream.clear();
     state.downstream.clear();
     state.admitted.clear();
@@ -828,9 +865,8 @@ fn install_epoch_parts(state: &mut NodeState, inputs: EpochInputs, frozen: bool)
     });
     // The epoch's narrowings come into force: those its inputs brought,
     // or those of a tip view that named the epoch since. The narrowings of
-    // the epochs before it end here.
-    engine.narrowings.entry(index).or_insert(narrowings);
-    engine.narrowings = engine.narrowings.split_off(&index);
+    // the epoch before it end here.
+    engine.in_force = narrowings;
     if engine.unreadable.is_some_and(|epoch| epoch <= index) {
         engine.unreadable = None;
     }
@@ -838,7 +874,18 @@ fn install_epoch_parts(state: &mut NodeState, inputs: EpochInputs, frozen: bool)
     engine.dial_passes = 0;
     engine.schedule_next_dial();
 
-    handle_heartbeat(state)
+    Installed {
+        notices,
+        dials: handle_heartbeat(state),
+    }
+}
+
+/// What an install sends: the notices of the links it dropped
+/// ([`install_epoch_parts`]), which go out whatever becomes of the epoch,
+/// and the requests of its first dial pass.
+struct Installed {
+    notices: Vec<Effect>,
+    dials: Vec<Effect>,
 }
 
 /// Rule 2 of [`advance`]: what a node does when the end slot of its epoch
@@ -874,7 +921,12 @@ fn overrun_or_stop(state: &mut NodeState) -> Option<Vec<Effect>> {
         // after a long stop does not freeze on a stale base meanwhile. A
         // chain read without fault whose tip is an epoch's length behind
         // the clock has stopped, and is away too.
-        let base = engine.base.as_ref().filter(|_| freezes)?;
+        // The frozen epoch is the one the clock is in, which a node the
+        // clock told no slot does not know.
+        let base = engine
+            .base
+            .as_ref()
+            .filter(|_| freezes && engine.clock_told)?;
         let epoch_slots = base.end_slot.0.saturating_sub(base.start_slot.0);
         let away = engine.chain.as_ref().is_some_and(|chain| match chain {
             ChainStatus::Healthy { horizon } => horizon.slot.0.saturating_add(epoch_slots) <= now.0,
@@ -962,8 +1014,10 @@ fn freeze(state: &mut NodeState) -> Option<Vec<Effect>> {
         .current
         .as_ref()
         .filter(|current| engine.frozen.is_some() || current.index == base.index)
-        .and_then(|current| engine.narrowings.get(&current.index))
-        .map_or_else(|| Arc::clone(&base.narrowings), Arc::clone);
+        .map_or_else(
+            || Arc::clone(&base.narrowings),
+            |_| Arc::clone(&engine.in_force),
+        );
     let pinned = engine.pin().is_some();
     // From a frozen epoch the randomness goes on from its own, a step for
     // each index after it, and not again from the base.
@@ -978,8 +1032,10 @@ fn freeze(state: &mut NodeState) -> Option<Vec<Effect>> {
         stop(state, "frozen_epoch_unplaceable");
         return Some(Vec::new());
     };
-    let (dials, told) = install_epoch(state, inputs, Origin::Frozen { pinned });
-    let mut effects = dials;
+    let (Installed { notices, dials }, told) =
+        install_epoch(state, inputs, Origin::Frozen { pinned });
+    let mut effects = notices;
+    effects.extend(dials);
     effects.extend(told);
     effects.extend(recovery::on_epoch_installed(state, index));
     Some(effects)
@@ -1039,17 +1095,14 @@ pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effe
     let mut narrowed = false;
     for (index, narrowings) in &view.narrowings {
         if current == Some(*index) {
-            let before = engine.narrowings.get(index);
-            let mut held = before
-                .map(|held| Narrowings::clone(held))
-                .unwrap_or_default();
+            let mut held = Narrowings::clone(&engine.in_force);
             for (topic, narrowing) in narrowings.iter() {
                 held.entry(topic.clone()).or_default().absorb(narrowing);
             }
-            narrowed |= before.is_none_or(|before| **before != held);
-            engine.narrowings.insert(*index, Arc::new(held));
-        } else if engine.prepared.contains_key(index) {
-            engine.narrowings.insert(*index, Arc::clone(narrowings));
+            narrowed |= *engine.in_force != held;
+            engine.in_force = Arc::new(held);
+        } else if let Some(prepared) = engine.prepared.get_mut(index) {
+            prepared.narrowings = Arc::clone(narrowings);
         } else {
             continue;
         }
@@ -1068,12 +1121,8 @@ pub(super) fn handle_tip_view(state: &mut NodeState, view: &TipView) -> Vec<Effe
     let mut kept = Vec::new();
     if narrowed && engine.frozen.is_none() && freezes(engine) {
         if let (Some(base), Some(index)) = (engine.base.as_mut(), current) {
-            if let Some(narrowings) = engine
-                .narrowings
-                .get(&index)
-                .filter(|_| base.index == index)
-            {
-                base.narrowings = Arc::clone(narrowings);
+            if base.index == index {
+                base.narrowings = Arc::clone(&engine.in_force);
                 kept.push(Effect::KeepEpoch(Box::new(base.clone())));
             }
         }
@@ -1159,7 +1208,6 @@ pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) ->
             engine.unreadable = Some(engine.unreadable.map_or(epoch, |held| held.max(epoch)));
             let dropped = engine.prepared.split_off(&epoch);
             for index in dropped.keys() {
-                engine.narrowings.remove(index);
                 tracing::warn!(
                     target: "pubsub_node::node",
                     event = "epoch_inputs_dropped",
@@ -1189,7 +1237,6 @@ pub(super) fn handle_chain_status(state: &mut NodeState, status: ChainStatus) ->
             if engine.in_epoch() && diverged {
                 stop(state, "snapshot_diverged");
             } else if engine.prepared.remove(epoch).is_some() {
-                engine.narrowings.remove(epoch);
                 tracing::warn!(
                     target: "pubsub_node::node",
                     event = "epoch_inputs_dropped",

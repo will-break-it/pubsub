@@ -1302,6 +1302,21 @@ fn signed_connection(
 /// kind (distinct keys). The notices are built by
 /// [`NodeState::control_message`], in the vocabulary of the node's profile.
 fn handle_shutdown(state: &mut NodeState) -> Vec<Effect> {
+    let effects = terminations(state);
+    state.upstream.clear();
+    state.downstream.clear();
+    // The publications being signed, and those that wait for them, are
+    // answered by the shell as the loop ends: the node stopped.
+    state.signing.clear();
+    // After the notices: the last tracker snapshot, if the node keeps one.
+    let mut effects = effects;
+    effects.extend(recovery::on_shutdown(state));
+    effects
+}
+
+/// A `Terminated` notice for every link the node holds, in both roles and
+/// any state, to the peer at its other end. The links are not touched.
+fn terminations(state: &NodeState) -> Vec<Effect> {
     // Each notice speaks the vocabulary its link was established under: on a
     // symmetric node the relay-class links are symmetric-handshake links.
     let symmetric = state.symmetric_edges;
@@ -1328,17 +1343,7 @@ fn handle_shutdown(state: &mut NodeState) -> Vec<Effect> {
         .chain(state.downstream.keys())
         .cloned()
         .collect();
-    let effects: Vec<Effect> = keys.into_iter().filter_map(terminate).collect();
-
-    state.upstream.clear();
-    state.downstream.clear();
-    // The publications being signed, and those that wait for them, are
-    // answered by the shell as the loop ends: the node stopped.
-    state.signing.clear();
-    // After the notices: the last tracker snapshot, if the node keeps one.
-    let mut effects = effects;
-    effects.extend(recovery::on_shutdown(state));
-    effects
+    keys.into_iter().filter_map(terminate).collect()
 }
 
 /// Transition for a topic-registry delta — the **defensive** fold.

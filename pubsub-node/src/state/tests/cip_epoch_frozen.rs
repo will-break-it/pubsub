@@ -345,6 +345,161 @@ fn the_narrowings_of_the_last_chain_epoch_are_carried_into_frozen_epochs() {
     assert_eq!(revoked(&state), after);
 }
 
+/// A state under `config` in chain epoch 2, whose tip view revoked node
+/// 2 on the topic, frozen at slot 520 in epoch 5 with that narrowing
+/// carried.
+fn frozen_with_node_two_revoked() -> NodeState {
+    let mut state = in_chain_epoch(freezing(0), 2);
+    let mut narrowing = TipNarrowing::default();
+    narrowing.observe(&PublicationPolicy::Restricted([key_of(1)].into()));
+    let _ = apply(
+        &mut state,
+        Event::TipView(Box::new(TipView {
+            horizon: crate::chain::BlockRef {
+                height: 1,
+                slot: Slot(210),
+                hash: [0xb1; 32],
+            },
+            narrowings: vec![(
+                EpochIndex::new(2),
+                Arc::new(Narrowings::from([(topic_t(), narrowing)])),
+            )],
+        })),
+    );
+    let _ = run_to(&mut state, 520);
+    assert_eq!(state.epoch_status().frozen, Some(frozen_since(3, false)));
+    assert_eq!(state.epoch_status().index, Some(EpochIndex::new(5)));
+    assert_eq!(
+        state.publisher_standing(&topic_t(), &key_of(2)),
+        crate::state::Standing::RevokedAtTip
+    );
+    state
+}
+
+/// The chain's inputs of epoch `index`, placed by a schedule that lets it
+/// start at slot `start`, for 100 slots.
+fn placed_at(index: u64, start: u64) -> EpochInputs {
+    EpochInputs {
+        start_slot: Slot(start),
+        end_slot: Slot(start + 100),
+        ..cip_inputs(index, snapshot())
+    }
+}
+
+// What the chain says of an epoch it has prepared and the node has not
+// reached never changes the narrowings of the frozen epoch the node is
+// in, though the two have one index: inputs for it, a tip view of it,
+// and a status that lets it go.
+#[test]
+fn what_the_chain_prepares_for_the_frozen_index_leaves_the_frozen_narrowings_in_force() {
+    let standing = |state: &NodeState| state.publisher_standing(&topic_t(), &key_of(2));
+    let open_view = || {
+        Event::TipView(Box::new(TipView {
+            horizon: crate::chain::BlockRef {
+                height: 2,
+                slot: Slot(521),
+                hash: [0xb2; 32],
+            },
+            narrowings: vec![(EpochIndex::new(5), Arc::new(Narrowings::new()))],
+        }))
+    };
+    let lets_go = [
+        Event::ChainStatus(ChainStatus::SnapshotDiverged {
+            epoch: EpochIndex::new(5),
+        }),
+        Event::ChainStatus(ChainStatus::ParameterUnreadable {
+            epoch: EpochIndex::new(5),
+        }),
+    ];
+    for then in lets_go {
+        let mut state = frozen_with_node_two_revoked();
+        let _ = apply(&mut state, prepared(placed_at(5, 600)));
+        assert_eq!(state.epoch_status().frozen, Some(frozen_since(3, false)));
+        assert_eq!(standing(&state), crate::state::Standing::RevokedAtTip);
+        let _ = apply(&mut state, open_view());
+        assert_eq!(standing(&state), crate::state::Standing::RevokedAtTip);
+        let _ = apply(&mut state, then);
+        assert_eq!(standing(&state), crate::state::Standing::RevokedAtTip);
+    }
+}
+
+// Inputs prepared while the node was in a chain epoch, for an index the
+// frozen epoch it entered since has passed, are never installed: the node
+// does not go back to an index.
+#[test]
+fn inputs_prepared_for_an_index_the_frozen_epoch_has_passed_are_not_installed() {
+    let mut state = in_chain_epoch(freezing(0), 2);
+    let _ = apply(&mut state, prepared(placed_at(3, 900)));
+    let _ = run_to(&mut state, 520);
+    assert_eq!(state.epoch_status().index, Some(EpochIndex::new(5)));
+    let _ = run_to(&mut state, 950);
+    let status = state.epoch_status();
+    assert_eq!(status.index, Some(EpochIndex::new(9)));
+    assert_eq!(status.frozen, Some(frozen_since(3, false)));
+}
+
+// A node frozen in epoch 5 that the chain gives epoch 5 again goes over to
+// the chain's epoch, under the same index. The links it held were of the
+// frozen epoch: it drops them and tells each peer, which would otherwise
+// hold on to them as links of the epoch it is in.
+#[test]
+fn a_chain_install_of_the_frozen_index_tells_the_peers_of_the_links_it_drops() {
+    let mut state = in_chain_epoch(freezing(0), 2);
+    let _ = run_to(&mut state, 520);
+    assert_eq!(state.epoch_status().index, Some(EpochIndex::new(5)));
+    let _ = apply(
+        &mut state,
+        super::cip_link::valid_at(5, 1, super::cip_link::Act::Accepted),
+    );
+    assert!(
+        state.upstream.keys().any(|key| key.peer == id(1)),
+        "the fixture links node 1"
+    );
+    // Node 1's link, and the dials of the frozen epoch still pending.
+    let held: BTreeSet<PeerId> = state
+        .upstream
+        .keys()
+        .chain(state.downstream.keys())
+        .map(|key| key.peer.clone())
+        .collect();
+    let effects = apply(&mut state, prepared(cip_inputs(5, snapshot())));
+    assert_eq!(state.epoch_status().frozen, None);
+    let sent: Vec<Effect> = effects
+        .into_iter()
+        .filter(|effect| matches!(effect, Effect::Send { .. }))
+        .collect();
+    let terminated: BTreeSet<PeerId> = super::cip_link::link_sends(&state, &sent)
+        .into_iter()
+        .filter(|(_, action)| matches!(action, ConnectionAction::Terminated { .. }))
+        .map(|(to, _)| to)
+        .collect();
+    assert!(terminated.contains(&id(1)));
+    assert_eq!(terminated, held);
+}
+
+// A chain status before the clock told the node any slot does not make a
+// restarted node freeze: the frozen epoch is the one the clock is in, and
+// the node waits for the clock to say which.
+#[test]
+fn a_restarted_node_freezes_on_no_slot_before_the_clock_tells_one() {
+    let mut state = state_under(freezing(5));
+    let _ = apply(
+        &mut state,
+        Event::LastChainEpoch(Box::new(cip_inputs(1, snapshot()))),
+    );
+    let effects = apply(
+        &mut state,
+        Event::ChainStatus(ChainStatus::ParameterUnreadable {
+            epoch: EpochIndex::new(2),
+        }),
+    );
+    assert!(effects.is_empty());
+    assert_eq!(state.epoch_status().phase, EpochPhase::Idle);
+    let _ = apply(&mut state, tick(350));
+    assert_eq!(state.epoch_status().index, Some(EpochIndex::new(3)));
+    assert_eq!(state.epoch_status().frozen, Some(frozen_since(3, false)));
+}
+
 fn key_of(n: u16) -> PublicKey {
     id(n).as_public_key().clone()
 }
