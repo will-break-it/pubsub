@@ -59,16 +59,27 @@ impl Source {
     /// IPv4 /24, an IPv6 /48. One party is commonly given that much, and
     /// holds as many sources as it has addresses (a /48 holds 65,536
     /// /64s).
-    fn network(self) -> [u8; 6] {
+    fn network(self) -> Network {
         match self {
-            Self::V4([a, b, c, _]) => [4, a, b, c, 0, 0],
+            Self::V4([a, b, c, _]) => Network::V4([a, b, c]),
             Self::V6(prefix) => {
                 let mut network = [0; 6];
                 network.copy_from_slice(&prefix[..6]);
-                network
+                Network::V6(network)
             }
         }
     }
+}
+
+/// A wider network, as eviction counts it ([`Source::network`]). The
+/// family is part of it: no IPv4 network is an IPv6 one, whatever its
+/// bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Network {
+    /// The first 24 bits of an IPv4 address.
+    V4([u8; 3]),
+    /// The first 48 bits of an IPv6 address.
+    V6([u8; 6]),
 }
 
 /// One connection whose handshake is under way.
@@ -163,7 +174,7 @@ impl<T> Pending<T> {
     /// of the wider network that holds the most places, the newcomer
     /// counted with its own.
     fn crowded(&self, newcomer: Source) -> Option<u64> {
-        let mut held: BTreeMap<[u8; 6], usize> = BTreeMap::new();
+        let mut held: BTreeMap<Network, usize> = BTreeMap::new();
         *held.entry(newcomer.network()).or_default() += 1;
         for place in self.places.values() {
             *held.entry(place.source.network()).or_default() += 1;
@@ -693,6 +704,30 @@ mod tests {
         // An IPv4 /24 is one network as well.
         assert_eq!(source(1).network(), source(200).network());
         assert_ne!(source(1).network(), Source::V4([192, 0, 3, 1]).network());
+    }
+
+    // An IPv4 /24 and an IPv6 /48 are two networks, also where the bytes
+    // of one begin those of the other: neither gives way for the other's
+    // crowd.
+    #[test]
+    fn an_ipv4_network_is_never_an_ipv6_one() {
+        let v4 = Source::V4([168, 1, 0, 9]);
+        let v6 = |subnet: u8| Source::V6([4, 168, 1, 0, 0, 0, 0, subnet]);
+        assert_ne!(v4.network(), v6(0).network());
+        assert_ne!(
+            Source::V4([0, 0, 0, 1]).network(),
+            Source::V6([0; 8]).network()
+        );
+
+        let mut pending = Pending::default();
+        enter(&mut pending, v4, 100).expect("placed");
+        enter(&mut pending, source(1), 101).expect("placed");
+        enter(&mut pending, v6(0), 0).expect("placed");
+        enter(&mut pending, v6(1), 1).expect("placed");
+        // The table is full: the IPv6 /48 holds the most, and its oldest
+        // gives way, not the older IPv4 connection whose bytes it shares.
+        let (_, lost) = enter(&mut pending, v6(2), 2).expect("placed");
+        assert_eq!(lost, Some(0));
     }
 
     // A table of no place and a source with no place take nothing.
