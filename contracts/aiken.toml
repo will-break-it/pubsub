@@ -1,6 +1,6 @@
 name = "pubsub/contracts"
 version = "0.0.0"
-compiler = "v1.1.21"
+compiler = "v1.1.24"
 plutus = "v3"
 license = "Apache-2.0"
 description = "Aiken contracts for project 'pubsub/contracts'"
