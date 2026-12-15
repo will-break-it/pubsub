@@ -199,12 +199,23 @@ pub enum PublishBlocked {
 /// number, with this message as its parent. The hash is kept here because
 /// the store may not hold the message: a body the store could not keep is
 /// published all the same.
+///
+/// The cursor also keeps how far the node published every message of the
+/// stream itself, from the first, so that the run survives a restart with
+/// the cursor: a place the node took up by following a head it never held
+/// after a catch-up round ends the run, and the positions it skipped stay
+/// missing after a restart as before it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublisherCursor {
     /// The sequence number of the last publication.
     pub sequence: u64,
     /// Its hash.
     pub hash: MessageHash,
+    /// The position up to which the node published every message of the
+    /// stream itself, from the first: never above `sequence`. `None` for a
+    /// stream the node took up after a head it did not publish, before it
+    /// published position 0 itself.
+    pub published_through: Option<u64>,
 }
 
 /// The recovery state of a node: its settings, the message store they
@@ -233,12 +244,6 @@ pub(crate) struct Recovery {
     /// for each topic and key the node published under, and the keys are
     /// the node's own and the topics those it subscribed to.
     cursors: BTreeMap<StreamKey, PublisherCursor>,
-    /// Of each stream the node numbers: the position up to which it
-    /// published every message itself, from the first. A place the node
-    /// took up by following a head ([`follow_heads`](Self::follow_heads))
-    /// is not one, and ends the run: a stream the node published on before
-    /// a restart counts from the cursor kept.
-    published: BTreeMap<StreamKey, u64>,
     /// The greatest position of each stream under a key the node signs
     /// with at which it saw a message whose signature verified, accepted
     /// or not, with the contents seen there (two at most are kept).
@@ -290,7 +295,6 @@ impl Recovery {
             serve,
             now: 0,
             cursors: BTreeMap::new(),
-            published: BTreeMap::new(),
             own_seen: BTreeMap::new(),
             requester: Requester::default(),
             dirty: false,
@@ -314,10 +318,6 @@ impl Recovery {
             mut bodies,
             cursors,
         } = restored;
-        recovery.published = cursors
-            .iter()
-            .map(|(stream, cursor)| (stream.clone(), cursor.sequence))
-            .collect();
         recovery.cursors = cursors.into_iter().collect();
         if recovery.config.persistence != PersistenceMode::TrackerAndBodies && !bodies.is_empty() {
             bodies.clear();
@@ -503,7 +503,7 @@ impl Recovery {
     /// Returns each stream whose place moved, with the sequence number it
     /// moved from and the one it moved to.
     pub(crate) fn follow_heads(&mut self, topic: &TopicId) -> Vec<(StreamKey, u64, u64)> {
-        let behind: Vec<(StreamKey, u64, u64, MessageHash)> = self
+        let behind: Vec<(StreamKey, PublisherCursor, u64, MessageHash)> = self
             .cursors
             .iter()
             .filter(|(stream, _)| stream.topic == *topic)
@@ -513,17 +513,23 @@ impl Recovery {
                     return None;
                 }
                 match contents.as_slice() {
-                    [only] => Some((stream.clone(), cursor.sequence, head, only.clone())),
+                    [only] => Some((stream.clone(), cursor.clone(), head, only.clone())),
                     _ => None,
                 }
             })
             .collect();
         behind
             .into_iter()
-            .map(|(stream, from, sequence, hash)| {
-                self.cursors
-                    .insert(stream.clone(), PublisherCursor { sequence, hash });
-                (stream, from, sequence)
+            .map(|(stream, cursor, sequence, hash)| {
+                // The positions followed are not the node's own: the run
+                // stays where it ended.
+                let followed = PublisherCursor {
+                    sequence,
+                    hash,
+                    published_through: cursor.published_through,
+                };
+                self.cursors.insert(stream.clone(), followed);
+                (stream, cursor.sequence, sequence)
             })
             .collect()
     }
@@ -546,14 +552,16 @@ impl Recovery {
             return None;
         }
         // The run of the node's own goes on only from its own last.
-        let follows = match self.published.get(stream) {
-            Some(last) => last.checked_add(1) == Some(sequence),
-            None => sequence == 0 && !self.cursors.contains_key(stream),
+        let published_through = match self.cursors.get(stream).map(|c| c.published_through) {
+            Some(Some(last)) if last.checked_add(1) == Some(sequence) => Some(sequence),
+            Some(run) => run,
+            None => (sequence == 0).then_some(0),
         };
-        if follows {
-            self.published.insert(stream.clone(), sequence);
-        }
-        let cursor = PublisherCursor { sequence, hash };
+        let cursor = PublisherCursor {
+            sequence,
+            hash,
+            published_through,
+        };
         self.cursors.insert(stream.clone(), cursor.clone());
         Some(cursor)
     }
@@ -580,7 +588,9 @@ impl Recovery {
     /// The position of `stream` up to which the node published every
     /// message itself, in this process or before it was restarted.
     pub(crate) fn published_through(&self, stream: &StreamKey) -> Option<u64> {
-        self.published.get(stream).copied()
+        self.cursors
+            .get(stream)
+            .and_then(|cursor| cursor.published_through)
     }
 
     /// Where the stream stands that the node published on, if it did in
@@ -625,6 +635,7 @@ mod tests {
     use crate::message::PublisherId;
     use crate::topic::TopicId;
 
+    use super::persist::RestoredRecovery;
     use super::{PublishBlocked, Recovery, RecoveryConfig, StreamKey};
 
     // A message under the node's key above its last publication blocks
@@ -653,8 +664,21 @@ mod tests {
         // Positions the node took up by following a head are not ones it
         // published: only those up to its own last publication before are.
         assert_eq!(recovery.published_through(&stream), Some(0));
-        recovery.note_publication(&stream, 6, hash(6));
+        let written = recovery
+            .note_publication(&stream, 6, hash(6))
+            .expect("the place moved");
         assert_eq!(recovery.published_through(&stream), Some(0));
+        // The cursor written for the publication keeps the run, so a node
+        // restarted on it does not take the positions followed for its own.
+        assert_eq!(written.published_through, Some(0));
+        let restored = Recovery::restored(
+            RecoveryConfig::default(),
+            RestoredRecovery {
+                cursors: vec![(stream.clone(), written)],
+                ..RestoredRecovery::default()
+            },
+        );
+        assert_eq!(restored.published_through(&stream), Some(0));
 
         recovery.saw_own(&stream, 7, &hash(7));
         recovery.saw_own(&stream, 7, &hash(8));

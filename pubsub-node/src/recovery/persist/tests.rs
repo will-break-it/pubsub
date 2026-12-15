@@ -80,9 +80,11 @@ fn stream() -> StreamKey {
     }
 }
 
-// The cursor of appendix D 2.10: next sequence number 3 after `m2`.
+// The cursor of appendix D 2.10: next sequence number 3 after `m2`. Its
+// file there is of the first layout, `"PSC1"`, which has no own run: it
+// is read as a run up to the last publication.
 #[test]
-fn the_cursor_file_of_the_vectors_has_its_48_bytes() {
+fn the_cursor_file_of_the_vectors_reads_as_a_run_to_its_last() {
     let (h0, _) = message(0, None, b"m0");
     let (h1, _) = message(1, Some(&h0), b"m1");
     let (h2, _) = message(2, Some(&h1), b"m2");
@@ -90,16 +92,54 @@ fn the_cursor_file_of_the_vectors_has_its_48_bytes() {
         hex::encode(h2.as_bytes()),
         "c6279952e7b1173a0e83fee937a2bf37ae25536710bf4dced5774315a723528e"
     );
+    let v1 = hex::decode(
+        "505343310000000000000003c6279952e7b1173a0e83fee937a2bf37ae25536710bf4dced5774315a723528e8a846f5f",
+    )
+    .expect("hex");
+    assert_eq!(
+        decode_cursor(&v1),
+        Some(PublisherCursor {
+            sequence: 2,
+            hash: h2,
+            published_through: Some(2),
+        })
+    );
+}
+
+// The same cursor in the layout written now, `"PSC2"`: its 57 bytes, with
+// the run up to position 2.
+#[test]
+fn the_cursor_file_of_the_vectors_has_its_57_bytes() {
+    let (h0, _) = message(0, None, b"m0");
+    let (h1, _) = message(1, Some(&h0), b"m1");
+    let (h2, _) = message(2, Some(&h1), b"m2");
     let cursor = PublisherCursor {
         sequence: 2,
         hash: h2,
+        published_through: Some(2),
     };
     let bytes = encode_cursor(&cursor);
     assert_eq!(
         hex::encode(bytes),
-        "505343310000000000000003c6279952e7b1173a0e83fee937a2bf37ae25536710bf4dced5774315a723528e8a846f5f"
+        "505343320000000000000003c6279952e7b1173a0e83fee937a2bf37ae25536710bf4dced5774315a723528e0100000000000000023dff078a"
     );
     assert_eq!(decode_cursor(&bytes), Some(cursor));
+}
+
+// A run that ends below the last publication, and no run at all, read
+// back as they were written.
+#[test]
+fn a_cursor_reads_back_its_own_run() {
+    for published_through in [None, Some(0), Some(5), Some(6)] {
+        let cursor = PublisherCursor {
+            sequence: 6,
+            hash: MessageHash::new([7; 32]),
+            published_through,
+        };
+        let bytes = encode_cursor(&cursor);
+        assert_eq!(bytes[44], u8::from(published_through.is_some()));
+        assert_eq!(decode_cursor(&bytes), Some(cursor));
+    }
 }
 
 // The last sequence number there is has a cursor too: its next is
@@ -109,20 +149,31 @@ fn a_cursor_at_the_last_sequence_number_reads_back() {
     let cursor = PublisherCursor {
         sequence: u64::MAX,
         hash: MessageHash::new([7; 32]),
+        published_through: Some(u64::MAX),
     };
     let bytes = encode_cursor(&cursor);
     assert_eq!(&bytes[4..12], &[0; 8]);
     assert_eq!(decode_cursor(&bytes), Some(cursor));
 }
 
+/// `bytes` with its check made to hold again.
+fn sealed(mut bytes: [u8; CURSOR_FILE_LEN]) -> [u8; CURSOR_FILE_LEN] {
+    let sum = check(&bytes[..CURSOR_FILE_LEN - 4]);
+    bytes[CURSOR_FILE_LEN - 4..].copy_from_slice(&sum);
+    bytes
+}
+
 // A cursor file that is short, long, of another kind, with a check that
-// does not hold, or that names no hash is not a cursor.
+// does not hold, that names no hash, or whose own run is not one the node
+// could have written is not a cursor.
 #[test]
 fn a_cursor_file_that_is_not_sound_is_none() {
     let bytes = encode_cursor(&PublisherCursor {
         sequence: 9,
         hash: MessageHash::new([7; 32]),
+        published_through: Some(4),
     });
+    assert_eq!(decode_cursor(&bytes[..CURSOR_FILE_LEN - 1]), None);
     assert_eq!(decode_cursor(&bytes[..47]), None);
     assert_eq!(decode_cursor(&[bytes.as_slice(), &[0]].concat()), None);
     for at in 0..CURSOR_FILE_LEN {
@@ -131,10 +182,43 @@ fn a_cursor_file_that_is_not_sound_is_none() {
         assert_eq!(decode_cursor(&flipped), None, "byte {at}");
     }
     let mut none = [0_u8; CURSOR_FILE_LEN];
-    none[..4].copy_from_slice(b"PSC1");
-    let sum = check(&none[..44]);
-    none[44..].copy_from_slice(&sum);
-    assert_eq!(decode_cursor(&none), None);
+    none[..4].copy_from_slice(b"PSC2");
+    assert_eq!(decode_cursor(&sealed(none)), None);
+
+    // A flag that is neither 0 nor 1, a run beside the flag 0, and a run
+    // above the last publication.
+    let mut flag = bytes;
+    flag[44] = 2;
+    assert_eq!(decode_cursor(&sealed(flag)), None);
+    let mut stray = encode_cursor(&PublisherCursor {
+        sequence: 9,
+        hash: MessageHash::new([7; 32]),
+        published_through: None,
+    });
+    stray[52] = 1;
+    assert_eq!(decode_cursor(&sealed(stray)), None);
+    let mut above = bytes;
+    above[45..53].copy_from_slice(&10_u64.to_be_bytes());
+    assert_eq!(decode_cursor(&sealed(above)), None);
+
+    // The first layout: a check that does not hold, and no hash.
+    let mut v1 = [0_u8; 48];
+    v1[..4].copy_from_slice(b"PSC1");
+    v1[4..12].copy_from_slice(&10_u64.to_be_bytes());
+    v1[12..44].copy_from_slice(&[7; 32]);
+    let sum = check(&v1[..44]);
+    v1[44..].copy_from_slice(&sum);
+    assert!(decode_cursor(&v1).is_some());
+    for at in 0..v1.len() {
+        let mut flipped = v1;
+        flipped[at] ^= 0x01;
+        assert_eq!(decode_cursor(&flipped), None, "byte {at}");
+    }
+    let mut no_hash = v1;
+    no_hash[12..44].copy_from_slice(&[0; 32]);
+    let sum = check(&no_hash[..44]);
+    no_hash[44..].copy_from_slice(&sum);
+    assert_eq!(decode_cursor(&no_hash), None);
 }
 
 // Appendix D 5.2: the record of `m1` in a body segment holds its 182-byte
@@ -213,6 +297,7 @@ fn what_is_written_is_read_back() {
     let cursor = PublisherCursor {
         sequence: 3,
         hash: chain[3].0.clone(),
+        published_through: Some(1),
     };
     for (epoch, (_, message)) in [
         (5, &chain[2]),
@@ -401,6 +486,7 @@ fn a_corrupt_snapshot_is_set_aside_and_a_corrupt_cursor_refused() {
             cursor: PublisherCursor {
                 sequence: 4,
                 hash: MessageHash::new([3; 32]),
+                published_through: Some(4),
             },
         })
         .expect("written");

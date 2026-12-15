@@ -129,7 +129,14 @@ fn a_publications_cursor_is_written_ahead_of_its_delivery_and_its_sends() {
     else {
         panic!("the publication is the parent of the next");
     };
-    assert_eq!(*cursor, PublisherCursor { sequence, hash });
+    assert_eq!(
+        *cursor,
+        PublisherCursor {
+            sequence,
+            hash,
+            published_through: Some(sequence),
+        }
+    );
     assert_eq!(sequence, 0);
 
     let mut state = node(settings(PersistenceMode::TrackerAndBodies));
@@ -677,4 +684,38 @@ fn a_crash_before_the_snapshot_leaves_no_gap_when_a_peer_brings_the_head_first()
     apply(&mut after, super::cip_message::delivery(2, &published[0]));
     apply_keeping(&mut after, &mut kept, local(b"four"));
     assert_eq!(after.gap_report(&stream_of(NODE)), Vec::new());
+}
+
+// A node that followed a head it never held after a round, published
+// after it and crashed before its tracker snapshot said so: restarted on
+// its cursor, it does not take the positions it followed for its own.
+// They are missing after the restart, as they were before it. A cursor
+// whose run reaches its last publication leaves no gap, as above.
+#[test]
+fn a_crash_after_following_a_head_leaves_the_followed_positions_missing() {
+    let config = settings(PersistenceMode::TrackerOnly);
+    let sixth = message(NODE, 6, b"after the head");
+    let missing = |published_through: Option<u64>| {
+        let restored = RestoredRecovery {
+            cursors: vec![(
+                stream_of(NODE),
+                PublisherCursor {
+                    sequence: 6,
+                    hash: hash_of(&sixth),
+                    published_through,
+                },
+            )],
+            ..RestoredRecovery::default()
+        };
+        let (mut after, _) = restarted(config.clone(), restored);
+        apply(&mut after, super::cip_message::delivery(1, &sixth));
+        after
+            .gap_report(&stream_of(NODE))
+            .iter()
+            .map(|gap| gap.range)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(missing(Some(0)), [SeqRange::new(1, 5).expect("a range")]);
+    assert_eq!(missing(None), [SeqRange::new(0, 5).expect("a range")]);
+    assert_eq!(missing(Some(6)), Vec::new());
 }
