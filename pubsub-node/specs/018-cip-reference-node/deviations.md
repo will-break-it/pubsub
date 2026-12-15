@@ -12374,7 +12374,7 @@ Each `keep` reads the kept files; there are a handful.
   of the stream; a place taken up by following a head ends the run, so
   positions the node never received stay missing. Limit: a restored
   cursor is taken for such a run, though a node may have followed a head
-  before it was written.
+  before it was written. (Lifted by R5-11.)
 - Recorded, not changed: an upstream peer that sends every other
   position above the node's head can make it give positions up by the
   count rule before catch-up answers; the tracker's module doc says so.
@@ -12432,3 +12432,53 @@ the message names.
 - A review reported that a one-node devnet made with
   `devnet init --epoch-slots 10` can stay `catch_up_pending`. It was not
   looked into in this round.
+
+
+## PR 5 review of 15 December
+
+A third review of PR 5, at 4834bb3, found nothing that breaks the node
+and the four points below. Each fix that a test can show has a test that
+fails with the fix undone.
+
+### R5-11 — the node's own run is kept with its cursor
+
+`src/recovery/mod.rs`, `src/recovery/persist.rs`. R5-5's limit is
+lifted: the run of positions the node published itself is part of
+`PublisherCursor` (`published_through`) and written with it, so a
+restarted node keeps it. Before, a restored cursor was taken for a run up
+to its last publication: a node that followed a head, published after it
+and crashed before its next tracker snapshot took the positions it
+followed for its own after the restart, and never filled them.
+
+The cursor file so differs from appendix D 2.10. It is 57 bytes:
+`"PSC2"` ‖ next_sequence u64 BE ‖ last_hash ‖ a byte that is 1 if there
+is a run and 0 if not ‖ the run's last position u64 BE (0 if none) ‖ the
+first 4 bytes of SHA-256 of the preceding 53. A file with another byte
+than 0 or 1 there, a position beside the byte 0, or a run above the last
+publication is not sound. A `"PSC1"` file of the appendix is still read,
+as a run up to its last publication, which is what the node that wrote it
+took it for. The vector of 2.10 in the new layout, with a run up to 2:
+
+```text
+505343320000000000000003c6279952e7b1173a0e83fee937a2bf37ae25536710bf4dced5774315a723528e0100000000000000023dff078a
+```
+
+### R5-12 — eviction counts an IPv4 network apart from an IPv6 one
+
+`src/network/tcp/admission.rs`. The key of a wider network (R5-4) was six
+bytes that an IPv4 /24 (`4, a, b, c, 0, 0`) and an IPv6 /48 beginning
+with those bytes shared; it is now an enum with the family in it. The
+collision needed IPv6 addresses in 0400::/8, which is not routed.
+
+### R5-13 — no flush under `NoSync` when a torn tail is cut
+
+`src/recovery/persist.rs`. Cutting a torn body segment or evidence log
+called `sync_all` whatever the durability; both repairs now follow it, as
+the module doc says. No test: a flush cannot be seen from a test.
+
+### R5-14 — rustdoc
+
+`cargo doc --no-deps --all-features` gave six warnings: public docs that
+linked to private items, a link that named its target twice, and
+`ledger`, both a module and a function. It gives none now, with and
+without features. CI does not build the docs.
