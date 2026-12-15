@@ -427,7 +427,7 @@ impl FilePersistence {
         }
         remove_if_present(&dir.join(format!("{DEPLOYMENT_FILE}{TEMP_SUFFIX}")))?;
         store.claim(deployment)?;
-        repair_log(&dir.join(EVIDENCE_FILE))?;
+        repair_log(&dir.join(EVIDENCE_FILE), durability)?;
         let tracker = store.read_tracker(deployment)?;
         let cursors = store.read_cursors()?;
         let bodies = store.read_bodies()?;
@@ -523,7 +523,7 @@ impl FilePersistence {
         segments.sort();
         let mut bodies = Vec::new();
         for (epoch, name) in segments {
-            for message in repair_segment(&dir.join(name))? {
+            for message in repair_segment(&dir.join(name), self.durability)? {
                 bodies.push((epoch, message));
             }
         }
@@ -578,7 +578,7 @@ impl FilePersistence {
             self.segment = None;
             let path = self.dir.join(BODIES_DIR).join(segment_name(first_epoch));
             // Cut whatever a write that failed before left at the end.
-            repair_segment(&path)?;
+            repair_segment(&path, self.durability)?;
             self.segment = Some(Appender::open(&path, first_epoch)?);
             self.sync_dir(&self.dir.join(BODIES_DIR))?;
         }
@@ -1028,9 +1028,9 @@ fn read_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Read the messages of a segment, up to the first record that is not
-/// whole and sound, and cut the file there. A segment that is not there
-/// holds nothing.
-fn repair_segment(path: &Path) -> Result<Vec<SignedMessage>, PersistError> {
+/// whole and sound, and cut the file there, flushed under `durability`. A
+/// segment that is not there holds nothing.
+fn repair_segment(path: &Path, durability: Durability) -> Result<Vec<SignedMessage>, PersistError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1047,15 +1047,18 @@ fn repair_segment(path: &Path) -> Result<Vec<SignedMessage>, PersistError> {
         );
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(good as u64)?;
-        file.sync_all()?;
+        if durability == Durability::Sync {
+            file.sync_all()?;
+        }
     }
     Ok(messages)
 }
 
 /// Cut the evidence log at its first record that is not whole and
-/// sound: a record torn by a crash would hide every record appended after
-/// it from a reader that reads the log from its start.
-fn repair_log(path: &Path) -> Result<(), PersistError> {
+/// sound, flushed under `durability`: a record torn by a crash would hide
+/// every record appended after it from a reader that reads the log from
+/// its start.
+fn repair_log(path: &Path, durability: Durability) -> Result<(), PersistError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1075,7 +1078,9 @@ fn repair_log(path: &Path) -> Result<(), PersistError> {
         );
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len((bytes.len() - rest.len()) as u64)?;
-        file.sync_all()?;
+        if durability == Durability::Sync {
+            file.sync_all()?;
+        }
     }
     Ok(())
 }
