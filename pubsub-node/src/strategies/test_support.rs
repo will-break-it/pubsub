@@ -10,7 +10,10 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
 use crate::connection_state::{LinkKey, LinkKind, LinkState};
+use crate::crypto::PublicKey;
+use crate::epoch::{EpochContext, EpochIndex, EpochRandomness};
 use crate::peer::PeerId;
+use crate::profile::{CipProfile, DeploymentId, Profile};
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
 
@@ -78,7 +81,8 @@ pub(crate) fn view<'a>(
     view_with_nonce(subs, cands, down, 0)
 }
 
-/// A [`NodeView`] over the borrowed fixtures at an explicit epoch nonce.
+/// A [`NodeView`] over the borrowed fixtures in the prototype epoch of an
+/// explicit nonce.
 pub(crate) fn view_with_nonce<'a>(
     subs: &'a BTreeSet<TopicId>,
     cands: &'a BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
@@ -91,7 +95,8 @@ pub(crate) fn view_with_nonce<'a>(
         candidates: cands,
         upstream: no_links(),
         downstream: down,
-        epoch_nonce,
+        epoch: EpochContext::prototype(epoch_nonce),
+        profile: Profile::Prototype,
         admitted_counts: no_admissions(),
     }
 }
@@ -117,7 +122,8 @@ pub(crate) fn view_with_admitted<'a>(
         candidates: cands,
         upstream: no_links(),
         downstream: down,
-        epoch_nonce: 0,
+        epoch: EpochContext::prototype(0),
+        profile: Profile::Prototype,
         admitted_counts: admitted,
     }
 }
@@ -136,7 +142,82 @@ pub(crate) fn view_with_upstream<'a>(
         candidates: cands,
         upstream: up,
         downstream: down,
-        epoch_nonce: 0,
+        epoch: EpochContext::prototype(0),
+        profile: Profile::Prototype,
         admitted_counts: no_admissions(),
+    }
+}
+
+/// A [`NodeView`] for the node `self_id` under an explicit profile and epoch,
+/// with no links held and no admission spent: the fixture of the tests that
+/// leave the prototype profile.
+pub(crate) fn view_under<'a>(
+    profile: Profile,
+    epoch: EpochContext,
+    self_id: &'a PeerId,
+    subs: &'a BTreeSet<TopicId>,
+    cands: &'a BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
+) -> NodeView<'a> {
+    view_under_with_admitted(profile, epoch, self_id, subs, cands, no_admissions())
+}
+
+/// [`view_under`] with an explicit admissions-count map: what a symmetric
+/// acceptance instance's budget is spent against.
+pub(crate) fn view_under_with_admitted<'a>(
+    profile: Profile,
+    epoch: EpochContext,
+    self_id: &'a PeerId,
+    subs: &'a BTreeSet<TopicId>,
+    cands: &'a BTreeMap<TopicId, Arc<BTreeSet<PeerId>>>,
+    admitted: &'a BTreeMap<(TopicId, LinkKind), usize>,
+) -> NodeView<'a> {
+    NodeView {
+        subscriptions: subs,
+        self_id,
+        candidates: cands,
+        upstream: no_links(),
+        downstream: no_links(),
+        epoch,
+        profile,
+        admitted_counts: admitted,
+    }
+}
+
+/// A CIP profile, over a fixed deployment.
+pub(crate) fn cip_profile() -> Profile {
+    Profile::Cip(CipProfile {
+        deployment: DeploymentId::from_script_hash([7; DeploymentId::LEN]),
+    })
+}
+
+/// The 32-byte key of the numbered node of a CIP-profile fixture: its first
+/// two bytes spell `n`, so the nodes sort by their number.
+pub(crate) fn cip_key(n: u16) -> [u8; 32] {
+    let mut bytes = [0xc0; 32];
+    bytes[..2].copy_from_slice(&n.to_be_bytes());
+    bytes
+}
+
+/// The identity of the numbered node of a CIP-profile fixture.
+pub(crate) fn cip_peer(n: u16) -> PeerId {
+    PeerId::new(PublicKey::new(cip_key(n).to_vec()))
+}
+
+/// The stored membership of `topic` with the nodes `0..members` on it.
+pub(crate) fn cip_members(
+    topic: &TopicId,
+    members: u16,
+) -> BTreeMap<TopicId, Arc<BTreeSet<PeerId>>> {
+    BTreeMap::from([(
+        topic.clone(),
+        Arc::new((0..members).map(cip_peer).collect()),
+    )])
+}
+
+/// A CIP-profile epoch: its index and its 32 bytes of randomness.
+pub(crate) fn cip_epoch(index: u64, randomness: &[u8; 32]) -> EpochContext {
+    EpochContext {
+        index: EpochIndex::new(index),
+        randomness: EpochRandomness::from_bytes(randomness).expect("32 bytes"),
     }
 }

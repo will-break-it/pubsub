@@ -350,6 +350,7 @@ fn alias_ping_m5(alias: &str, t: &TopicId, n: u64) -> Message {
     let scheme = MockCryptoScheme::with_seed([0u8; 32]);
     let signer = scheme.signer(scheme.keypair_from_alias(alias).private);
     let plain = pubsub_node::PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic: t.clone(),
         publisher_id: PublisherId::new(signer.public_key()),
         parent_hash: None,

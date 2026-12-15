@@ -1,0 +1,16 @@
+[
+  {
+    "networkmagic": "2",
+    "networkid": "Testnet",
+    "epochlength": "86400",
+    "slotlength": "1",
+    "maxlovelacesupply": "45000000000000000",
+    "systemstart": 1666656000,
+    "activeslotcoeff": "0.05",
+    "slotsperkesperiod": "129600",
+    "maxkesrevolutions": "62",
+    "securityparam": "432",
+    "updatequorum": "5",
+    "alonzogenesis": "{\"lovelacePerUTxOWord\":34482}"
+  }
+]

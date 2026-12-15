@@ -1,10 +1,15 @@
 # pubsub-node
 
-Rust implementation of the Cardano PubSub node — the reference prototype behind the experiments in [CIP-0201](../docs/cip/README.md). It runs the protocol-core state machine deterministically (prototype node and simulator share the same pure transitions), configures the five evaluated dissemination models, and drives the experiment sweeps. The protocol design itself lives in the parent repo under `docs/` and `formal_spec/`.
+Rust implementation of the Cardano PubSub node: the reference implementation of [CIP-0201](../docs/cip/README.md), and the prototype behind its experiments. It runs the protocol-core state machine deterministically (prototype node and simulator share the same pure transitions), configures the five evaluated dissemination models, and drives the experiment sweeps. The protocol design itself lives in the parent repo under `docs/` and `formal_spec/`.
 
 ## Status
 
-Reference implementation of the protocol core and the experiment driver. Signing is a mock scheme and both registries are held in memory (rule-by-rule correspondence in [cip-correspondence](docs/cip-correspondence.md)); the on-chain components remain to be implemented. The spec-driven feature list lives in [`specs/`](specs/).
+The node has two protocol profiles, chosen at construction.
+
+- **The CIP profile** is the reference implementation of CIP-0201 (feature 018). Keys are Ed25519, and a publisher may also sign with SLH-DSA-SHA2-128s in a build with the `pq-signatures` feature. The registries and each epoch's randomness are read from a chain: a local devnet, or an indexer in a build with the `indexer` feature. The node speaks the CIP's link handshake over TCP, recovers missing messages from its peers, and runs as a process with a local interface. How it meets each MUST of the CIP is in [`correspondence.md`](specs/018-cip-reference-node/correspondence.md), and what it found missing or ambiguous in the CIP is in [`cip-feedback.md`](docs/cip-feedback.md). The contracts are not written: what the node asks of them is in [`contract-requirements.md`](docs/contract-requirements.md).
+- **The prototype profile** is the one the experiments run. Signing is a mock scheme and both registries are held in memory; its rule-by-rule correspondence, at an earlier commit, is in [`cip-correspondence.md`](docs/cip-correspondence.md).
+
+To run nodes, read [`running-a-devnet.md`](docs/running-a-devnet.md), [`configuration.md`](docs/configuration.md) and [`local-interface.md`](docs/local-interface.md). The spec-driven feature list lives in [`specs/`](specs/).
 
 ## For contributors
 

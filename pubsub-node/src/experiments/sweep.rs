@@ -107,7 +107,7 @@ pub fn expand_experiments(description: &SweepDescription) -> Vec<ExperimentParam
             size: resolved.size,
             adversarial: resolved.adversarial,
             churn_count: resolved.churn_count,
-            topic: description.topic.as_str().to_string(),
+            topic: description.topic.to_string(),
             honest_strategies: resolved.honest_strategies,
             adversarial_strategies: resolved.adversarial_strategies,
             publishes_per_run: resolved.publishes_per_run,

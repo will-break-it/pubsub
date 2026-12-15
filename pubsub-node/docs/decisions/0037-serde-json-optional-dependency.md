@@ -1,6 +1,6 @@
 # ADR 0037: `serde_json` as an optional feature-tied dependency
 
-**Status**: Accepted
+**Status**: Accepted. **Superseded in part by ADR 0060**: `serde_json` is a dependency of every build, because the local interface speaks JSON; the `experiments` feature is kept and no longer enables it. What this record says of the crate's features and of the bytes the experiments write stands.
 **Date**: 2026-07-19
 **Feature**: 016-experiments-framework
 **Source**: `specs/016-experiments-framework/research.md` R4

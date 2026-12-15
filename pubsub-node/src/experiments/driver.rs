@@ -396,6 +396,7 @@ impl Driver {
         let scheme = MockCryptoScheme::with_seed([0u8; 32]);
         let signer = scheme.signer(participant.key_pair().private.clone());
         let plain = PlainMessage {
+            scheme: crate::SignatureScheme::Ed25519,
             topic: self.population.topic().clone(),
             publisher_id: PublisherId::new(participant.key_pair().public.clone()),
             parent_hash: None,
@@ -475,6 +476,19 @@ impl Driver {
                     });
                 }
                 Effect::Misbehaved { .. } => outcome.severed += 1,
+                // The application's notifications are the CIP profile's;
+                // the cores an experiment drives are in the prototype
+                // profile and emit none. The answer to a request to
+                // publish is returned for the two events that ask for
+                // one; the driver publishes through `Event::Publish`,
+                // which asks for none.
+                // The experiments sign under Ed25519 alone, in the
+                // transition: nothing is signed off the core.
+                Effect::Notify(_)
+                | Effect::PublishOutcome { .. }
+                | Effect::Persist(_)
+                | Effect::Sign { .. }
+                | Effect::KeepEpoch(_) => {}
             }
         }
     }

@@ -7,13 +7,23 @@
 //! parameters and define no associated types — implementations are stored
 //! behind `Arc<dyn Verifier>` on a node.
 //!
-//! Concrete implementations live in [`mock`]. The mock pair mirrors the shape
-//! of real asymmetric crypto without imposing its security properties; real
-//! authenticity arrives in a later feature.
+//! Two implementations live here. [`mock`] is the prototype profile's pair:
+//! it mirrors the shape of asymmetric crypto without its security properties,
+//! and the experiments run on it. [`ed25519`] is the CIP profile's pair:
+//! Ed25519 signing with strict verification, and the parser through which
+//! untrusted bytes become a public key.
+//!
+//! [`keyfile`] reads and writes the files a key is kept in. It performs file
+//! I/O and belongs to the shell: nothing in the node's core calls it.
 
 use std::fmt;
 
+pub mod ed25519;
+pub mod keyfile;
 pub mod mock;
+pub mod scheme;
+#[cfg(feature = "pq-signatures")]
+pub mod slh_dsa;
 
 /// Write `bytes` to `f` as a contiguous lowercase hex string.
 fn write_lower_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
@@ -47,6 +57,25 @@ impl PublicKey {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// The key as the 32 bytes of an Ed25519 public key: `Some` iff the key
+    /// is exactly 32 bytes long.
+    ///
+    /// The length is all this checks. Whether the bytes are a valid key is
+    /// decided where they enter, by
+    /// [`parse_public_key`](ed25519::parse_public_key).
+    #[must_use]
+    pub fn ed25519_bytes(&self) -> Option<&[u8; 32]> {
+        self.0.as_slice().try_into().ok()
+    }
+
+    /// The key's display form, Bech32 under `pubsub`: `Some` iff the key is
+    /// exactly 32 bytes long. [`Display`](fmt::Display) stays lowercase hex.
+    #[must_use]
+    pub fn to_bech32(&self) -> Option<String> {
+        self.ed25519_bytes()
+            .map(crate::cip::bech32::encode_public_key)
     }
 }
 
@@ -123,7 +152,11 @@ impl fmt::Display for Signature {
 /// A fixed-width 32-byte content hash.
 ///
 /// `Display` renders the 32 bytes as 64 lowercase hex characters.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+///
+/// `Ord`/`PartialOrd` order by the bytes, the first byte the most
+/// significant. The order holds hashes in ordered collections and carries no
+/// protocol meaning.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MessageHash([u8; 32]);
 
 impl MessageHash {
@@ -214,16 +247,44 @@ pub enum VerifyError {
     Invalid,
 }
 
+/// The verifier of each scheme beside Ed25519 this build verifies under:
+/// SLH-DSA-SHA2-128s with the cargo feature `pq-signatures`, none
+/// without it. What a node of the runtime is given.
+#[must_use]
+pub fn built_scheme_verifiers() -> Vec<(scheme::SignatureScheme, std::sync::Arc<dyn Verifier>)> {
+    #[cfg(feature = "pq-signatures")]
+    {
+        vec![(
+            scheme::SignatureScheme::SlhDsaSha2_128s,
+            std::sync::Arc::new(slh_dsa::SlhDsaVerifier),
+        )]
+    }
+    #[cfg(not(feature = "pq-signatures"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Produces signatures over arbitrary byte slices.
 ///
 /// Implementations are thread-shareable (`Send + Sync`) and define no
-/// associated types per ADR 0009.
+/// associated types per ADR 0009. `sign` does not panic: an Ed25519
+/// signer signs on the node's own task, where a panic stops the node. A
+/// signer of another scheme signs on a thread of its own, and one that
+/// panics there is refused as the node starts, or its publication is
+/// refused (`signing_failed`).
 pub trait Signer: Send + Sync {
     /// Return the public key matching this signer's secret.
     fn public_key(&self) -> PublicKey;
 
     /// Sign `msg`, returning the signature. Infallible.
     fn sign(&self, msg: &[u8]) -> Signature;
+
+    /// The scheme the signer signs under. Ed25519 unless the signer says
+    /// otherwise: every signer of a node identity is Ed25519.
+    fn scheme(&self) -> scheme::SignatureScheme {
+        scheme::SignatureScheme::Ed25519
+    }
 }
 
 /// Verifies signatures against a public key and message.
@@ -239,11 +300,63 @@ pub trait Verifier: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::PrivateKey;
+    use proptest::prelude::*;
+
+    use super::{MessageHash, PrivateKey, PublicKey};
+
+    const KEY_1: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+    #[test]
+    fn a_32_byte_key_has_ed25519_bytes_and_a_bech32_form() {
+        let bytes = hex::decode(KEY_1).expect("hex");
+        let key = PublicKey::new(bytes.clone());
+        assert_eq!(key.ed25519_bytes().map(|b| b.to_vec()), Some(bytes));
+        assert_eq!(
+            key.to_bech32().as_deref(),
+            Some("pubsub16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq473kx7"),
+        );
+        // `Display` is unchanged: hex.
+        assert_eq!(key.to_string(), KEY_1);
+    }
+
+    #[test]
+    fn a_key_of_another_length_has_neither() {
+        for len in [0, 1, 31, 33, 39, 64] {
+            let key = PublicKey::new(vec![7; len]);
+            assert_eq!(key.ed25519_bytes(), None, "{len}");
+            assert_eq!(key.to_bech32(), None, "{len}");
+        }
+    }
 
     #[test]
     fn private_key_debug_redacts_bytes() {
         let key = PrivateKey::new(vec![1, 2, 3]);
         assert_eq!(format!("{key:?}"), "PrivateKey([REDACTED])");
+    }
+
+    // The order holds hashes in ordered collections; it is the order of the
+    // bytes, the first byte the most significant.
+    #[test]
+    fn message_hashes_order_as_their_bytes_first_byte_first() {
+        let mut low = [0u8; 32];
+        low[31] = 0xff;
+        let mut high = [0u8; 32];
+        high[0] = 0x01;
+        assert!(MessageHash::new(low) < MessageHash::new(high));
+        assert!(MessageHash::ZERO < MessageHash::new(low));
+    }
+
+    proptest! {
+        #[test]
+        fn two_message_hashes_compare_as_their_byte_arrays(
+            a in any::<[u8; 32]>(),
+            b in any::<[u8; 32]>(),
+        ) {
+            prop_assert_eq!(MessageHash::new(a).cmp(&MessageHash::new(b)), a.cmp(&b));
+            prop_assert_eq!(
+                MessageHash::new(a).partial_cmp(&MessageHash::new(b)),
+                Some(a.cmp(&b))
+            );
+        }
     }
 }

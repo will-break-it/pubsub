@@ -8,6 +8,8 @@ This roadmap is a meta-spec, not a contract. Features may be re-shuffled, droppe
 
 **Feature numbers are identifiers, not an implementation order.** The list below is roughly dependency-ordered, but the numbers are stable IDs: a feature may be built out of sequence and its `specs/NNN-<short-name>/` directory keeps its ID even when taken early. **In progress as of 2026-06-08, in parallel and ahead of the intervening entries:** **004** (node event-loop refactor + connection model) and **008** (mock topic registry). Their shared boundary — the node event queue — is specified in [`event-loop-and-registry-contract.md`](./event-loop-and-registry-contract.md), which both features' specs cite.
 
+**Status 2026-12-11: feature 018, the CIP reference implementation, is built** (`specs/018-cip-reference-node/`, work packages WP01 to WP43, ADRs 0049 to 0066). It adds a second protocol profile beside the prototype's: Ed25519 keys, the CIP's encodings, the link handshake under the gate, epochs read from a chain (a devnet, or an indexer behind the `indexer` feature), the TCP transport, recovery, a runtime with its commands and local interface, publisher signature schemes (SLH-DSA behind `pq-signatures`) and an opt-in frozen-snapshot mode. What it implements of each CIP MUST is in `specs/018-cip-reference-node/correspondence.md`; the gaps it found in the CIP are in `docs/cip-feedback.md`; what is still open is N-043 in `IMPLEMENTATION_NOTES.md`. The feature list below is the prototype's and predates 018.
+
 ---
 
 ## 1. Architectural anchors

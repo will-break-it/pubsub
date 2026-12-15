@@ -132,9 +132,9 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-// The trait is async for I/O-backed registries; this in-memory
-// implementation completes synchronously under its mutex.
-#[allow(clippy::unused_async_trait_impl)]
+// The trait is async for I/O-backed registries; this implementation is
+// synchronous under its mutex. `unknown_lints`: the lint is new in clippy 1.98.
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl TopicRegistry for InMemoryTopicRegistry {
     async fn watch(&self) -> Result<(TopicSnapshot, TopicRegistryWatch), TopicRegistryError> {
         let (tx, rx) = unbounded_channel();
@@ -156,8 +156,8 @@ impl TopicRegistry for InMemoryTopicRegistry {
     }
 }
 
-// Synchronous under the mutex, like the registry impl above.
-#[allow(clippy::unused_async_trait_impl)]
+// Synchronous under the mutex and `unknown_lints`, as on the impl above.
+#[allow(unknown_lints, clippy::unused_async_trait_impl)]
 impl TopicRegistryControl for InMemoryTopicRegistry {
     async fn set_topic(
         &self,
@@ -401,10 +401,10 @@ mod tests {
         assert_eq!(snapshot_topics(&snapshot), expected);
         // weather has two publishers; sports + chat are open (empty).
         for (t, publishers) in &snapshot {
-            match t.as_str() {
-                "weather" => assert_eq!(publishers.len(), 2),
-                "sports" | "chat" => assert!(publishers.is_empty()),
-                other => panic!("unexpected topic {other}"),
+            match t.as_bytes() {
+                b"weather" => assert_eq!(publishers.len(), 2),
+                b"sports" | b"chat" => assert!(publishers.is_empty()),
+                _ => panic!("unexpected topic {t}"),
             }
         }
     }

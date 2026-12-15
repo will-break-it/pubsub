@@ -1,0 +1,12 @@
+{"ok":true,"id":1,"protocol":1,"version":"0.1.0","node_id":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","node_id_bech32":"pubsub1pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9qd0xlcf","session":"0011223344556677","profile_digest":"d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1","cursor":23}
+{"ok":true,"sequence":3,"hash":"9999999999999999999999999999999999999999999999999999999999999999","forwarded_to":2,"duplicate":false}
+{"ok":true,"id":"p","sequence":3,"hash":"9999999999999999999999999999999999999999999999999999999999999999","forwarded_to":0,"duplicate":true}
+{"ok":true,"id":4,"cursor":17}
+{"ok":true}
+{"ok":true,"gaps":[{"first":4,"last":6,"declared":true,"unrecoverable":null},{"first":9,"last":9,"declared":false,"unrecoverable":"no_peer_had_it"}]}
+{"ok":true,"evidence":null}
+{"ok":true,"evidence":{"first_hex":"8601","second_hex":"8602"}}
+{"ok":true,"id":5,"messages":["8601","8602"],"next":12}
+{"ok":true,"messages":[],"next":null}
+{"ok":false,"id":2,"code":"catch_up_pending","message":"the node does not know the last message of this stream yet; ask again after the next `catch_up_completed` of the topic"}
+{"ok":false,"code":"bad_request","message":"the line is not a JSON object"}

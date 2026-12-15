@@ -109,7 +109,6 @@ pub enum SubscriptionRegistryError {
 /// way `Network` is consumed under ADR 0007), not as a trait object; the real
 /// on-chain reader (feature 012) is a second generic impl of exactly this
 /// surface. The write surface is the separate [`SubscriptionRegistryControl`].
-#[allow(async_fn_in_trait)] // mirrors the `Network` trait's v1 allowance (ADR 0007)
 pub trait SubscriptionRegistry: Send + Sync + 'static {
     /// Open the node-keyed membership watch: returns a [`MembershipSnapshot`]
     /// scoped to `node`'s own subscription-list entry, plus a [`MembershipWatch`]

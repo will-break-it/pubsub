@@ -614,7 +614,7 @@ fn classify_miss(
     let all_hostile_or_down = sources.iter().all(|source| {
         population
             .participant(source)
-            .map_or(true, |p| !p.is_up_honest())
+            .is_none_or(|p| !p.is_up_honest())
     });
     if all_hostile_or_down {
         MissCause::AllUpstreamsAdversarialOrDown

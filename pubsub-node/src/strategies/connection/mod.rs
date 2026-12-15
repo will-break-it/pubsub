@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::epoch::EpochIndex;
 use crate::peer::PeerId;
 use crate::strategies::view::NodeView;
 use crate::topic::TopicId;
@@ -43,7 +44,36 @@ pub trait ConnectionStrategy: Send + Sync {
     /// registration-gated effective filter, mirroring the acceptance rule),
     /// the per-topic candidate accessors ([`NodeView::candidates_for`] /
     /// [`NodeView::candidates_len`] — the node's own id excluded at read
-    /// time), and `view.epoch_nonce` (the randomness context for the edge
-    /// predicate).
+    /// time), and `view.epoch` (the randomness context for the edge
+    /// predicate and the pick draw).
     fn expected_links(&self, view: &NodeView<'_>) -> BTreeSet<(PeerId, TopicId)>;
+
+    /// The identity the policy was built for, if it holds one of its own
+    /// and gates an edge or draws its picks with it.
+    ///
+    /// A node of the CIP profile is not built with a policy that answers
+    /// another identity than the node's
+    /// ([`Node::from_parts`](crate::Node::from_parts)). `None` unless a
+    /// policy says otherwise: such a policy reads the node's identity
+    /// from the view alone, or none.
+    fn built_for(&self) -> Option<&PeerId> {
+        None
+    }
+
+    /// Where a node of the CIP profile begins among the peers it holds a
+    /// link with on `topic` when it asks them what they hold: a number no
+    /// other node can predict, for the catch-up round numbered `round` of
+    /// the dissemination epoch `epoch`. The node walks its peers on the
+    /// topic, in the order of their keys, from the peer at this number
+    /// modulo their count.
+    ///
+    /// The number comes from the secret the policy draws its picks with,
+    /// which is why the policy is asked: the secret stays where it is
+    /// held. `None` unless a policy says otherwise: such a policy holds no
+    /// secret, or has no draw for the topic, and its node begins at the
+    /// peer with the lowest key.
+    fn catch_up_offset(&self, topic: &TopicId, epoch: EpochIndex, round: u64) -> Option<u64> {
+        let _ = (topic, epoch, round);
+        None
+    }
 }

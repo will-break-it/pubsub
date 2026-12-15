@@ -95,6 +95,7 @@ async fn bogus_signature_dropped() {
     let kp = scheme.generate_keypair();
 
     let plain = PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic: t1.clone(),
         publisher_id: PublisherId::from(kp.public),
         parent_hash: None,
@@ -131,6 +132,7 @@ async fn publisher_id_mismatched_with_signing_key_dropped() {
 
     // Declare Y as the publisher, but sign with X's key.
     let plain = PlainMessage {
+        scheme: pubsub_node::SignatureScheme::Ed25519,
         topic: t1.clone(),
         publisher_id: PublisherId::from(kp_y.public),
         parent_hash: None,

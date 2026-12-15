@@ -123,7 +123,14 @@ fn handle_request(state: &mut NodeState, emitter: PeerId, topic: TopicId) -> Vec
 /// unsolicited: in the crossing case this node accepted the peer's own
 /// request (inserting both halves) while its dial's acceptance was still in
 /// flight. Only an acceptance matching no upstream entry at all is dropped.
-fn handle_accepted(state: &mut NodeState, emitter: &PeerId, topic: &TopicId) -> Vec<Effect> {
+///
+/// The CIP profile's link handler takes the same step for a verified
+/// `Accepted`, so the function is visible to it.
+pub(in crate::state) fn handle_accepted(
+    state: &mut NodeState,
+    emitter: &PeerId,
+    topic: &TopicId,
+) -> Vec<Effect> {
     let key = LinkKey::new(topic.clone(), emitter.clone(), LinkKind::Relay);
     if state.upstream.contains_key(&key) {
         state.upstream.insert(key.clone(), LinkState::Active);
