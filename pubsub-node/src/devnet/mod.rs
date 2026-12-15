@@ -32,8 +32,9 @@
 //! ```
 //!
 //! [`tx`] builds the registry transactions an operator makes, refusing
-//! what a validator would refuse; [`ledger`] reads the registries back;
-//! [`log_clock`] is the clock of a devnet whose time is its log.
+//! what a validator would refuse; [`ledger`](mod@ledger) reads the
+//! registries back; [`log_clock`] is the clock of a devnet whose time is
+//! its log.
 
 pub mod ledger;
 pub mod log_clock;

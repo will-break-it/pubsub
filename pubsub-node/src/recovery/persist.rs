@@ -1,8 +1,8 @@
 //! Recovery persistence: what a node keeps of its recovery state across a
 //! restart (appendix D, R15, R17 and 2.10; DESIGN 14.9).
 //!
-//! The core says what is to be made durable with
-//! [`Effect::Persist`](crate::state::Effect), one [`PersistOp`] at a time,
+//! The core says what is to be made durable with its `Effect::Persist`,
+//! one [`PersistOp`] at a time,
 //! and the shell hands each to a [`RecoveryPersistence`]. What a store
 //! read back at start-up ([`RestoredRecovery`]) is handed to the core when
 //! the node is built.
@@ -253,11 +253,9 @@ pub trait RecoveryPersistence: Send + 'static {
     fn apply(&mut self, op: PersistOp) -> Result<(), PersistError>;
 
     /// Keep the inputs of an epoch the node installed from the chain, the
-    /// base of frozen epochs after a restart ([`Effect::KeepEpoch`]).
-    /// They are not recovery state and are kept apart from it, if at all:
-    /// by default they are not.
-    ///
-    /// [`Effect::KeepEpoch`]: crate::state::Effect::KeepEpoch
+    /// base of frozen epochs after a restart (the core's
+    /// `Effect::KeepEpoch`). They are not recovery state and are kept apart
+    /// from it, if at all: by default they are not.
     fn keep_epoch(&mut self, _inputs: &crate::epoch::EpochInputs) -> Result<(), PersistError> {
         Ok(())
     }

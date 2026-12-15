@@ -115,7 +115,7 @@ pub fn hash(fields: &MessageFields<'_>, scheme: SignatureScheme) -> [u8; 32] {
 
 /// The deterministic CBOR encoding of a version 2 message. The signature is
 /// written as it is, whatever its length, and so is a `scheme` that has no
-/// version 2: [`decode`] refuses both.
+/// version 2: [`decode_cbor`](super::message::decode_cbor) refuses both.
 #[must_use]
 pub fn encode_cbor(
     fields: &MessageFields<'_>,

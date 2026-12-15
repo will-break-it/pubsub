@@ -77,7 +77,11 @@ struct StartUp {
 ///
 /// # Errors
 ///
-/// As [`supervise`]; and a signal handler that cannot be installed.
+/// A node `only` names that the devnet does not have; a node that does
+/// not start, in which case the nodes started before it are stopped; an
+/// endpoint that cannot be registered; nodes that had to be killed; every
+/// node having stopped by itself; and a signal handler that cannot be
+/// installed.
 pub fn up(
     dir: &Path,
     only: &[u16],
