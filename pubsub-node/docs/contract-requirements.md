@@ -10,10 +10,12 @@ registry. It states
 4. what a transaction has to look like to be read as what it means to be.
 
 It is a proposal. The CIP gives the registry schemas as plain CBOR and
-leaves the datum shapes and the validators to the contracts. The contracts
-in this repository could not be compiled where the reference
-implementation was built, so nothing here has been run against a
-validator. Where a requirement comes from the CIP the section is named;
+leaves the datum shapes and the validators to the contracts. The Aiken
+validators in `contracts/` implement it (C1, C2, P1 to P5, N1 to N6, T1 to
+T4, T7) and are tested against the node's datum fixtures and the CIP's
+vectors; none has run on a ledger yet. `contracts/README.md` states the
+choices this document leaves open: how a validity range becomes slots, the
+asset name of the token, and how a script credential authorises. Where a requirement comes from the CIP the section is named;
 the rest follows from how the reader works (ADR 0054).
 
 It was written with the reader and completed with the rest of the node's

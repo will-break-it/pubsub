@@ -12,21 +12,21 @@ fork-only.**
   merging as *Proposed* is the year-end target.
 - M4 (symmetric links + verifiable gate) is the selected design; the reference
   configuration is k = 10, B = 500(→512), C = 23(→24).
-- On-chain semantics are pinned in ADRs 0045–0048. The Aiken scaffold exists but
-  is not yet compile-verified (toolchain).
+- On-chain semantics are pinned in ADRs 0045–0048 and in
+  `pubsub-node/docs/contract-requirements.md`. The three validators in
+  `contracts/` compile (Aiken v1.1.24, stdlib v4.0.0) and pass their tests;
+  none is deployed.
 
 ## Priority 1 — finish the on-chain side (unblocks "economically viable testnet")
 
-1. **Fix the Aiken toolchain and compile the scaffold.** `contracts/` has
-   `types.ak`, `authorisation.ak`, and three validators; aiken v1.1.21 crashes
-   silently in the current environment, including on a pristine scaffold.
-   Outcome: `plutus.json` builds. See `contracts/README.md`.
-2. **Implement the deferred validator rules** (currently `False` = reject):
-   - `node_registry.claim_allowed` — withdrawal delay + per-epoch fee accounting
-     (ADRs 0047/0048).
-   - `parameter` pending-change state machine — announce / cancel / promote
-     against the slot schedule (ADR 0048).
-   - `authorisation.signed_by` for script credentials.
+1. ~~**Fix the Aiken toolchain and compile the scaffold.**~~ Done
+   2026-12-15: the pin was v1.1.21 against a stdlib that needs v1.1.24.
+2. ~~**Implement the deferred validator rules.**~~ Done 2026-12-15 against
+   `pubsub-node/docs/contract-requirements.md` (C1, C2, P1 to P5, N1 to N6,
+   T1 to T4, T7), with 111 tests. The participation fee of ADR 0047 is not
+   implemented (deposit only, as the reference node assumes). Still to do:
+   deploy to a public testnet and run a node against it, which needs a
+   machine that reaches the testnet and an indexer. See `contracts/README.md`.
 3. **Replace mock crypto with real Ed25519** in `pubsub-node` (`crypto/mock.rs`
    → RFC 8032), and wire the registries to the on-chain counterparts.
 
