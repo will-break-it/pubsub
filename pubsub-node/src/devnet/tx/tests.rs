@@ -282,6 +282,8 @@ fn an_operator_missing_from_the_signers_is_refused() {
     let other = [0x77; 28];
     let datum = NodeDatum {
         node_id: stranger.public_key_bytes(),
+        pq_root: None,
+        seq: 0,
         operator: Credential::Key(other),
         topics: BTreeSet::from([world.topic("t0")]),
         endpoints: Vec::new(),

@@ -1,5 +1,10 @@
+use aiken/cbor
+use aiken/primitive/bytearray
 use cardano/transaction.{OutputReference}
-use pubsub/cip.{proof_holds, proof_preimage, topic_id}
+use pubsub/cip.{
+  event, proof_holds, proof_preimage, topic_event_tag, topic_id, topic_id_v2,
+}
+use pubsub/types.{NoCosigner, PqAuthority, PqKey, SomePqKey}
 
 // ---- vectors -----------------------------------------------------------------
 
@@ -39,4 +44,41 @@ test a_proof_for_another_operator_does_not_hold() {
     #"e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafa",
     vector_proof,
   )
+}
+
+// A version 2 identifier, shared with the node's tests
+// (`pubsub-node/src/cip/topic_id.rs`): the seed 00..01#0 and the authority
+// C2 [ C0 [4, 00{16} 11{16}], C1 [C0 [4, 22{32}]], C0 [], ab{28} ].
+test the_version_2_topic_identifier_vector() {
+  let authority = PqAuthority {
+    signing: PqKey {
+      alg_id: 4,
+      key: #"0000000000000000000000000000000011111111111111111111111111111111",
+    },
+    recovery: SomePqKey {
+      pq_key: PqKey {
+        alg_id: 4,
+        key: #"2222222222222222222222222222222222222222222222222222222222222222",
+      },
+    },
+    cosigner: NoCosigner,
+    verifier: #"abababababababababababababababababababababababababababab",
+  }
+  let seed = OutputReference {
+    transaction_id: #"0000000000000000000000000000000000000000000000000000000000000001",
+    output_index: 0,
+  }
+  and {
+    cbor.serialise(authority) == #"d87b9fd8799f0458200000000000000000000000000000000011111111111111111111111111111111ffd87a9fd8799f0458202222222222222222222222222222222222222222222222222222222222222222ffffd87980581cababababababababababababababababababababababababababababff",
+    topic_id_v2(seed, authority) == #"4fa991a2bfca88cb7c50d314330e700a532ea6a911bd767c60f7d85ebb530e71",
+  }
+}
+
+test an_event_has_its_fixed_length() {
+  let zero28 = #"00000000000000000000000000000000000000000000000000000000"
+  let zero32 = #"0000000000000000000000000000000000000000000000000000000000000000"
+  // 4 + 21 + 28 + 32 + 8 + 1 + 8 + 32 + 32
+  bytearray.length(
+    event(topic_event_tag, zero28, zero32, 1, 1, 0, zero32, zero32),
+  ) == 166
 }

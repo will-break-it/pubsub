@@ -57,9 +57,9 @@ pub use address_book::AddressBook;
 pub use cross_check::CrossChecked;
 pub use datum::{
     decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
-    Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr, NodeDatum,
-    NodeEntryState, ParametersDatum, PendingChange, PublisherEntry, TopicDatum, TopicEntryState,
-    MAX_ENDPOINTS,
+    Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HandOver, HostAddr,
+    NodeDatum, NodeEntryState, ParametersDatum, PendingChange, PqRoot, PublisherEntry,
+    TopicAuthority, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
 };
 pub use devnet::{
     devnet_tx_hash, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability, Held,

@@ -3,15 +3,16 @@
 //// into a validator.
 
 use aiken/interval.{Finite, Interval, IntervalBound, PositiveInfinity}
-use cardano/address.{Address, VerificationKey, from_script}
+use cardano/address.{Address, Script, VerificationKey, from_script}
 use cardano/assets
 use cardano/transaction.{
-  InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
+  InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, Withdraw,
 }
 use pubsub/registry.{parameter_token}
 use pubsub/types.{
-  Active, Authorised, Endpoint, HostName, LedgerEpochNonce, Live, NoChange,
-  NodeRegistration, Open, Parameters, Registries, SlotClock, TopicRegistration,
+  Active, Authorised, Endpoint, HostName, KeyAuthority, LedgerEpochNonce, Live,
+  NoChange, NoCosigner, NoProposal, NoRoot, NodeRegistration, Open, Parameters,
+  PqAuthority, PqKey, Registries, SlotClock, SomePqKey, TopicRegistration,
 }
 
 /// One slot a second from POSIX time 0.
@@ -90,15 +91,42 @@ pub const node_entry =
     registered_epoch: 3,
     state: Active,
     proof,
+    pq_root: NoRoot,
+    seq: 0,
   }
 
 pub const topic_entry =
   TopicRegistration {
     topic_id: topic_a,
-    owner: VerificationKey(owner),
+    authority: KeyAuthority(owner),
     policy: Open,
     retention: 2,
     state: Live,
+    pending: NoProposal,
+    seq: 0,
+  }
+
+/// A verifier script, and two SLH-DSA keys for a post-quantum authority.
+pub const verifier = #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+pub const signing_key =
+  PqKey {
+    alg_id: 4,
+    key: #"4444444444444444444444444444444444444444444444444444444444444444",
+  }
+
+pub const recovery_key =
+  PqKey {
+    alg_id: 4,
+    key: #"6666666666666666666666666666666666666666666666666666666666666666",
+  }
+
+pub const pq_authority =
+  PqAuthority {
+    signing: signing_key,
+    recovery: SomePqKey(recovery_key),
+    cosigner: NoCosigner,
+    verifier,
   }
 
 pub fn reference(n: Int) -> OutputReference {
@@ -125,12 +153,22 @@ pub fn parameter_output(p: Parameters) -> Output {
   }
 }
 
+/// A node entry's output, with its guard token.
 pub fn node_output(entry: NodeRegistration) -> Output {
-  output_at(node_hash, deposit, entry)
+  let output = output_at(node_hash, deposit, entry)
+  Output {
+    ..output,
+    value: assets.add(output.value, node_hash, entry.node_id, 1),
+  }
 }
 
+/// A topic entry's output, with its guard token.
 pub fn topic_output(entry: TopicRegistration) -> Output {
-  output_at(topic_hash, 2000000, entry)
+  let output = output_at(topic_hash, 2000000, entry)
+  Output {
+    ..output,
+    value: assets.add(output.value, topic_hash, entry.topic_id, 1),
+  }
 }
 
 /// A wallet's output, to pay fees from.
@@ -180,6 +218,63 @@ pub fn spending(
   Transaction {
     ..transaction.placeholder,
     inputs: [Input { output_reference: reference(0), output: spent }, fuel(0)],
+    reference_inputs: [
+      Input {
+        output_reference: reference(99),
+        output: parameter_output(parameters),
+      },
+    ],
+    outputs,
+    extra_signatories: signers,
+    validity_range: range,
+  }
+}
+
+/// The latest upper bound tests allow an event: far after every range.
+pub const not_after = 100000000
+
+/// The fee wallet's address, a refund address for removals and claims.
+pub const wallet =
+  Address {
+    payment_credential: VerificationKey(operator),
+    stake_credential: None,
+  }
+
+/// `self` with the zero withdrawal that runs `script`.
+pub fn with_withdrawal(self: Transaction, script: ByteArray) -> Transaction {
+  let empty: Data = #""
+  Transaction {
+    ..self,
+    withdrawals: [Pair(Script(script), 0), ..self.withdrawals],
+    redeemers: [Pair(Withdraw(Script(script)), empty), ..self.redeemers],
+  }
+}
+
+/// `self` minting `quantity` of `policy.name`.
+pub fn minting(
+  self: Transaction,
+  policy: ByteArray,
+  name: ByteArray,
+  quantity: Int,
+) -> Transaction {
+  Transaction { ..self, mint: assets.add(self.mint, policy, name, quantity) }
+}
+
+/// `self` with `output` added.
+pub fn paying(self: Transaction, output: Output) -> Transaction {
+  Transaction { ..self, outputs: [output, ..self.outputs] }
+}
+
+/// A transaction that creates `outputs`, spending only the fee wallet's
+/// output and reading the parameter output.
+pub fn creating(
+  outputs: List<Output>,
+  signers: List<ByteArray>,
+  range: Interval,
+) -> Transaction {
+  Transaction {
+    ..transaction.placeholder,
+    inputs: [fuel(0)],
     reference_inputs: [
       Input {
         output_reference: reference(99),

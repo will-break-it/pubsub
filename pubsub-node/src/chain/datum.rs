@@ -39,19 +39,39 @@
 //! Endpoint          = C0 [ C0 [name: Bytes] | C1 [B4] | C2 [B16] , port: I ]
 //!                     ; name: 1 to 255 bytes of ASCII letters, digits, '-' and '.'; port 1 to 65535
 //!
+//! PqKey             = C0 [ 4, key: B32 ]                 ; SLH-DSA-SHA2-128s: PK.seed ‖ PK.root
+//!
 //! NodeRegistration  = C0 [ node_id: B32, operator: Credential, topics: List<B32>   ; at least one
 //!                        , endpoints: List<Endpoint>, deposit: I, registered_epoch: I
 //!                        , C0 []  |  C1 [ claimable_from: I ]                      ; active | withdrawing
-//!                        , proof: B64 ]
+//!                        , proof: B64
+//!                        , C0 []  |  C1 [ PqKey, verifier: B28 ]                   ; post-quantum root
+//!                        , seq: I ]
 //!
 //! PublisherEntry    = C0 [ alg_id: I, key: Bytes ]
 //!                     ; alg_id 0 Ed25519, 4 SLH-DSA-SHA2-128s; a key of 32 bytes for both
 //!
-//! TopicRegistration = C0 [ topic_id: B32, owner: Credential
-//!                        , C0 []  |  C1 [ List<PublisherEntry> ]                   ; open | restricted
+//! Authority         = C0 [B28]                           ; a verification key, as a Credential
+//!                   | C1 [B28]                           ; a script, as a Credential
+//!                   | C2 [ signing: PqKey
+//!                        , C0 []  |  C1 [ PqKey ]        ; recovery key
+//!                        , C0 []  |  C1 [ B28 ]          ; classical co-signer
+//!                        , verifier: B28 ]               ; post-quantum authority
+//!
+//! TopicRegistration = C0 [ topic_id: B32, authority: Authority
+//!                        , C0 []  |  C1 [ List<PublisherEntry>, quorum: I ]        ; open | restricted
+//!                                                ; quorum at least 1
 //!                        , retention: I          ; at least 1
-//!                        , C0 []  |  C1 [ ends_at: I ] ]                           ; live | ending
+//!                        , C0 []  |  C1 [ ends_at: I ]                             ; live | ending
+//!                        , C0 []  |  C1 [ Authority, expires: I ]                  ; pending hand-over
+//!                        , seq: I ]
 //! ```
+//!
+//! The post-quantum fields (`pq_root`, `seq`, the `C2` authority, the
+//! pending hand-over and the quorum) are those of feature 019's design,
+//! version 2. They are read and kept; the events that change them are
+//! verified on chain by the registries' verifier script, and in the node by
+//! work package PQ04, which is not yet built.
 //!
 //! The CIP gives the registry schemas as plain CBOR and leaves the datum
 //! shapes to the contracts; these layouts are the reference implementation's
@@ -197,6 +217,17 @@ pub enum NodeEntryState {
     },
 }
 
+/// A post-quantum root key over a node entry: the key, SLH-DSA-SHA2-128s
+/// (`PK.seed ‖ PK.root`), and the script that checks its node events on
+/// chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PqRoot {
+    /// The root key.
+    pub key: [u8; 32],
+    /// The hash of the verifier script.
+    pub verifier: Hash28,
+}
+
 /// A node registry entry's datum.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeDatum {
@@ -219,6 +250,11 @@ pub struct NodeDatum {
     /// The registration proof: a signature by the node's identity key. Not
     /// verified here.
     pub proof: [u8; 64],
+    /// The post-quantum root key guarding the entry, if it has one.
+    pub pq_root: Option<PqRoot>,
+    /// The entry's sequence number: 0 at registration, one more with each
+    /// change.
+    pub seq: u64,
 }
 
 /// Who may publish on a topic, as the datum states it.
@@ -333,19 +369,89 @@ pub enum TopicEntryState {
     },
 }
 
+/// Who may change a topic entry (feature 019, DESIGN, "Topic authority").
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TopicAuthority {
+    /// A Cardano verification key, by its hash. Encoded as a
+    /// [`Credential::Key`].
+    Key(Hash28),
+    /// A script, by its hash. Encoded as a [`Credential::Script`].
+    Script(Hash28),
+    /// A post-quantum authority: every change is an event signed with
+    /// SLH-DSA-SHA2-128s.
+    PostQuantum {
+        /// The signing key.
+        signing: [u8; 32],
+        /// The recovery key, which alone may replace the authority.
+        recovery: Option<[u8; 32]>,
+        /// A Cardano key hash that must also sign every change.
+        cosigner: Option<Hash28>,
+        /// The hash of the verifier script that checks events on chain.
+        verifier: Hash28,
+    },
+}
+
+impl TopicAuthority {
+    /// The classical credential this authority is, if it is one.
+    #[must_use]
+    pub fn credential(&self) -> Option<Credential> {
+        match self {
+            Self::Key(hash) => Some(Credential::Key(*hash)),
+            Self::Script(hash) => Some(Credential::Script(*hash)),
+            Self::PostQuantum { .. } => None,
+        }
+    }
+
+    /// The authority of a classical credential.
+    #[must_use]
+    pub fn of(credential: Credential) -> Self {
+        match credential {
+            Credential::Key(hash) => Self::Key(hash),
+            Credential::Script(hash) => Self::Script(hash),
+        }
+    }
+
+    /// `BLAKE2b-256` of the authority's `serialiseData` encoding: what a
+    /// version 2 topic identifier binds.
+    #[must_use]
+    pub fn hash(&self) -> [u8; 32] {
+        use blake2::digest::consts::U32;
+        use blake2::{Blake2b, Digest};
+        Blake2b::<U32>::digest(plutus_data::serialise_data(&authority_to_data(self))).into()
+    }
+}
+
+/// A hand-over the authority proposed and the new authority has not yet
+/// accepted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HandOver {
+    /// The proposed authority.
+    pub to: TopicAuthority,
+    /// Until when it may accept, in POSIX milliseconds.
+    pub expires: u64,
+}
+
 /// A topic registry entry's datum.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TopicDatum {
     /// The topic identifier.
     pub topic_id: [u8; 32],
     /// Who may change the publication policy or end the topic.
-    pub owner: Credential,
+    pub authority: TopicAuthority,
     /// Who may publish.
     pub policy: DatumPolicy,
+    /// How many distinct publishers make a quorum: 1 for an open policy and
+    /// for an ordinary restricted one, more for a quorum topic.
+    pub quorum: u64,
     /// For how many complete epochs a message is retained, at least 1.
     pub retention: u64,
     /// Whether the topic is live or ending.
     pub state: TopicEntryState,
+    /// A hand-over awaiting acceptance, if there is one.
+    pub pending: Option<HandOver>,
+    /// The entry's sequence number: 0 at creation, one more with each
+    /// change.
+    pub seq: u64,
 }
 
 /// Decodes the parameter output's datum from untrusted bytes.
@@ -580,7 +686,7 @@ fn beacon_from(data: &PlutusData) -> Result<BeaconSource, DatumError> {
 }
 
 fn node_from(data: &PlutusData) -> Result<NodeDatum, DatumError> {
-    let [node_id, operator, topics, endpoints, deposit, registered_epoch, state, proof] =
+    let [node_id, operator, topics, endpoints, deposit, registered_epoch, state, proof, pq_root, seq] =
         record(data, "node registration")?;
     let node_id = fixed(node_id, "node identity")?;
     let operator = credential_from(operator, "operator")?;
@@ -602,7 +708,78 @@ fn node_from(data: &PlutusData) -> Result<NodeDatum, DatumError> {
         registered_epoch: EpochIndex::new(unsigned(registered_epoch, "registered epoch")?),
         state: node_state_from(state)?,
         proof: fixed(proof, "registration proof")?,
+        pq_root: maybe(pq_root, "post-quantum root", |fields| {
+            let [key, verifier] = arity(fields, "post-quantum root")?;
+            Ok(PqRoot {
+                key: pq_key_from(key)?,
+                verifier: fixed(verifier, "root verifier")?,
+            })
+        })?,
+        seq: unsigned(seq, "sequence number")?,
     })
+}
+
+/// `C0 []` for none, `C1 [..]` for the value `some` reads from the fields.
+fn maybe<T>(
+    data: &PlutusData,
+    what: &'static str,
+    some: impl FnOnce(&[PlutusData]) -> Result<T, DatumError>,
+) -> Result<Option<T>, DatumError> {
+    match constr(data, what)? {
+        (0, fields) => {
+            let [] = arity(fields, what)?;
+            Ok(None)
+        }
+        (1, fields) => some(fields).map(Some),
+        (found, _) => Err(DatumError::Constructor { what, found }),
+    }
+}
+
+/// A post-quantum key, `C0 [4, B32]`: SLH-DSA-SHA2-128s is the one scheme
+/// an authority, recovery or root key may use (FR-010).
+fn pq_key_from(data: &PlutusData) -> Result<[u8; 32], DatumError> {
+    let what = "post-quantum key";
+    let [alg_id, key] = record(data, what)?;
+    if unsigned(alg_id, "post-quantum scheme")?
+        != u64::from(SignatureScheme::SlhDsaSha2_128s.alg_id())
+    {
+        return Err(DatumError::Invalid {
+            what: "post-quantum scheme",
+        });
+    }
+    fixed(key, what)
+}
+
+fn topic_authority_from(
+    data: &PlutusData,
+    what: &'static str,
+) -> Result<TopicAuthority, DatumError> {
+    match constr(data, what)? {
+        (0, fields) => {
+            let [hash] = arity(fields, what)?;
+            Ok(TopicAuthority::Key(fixed(hash, what)?))
+        }
+        (1, fields) => {
+            let [hash] = arity(fields, what)?;
+            Ok(TopicAuthority::Script(fixed(hash, what)?))
+        }
+        (2, fields) => {
+            let [signing, recovery, cosigner, verifier] = arity(fields, what)?;
+            Ok(TopicAuthority::PostQuantum {
+                signing: pq_key_from(signing)?,
+                recovery: maybe(recovery, "recovery key", |fields| {
+                    let [key] = arity(fields, "recovery key")?;
+                    pq_key_from(key)
+                })?,
+                cosigner: maybe(cosigner, "co-signer", |fields| {
+                    let [hash] = arity(fields, "co-signer")?;
+                    fixed(hash, "co-signer")
+                })?,
+                verifier: fixed(verifier, "verifier")?,
+            })
+        }
+        (found, _) => Err(DatumError::Constructor { what, found }),
+    }
 }
 
 /// The endpoint an element of the endpoint list is, or `None` if it is not
@@ -654,30 +831,45 @@ fn node_state_from(data: &PlutusData) -> Result<NodeEntryState, DatumError> {
 }
 
 fn topic_from(data: &PlutusData) -> Result<TopicDatum, DatumError> {
-    let [topic_id, owner, policy, retention, state] = record(data, "topic registration")?;
+    let [topic_id, authority, policy, retention, state, pending, seq] =
+        record(data, "topic registration")?;
+    let (policy, quorum) = policy_from(policy)?;
     Ok(TopicDatum {
         topic_id: fixed(topic_id, "topic identifier")?,
-        owner: credential_from(owner, "owner")?,
-        policy: policy_from(policy)?,
+        authority: topic_authority_from(authority, "authority")?,
+        policy,
+        quorum,
         retention: at_least_one(retention, "retention")?,
         state: topic_state_from(state)?,
+        pending: maybe(pending, "pending hand-over", |fields| {
+            let [to, expires] = arity(fields, "pending hand-over")?;
+            Ok(HandOver {
+                to: topic_authority_from(to, "proposed authority")?,
+                expires: unsigned(expires, "hand-over expiry")?,
+            })
+        })?,
+        seq: unsigned(seq, "sequence number")?,
     })
 }
 
-fn policy_from(data: &PlutusData) -> Result<DatumPolicy, DatumError> {
+/// The policy and its quorum: 1 for an open policy.
+fn policy_from(data: &PlutusData) -> Result<(DatumPolicy, u64), DatumError> {
     let what = "publication policy";
     match constr(data, what)? {
         (0, fields) => {
             let [] = arity(fields, what)?;
-            Ok(DatumPolicy::Open)
+            Ok((DatumPolicy::Open, 1))
         }
         (1, fields) => {
-            let [publishers] = arity(fields, what)?;
-            Ok(DatumPolicy::Restricted(
-                list(publishers, "publishers")?
-                    .iter()
-                    .map(publisher_entry_from)
-                    .collect::<Result<_, _>>()?,
+            let [publishers, quorum] = arity(fields, what)?;
+            Ok((
+                DatumPolicy::Restricted(
+                    list(publishers, "publishers")?
+                        .iter()
+                        .map(publisher_entry_from)
+                        .collect::<Result<_, _>>()?,
+                ),
+                at_least_one(quorum, "quorum")?,
             ))
         }
         (found, _) => Err(DatumError::Constructor { what, found }),
@@ -815,8 +1007,50 @@ fn node_to_data(datum: &NodeDatum) -> PlutusData {
             int(datum.registered_epoch.get()),
             state,
             bytes(&datum.proof),
+            match &datum.pq_root {
+                None => PlutusData::Constr(0, vec![]),
+                Some(root) => {
+                    PlutusData::Constr(1, vec![pq_key_to_data(&root.key), bytes(&root.verifier)])
+                }
+            },
+            int(datum.seq),
         ],
     )
+}
+
+fn pq_key_to_data(key: &[u8; 32]) -> PlutusData {
+    PlutusData::Constr(
+        0,
+        vec![
+            int(u64::from(SignatureScheme::SlhDsaSha2_128s.alg_id())),
+            bytes(key),
+        ],
+    )
+}
+
+fn authority_to_data(authority: &TopicAuthority) -> PlutusData {
+    let optional = |value: Option<PlutusData>| match value {
+        None => PlutusData::Constr(0, vec![]),
+        Some(value) => PlutusData::Constr(1, vec![value]),
+    };
+    match authority {
+        TopicAuthority::Key(hash) => PlutusData::Constr(0, vec![bytes(hash)]),
+        TopicAuthority::Script(hash) => PlutusData::Constr(1, vec![bytes(hash)]),
+        TopicAuthority::PostQuantum {
+            signing,
+            recovery,
+            cosigner,
+            verifier,
+        } => PlutusData::Constr(
+            2,
+            vec![
+                pq_key_to_data(signing),
+                optional(recovery.as_ref().map(pq_key_to_data)),
+                optional(cosigner.as_ref().map(|hash| bytes(hash))),
+                bytes(verifier),
+            ],
+        ),
+    }
 }
 
 fn topic_to_data(datum: &TopicDatum) -> PlutusData {
@@ -824,12 +1058,17 @@ fn topic_to_data(datum: &TopicDatum) -> PlutusData {
         DatumPolicy::Open => PlutusData::Constr(0, vec![]),
         DatumPolicy::Restricted(publishers) => PlutusData::Constr(
             1,
-            vec![PlutusData::List(
-                publishers
-                    .iter()
-                    .map(|entry| PlutusData::Constr(0, vec![int(entry.alg_id), bytes(&entry.key)]))
-                    .collect(),
-            )],
+            vec![
+                PlutusData::List(
+                    publishers
+                        .iter()
+                        .map(|entry| {
+                            PlutusData::Constr(0, vec![int(entry.alg_id), bytes(&entry.key)])
+                        })
+                        .collect(),
+                ),
+                int(datum.quorum),
+            ],
         ),
     };
     let state = match datum.state {
@@ -840,10 +1079,18 @@ fn topic_to_data(datum: &TopicDatum) -> PlutusData {
         0,
         vec![
             bytes(&datum.topic_id),
-            credential_to_data(&datum.owner),
+            authority_to_data(&datum.authority),
             policy,
             int(datum.retention),
             state,
+            match &datum.pending {
+                None => PlutusData::Constr(0, vec![]),
+                Some(hand_over) => PlutusData::Constr(
+                    1,
+                    vec![authority_to_data(&hand_over.to), int(hand_over.expires)],
+                ),
+            },
+            int(datum.seq),
         ],
     )
 }
@@ -860,9 +1107,9 @@ mod tests {
     use super::super::plutus_data::{self, CborFault};
     use super::{
         decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
-        Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HostAddr,
-        NodeDatum, NodeEntryState, ParametersDatum, PendingChange, PublisherEntry, TopicDatum,
-        TopicEntryState, MAX_ENDPOINTS,
+        Authority, BeaconSource, Credential, DatumError, DatumPolicy, Endpoint, HandOver, HostAddr,
+        NodeDatum, NodeEntryState, ParametersDatum, PendingChange, PqRoot, PublisherEntry,
+        TopicAuthority, TopicDatum, TopicEntryState, MAX_ENDPOINTS,
     };
     use crate::chain::types::Slot;
     use crate::crypto::scheme::SignatureScheme;
@@ -920,8 +1167,8 @@ mod tests {
         "198700",
     ];
 
-    const NODE_ITEMS: [&str; 13] = [
-        "d87988",
+    const NODE_ITEMS: [&str; 15] = [
+        "d8798a",
         "5820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         "d87981581cdddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
         "82",
@@ -935,27 +1182,33 @@ mod tests {
         "d87980",
         "5840eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\
          eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "d87980",
+        "00",
     ];
 
-    const TOPIC_ITEMS: [&str; 6] = [
-        "d87985",
+    const TOPIC_ITEMS: [&str; 8] = [
+        "d87987",
         "58200101010101010101010101010101010101010101010101010101010101010101",
         "d87981581cdddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "d87a8182d879820058200909090909090909090909090909090909090909090909090909090909090909\
-         d879820458200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "d87a8282d879820058200909090909090909090909090909090909090909090909090909090909090909\
+         d879820458200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a01",
         "02",
         "d87a8109",
+        "d87980",
+        "00",
     ];
 
     /// The same topic as the ledger writes it: every array indefinite.
-    const TOPIC_INDEFINITE_ITEMS: [&str; 7] = [
+    const TOPIC_INDEFINITE_ITEMS: [&str; 9] = [
         "d8799f",
         "58200101010101010101010101010101010101010101010101010101010101010101",
         "d8799f581cddddddddddddddddddddddddddddddddddddddddddddddddddddddddff",
         "d87a9f9fd8799f0058200909090909090909090909090909090909090909090909090909090909090909ff\
-         d8799f0458200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affffff",
+         d8799f0458200a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affff01ff",
         "02",
         "d87a9f09ff",
+        "d87980",
+        "00",
         "ff",
     ];
 
@@ -991,6 +1244,8 @@ mod tests {
         }
         NodeDatum {
             node_id,
+            pq_root: None,
+            seq: 0,
             operator: Credential::Key([0xdd; 28]),
             topics: BTreeSet::from([[0x01; 32], [0x02; 32]]),
             endpoints: vec![
@@ -1013,7 +1268,10 @@ mod tests {
     fn topic_value() -> TopicDatum {
         TopicDatum {
             topic_id: [0x01; 32],
-            owner: Credential::Key([0xdd; 28]),
+            authority: crate::chain::TopicAuthority::of(Credential::Key([0xdd; 28])),
+            quorum: 1,
+            pending: None,
+            seq: 0,
             policy: DatumPolicy::Restricted(vec![
                 PublisherEntry::ed25519([0x09; 32]),
                 PublisherEntry::new(SignatureScheme::SlhDsaSha2_128s, [0x0a; 32]),
@@ -1221,7 +1479,7 @@ mod tests {
     }
 
     /// Every integer field: where it is and what an error calls it.
-    const INTEGERS: [(Datum, &[usize], &str); 20] = [
+    const INTEGERS: [(Datum, &[usize], &str); 23] = [
         (Datum::Parameters, &[1], "epoch length"),
         (Datum::Parameters, &[2], "anchor epoch"),
         (Datum::Parameters, &[3], "anchor slot"),
@@ -1237,8 +1495,11 @@ mod tests {
         (Datum::Parameters, &[10, 3], "stabilisation window"),
         (Datum::Node, &[4], "deposit"),
         (Datum::Node, &[5], "registered epoch"),
+        (Datum::Node, &[9], "sequence number"),
         (Datum::WithdrawingNode, &[6, 0], "claimable epoch"),
         (Datum::Topic, &[3], "retention"),
+        (Datum::Topic, &[2, 1], "quorum"),
+        (Datum::Topic, &[6], "sequence number"),
         (Datum::Topic, &[4, 0], "end epoch"),
         (Datum::Topic, &[2, 0, 0, 0], "publisher scheme"),
         (Datum::Topic, &[2, 0, 1, 0], "publisher scheme"),
@@ -1257,26 +1518,28 @@ mod tests {
         (Datum::Node, &[2, 1], "topic", 32),
         (Datum::Node, &[7], "registration proof", 64),
         (Datum::Topic, &[0], "topic identifier", 32),
-        (Datum::Topic, &[1, 0], "owner", 28),
+        (Datum::Topic, &[1, 0], "authority", 28),
     ];
 
     /// Every place that holds a constructor: what an error calls it, how
     /// many constructors the layout has there, and how many fields the one
     /// the fixture uses has.
-    const CONSTRUCTORS: [(Datum, &[usize], &str, u64, usize); 16] = [
+    const CONSTRUCTORS: [(Datum, &[usize], &str, u64, usize); 18] = [
         (Datum::Parameters, &[], "parameters", 1, 11),
         (Datum::Parameters, &[0], "registries", 1, 2),
         (Datum::Parameters, &[4], "pending change", 2, 2),
         (Datum::Parameters, &[5], "authority", 2, 1),
         (Datum::Parameters, &[5, 0], "authority credential", 2, 1),
         (Datum::Parameters, &[10], "beacon", 2, 4),
-        (Datum::Node, &[], "node registration", 1, 8),
+        (Datum::Node, &[], "node registration", 1, 10),
         (Datum::Node, &[1], "operator", 2, 1),
         (Datum::Node, &[6], "entry state", 2, 0),
+        (Datum::Node, &[8], "post-quantum root", 2, 0),
         (Datum::WithdrawingNode, &[6], "entry state", 2, 1),
-        (Datum::Topic, &[], "topic registration", 1, 5),
-        (Datum::Topic, &[1], "owner", 2, 1),
-        (Datum::Topic, &[2], "publication policy", 2, 1),
+        (Datum::Topic, &[], "topic registration", 1, 7),
+        (Datum::Topic, &[1], "authority", 3, 1),
+        (Datum::Topic, &[2], "publication policy", 2, 2),
+        (Datum::Topic, &[5], "pending hand-over", 2, 0),
         (Datum::Topic, &[4], "topic state", 2, 1),
         (Datum::Topic, &[2, 0, 0], "publisher entry", 1, 2),
         (Datum::Topic, &[2, 0, 1], "publisher entry", 1, 2),
@@ -1471,7 +1734,7 @@ mod tests {
         );
         assert_eq!(
             under(Datum::Topic, &[2], 0),
-            arity("publication policy", 0, 1)
+            arity("publication policy", 0, 2)
         );
         assert_eq!(under(Datum::Topic, &[4], 0), arity("topic state", 0, 1));
     }
@@ -1518,27 +1781,27 @@ mod tests {
         };
         assert_eq!(
             Datum::Parameters.check(&bytes_of(NODE)),
-            arity("parameters", 11, 8)
+            arity("parameters", 11, 10)
         );
         assert_eq!(
             Datum::Parameters.check(&bytes_of(TOPIC)),
-            arity("parameters", 11, 5)
+            arity("parameters", 11, 7)
         );
         assert_eq!(
             Datum::Node.check(&bytes_of(PARAMETERS)),
-            arity("node registration", 8, 11)
+            arity("node registration", 10, 11)
         );
         assert_eq!(
             Datum::Node.check(&bytes_of(TOPIC)),
-            arity("node registration", 8, 5)
+            arity("node registration", 10, 7)
         );
         assert_eq!(
             Datum::Topic.check(&bytes_of(PARAMETERS)),
-            arity("topic registration", 5, 11)
+            arity("topic registration", 7, 11)
         );
         assert_eq!(
             Datum::Topic.check(&bytes_of(NODE)),
-            arity("topic registration", 5, 8)
+            arity("topic registration", 7, 10)
         );
     }
 
@@ -1612,8 +1875,8 @@ mod tests {
 
         // The topic registration as the plain array of the schema.
         let mut items = TOPIC_ITEMS.to_vec();
-        assert_eq!(items[0], "d87985");
-        items[0] = "85";
+        assert_eq!(items[0], "d87987");
+        items[0] = "87";
         assert_eq!(
             check(Datum::Topic, &items),
             Err(DatumError::Kind {
@@ -1734,7 +1997,7 @@ mod tests {
     /// Zero is a value like any other where the layout sets no minimum.
     #[test]
     fn zero_is_accepted_where_no_minimum_is_set() {
-        let free: [(Datum, &[usize]); 10] = [
+        let free: [(Datum, &[usize]); 12] = [
             (Datum::Parameters, &[3]),
             (Datum::Parameters, &[7]),
             (Datum::Parameters, &[8]),
@@ -1745,10 +2008,185 @@ mod tests {
             (Datum::Node, &[5]),
             (Datum::WithdrawingNode, &[6, 0]),
             (Datum::Topic, &[4, 0]),
+            (Datum::Node, &[9]),
+            (Datum::Topic, &[6]),
         ];
         for (datum, path) in free {
             assert_eq!(datum.put(path, Int(0)), Ok(()), "{datum:?} {path:?}");
         }
+    }
+
+    // ---- the post-quantum fields (feature 019) -----------------------------
+
+    fn pq_key(byte: u8) -> PlutusData {
+        Constr(0, vec![Int(4), Bytes(vec![byte; 32])])
+    }
+
+    /// The authority the contracts' and the node's version 2 vectors use.
+    fn vector_authority() -> PlutusData {
+        let mut signing = vec![0; 16];
+        signing.extend_from_slice(&[0x11; 16]);
+        Constr(
+            2,
+            vec![
+                Constr(0, vec![Int(4), Bytes(signing)]),
+                Constr(1, vec![pq_key(0x22)]),
+                Constr(0, vec![]),
+                Bytes(vec![0xab; 28]),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_post_quantum_topic_reads_with_every_field() {
+        let topic = Datum::Topic.with(&[], |root| {
+            *at(root, &[1]) = Constr(
+                2,
+                vec![
+                    pq_key(0x31),
+                    Constr(1, vec![pq_key(0x32)]),
+                    Constr(1, vec![Bytes(vec![0x33; 28])]),
+                    Bytes(vec![0x34; 28]),
+                ],
+            );
+            *at(root, &[2, 1]) = Int(2);
+            *at(root, &[5]) = Constr(
+                1,
+                vec![
+                    Constr(0, vec![Bytes(vec![0x35; 28])]),
+                    Int(1_700_000_000_000),
+                ],
+            );
+            *at(root, &[6]) = Int(7);
+        });
+        assert_eq!(topic, Ok(()));
+        let mut tree = Datum::Topic.tree();
+        *at(&mut tree, &[1]) = Constr(
+            2,
+            vec![
+                pq_key(0x31),
+                Constr(1, vec![pq_key(0x32)]),
+                Constr(1, vec![Bytes(vec![0x33; 28])]),
+                Bytes(vec![0x34; 28]),
+            ],
+        );
+        *at(&mut tree, &[2, 1]) = Int(2);
+        *at(&mut tree, &[5]) = Constr(
+            1,
+            vec![
+                Constr(0, vec![Bytes(vec![0x35; 28])]),
+                Int(1_700_000_000_000),
+            ],
+        );
+        *at(&mut tree, &[6]) = Int(7);
+        let decoded = decode_topic(&plutus_data::encode(&tree)).expect("decodes");
+        assert_eq!(
+            decoded.authority,
+            TopicAuthority::PostQuantum {
+                signing: [0x31; 32],
+                recovery: Some([0x32; 32]),
+                cosigner: Some([0x33; 28]),
+                verifier: [0x34; 28],
+            }
+        );
+        assert_eq!(decoded.quorum, 2);
+        assert_eq!(
+            decoded.pending,
+            Some(HandOver {
+                to: TopicAuthority::Key([0x35; 28]),
+                expires: 1_700_000_000_000,
+            })
+        );
+        assert_eq!(decoded.seq, 7);
+        assert_eq!(encode_topic(&decoded), plutus_data::encode(&tree));
+        assert_eq!(decoded.authority.credential(), None);
+    }
+
+    #[test]
+    fn a_post_quantum_key_is_slh_dsa_of_32_bytes() {
+        for (key, what) in [
+            (
+                Constr(0, vec![Int(0), Bytes(vec![1; 32])]),
+                "post-quantum scheme",
+            ),
+            (
+                Constr(0, vec![Int(5), Bytes(vec![1; 32])]),
+                "post-quantum scheme",
+            ),
+        ] {
+            let mut tree = Datum::Topic.tree();
+            *at(&mut tree, &[1]) = Constr(
+                2,
+                vec![
+                    key,
+                    Constr(0, vec![]),
+                    Constr(0, vec![]),
+                    Bytes(vec![0; 28]),
+                ],
+            );
+            assert_eq!(
+                decode_topic(&plutus_data::encode(&tree)),
+                Err(DatumError::Invalid { what })
+            );
+        }
+        let mut tree = Datum::Topic.tree();
+        *at(&mut tree, &[1]) = Constr(
+            2,
+            vec![
+                Constr(0, vec![Int(4), Bytes(vec![1; 31])]),
+                Constr(0, vec![]),
+                Constr(0, vec![]),
+                Bytes(vec![0; 28]),
+            ],
+        );
+        assert_eq!(
+            decode_topic(&plutus_data::encode(&tree)),
+            Err(DatumError::Length {
+                what: "post-quantum key",
+                expected: 32,
+                found: 31
+            })
+        );
+    }
+
+    #[test]
+    fn a_node_with_a_post_quantum_root() {
+        let mut tree = Datum::Node.tree();
+        *at(&mut tree, &[8]) = Constr(1, vec![pq_key(0x41), Bytes(vec![0x42; 28])]);
+        *at(&mut tree, &[9]) = Int(3);
+        let node = decode_node(&plutus_data::encode(&tree)).expect("decodes");
+        assert_eq!(
+            node.pq_root,
+            Some(PqRoot {
+                key: [0x41; 32],
+                verifier: [0x42; 28],
+            })
+        );
+        assert_eq!(node.seq, 3);
+        assert_eq!(encode_node(&node), plutus_data::encode(&tree));
+    }
+
+    /// The authority hash of the version 2 vector, which the contracts
+    /// compute on chain with `serialiseData`
+    /// (`contracts/lib/pubsub/preimage.ak`, `topic_id_v2_vector`).
+    #[test]
+    fn the_authority_hash_is_over_the_serialise_data_encoding() {
+        let bytes = plutus_data::serialise_data(&vector_authority());
+        assert_eq!(
+            hex::encode(&bytes),
+            "d87b9fd8799f0458200000000000000000000000000000000011111111111111111111111111111111ff\
+             d87a9fd8799f0458202222222222222222222222222222222222222222222222222222222222222222ffff\
+             d87980581cababababababababababababababababababababababababababababff",
+        );
+        let mut tree = Datum::Topic.tree();
+        *at(&mut tree, &[1]) = vector_authority();
+        let authority = decode_topic(&plutus_data::encode(&tree))
+            .expect("decodes")
+            .authority;
+        assert_eq!(
+            hex::encode(authority.hash()),
+            "eb07f1dffea51128080d163d154a64b38ef52aa20545d5328674c9bb97ce5a77",
+        );
     }
 
     // ---- the alternatives the fixtures do not use --------------------------
@@ -1918,7 +2356,7 @@ mod tests {
         assert_eq!(DatumPolicy::Open.publishers(), None);
 
         // A restricted policy with no key is a policy: it authorises nobody.
-        let nobody = topic_with(&[2], Constr(1, vec![List(vec![])]));
+        let nobody = topic_with(&[2], Constr(1, vec![List(vec![]), Int(1)]));
         assert_eq!(
             nobody.map(|topic| topic.policy),
             Ok(DatumPolicy::Restricted(Vec::new())),
@@ -2513,6 +2951,8 @@ mod tests {
                 |(node_id, operator, topics, endpoints, deposit, registered, state, proof)| {
                     NodeDatum {
                         node_id,
+                        pq_root: None,
+                        seq: 0,
                         operator,
                         topics,
                         endpoints,
@@ -2556,7 +2996,10 @@ mod tests {
         )
             .prop_map(|(topic_id, owner, policy, retention, state)| TopicDatum {
                 topic_id,
-                owner,
+                authority: crate::chain::TopicAuthority::of(owner),
+                quorum: 1,
+                pending: None,
+                seq: 0,
                 policy,
                 retention,
                 state,

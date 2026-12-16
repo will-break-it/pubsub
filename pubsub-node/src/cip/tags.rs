@@ -46,6 +46,9 @@ tags! {
     pub const REGISTER_V1: &[u8] = b"pubsub/register/v1";
     /// The topic identifier derivation.
     pub const TOPIC_V1: &[u8] = b"pubsub/topic/v1";
+    /// The topic identifier derivation for a topic with a post-quantum
+    /// authority, which binds the authority (feature 019).
+    pub const TOPIC_V2: &[u8] = b"pubsub/topic/v2";
     /// The session handshake transcript.
     pub const SESSION_V1: &[u8] = b"pubsub/session/v1";
     /// The derivation of a session's frame key.
@@ -103,6 +106,7 @@ mod tests {
         ("LINK_V3", "pubsub/link/v3"),
         ("REGISTER_V1", "pubsub/register/v1"),
         ("TOPIC_V1", "pubsub/topic/v1"),
+        ("TOPIC_V2", "pubsub/topic/v2"),
         ("SESSION_V1", "pubsub/session/v1"),
         ("SESSION_KEY_V1", "pubsub/session/v1/key"),
         ("SESSION_ID_V1", "pubsub/session/v1/id"),

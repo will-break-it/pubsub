@@ -69,6 +69,7 @@ table! {
         parameter_script_hash: String,
         parameter_token: Option<String>,
         network_magic: Option<u32>,
+        creation_guard: Option<bool>,
     }
 }
 

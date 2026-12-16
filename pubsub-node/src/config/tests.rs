@@ -113,6 +113,7 @@ fn devnet_node(dir: &Path) -> NodeConfig {
             parameter_script_hash: SCRIPT_HASH,
             parameter_token: None,
             network_magic: None,
+            creation_guard: false,
         },
         chain: ChainSection::Devnet {
             dir: dir.join("../chain"),
@@ -154,6 +155,7 @@ fn preview_node() -> NodeConfig {
             parameter_script_hash: SCRIPT_HASH,
             parameter_token: Some((TOKEN_POLICY, b"params".to_vec())),
             network_magic: Some(2),
+            creation_guard: true,
         },
         chain: ChainSection::Koios {
             url: "https://preview.koios.rest/api/v1".to_owned(),
@@ -258,6 +260,7 @@ fn every_key(dir: &Path) -> NodeConfig {
             parameter_script_hash: SCRIPT_HASH,
             parameter_token: Some((TOKEN_POLICY, b"params".to_vec())),
             network_magic: None,
+            creation_guard: false,
         },
         chain: ChainSection::Devnet {
             dir: dir.join("chain"),
@@ -455,7 +458,7 @@ fn the_every_key_file_states_every_key_but_those_of_a_cardano_network() {
     assert_eq!(stated(&["node"]), known(RawNode::KEYS, &[]));
     assert_eq!(
         stated(&["deployment"]),
-        known(RawDeployment::KEYS, &["network_magic"])
+        known(RawDeployment::KEYS, &["network_magic", "creation_guard"])
     );
     assert_eq!(
         stated(&["chain"]),
@@ -644,6 +647,32 @@ fn an_indexer_needs_the_network_magic_and_the_token() {
             "{key}: {error}"
         );
     }
+}
+
+#[cfg(feature = "indexer")]
+#[test]
+fn a_cardano_network_counts_only_guarded_entries_unless_told_otherwise() {
+    assert!(accepted(PREVIEW).deployment.creation_guard);
+    let off = with(PREVIEW, &["deployment", "creation_guard"], false);
+    assert!(!accepted(&off).deployment.creation_guard);
+}
+
+#[test]
+fn a_devnet_has_no_creation_guard() {
+    assert!(!accepted(DEVNET).deployment.creation_guard);
+    assert!(
+        !accepted(&with(DEVNET, &["deployment", "creation_guard"], false))
+            .deployment
+            .creation_guard
+    );
+    let error = refused(&with(DEVNET, &["deployment", "creation_guard"], true));
+    assert!(matches!(
+        error,
+        ConfigError::NotAllowedFor {
+            key: "deployment.creation_guard",
+            source_kind: "devnet"
+        }
+    ));
 }
 
 #[test]
@@ -3091,6 +3120,7 @@ fn arb_config() -> impl Strategy<Value = NodeConfig> {
         node,
         any::<[u8; 28]>(),
         arb_network(),
+        any::<bool>(),
         epoch,
         arb_transport(),
         arb_control(),
@@ -3103,6 +3133,7 @@ fn arb_config() -> impl Strategy<Value = NodeConfig> {
                 node,
                 parameter_script_hash,
                 (chain, network_magic, parameter_token, least_depth),
+                guard_off,
                 epoch,
                 transport,
                 control,
@@ -3116,6 +3147,9 @@ fn arb_config() -> impl Strategy<Value = NodeConfig> {
                         parameter_script_hash,
                         parameter_token: parameter_token.clone(),
                         network_magic,
+                        // Only a Cardano network has a creation guard, and
+                        // it counts it unless told otherwise.
+                        creation_guard: network_magic.is_some() && !guard_off,
                     },
                     chain: chain.clone(),
                     epoch: epoch.clone(),
@@ -3183,6 +3217,9 @@ fn render(config: &NodeConfig) -> toml::Table {
     }
     if let Some(magic) = deployment.network_magic {
         put(&["deployment", "network_magic"], int(magic));
+        if !deployment.creation_guard {
+            put(&["deployment", "creation_guard"], false.into());
+        }
     }
 
     match &config.chain {

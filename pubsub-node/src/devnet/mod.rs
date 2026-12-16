@@ -57,7 +57,7 @@ use crate::chain::{
     encode_node, encode_parameters, encode_topic, Authority, BeaconSource, ChainError, ChainSource,
     Credential, DatumPolicy, DevnetChain, DevnetGenesis, DevnetOutput, DevnetTx, Durability,
     Endpoint, Hash28, HostAddr, NodeDatum, NodeEntryState, OutputRef, ParametersDatum, Slot,
-    TopicDatum, TopicEntryState,
+    TopicAuthority, TopicDatum, TopicEntryState,
 };
 use crate::cip::lp::lp_into;
 use crate::cip::{registration, tags, topic_id};
@@ -523,6 +523,7 @@ impl Manifest {
         Ok(crate::chain::DeploymentConfig {
             parameter_script: self.parameter_script()?,
             parameter_token: None,
+            creation_guard: false,
         })
     }
 }
@@ -1044,10 +1045,13 @@ fn genesis(
         let id = topic_id::derive(&fuel);
         let datum = TopicDatum {
             topic_id: id,
-            owner: Credential::Key(operator),
+            authority: TopicAuthority::Key(operator),
             policy,
+            quorum: 1,
             retention: spec.retention,
             state: TopicEntryState::Live,
+            pending: None,
+            seq: 0,
         };
         let used = submit(
             &mut chain,
@@ -1080,6 +1084,8 @@ fn genesis(
             state: NodeEntryState::Active,
             proof: registration::sign_proof(signer, &operator)
                 .ok_or(DevnetError::Key("the node key signs no proof"))?,
+            pq_root: None,
+            seq: 0,
         };
         submit(
             &mut chain,

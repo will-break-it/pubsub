@@ -4133,7 +4133,7 @@ mod tests {
             proof[0] == 1
         }
 
-        fn topic_id(&self, first_input: &OutputRef) -> [u8; 32] {
+        fn topic_id(&self, first_input: &OutputRef, _: &crate::chain::TopicAuthority) -> [u8; 32] {
             topic_id::derive(first_input)
         }
     }
@@ -4352,6 +4352,8 @@ mod tests {
                 Out::Node { key, proven, held } => {
                     let datum = NodeDatum {
                         node_id: [key; 32],
+                        pq_root: None,
+                        seq: 0,
                         operator: Credential::Key(ALICE),
                         topics: BTreeSet::from([[0x71; 32]]),
                         endpoints: Vec::new(),
@@ -4372,7 +4374,10 @@ mod tests {
                             Some(first) if derived => topic_id::derive(&first),
                             _ => [0x7b; 32],
                         },
-                        owner: Credential::Key([0x0e; 28]),
+                        authority: crate::chain::TopicAuthority::Key([0x0e; 28]),
+                        quorum: 1,
+                        pending: None,
+                        seq: 0,
                         policy: if restricted {
                             DatumPolicy::restricted_ed25519([[7; 32]])
                         } else {
@@ -4487,6 +4492,7 @@ mod tests {
         let config = DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: None,
+            creation_guard: false,
         };
         let index = RegistryIndex::new(config, Arc::new(Rules));
         let tip = chain.tip().expect("a tip").height;

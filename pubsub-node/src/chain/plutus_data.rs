@@ -207,8 +207,34 @@ pub fn decode(bytes: &[u8]) -> Result<PlutusData, DatumError> {
 #[must_use]
 pub fn encode(data: &PlutusData) -> Vec<u8> {
     let mut out = Vec::new();
-    write_value(&mut out, data);
+    write_value(&mut out, data, Arrays::Definite);
     out
+}
+
+/// The bytes Plutus's `serialiseData` builtin writes for `data`: as
+/// [`encode`], except that a non-empty list, and a constructor's non-empty
+/// fields, are indefinite arrays (an empty one is `0x80`). Maps stay
+/// definite.
+///
+/// This is the encoding under every hash that a script computes over a
+/// datum and a node recomputes: an authority in a version 2 topic
+/// identifier, and the previous and next datums in an authority event
+/// (feature 019, DESIGN, "Event").
+#[must_use]
+pub fn serialise_data(data: &PlutusData) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_value(&mut out, data, Arrays::IndefiniteUnlessEmpty);
+    out
+}
+
+/// How lists and constructor fields are written.
+#[derive(Clone, Copy)]
+enum Arrays {
+    /// With their length.
+    Definite,
+    /// Indefinite with a break, an empty one as a definite empty array:
+    /// `serialiseData`'s form.
+    IndefiniteUnlessEmpty,
 }
 
 /// The argument of a CBOR head.
@@ -460,7 +486,7 @@ fn write_len_head(out: &mut Vec<u8>, major: u8, len: usize) {
     write_head(out, major, u64::try_from(len).unwrap_or(u64::MAX));
 }
 
-fn write_value(out: &mut Vec<u8>, data: &PlutusData) {
+fn write_value(out: &mut Vec<u8>, data: &PlutusData, arrays: Arrays) {
     match data {
         PlutusData::Constr(index, fields) => {
             match *index {
@@ -472,25 +498,36 @@ fn write_value(out: &mut Vec<u8>, data: &PlutusData) {
                     write_head(out, MAJOR_UNSIGNED, *index);
                 }
             }
-            write_array(out, fields);
+            write_array(out, fields, arrays);
         }
         PlutusData::Int(value) => write_integer(out, *value),
         PlutusData::Bytes(content) => write_bytes(out, content),
-        PlutusData::List(items) => write_array(out, items),
+        PlutusData::List(items) => write_array(out, items, arrays),
         PlutusData::Map(pairs) => {
             write_len_head(out, MAJOR_MAP, pairs.len());
             for (key, value) in pairs {
-                write_value(out, key);
-                write_value(out, value);
+                write_value(out, key, arrays);
+                write_value(out, value, arrays);
             }
         }
     }
 }
 
-fn write_array(out: &mut Vec<u8>, items: &[PlutusData]) {
-    write_len_head(out, MAJOR_ARRAY, items.len());
-    for item in items {
-        write_value(out, item);
+fn write_array(out: &mut Vec<u8>, items: &[PlutusData], arrays: Arrays) {
+    match arrays {
+        Arrays::IndefiniteUnlessEmpty if !items.is_empty() => {
+            out.push(MAJOR_ARRAY << 5 | INFO_INDEFINITE);
+            for item in items {
+                write_value(out, item, arrays);
+            }
+            out.push(BREAK);
+        }
+        _ => {
+            write_len_head(out, MAJOR_ARRAY, items.len());
+            for item in items {
+                write_value(out, item, arrays);
+            }
+        }
     }
 }
 
