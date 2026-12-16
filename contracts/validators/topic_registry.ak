@@ -20,8 +20,8 @@ use pubsub/authorisation.{acts, cosigned, verifier_ran}
 use pubsub/cip
 use pubsub/layout
 use pubsub/registry.{
-  burns_only, closes, continues, first_input, minted, minted_entry,
-  reference_parameters, sole_entry, topic_datum, upper_time,
+  burns_only, closes, continues, first_input, guarded, minted, minted_entry,
+  reference_parameters, sole_entry, stray_closes, topic_datum, upper_time,
 }
 use pubsub/schedule
 use pubsub/testing.{
@@ -70,17 +70,20 @@ validator topic_registry(parameter: ByteArray, clock: SlotClock) {
       when action is {
         // The entry leaves the chain once its end has come, its token is
         // burnt and its value goes where the event says.
-        RemoveTopic { refund } -> {
-          expect Ending { ends_at } = entry.state
-          and {
-            schedule.started(
-              p,
-              ends_at,
-              schedule.earliest_slot(clock, self.validity_range),
-            ),
-            closes(self, input, continuing, hash, entry.topic_id, refund),
+        RemoveTopic { refund } ->
+          if guarded(input.output, hash, entry.topic_id) {
+            expect Ending { ends_at } = entry.state
+            and {
+              schedule.started(
+                p,
+                ends_at,
+                schedule.earliest_slot(clock, self.validity_range),
+              ),
+              closes(self, input, continuing, hash, entry.topic_id, refund),
+            }
+          } else {
+            stray_closes(self, input, continuing, hash, refund)
           }
-        }
         _ -> {
           expect [output] = continuing
           expect Some(next) = topic_datum(output)
@@ -138,9 +141,11 @@ fn authorised(
   self: Transaction,
 ) -> Bool {
   cosigned(entry.authority, self) && when action is {
+    // The new authority acts, and so does its co-signer, so no hand-over
+    // installs a co-signer that has never signed.
     AcceptHandOver -> {
       expect Proposed { to, .. } = entry.pending
-      acts(to, self)
+      acts(to, self) && cosigned(to, self)
     }
     Recover ->
       when entry.authority is {
@@ -216,6 +221,8 @@ fn transition(
         },
         layout.authority(next.authority),
         layout.policy(next.policy, next.authority),
+        // The new co-signer, if any, signs too.
+        cosigned(next.authority, self),
       }
     RemoveTopic { .. } -> False
   }
@@ -374,8 +381,10 @@ test a_quorum_topic_has_no_ed25519_publisher() fail {
 
 test the_owner_is_not_a_publisher() fail {
   let owner_of_key_1 = blake2b_224(key_1)
-  let entry =
-    TopicRegistration { ..topic_entry, authority: KeyAuthority(owner_of_key_1) }
+  let entry = TopicRegistration {
+    ..topic_entry,
+    authority: KeyAuthority(owner_of_key_1),
+  }
   run_on(
     entry,
     SetPolicy,
@@ -473,7 +482,10 @@ const proposal = Proposed { to: KeyAuthority(testing.operator), expires: 5000 }
 
 fn handed_over() -> TopicRegistration {
   next_of(
-    TopicRegistration { ..topic_entry, authority: KeyAuthority(testing.operator) },
+    TopicRegistration {
+      ..topic_entry,
+      authority: KeyAuthority(testing.operator),
+    },
   )
 }
 
@@ -532,11 +544,10 @@ test hand_over_not_accepted_once_expired() fail {
 }
 
 test a_classical_topic_is_handed_to_a_pq_authority() {
-  let proposed =
-    TopicRegistration {
-      ..topic_entry,
-      pending: Proposed { to: pq_authority, expires: 5000 },
-    }
+  let proposed = TopicRegistration {
+    ..topic_entry,
+    pending: Proposed { to: pq_authority, expires: 5000 },
+  }
   spend_with(
     proposed,
     AcceptHandOver,
@@ -551,11 +562,10 @@ test a_classical_topic_is_handed_to_a_pq_authority() {
 }
 
 test a_pq_hand_over_needs_the_new_verifier() fail {
-  let proposed =
-    TopicRegistration {
-      ..topic_entry,
-      pending: Proposed { to: pq_authority, expires: 5000 },
-    }
+  let proposed = TopicRegistration {
+    ..topic_entry,
+    pending: Proposed { to: pq_authority, expires: 5000 },
+  }
   run_on(
     proposed,
     AcceptHandOver,
@@ -563,6 +573,41 @@ test a_pq_hand_over_needs_the_new_verifier() fail {
     [owner],
     slots(0, 1),
   )
+}
+
+fn cosigned_to() {
+  PqAuthority {
+    signing: signing_key,
+    recovery: SomePqKey(recovery_key),
+    cosigner: SomeCosigner(testing.operator),
+    verifier,
+  }
+}
+
+fn accept_cosigned(signers: List<ByteArray>) -> Bool {
+  let proposed = TopicRegistration {
+    ..topic_entry,
+    pending: Proposed { to: cosigned_to(), expires: 5000 },
+  }
+  spend_with(
+    proposed,
+    AcceptHandOver,
+    tx(
+      proposed,
+      [next_of(TopicRegistration { ..topic_entry, authority: cosigned_to() })],
+      signers,
+      slots(0, 1),
+    )
+      |> with_withdrawal(verifier),
+  )
+}
+
+test a_hand_over_needs_the_new_cosigner() fail {
+  accept_cosigned([])
+}
+
+test a_hand_over_with_the_new_cosigner() {
+  accept_cosigned([testing.operator])
 }
 
 test nothing_to_accept_without_a_proposal() fail {
@@ -647,13 +692,12 @@ test pq_change_with_the_cosigner() {
 }
 
 test pq_recovered() {
-  let recovered =
-    PqAuthority {
-      signing: recovery_key,
-      recovery: NoPqKey,
-      cosigner: NoCosigner,
-      verifier,
-    }
+  let recovered = PqAuthority {
+    signing: recovery_key,
+    recovery: NoPqKey,
+    cosigner: NoCosigner,
+    verifier,
+  }
   spend_with(
     pq_entry,
     Recover,
@@ -661,17 +705,35 @@ test pq_recovered() {
   )
 }
 
+fn recover_to_cosigned(signers: List<ByteArray>) -> Bool {
+  spend_with(
+    pq_entry,
+    Recover,
+    pq_tx(
+      [next_of(TopicRegistration { ..pq_entry, authority: cosigned_to() })],
+      signers,
+    ),
+  )
+}
+
+test recovery_needs_the_new_cosigner() fail {
+  recover_to_cosigned([])
+}
+
+test recovery_with_the_new_cosigner() {
+  recover_to_cosigned([testing.operator])
+}
+
 test recovery_needs_a_recovery_key() fail {
-  let entry =
-    TopicRegistration {
-      ..pq_entry,
-      authority: PqAuthority {
-        signing: signing_key,
-        recovery: NoPqKey,
-        cosigner: NoCosigner,
-        verifier,
-      },
-    }
+  let entry = TopicRegistration {
+    ..pq_entry,
+    authority: PqAuthority {
+      signing: signing_key,
+      recovery: NoPqKey,
+      cosigner: NoCosigner,
+      verifier,
+    },
+  }
   spend_with(
     entry,
     Recover,
@@ -684,13 +746,12 @@ test a_key_authority_does_not_recover() fail {
 }
 
 test pq_key_is_slh_dsa() fail {
-  let bad =
-    PqAuthority {
-      signing: PqKey { alg_id: 0, key: signing_key.key },
-      recovery: SomePqKey(recovery_key),
-      cosigner: NoCosigner,
-      verifier,
-    }
+  let bad = PqAuthority {
+    signing: PqKey { alg_id: 0, key: signing_key.key },
+    recovery: SomePqKey(recovery_key),
+    cosigner: NoCosigner,
+    verifier,
+  }
   spend_with(
     pq_entry,
     Recover,
@@ -819,6 +880,36 @@ test removal_burns_the_token() fail {
   remove(ending, [], slots(1500, 1600), 0)
 }
 
+fn remove_stray(signers: List<ByteArray>, refunded: Bool) -> Bool {
+  let self = spending(
+    testing.output_at(topic_hash, 2000000, topic_entry),
+    [],
+    signers,
+    slots(0, 1),
+  )
+  spend_with(
+    topic_entry,
+    RemoveTopic(wallet),
+    if refunded {
+      self |> testing.paying(refund())
+    } else {
+      self
+    },
+  )
+}
+
+test an_output_without_a_token_is_taken_back_by_its_owner() {
+  remove_stray([owner], True)
+}
+
+test an_output_without_a_token_needs_its_owner() fail {
+  remove_stray([], True)
+}
+
+test an_output_without_a_token_is_refunded() fail {
+  remove_stray([owner], False)
+}
+
 test removal_refunds_the_value() fail {
   spend_with(
     ending,
@@ -839,11 +930,7 @@ fn created(authority) -> TopicRegistration {
   }
 }
 
-fn create_with(
-  entry: TopicRegistration,
-  name: ByteArray,
-  quantity: Int,
-) -> Bool {
+fn create_with(entry: TopicRegistration, name: ByteArray, quantity: Int) -> Bool {
   topic_registry.mint(
     parameter_hash,
     testing.clock,
@@ -865,17 +952,18 @@ test a_pq_topic_has_a_version_2_identifier() {
 }
 
 test a_pq_topic_with_a_version_1_identifier_is_refused() fail {
-  let entry =
-    TopicRegistration {
-      ..created(pq_authority),
-      topic_id: cip.topic_id(testing.fuel(0).output_reference),
-    }
+  let entry = TopicRegistration {
+    ..created(pq_authority),
+    topic_id: cip.topic_id(testing.fuel(0).output_reference),
+  }
   create_with(entry, entry.topic_id, 1)
 }
 
 test a_topic_identifier_is_derived() fail {
-  let entry =
-    TopicRegistration { ..created(KeyAuthority(owner)), topic_id: key_1 }
+  let entry = TopicRegistration {
+    ..created(KeyAuthority(owner)),
+    topic_id: key_1,
+  }
   create_with(entry, key_1, 1)
 }
 
@@ -890,23 +978,26 @@ test a_topic_starts_at_sequence_0() fail {
 }
 
 test a_topic_starts_live() fail {
-  let entry =
-    TopicRegistration { ..created(KeyAuthority(owner)), state: Ending(9) }
+  let entry = TopicRegistration {
+    ..created(KeyAuthority(owner)),
+    state: Ending(9),
+  }
   create_with(entry, entry.topic_id, 1)
 }
 
 test a_topic_starts_with_nothing_proposed() fail {
-  let entry =
-    TopicRegistration { ..created(KeyAuthority(owner)), pending: proposal }
+  let entry = TopicRegistration {
+    ..created(KeyAuthority(owner)),
+    pending: proposal,
+  }
   create_with(entry, entry.topic_id, 1)
 }
 
 test a_topic_is_created_with_a_policy_nodes_read_alike() fail {
-  let entry =
-    TopicRegistration {
-      ..created(KeyAuthority(owner)),
-      policy: restricted([key_2, key_1]),
-    }
+  let entry = TopicRegistration {
+    ..created(KeyAuthority(owner)),
+    policy: restricted([key_2, key_1]),
+  }
   create_with(entry, entry.topic_id, 1)
 }
 

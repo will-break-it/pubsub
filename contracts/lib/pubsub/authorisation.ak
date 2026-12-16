@@ -68,15 +68,14 @@ pub fn admitted(admission: Admission, self: Transaction) -> Bool {
   when admission is {
     OpenAdmission -> True
     Admitters { signers, required, opens_at } -> {
-      let opened =
-        when opens_at is {
-          Never -> False
-          OpensAt { at } ->
-            when self.validity_range.lower_bound.bound_type is {
-              Finite(lower) -> lower >= at
-              _ -> False
-            }
-        }
+      let opened = when opens_at is {
+        Never -> False
+        OpensAt { at } ->
+          when self.validity_range.lower_bound.bound_type is {
+            Finite(lower) -> lower >= at
+            _ -> False
+          }
+      }
       opened || list.count(
         list.unique(signers),
         fn(key) { list.has(self.extra_signatories, key) },

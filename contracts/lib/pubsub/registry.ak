@@ -203,6 +203,32 @@ pub fn minted_entry(self: Transaction, own: ByteArray) -> (ByteArray, Output) {
   (name, output)
 }
 
+/// Whether `output` holds its entry's guard token: one `hash.name`.
+pub fn guarded(output: Output, hash: ByteArray, name: ByteArray) -> Bool {
+  assets.quantity_of(output.value, hash, name) == 1
+}
+
+/// Closing an output at a registry that holds no guard token: one paid
+/// there without the creation guard, which is no entry where the guard is
+/// counted. Its owner may take it back at any time, with no continuation,
+/// nothing minted and its lovelace paid to `refund`.
+pub fn stray_closes(
+  self: Transaction,
+  input: Input,
+  continuing: List<Output>,
+  hash: ByteArray,
+  refund: Address,
+) -> Bool {
+  and {
+    continuing == [],
+    minted(self, hash) == [],
+    list.any(
+      self.outputs,
+      fn(o) { pays(o, refund, assets.lovelace_of(input.output.value)) },
+    ),
+  }
+}
+
 /// A guard's `Burn`: only burns under `own`.
 pub fn burns_only(self: Transaction, own: ByteArray) -> Bool {
   list.all(pairs.values(minted(self, own)), fn(q) { q < 0 })

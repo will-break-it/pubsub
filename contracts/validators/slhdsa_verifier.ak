@@ -40,7 +40,9 @@ validator slhdsa_verifier(
   node_registry: ByteArray,
 ) {
   withdraw(signature: ByteArray, _account: Credential, self: Transaction) {
-    let at = fn(hash) { list.filter(self.inputs, fn(i) { at_script(i.output, hash) }) }
+    let at = fn(hash) {
+      list.filter(self.inputs, fn(i) { at_script(i.output, hash) })
+    }
     when (at(topic_registry), at(node_registry)) is {
       ([input], []) ->
         topic_event(parameter, topic_registry, input, signature, self)
@@ -71,8 +73,10 @@ fn datum_of(output: Output) -> Data {
 
 /// The spend redeemer the registry input runs with.
 fn spend_redeemer(self: Transaction, input: Input) -> Data {
-  expect Some(raw) =
-    pairs.get_first(self.redeemers, Spend(input.output_reference))
+  expect Some(raw) = pairs.get_first(
+    self.redeemers,
+    Spend(input.output_reference),
+  )
   raw
 }
 
@@ -86,8 +90,10 @@ fn next_hash(
   when refund is {
     Some(address) -> cip.data_hash(address)
     None -> {
-      expect [output] =
-        list.filter(self.outputs, fn(o) { at_script(o, registry) })
+      expect [output] = list.filter(
+        self.outputs,
+        fn(o) { at_script(o, registry) },
+      )
       cip.data_hash(datum_of(output))
     }
   }
@@ -103,37 +109,36 @@ fn topic_event(
   expect redeemer: TopicRedeemer = spend_redeemer(self, input)
   let current = datum_of(input.output)
   expect entry: TopicRegistration = current
-  let key =
-    when redeemer.action is {
-      // Kind 5: the new signing key, which proves it works. The current
-      // authority may be classical: this is how a topic becomes
-      // post-quantum.
-      AcceptHandOver -> {
-        expect Proposed { to: PqAuthority { signing, .. }, .. } = entry.pending
-        signing
-      }
-      action -> {
-        expect PqAuthority { signing, recovery, .. } = entry.authority
-        when action is {
-          // Kinds 4 and 6: the recovery key when there is one. Without one
-          // the signing key proposes, and nothing recovers.
-          ProposeHandOver | Recover ->
-            when recovery is {
-              SomePqKey { pq_key } -> pq_key
-              NoPqKey -> {
-                expect ProposeHandOver = action
-                signing
-              }
+  let key = when redeemer.action is {
+    // Kind 5: the new signing key, which proves it works. The current
+    // authority may be classical: this is how a topic becomes
+    // post-quantum.
+    AcceptHandOver -> {
+      expect Proposed { to: PqAuthority { signing, .. }, .. } = entry.pending
+      signing
+    }
+    action -> {
+      expect PqAuthority { signing, recovery, .. } = entry.authority
+      when action is {
+        // Kinds 4 and 6: the recovery key when there is one. Without one
+        // the signing key proposes, and nothing recovers.
+        ProposeHandOver |
+        Recover ->
+          when recovery is {
+            SomePqKey { pq_key } -> pq_key
+            NoPqKey -> {
+              expect ProposeHandOver = action
+              signing
             }
-          _ -> signing
-        }
+          }
+        _ -> signing
       }
     }
-  let refund =
-    when redeemer.action is {
-      RemoveTopic { refund } -> Some(refund)
-      _ -> None
-    }
+  }
+  let refund = when redeemer.action is {
+    RemoveTopic { refund } -> Some(refund)
+    _ -> None
+  }
   verify(
     key,
     cip.event(
@@ -161,11 +166,10 @@ fn node_event(
   let current = datum_of(input.output)
   expect entry: NodeRegistration = current
   expect Root { root, .. } = entry.pq_root
-  let refund =
-    when redeemer.action is {
-      Claim { refund } -> Some(refund)
-      _ -> None
-    }
+  let refund = when redeemer.action is {
+    Claim { refund } -> Some(refund)
+    _ -> None
+  }
   verify(
     root,
     cip.event(

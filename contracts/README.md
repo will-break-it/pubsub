@@ -10,7 +10,7 @@ asks of them, against the datum layouts the reference implementation reads.
 
 ## Status
 
-Compiled and tested, not deployed. `aiken check` runs 176 tests: the CIP's
+Compiled and tested, not deployed. `aiken check` runs 185 tests: the CIP's
 and the reference implementation's vectors (topic identifiers of versions 1
 and 2, registration proof, epoch schedule, claim epoch), the node's datum
 fixtures, and every rule below against transactions built in the tests. The
@@ -102,9 +102,13 @@ topic identifier.
   - `RemoveTopic { refund }` (kind 3): from the start of the end epoch, no
     continuation, the token burnt, the value paid to `refund`.
   - `ProposeHandOver` (kind 4), `AcceptHandOver` (kind 5): a hand-over in
-    two steps; the proposed authority accepts before the proposal expires.
+    two steps; the proposed authority, and its co-signer if it has one,
+    accepts before the proposal expires.
   - `Recover` (kind 6): a post-quantum authority with a recovery key
-    replaces itself at once.
+    replaces itself at once; a new co-signer signs too.
+- An output paid to a registry without its guard token is no entry. The
+  owner its datum names may take it back at any time with `RemoveTopic` or
+  `Claim`, with no continuation and nothing minted.
 
 **`slhdsa_verifier(parameter, topic_registry, node_registry)`**, a
 withdraw-zero script whose redeemer is the signature. It finds the

@@ -18,15 +18,16 @@ use pubsub/authorisation.{admitted, key_signed, signed_by, verifier_ran}
 use pubsub/cip
 use pubsub/layout
 use pubsub/registry.{
-  at_script, burns_only, closes, continues, minted, minted_entry, node_datum,
-  reference_parameters, sole_entry, topic_datum, upper_time,
+  at_script, burns_only, closes, continues, guarded, minted, minted_entry,
+  node_datum, reference_parameters, sole_entry, stray_closes, topic_datum,
+  upper_time,
 }
 use pubsub/schedule
 use pubsub/testing.{
   creating, deposit, fuel, minting, node_entry, node_hash, node_output,
   not_after, other_operator, other_proof, output_at, parameter_hash,
-  parameter_output, parameters, reference, signing_key, slots, spending,
-  topic_a, topic_b, topic_entry, topic_hash, topic_output, verifier, wallet,
+  parameter_output, parameters, reference, signing_key, slots, spending, topic_a,
+  topic_b, topic_entry, topic_hash, topic_output, verifier, wallet,
   with_withdrawal,
 }
 use pubsub/types.{
@@ -74,17 +75,20 @@ validator node_registry(
     when redeemer.action is {
       // N5: no continuation, from the start of the claim epoch on; the
       // token is burnt and the value goes where the event says.
-      Claim { refund } -> {
-        expect Withdrawing { claimable_from } = entry.state
-        and {
-          schedule.started(
-            p,
-            claimable_from,
-            schedule.earliest_slot(clock, self.validity_range),
-          ),
-          closes(self, input, continuing, hash, entry.node_id, refund),
+      Claim { refund } ->
+        if guarded(input.output, hash, entry.node_id) {
+          expect Withdrawing { claimable_from } = entry.state
+          and {
+            schedule.started(
+              p,
+              claimable_from,
+              schedule.earliest_slot(clock, self.validity_range),
+            ),
+            closes(self, input, continuing, hash, entry.node_id, refund),
+          }
+        } else {
+          stray_closes(self, input, continuing, hash, refund)
         }
-      }
       action -> {
         expect [output] = continuing
         expect Some(next) = node_datum(output)
@@ -492,7 +496,9 @@ test two_registry_inputs_are_not_spent_together() fail {
       inputs: [
         Input {
           output_reference: reference(1),
-          output: node_output(NodeRegistration { ..node_entry, node_id: topic_b }),
+          output: node_output(
+            NodeRegistration { ..node_entry, node_id: topic_b },
+          ),
         },
         ..tx.inputs
       ],
@@ -590,14 +596,13 @@ test update_lists_a_topic_created_beside_it() {
 }
 
 test update_hands_over_to_a_key_with_a_proof() {
-  let tx =
-    update_to(
-      NodeRegistration {
-        ..node_entry,
-        operator: VerificationKey(other_operator),
-        proof: other_proof,
-      },
-    )
+  let tx = update_to(
+    NodeRegistration {
+      ..node_entry,
+      operator: VerificationKey(other_operator),
+      proof: other_proof,
+    },
+  )
   run(
     UpdateNode,
     Transaction { ..tx, extra_signatories: [operator_key, other_operator] },
@@ -618,10 +623,9 @@ test hand_over_needs_the_new_operator() fail {
 }
 
 test hand_over_needs_a_proof_for_the_new_operator() fail {
-  let tx =
-    update_to(
-      NodeRegistration { ..node_entry, operator: VerificationKey(other_operator) },
-    )
+  let tx = update_to(
+    NodeRegistration { ..node_entry, operator: VerificationKey(other_operator) },
+  )
   run(
     UpdateNode,
     Transaction { ..tx, extra_signatories: [operator_key, other_operator] },
@@ -673,7 +677,10 @@ test update_is_of_the_registry_the_parameters_name() fail {
 // ---- post-quantum root ----
 
 const rooted =
-  NodeRegistration { ..node_entry, pq_root: Root { root: signing_key, verifier } }
+  NodeRegistration {
+    ..node_entry,
+    pq_root: Root { root: signing_key, verifier },
+  }
 
 fn rooted_update(signers: List<ByteArray>) -> Transaction {
   spending(
@@ -748,7 +755,11 @@ test retire_changes_nothing_else() fail {
   run(
     Retire,
     retire_with(
-      NodeRegistration { ..node_entry, topics: [topic_b], state: Withdrawing(5) },
+      NodeRegistration {
+        ..node_entry,
+        topics: [topic_b],
+        state: Withdrawing(5),
+      },
       slots(1250, 1260),
     ),
   )
@@ -849,6 +860,28 @@ test claim_refunds_the_deposit() fail {
   )
 }
 
+fn claim_stray(signers: List<ByteArray>) -> Bool {
+  run_on(
+    node_entry,
+    Claim(wallet),
+    spending(
+      output_at(node_hash, deposit, node_entry),
+      [],
+      signers,
+      slots(0, 1),
+    )
+      |> testing.paying(refund()),
+  )
+}
+
+test an_output_without_a_token_is_taken_back_by_its_operator() {
+  claim_stray([operator_key])
+}
+
+test an_output_without_a_token_needs_its_operator() fail {
+  claim_stray([])
+}
+
 test an_active_entry_is_not_claimed() fail {
   run_on(
     node_entry,
@@ -932,7 +965,11 @@ test registration_not_admitted_by_one_of_three() fail {
 
 test one_admitter_counts_once() fail {
   admit(
-    Admitters { signers: [admitter_1, admitter_1], required: 2, opens_at: Never },
+    Admitters {
+      signers: [admitter_1, admitter_1],
+      required: 2,
+      opens_at: Never,
+    },
     [operator_key, admitter_1],
   )
 }

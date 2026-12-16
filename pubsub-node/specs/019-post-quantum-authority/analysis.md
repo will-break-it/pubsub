@@ -87,6 +87,11 @@ failure:
 - a node registration with 1 of 2 required admitters;
 - a hand-over accepted with a signature by another key.
 
+The unit tests (`aiken check`) add that a hand-over or a recovery to an
+authority with a co-signer needs that co-signer's signature, and that an
+output paid to a registry without its guard token can only be taken back
+by the owner its datum names.
+
 The raw record is [`research/pq01-emulator-results.json`](research/pq01-emulator-results.json). Reproduce with `cd contracts && aiken build && cd emulator && npm ci && node suite.mjs`.
 
 ## What is not covered

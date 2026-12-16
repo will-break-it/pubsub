@@ -4,9 +4,9 @@
 //// reference implementation reads (C1).
 
 use aiken/collection/list
+use aiken/crypto.{blake2b_224}
 use aiken/primitive/bytearray
 use cardano/address.{Credential, Script, VerificationKey}
-use aiken/crypto.{blake2b_224}
 use pubsub/types.{
   Active, Authorised, Authority, Beacon, Change, Deterministic, Ending, Endpoint,
   Host, HostName, Immutable, Ipv4, Ipv6, KeyAuthority, LedgerEpochNonce, Live,
@@ -197,11 +197,10 @@ pub fn policy(p: PublicationPolicy, a: Authority) -> Bool {
   when p is {
     Open -> True
     Restricted { publishers, quorum } -> {
-      let owner =
-        when a is {
-          KeyAuthority { key_hash } -> key_hash
-          _ -> #""
-        }
+      let owner = when a is {
+        KeyAuthority { key_hash } -> key_hash
+        _ -> #""
+      }
       positive(quorum) && entries(publishers, #"", quorum == 1, owner, quorum)
     }
   }

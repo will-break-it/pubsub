@@ -107,8 +107,7 @@ pub const topic_entry =
   }
 
 /// A verifier script, and two SLH-DSA keys for a post-quantum authority.
-pub const verifier =
-  #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+pub const verifier = #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
 pub const signing_key =
   PqKey {
@@ -236,7 +235,10 @@ pub const not_after = 100000000
 
 /// The fee wallet's address, a refund address for removals and claims.
 pub const wallet =
-  Address { payment_credential: VerificationKey(operator), stake_credential: None }
+  Address {
+    payment_credential: VerificationKey(operator),
+    stake_credential: None,
+  }
 
 /// `self` with the zero withdrawal that runs `script`.
 pub fn with_withdrawal(self: Transaction, script: ByteArray) -> Transaction {
@@ -244,10 +246,7 @@ pub fn with_withdrawal(self: Transaction, script: ByteArray) -> Transaction {
   Transaction {
     ..self,
     withdrawals: [Pair(Script(script), 0), ..self.withdrawals],
-    redeemers: [
-      Pair(Withdraw(Script(script)), empty),
-      ..self.redeemers
-    ],
+    redeemers: [Pair(Withdraw(Script(script)), empty), ..self.redeemers],
   }
 }
 
@@ -258,10 +257,7 @@ pub fn minting(
   name: ByteArray,
   quantity: Int,
 ) -> Transaction {
-  Transaction {
-    ..self,
-    mint: assets.add(self.mint, policy, name, quantity),
-  }
+  Transaction { ..self, mint: assets.add(self.mint, policy, name, quantity) }
 }
 
 /// `self` with `output` added.
