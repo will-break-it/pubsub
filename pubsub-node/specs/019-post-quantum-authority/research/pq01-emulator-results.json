@@ -1,7 +1,7 @@
 {
   "scope": "Scalus ledger emulator (phase 1 and phase 2), preview slot clock, mainnet execution limits; no public testnet",
   "scalus": "1.4.1",
-  "aiken": "v1.1.21+42babe5",
+  "aiken": "v1.1.24+bacbeb3",
   "protocolMajorVersion": 11,
   "limits": {
     "memory": "16500000",
@@ -9,19 +9,19 @@
     "bytes": 16384
   },
   "scriptBytes": {
-    "parameter": 3469,
-    "topic_registry": 6328,
-    "node_registry": 6788,
-    "slhdsa_verifier": 4976
+    "parameter": 3781,
+    "topic_registry": 7981,
+    "node_registry": 10052,
+    "slhdsa_verifier": 4943
   },
-  "deployment": "f3229021d513ea7f4d94d886076beebd2ee8f6358f1d59b396fbaa2b",
-  "topicRegistry": "c06ad9272b5279f011e7f14fcb5fd2df81669236f66696b70c9a5219",
-  "nodeRegistry": "54dc42e20ef7b4e3a13b18fcc76c51d3b15b2636165d251567817dea",
-  "verifier": "c7360c6d6c47a167a21a76be8828c3211e9fa197fa386b63b90e68b0",
+  "deployment": "d8c3a334a383b4d745b5f36f6c276debfab549906207e67cd1dcb306",
+  "topicRegistry": "32b201ec9c21b4a29b21ed9e020f265f1e1d46493c5ec538fd10206f",
+  "nodeRegistry": "5021528075d74fbb44b64f3f6f2a26a26e75702318e0e832fce7511e",
+  "verifier": "cdb098eee60b19f26a5a949bc92bfbb15f616d7e1abb2e3e7fa77df2",
   "accepted": [
     "deployment: one-shot parameter token",
     "topic creation, 15 members",
-    "set policy, 16 members, p95 signature (2010 chain steps)",
+    "set policy, 16 members, p95 signature (2025 chain steps)",
     "deployment: one-shot parameter token",
     "topic creation, 15 members",
     "set policy, 16 members, p50 signature (1875 chain steps)",
@@ -30,86 +30,32 @@
     "set policy, 32 members, p95 signature (2010 chain steps)",
     "deployment: one-shot parameter token",
     "topic creation, 63 members",
-    "set policy, 64 members, p95 signature (2010 chain steps)",
-    "deployment: one-shot parameter token",
-    "topic creation, version 2 identifier",
-    "set policy, quorum 3 of 4 SLH-DSA members",
-    "deployment: one-shot parameter token",
-    "topic creation with a co-signer",
-    "set policy with the co-signer",
-    "deployment: one-shot parameter token",
-    "topic creation, classical owner (version 1 identifier)",
-    "node registration admitted by 2 of 3"
+    "set policy, 64 members, p95 signature (2025 chain steps)"
   ],
-  "refused": [
-    {
-      "name": "set policy without the verifier",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "set policy signed by another key",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "set policy with a tampered signature",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "expired event (upper bound after not_after)",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "hostile wrapper: valid signature, other output datum",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "second registry output",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "quorum topic with an Ed25519 member",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "set policy without the co-signer",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "creation with a version 1 identifier for a post-quantum authority",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "creation with an unsorted publisher list",
-      "rule": "ScriptFailure"
-    },
-    {
-      "name": "node registration with one admitter of two required",
-      "rule": "ScriptFailure"
-    }
-  ],
+  "refused": [],
   "spike": [
     {
       "members": 16,
       "signature": "p95",
-      "chainSteps": 2010,
+      "chainSteps": 2025,
       "perScript": [
         {
           "purpose": "topic registry (spend)",
-          "memory": "767773",
-          "steps": "262746184"
+          "memory": "1089077",
+          "steps": "380480908"
         },
         {
           "purpose": "SLH-DSA verifier (withdraw-zero)",
-          "memory": "8939469",
-          "steps": "4015702756"
+          "memory": "8913626",
+          "steps": "4022967541"
         }
       ],
-      "memory": "9707242",
-      "steps": "4278448940",
-      "txBytes": 9463,
-      "memoryPct": 58.83,
-      "stepsPct": 42.78,
-      "bytesPct": 57.76
+      "memory": "10002703",
+      "steps": "4403448449",
+      "txBytes": 9499,
+      "memoryPct": 60.62,
+      "stepsPct": 44.03,
+      "bytesPct": 57.98
     },
     {
       "members": 16,
@@ -118,21 +64,21 @@
       "perScript": [
         {
           "purpose": "topic registry (spend)",
-          "memory": "767773",
-          "steps": "262746184"
+          "memory": "1089077",
+          "steps": "380480908"
         },
         {
           "purpose": "SLH-DSA verifier (withdraw-zero)",
-          "memory": "8660180",
-          "steps": "3879304752"
+          "memory": "8620726",
+          "steps": "3875263280"
         }
       ],
-      "memory": "9427953",
-      "steps": "4142050936",
-      "txBytes": 9463,
-      "memoryPct": 57.13,
-      "stepsPct": 41.42,
-      "bytesPct": 57.76
+      "memory": "9709803",
+      "steps": "4255744188",
+      "txBytes": 9499,
+      "memoryPct": 58.84,
+      "stepsPct": 42.55,
+      "bytesPct": 57.98
     },
     {
       "members": 32,
@@ -141,51 +87,44 @@
       "perScript": [
         {
           "purpose": "topic registry (spend)",
-          "memory": "1223069",
-          "steps": "408905064"
+          "memory": "1655765",
+          "steps": "577609740"
         },
         {
           "purpose": "SLH-DSA verifier (withdraw-zero)",
-          "memory": "9067165",
-          "steps": "4172869676"
+          "memory": "9038337",
+          "steps": "4171348631"
         }
       ],
-      "memory": "10290234",
-      "steps": "4581774740",
-      "txBytes": 10087,
-      "memoryPct": 62.36,
-      "stepsPct": 45.81,
-      "bytesPct": 61.57
+      "memory": "10694102",
+      "steps": "4748958371",
+      "txBytes": 10123,
+      "memoryPct": 64.81,
+      "stepsPct": 47.48,
+      "bytesPct": 61.79
     },
     {
       "members": 64,
       "signature": "p95",
-      "chainSteps": 2010,
+      "chainSteps": 2025,
       "perScript": [
         {
           "purpose": "topic registry (spend)",
-          "memory": "2133661",
-          "steps": "701222824"
+          "memory": "2789141",
+          "steps": "971867404"
         },
         {
           "purpose": "SLH-DSA verifier (withdraw-zero)",
-          "memory": "9311715",
-          "steps": "4483624033"
+          "memory": "9303950",
+          "steps": "4495397560"
         }
       ],
-      "memory": "11445376",
-      "steps": "5184846857",
-      "txBytes": 11339,
-      "memoryPct": 69.36,
-      "stepsPct": 51.84,
-      "bytesPct": 69.21
-    }
-  ],
-  "registrationBudget": [
-    {
-      "purpose": "mint:0",
-      "memory": "586878",
-      "steps": "257016470"
+      "memory": "12093091",
+      "steps": "5467264964",
+      "txBytes": 11375,
+      "memoryPct": 73.29,
+      "stepsPct": 54.67,
+      "bytesPct": 69.43
     }
   ]
 }

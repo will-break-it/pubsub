@@ -1,250 +1,40 @@
-//// Datums, redeemers and deployment parameters of the pubsub contracts.
+//// The datum layouts of a deployment, as the reference implementation reads
+//// them (`pubsub-node/docs/contract-requirements.md`, section 2).
 ////
-//// The layouts are those of `pubsub-node/docs/contract-requirements.md`,
-//// section 2, version 2 (feature 019): every type below encodes as the
-//// `C i [..]` form given there, and the node decodes it field by field. A
-//// change to any of them is a change to what every node reads, and a new
-//// deployment.
-////
-//// Optional fields use their own two-constructor types rather than
-//// `Option`, because the layouts write "none" as `C0 []` and "some" as
-//// `C1 [..]`, the reverse of `Option`'s encoding.
+//// Every type here is compiled to Plutus Data in declaration order: the
+//// first constructor of a type is constructor 0, and a record is
+//// constructor 0 with its fields in order. The byte lengths and integer
+//// ranges the layout states are not expressible as types; `layout` checks
+//// them.
 
-use aiken/crypto.{ScriptHash, VerificationKeyHash}
 use cardano/address.{Address, Credential}
 
-// ---------------------------------------------------------------------
-// Shared
-
-/// A post-quantum public key: `C0 [ alg_id: I, key: Bytes ]`. Version 2
-/// authorities use `alg_id` 4 (SLH-DSA-SHA2-128s), whose key is 32 bytes:
-/// `PK.seed ‖ PK.root`.
-pub type PqKey {
-  alg_id: Int,
-  key: ByteArray,
+/// The node and topic registry a deployment points at: their script hashes
+/// (28 bytes each).
+pub type Registries {
+  node_registry: ByteArray,
+  topic_registry: ByteArray,
 }
 
-/// `C0 []` none, `C1 [PqKey]` this key.
-pub type MaybePqKey {
-  NoPqKey
-  SomePqKey { pq_key: PqKey }
-}
-
-/// `C0 []` none, `C1 [B28]` this Cardano verification-key hash.
-pub type MaybeCosigner {
-  NoCosigner
-  SomeCosigner { cosigner: VerificationKeyHash }
-}
-
-/// Who may change a topic entry (DESIGN, "Topic authority").
-///
-/// The first two alternatives encode exactly as a `Credential`, so a topic
-/// with a classical owner reads as it did before version 2.
-pub type Authority {
-  /// `C0 [B28]`: a Cardano verification key, which must sign.
-  KeyAuthority { key_hash: VerificationKeyHash }
-  /// `C1 [B28]`: a script, which must run in the transaction.
-  ScriptAuthority { script_hash: ScriptHash }
-  /// `C2 [ signing, recovery, cosigner, verifier ]`: a post-quantum
-  /// authority. Every change carries an event signed by `signing` (or by
-  /// `recovery`, for the kinds it signs), checked on chain by the
-  /// `verifier` script and by every node.
-  PqAuthority {
-    signing: PqKey,
-    recovery: MaybePqKey,
-    cosigner: MaybeCosigner,
-    verifier: ScriptHash,
-  }
-}
-
-// ---------------------------------------------------------------------
-// Topic registry
-
-/// `C0 [ alg_id: I, key: Bytes ]`: 0 Ed25519, 4 SLH-DSA-SHA2-128s, both
-/// with 32-byte keys.
-pub type PublisherEntry {
-  alg_id: Int,
-  key: ByteArray,
-}
-
-/// `C0 []` open, `C1 [ List<PublisherEntry>, quorum: I ]` restricted. The
-/// list is strictly ascending by key bytes. A quorum above 1 makes a quorum
-/// topic, whose list holds SLH-DSA entries only.
-pub type PublicationPolicy {
-  Open
-  Restricted { publishers: List<PublisherEntry>, quorum: Int }
-}
-
-/// `C0 []` live, `C1 [ ends_at: I ]` ending at that dissemination epoch.
-pub type TopicState {
-  Live
-  Ending { ends_at: Int }
-}
-
-/// `C0 []` none, `C1 [ Authority, expires: I ]` a hand-over awaiting
-/// acceptance until `expires` (POSIX milliseconds).
-pub type PendingHandOver {
-  NoHandOver
-  HandOver { to: Authority, expires: Int }
-}
-
-/// One topic-registry entry.
-pub type TopicRegistration {
-  topic_id: ByteArray,
-  authority: Authority,
-  policy: PublicationPolicy,
-  retention: Int,
-  state: TopicState,
-  pending: PendingHandOver,
-  seq: Int,
-}
-
-/// What a spend of a topic entry does. The event kind is the constructor
-/// index plus one (DESIGN, "Event").
-pub type TopicAction {
-  /// Kind 1: a new publication policy.
-  SetPolicy
-  /// Kind 2: announce, move or cancel the end.
-  MoveEnd
-  /// Kind 3: remove an ended topic; its lovelace goes to `refund`.
-  Remove { refund: Address }
-  /// Kind 4: propose a hand-over to a new authority.
-  ProposeHandOver
-  /// Kind 5: the proposed authority accepts.
-  AcceptHandOver
-  /// Kind 6: the recovery key replaces the authority at once.
-  Recover
-}
-
-/// The spend redeemer of the topic registry. `not_after` is the latest
-/// upper validity bound the change may carry (POSIX milliseconds); for a
-/// post-quantum authority it is signed in the event.
-pub type TopicRedeemer {
-  action: TopicAction,
-  not_after: Int,
-}
-
-// ---------------------------------------------------------------------
-// Node registry
-
-/// `C0 [name: Bytes] | C1 [B4] | C2 [B16]`.
-pub type Host {
-  HostName { name: ByteArray }
-  Ipv4 { address: ByteArray }
-  Ipv6 { address: ByteArray }
-}
-
-/// `C0 [ Host, port: I ]`.
-pub type Endpoint {
-  host: Host,
-  port: Int,
-}
-
-/// `C0 []` active, `C1 [ claimable_from: I ]` withdrawing.
-pub type NodeState {
-  Active
-  Withdrawing { claimable_from: Int }
-}
-
-/// `C0 []` none, `C1 [ PqKey, verifier: B28 ]` a post-quantum root key and
-/// the script that checks its node events on chain.
-pub type PqRoot {
-  NoRoot
-  Root { root: PqKey, verifier: ScriptHash }
-}
-
-/// One node-registry entry.
-pub type NodeRegistration {
-  node_id: ByteArray,
-  operator: Credential,
-  topics: List<ByteArray>,
-  endpoints: List<Endpoint>,
-  deposit: Int,
-  registered_epoch: Int,
-  state: NodeState,
-  proof: ByteArray,
-  pq_root: PqRoot,
-  seq: Int,
-}
-
-/// What a spend of a node entry does. The node event kind is the
-/// constructor index plus one.
-pub type NodeAction {
-  /// Kind 1: new topics, endpoints or operator.
-  Update
-  /// Kind 2: start withdrawing.
-  Retire
-  /// Kind 3: take the deposit back; it goes to `refund`.
-  Claim { refund: Address }
-}
-
-/// The spend redeemer of the node registry.
-pub type NodeRedeemer {
-  action: NodeAction,
-  not_after: Int,
-}
-
-// ---------------------------------------------------------------------
-// Creation guards (minting policies of the registries)
-
-/// The mint redeemer of both registries' creation guards.
-pub type GuardRedeemer {
-  /// Create one entry and mint its token.
-  Create
-  /// Burn tokens of entries this transaction removes or claims.
-  Burn
-}
-
-/// Who may admit a node to the registry. Fixed in the deployment: a
-/// change of rule is a new deployment.
-pub type Admission {
-  /// Anyone who meets the registration rules.
-  OpenAdmission
-  /// `required` of `signers` co-sign every registration. With
-  /// `opens_at = OpensAt(t)` the rule lapses at `t` (POSIX milliseconds):
-  /// a registration whose validity interval starts at or after `t` needs
-  /// no admitter.
-  Admitters {
-    signers: List<VerificationKeyHash>,
-    required: Int,
-    opens_at: OpensAt,
-  }
-}
-
-/// When a permissioned phase ends.
-pub type OpensAt {
-  Never
-  OpensAt { at: Int }
-}
-
-// ---------------------------------------------------------------------
-// Parameter output
-
-/// The two registry scripts a deployment points at.
-pub type RegistryLocator {
-  node_registry: ScriptHash,
-  topic_registry: ScriptHash,
-}
-
-/// `C0 []` none, `C1 [ t_epoch, effective_from ]` an announced change of
-/// the epoch length.
+/// An announced change of the epoch length.
 pub type PendingChange {
   NoChange
   Change { t_epoch: Int, effective_from: Int }
 }
 
-/// `C0 []` immutable, `C1 [Credential]` this credential may change the
-/// epoch length.
+/// Who may spend the parameter output.
 pub type ParameterAuthority {
   Immutable
   Authorised { credential: Credential }
 }
 
-/// Where epoch randomness comes from. A devnet uses the first; a Cardano
-/// network the second.
+/// Where each epoch's randomness comes from.
 pub type Beacon {
+  /// A devnet's: a seed and a lead in slots. A node on a Cardano network
+  /// refuses a deployment that names it, so the minting policy does too.
   Deterministic { seed: ByteArray, lead: Int }
-  LedgerNonce {
+  /// The ledger's epoch nonce. The fields describe ledger epochs.
+  LedgerEpochNonce {
     zero_epoch: Int,
     zero_slot: Int,
     epoch_length: Int,
@@ -252,40 +42,236 @@ pub type Beacon {
   }
 }
 
-/// The deployment record.
+/// The parameter output's datum.
 pub type Parameters {
-  registries: RegistryLocator,
+  registries: Registries,
+  /// Slots, at least 1.
   t_epoch: Int,
   anchor_epoch: Int,
   anchor_slot: Int,
   pending: PendingChange,
   authority: ParameterAuthority,
+  /// Slots, at least 1.
   cutoff_margin: Int,
+  /// Slots.
   min_notice: Int,
+  /// Lovelace.
   deposit: Int,
+  /// Epochs, at least 1.
   withdrawal_delay: Int,
   beacon: Beacon,
 }
 
-/// The spend redeemer of the parameter script.
-pub type ParametersRedeemer {
-  /// Announce a change, or move an announced one later.
-  Announce
-  /// Cancel the announced change.
-  Cancel
-  /// Make the announced change current, from its first epoch on.
-  Promote
+/// The host of an endpoint. Plutus Data does not tell text from bytes, so
+/// the kind is a constructor.
+pub type Host {
+  /// 1 to 255 bytes of ASCII letters, digits, '-' and '.'.
+  HostName(ByteArray)
+  /// 4 bytes.
+  Ipv4(ByteArray)
+  /// 16 bytes.
+  Ipv6(ByteArray)
 }
 
-/// The mint redeemer of the parameter script's one-shot policy.
-pub type ParameterMint {
-  CreateDeployment
+pub type Endpoint {
+  host: Host,
+  /// 1 to 65535.
+  port: Int,
 }
 
-/// The network's slot clock: what the ledger's validity intervals (POSIX
-/// milliseconds) mean in slots. A script parameter, fixed per network.
+/// A post-quantum public key: an algorithm id (4 for SLH-DSA-SHA2-128s)
+/// and the key, 32 bytes for that scheme (`PK.seed ‖ PK.root`).
+pub type PqKey {
+  alg_id: Int,
+  key: ByteArray,
+}
+
+pub type MaybePqKey {
+  NoPqKey
+  SomePqKey { pq_key: PqKey }
+}
+
+pub type MaybeCosigner {
+  NoCosigner
+  /// An Ed25519 key hash that signs every change as well.
+  SomeCosigner { cosigner: ByteArray }
+}
+
+/// Who may change a topic entry.
+pub type Authority {
+  /// A verification key, by its 28-byte hash: it signs.
+  KeyAuthority { key_hash: ByteArray }
+  /// A script, by its 28-byte hash: it runs.
+  ScriptAuthority { script_hash: ByteArray }
+  /// A post-quantum authority: every change is an event signed by
+  /// `signing` (or `recovery`, by kind), checked by the `verifier` script
+  /// that runs as a zero withdrawal.
+  PqAuthority {
+    signing: PqKey,
+    recovery: MaybePqKey,
+    cosigner: MaybeCosigner,
+    verifier: ByteArray,
+  }
+}
+
+/// A node entry's post-quantum root.
+pub type PqRoot {
+  NoRoot
+  Root { root: PqKey, verifier: ByteArray }
+}
+
+pub type PendingHandOver {
+  NoProposal
+  /// To `to`, if accepted by the POSIX time `expires`, in milliseconds.
+  Proposed { to: Authority, expires: Int }
+}
+
+pub type NodeState {
+  Active
+  Withdrawing { claimable_from: Int }
+}
+
+/// A node registry entry.
+pub type NodeRegistration {
+  /// The node identity key, 32 bytes of Ed25519.
+  node_id: ByteArray,
+  operator: Credential,
+  /// Topic identifiers, 32 bytes each, at least one.
+  topics: List<ByteArray>,
+  endpoints: List<Endpoint>,
+  /// Lovelace.
+  deposit: Int,
+  registered_epoch: Int,
+  state: NodeState,
+  /// The node key's Ed25519 signature over the registration preimage, 64
+  /// bytes.
+  proof: ByteArray,
+  /// A post-quantum root key that every later change must be signed by.
+  pq_root: PqRoot,
+  /// 0 at registration, one more with every change.
+  seq: Int,
+}
+
+/// One key of a restricted topic's publisher list.
+pub type PublisherEntry {
+  /// 0 for Ed25519, 4 for SLH-DSA-SHA2-128s (CIP-0206); others are skipped
+  /// by a node.
+  alg_id: Int,
+  key: ByteArray,
+}
+
+pub type PublicationPolicy {
+  Open
+  /// `quorum` is how many listed publishers must sign a message: 1, or
+  /// more for a topic of SLH-DSA publishers only.
+  Restricted { publishers: List<PublisherEntry>, quorum: Int }
+}
+
+pub type TopicState {
+  Live
+  Ending { ends_at: Int }
+}
+
+/// A topic registry entry.
+pub type TopicRegistration {
+  /// 32 bytes, derived from the creating transaction's first input.
+  topic_id: ByteArray,
+  authority: Authority,
+  policy: PublicationPolicy,
+  /// Epochs, at least 1.
+  retention: Int,
+  state: TopicState,
+  /// A hand-over the authority proposed and the new one has not accepted.
+  pending: PendingHandOver,
+  /// 0 at creation, one more with every change.
+  seq: Int,
+}
+
+/// How the ledger's slots map to the POSIX time a script sees its validity
+/// range in, from a slot on. The ledger's time is linear from the start of
+/// the Shelley era, so `zero_slot` is that slot or any later one.
 pub type SlotClock {
+  /// The POSIX time of `zero_slot`, in milliseconds.
   zero_time: Int,
   zero_slot: Int,
+  /// Milliseconds, at least 1.
   slot_length: Int,
+}
+
+/// What a spend of the parameter output does. Each names the datum the
+/// continuing output must state; every field it does not name stays as it
+/// is (P2).
+pub type ParameterAction {
+  /// Announce a change of the epoch length, with notice (P4).
+  Announce { t_epoch: Int, effective_from: Int }
+  /// Move an announced change later, or change its length, with notice for
+  /// both epochs (P4).
+  Move { t_epoch: Int, effective_from: Int }
+  /// Cancel an announced change, with notice (P4).
+  Cancel
+  /// Re-anchor the schedule at the change, from the change's epoch on (P5).
+  Promote
+  /// Hand the authority to another credential, or give it up.
+  HandOver { authority: ParameterAuthority }
+}
+
+/// What a spend of a node entry does. With a post-quantum root it is
+/// the event's kind, its index plus one.
+pub type NodeAction {
+  /// Change the topics, the endpoints or the operator (N2, N3, N6).
+  UpdateNode
+  /// Start withdrawing (N4).
+  Retire
+  /// Take the deposit back to `refund` (N5).
+  Claim { refund: Address }
+}
+
+/// A node entry's spend redeemer. `not_after` is the latest upper bound of
+/// the validity range, in POSIX milliseconds, that the change may have.
+pub type NodeRedeemer {
+  action: NodeAction,
+  not_after: Int,
+}
+
+/// What a spend of a topic entry does. The event kind is its index plus
+/// one (DESIGN, "Event").
+pub type TopicAction {
+  /// Change the publication policy (T2, T4, T7).
+  SetPolicy
+  /// Announce the end, move it later or cancel it, with notice (T3).
+  MoveEnd
+  /// Remove the entry once its end has come, returning its value to
+  /// `refund`.
+  RemoveTopic { refund: Address }
+  /// Propose handing the entry over, or withdraw a proposal.
+  ProposeHandOver
+  /// Accept a proposed hand-over, as the proposed authority.
+  AcceptHandOver
+  /// Replace a post-quantum authority with its recovery key.
+  Recover
+}
+
+pub type TopicRedeemer {
+  action: TopicAction,
+  not_after: Int,
+}
+
+/// A registry's creation guard: mint one entry's token, or burn tokens.
+pub type GuardRedeemer {
+  Create
+  Burn
+}
+
+/// Who may create a node entry, fixed per deployment.
+pub type Admission {
+  OpenAdmission
+  /// `required` of `signers` (key hashes) sign the creating transaction;
+  /// from `opens_at` on, anyone may.
+  Admitters { signers: List<ByteArray>, required: Int, opens_at: OpensAt }
+}
+
+pub type OpensAt {
+  Never
+  /// A POSIX time in milliseconds: the validity range starts at or after it.
+  OpensAt { at: Int }
 }

@@ -1,8 +1,8 @@
 //! Recovery persistence: what a node keeps of its recovery state across a
 //! restart (appendix D, R15, R17 and 2.10; DESIGN 14.9).
 //!
-//! The core says what is to be made durable with
-//! [`Effect::Persist`](crate::state::Effect), one [`PersistOp`] at a time,
+//! The core says what is to be made durable with its `Effect::Persist`,
+//! one [`PersistOp`] at a time,
 //! and the shell hands each to a [`RecoveryPersistence`]. What a store
 //! read back at start-up ([`RestoredRecovery`]) is handed to the core when
 //! the node is built.
@@ -20,13 +20,15 @@
 //! | `deployment` | `"PSD1"` ‖ the deployment's 28 bytes ‖ check |
 //! | `tracker.snapshot` | `"PST1"` ‖ u32 BE length ‖ CBOR `tracker_snapshot` ‖ check |
 //! | `bodies/<first epoch as 16 hex digits>.seg` | records: u32 BE length ‖ message CBOR ‖ check |
-//! | `publisher/<topic hex>.<publisher hex>.cursor` | `"PSC1"` ‖ next sequence u64 BE ‖ last hash ‖ check |
+//! | `publisher/<topic hex>.<publisher hex>.cursor` | `"PSC2"` ‖ next sequence u64 BE ‖ last hash ‖ own run: u8 flag ‖ u64 BE ‖ check |
 //! | `equivocations.log`, `equivocations.log.1` | records: u32 BE length ‖ CBOR `[epoch, message, message]` ‖ check |
 //!
 //! A check is the first four bytes of the SHA-256 of what it follows: of
-//! the CBOR in a record and in the snapshot, of the 44 bytes before it in
+//! the CBOR in a record and in the snapshot, of the 53 bytes before it in
 //! a cursor file, of the deployment's 28 bytes in the deployment file. A message's CBOR is
-//! the CIP's, the bytes a session carries for it.
+//! the CIP's, the bytes a session carries for it. A cursor file of the
+//! first layout, `"PSC1"` without the own run, is still read
+//! ([`decode_cursor`]).
 //!
 //! ```cddl
 //! tracker_snapshot = [ 1, deployment : bytes .size 28, epoch : uint, streams : [* stream_track] ]
@@ -93,14 +95,18 @@ use crate::wire::convert::{published_bytes, published_from_bytes};
 pub const EVIDENCE_LOG_CAP: u64 = 16 * 1024 * 1024;
 
 /// The length of a cursor file.
-pub const CURSOR_FILE_LEN: usize = 48;
+pub const CURSOR_FILE_LEN: usize = 57;
+
+/// The length of a cursor file of the first layout, which is still read.
+const CURSOR_V1_LEN: usize = 48;
 
 const DEPLOYMENT_FILE: &str = "deployment";
 const DEPLOYMENT_MAGIC: &[u8; 4] = b"PSD1";
 const TRACKER_FILE: &str = "tracker.snapshot";
 const TRACKER_CORRUPT: &str = "tracker.snapshot.corrupt";
 const TRACKER_MAGIC: &[u8; 4] = b"PST1";
-const CURSOR_MAGIC: &[u8; 4] = b"PSC1";
+const CURSOR_MAGIC: &[u8; 4] = b"PSC2";
+const CURSOR_V1_MAGIC: &[u8; 4] = b"PSC1";
 const BODIES_DIR: &str = "bodies";
 /// The directory of the publisher cursors, in the recovery directory.
 pub(crate) const PUBLISHER_DIR: &str = "publisher";
@@ -247,11 +253,9 @@ pub trait RecoveryPersistence: Send + 'static {
     fn apply(&mut self, op: PersistOp) -> Result<(), PersistError>;
 
     /// Keep the inputs of an epoch the node installed from the chain, the
-    /// base of frozen epochs after a restart ([`Effect::KeepEpoch`]).
-    /// They are not recovery state and are kept apart from it, if at all:
-    /// by default they are not.
-    ///
-    /// [`Effect::KeepEpoch`]: crate::state::Effect::KeepEpoch
+    /// base of frozen epochs after a restart (the core's
+    /// `Effect::KeepEpoch`). They are not recovery state and are kept apart
+    /// from it, if at all: by default they are not.
     fn keep_epoch(&mut self, _inputs: &crate::epoch::EpochInputs) -> Result<(), PersistError> {
         Ok(())
     }
@@ -421,7 +425,7 @@ impl FilePersistence {
         }
         remove_if_present(&dir.join(format!("{DEPLOYMENT_FILE}{TEMP_SUFFIX}")))?;
         store.claim(deployment)?;
-        repair_log(&dir.join(EVIDENCE_FILE))?;
+        repair_log(&dir.join(EVIDENCE_FILE), durability)?;
         let tracker = store.read_tracker(deployment)?;
         let cursors = store.read_cursors()?;
         let bodies = store.read_bodies()?;
@@ -517,7 +521,7 @@ impl FilePersistence {
         segments.sort();
         let mut bodies = Vec::new();
         for (epoch, name) in segments {
-            for message in repair_segment(&dir.join(name))? {
+            for message in repair_segment(&dir.join(name), self.durability)? {
                 bodies.push((epoch, message));
             }
         }
@@ -572,7 +576,7 @@ impl FilePersistence {
             self.segment = None;
             let path = self.dir.join(BODIES_DIR).join(segment_name(first_epoch));
             // Cut whatever a write that failed before left at the end.
-            repair_segment(&path)?;
+            repair_segment(&path, self.durability)?;
             self.segment = Some(Appender::open(&path, first_epoch)?);
             self.sync_dir(&self.dir.join(BODIES_DIR))?;
         }
@@ -710,8 +714,10 @@ fn record(body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The 48 bytes of a cursor file: `"PSC1"`, the next sequence number, the
-/// last hash and the check of the 44 bytes before it.
+/// The 57 bytes of a cursor file: `"PSC2"`, the next sequence number, the
+/// last hash, the node's own run ([`PublisherCursor::published_through`]:
+/// a byte that is 1 if there is one and 0 if not, and the position it
+/// reaches, 0 if none) and the check of the 53 bytes before it.
 ///
 /// The next sequence number after `u64::MAX` is written as 0: a cursor
 /// file always names a last hash, and no hash is 32 zero bytes, so the
@@ -722,26 +728,55 @@ pub fn encode_cursor(cursor: &PublisherCursor) -> [u8; CURSOR_FILE_LEN] {
     out[..4].copy_from_slice(CURSOR_MAGIC);
     out[4..12].copy_from_slice(&cursor.sequence.wrapping_add(1).to_be_bytes());
     out[12..44].copy_from_slice(cursor.hash.as_bytes());
-    let sum = check(&out[..44]);
-    out[44..].copy_from_slice(&sum);
+    if let Some(run) = cursor.published_through {
+        out[44] = 1;
+        out[45..53].copy_from_slice(&run.to_be_bytes());
+    }
+    let sum = check(&out[..53]);
+    out[53..].copy_from_slice(&sum);
     out
 }
 
 /// The cursor a cursor file holds, if it is sound and names a last hash.
+///
+/// A file of the first layout, `"PSC1"` (48 bytes: the next sequence
+/// number, the last hash and the check of the 44 bytes before it), has no
+/// own run: it is read as a run up to the last publication, as the node
+/// that wrote it took it.
 #[must_use]
 pub fn decode_cursor(bytes: &[u8]) -> Option<PublisherCursor> {
+    /// The last publication a cursor file names after its magic.
+    fn last(bytes: &[u8]) -> Option<(u64, MessageHash)> {
+        let next = u64::from_be_bytes(bytes[4..12].try_into().ok()?);
+        let hash: [u8; 32] = bytes[12..44].try_into().ok()?;
+        (hash != [0; 32]).then(|| (next.wrapping_sub(1), MessageHash::new(hash)))
+    }
+    if let Ok(v1) = <&[u8; CURSOR_V1_LEN]>::try_from(bytes) {
+        if &v1[..4] != CURSOR_V1_MAGIC || v1[44..] != check(&v1[..44]) {
+            return None;
+        }
+        let (sequence, hash) = last(v1)?;
+        return Some(PublisherCursor {
+            sequence,
+            hash,
+            published_through: Some(sequence),
+        });
+    }
     let bytes: &[u8; CURSOR_FILE_LEN] = bytes.try_into().ok()?;
-    if &bytes[..4] != CURSOR_MAGIC || bytes[44..] != check(&bytes[..44]) {
+    if &bytes[..4] != CURSOR_MAGIC || bytes[53..] != check(&bytes[..53]) {
         return None;
     }
-    let next = u64::from_be_bytes(bytes[4..12].try_into().ok()?);
-    let hash: [u8; 32] = bytes[12..44].try_into().ok()?;
-    if hash == [0; 32] {
-        return None;
-    }
+    let (sequence, hash) = last(bytes)?;
+    let run = u64::from_be_bytes(bytes[45..53].try_into().ok()?);
+    let published_through = match bytes[44] {
+        0 if run == 0 => None,
+        1 if run <= sequence => Some(run),
+        _ => return None,
+    };
     Some(PublisherCursor {
-        sequence: next.wrapping_sub(1),
-        hash: MessageHash::new(hash),
+        sequence,
+        hash,
+        published_through,
     })
 }
 
@@ -991,9 +1026,9 @@ fn read_record(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// Read the messages of a segment, up to the first record that is not
-/// whole and sound, and cut the file there. A segment that is not there
-/// holds nothing.
-fn repair_segment(path: &Path) -> Result<Vec<SignedMessage>, PersistError> {
+/// whole and sound, and cut the file there, flushed under `durability`. A
+/// segment that is not there holds nothing.
+fn repair_segment(path: &Path, durability: Durability) -> Result<Vec<SignedMessage>, PersistError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1010,15 +1045,18 @@ fn repair_segment(path: &Path) -> Result<Vec<SignedMessage>, PersistError> {
         );
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(good as u64)?;
-        file.sync_all()?;
+        if durability == Durability::Sync {
+            file.sync_all()?;
+        }
     }
     Ok(messages)
 }
 
 /// Cut the evidence log at its first record that is not whole and
-/// sound: a record torn by a crash would hide every record appended after
-/// it from a reader that reads the log from its start.
-fn repair_log(path: &Path) -> Result<(), PersistError> {
+/// sound, flushed under `durability`: a record torn by a crash would hide
+/// every record appended after it from a reader that reads the log from
+/// its start.
+fn repair_log(path: &Path, durability: Durability) -> Result<(), PersistError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1038,7 +1076,9 @@ fn repair_log(path: &Path) -> Result<(), PersistError> {
         );
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len((bytes.len() - rest.len()) as u64)?;
-        file.sync_all()?;
+        if durability == Durability::Sync {
+            file.sync_all()?;
+        }
     }
     Ok(())
 }

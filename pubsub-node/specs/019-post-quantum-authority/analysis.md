@@ -5,8 +5,8 @@
 ## Decision
 
 **Go with SLH-DSA-SHA2-128s.** A set-policy transaction with a 16-member
-list, a 95th-percentile signature and the withdraw-zero verifier uses 58.8%
-of mainnet's memory limit, 42.8% of its CPU limit and 57.8% of its size
+list, a 95th-percentile signature and the withdraw-zero verifier uses 60.6%
+of mainnet's memory limit, 44.0% of its CPU limit and 58.0% of its size
 limit on the ledger emulator. SC-001 holds on the emulator, with room to
 spare at 64 members. The B-10 fallback is not needed.
 
@@ -18,8 +18,8 @@ difference, not at the design.
 ## Method
 
 - **Contracts**: the validators in `contracts/` as built for Phase 1
-  (Aiken v1.1.21, stdlib v2.2.0, Plutus V3): the topic registry with every
-  FR-005 rule, and the SLH-DSA verifier as a withdraw-zero script
+  (Aiken v1.1.24, stdlib v4.0.0, Plutus V3): the topic registry with every
+  rule of the contract requirements and FR-005, and the SLH-DSA verifier as a withdraw-zero script
   parameterised by both registry hashes. The verifier is IOG's
   `hash-sigs-plutus` FIPS 205 implementation (commit 87cfed6), unchanged.
 - **Ledger**: Scalus 1.4.1 emulator, protocol major version 11, phase 1
@@ -42,20 +42,23 @@ Mainnet limits: 16,500,000 memory, 10,000,000,000 steps, 16,384 bytes.
 
 | Publishers | Signature | Registry memory | Verifier memory | Total memory | Memory | CPU | Size |
 |---|---|---|---|---|---|---|---|
-| 16 | p50 (1,875 steps) | 767,773 | 8,660,180 | 9,427,953 | 57.1% | 41.4% | 9,463 B (57.8%) |
-| 16 | p95 (2,010 steps) | 767,773 | 8,939,469 | 9,707,242 | 58.8% | 42.8% | 9,463 B (57.8%) |
-| 32 | p95 (2,010 steps) | 1,223,069 | 9,067,165 | 10,290,234 | 62.4% | 45.8% | 10,087 B (61.6%) |
-| 64 | p95 (2,010 steps) | 2,133,661 | 9,311,715 | 11,445,376 | 69.4% | 51.8% | 11,339 B (69.2%) |
+| 16 | p50 (1,875 steps) | 1,089,077 | 8,620,726 | 9,709,803 | 58.8% | 42.6% | 9,499 B (58.0%) |
+| 16 | p95 (2,025 steps) | 1,089,077 | 8,913,626 | 10,002,703 | 60.6% | 44.0% | 9,499 B (58.0%) |
+| 32 | p95 (2,010 steps) | 1,655,765 | 9,038,337 | 10,694,102 | 64.8% | 47.5% | 10,123 B (61.8%) |
+| 64 | p95 (2,025 steps) | 2,789,141 | 9,303,950 | 12,093,091 | 73.3% | 54.7% | 11,375 B (69.4%) |
+
+The suite takes a signature whose chain steps fall in the 95th-percentile
+band (2,010 to 2,030), so the step counts differ slightly between rows.
 
 The verifier's cost grows by about 2,069 memory units and 1.01M CPU steps
 per hash-chain step. A signature at the theoretical maximum of 3,675 steps
-would add about 3.4M memory, bringing the 64-member case to about 14.9M
-(90%), still under the limit. Such a signature is far outside anything the
+would add about 3.4M memory, bringing the 64-member case to about 15.5M
+(94%), still under the limit. Such a signature is far outside anything the
 Monte Carlo produced; the hedged signer (PQ06.1) can also re-sign to avoid
 the tail.
 
-The registry's own share grows with the publisher list (it checks the list
-is ascending and decodes both datums): about 28,500 memory units per
+The registry's own share grows with the publisher list (it decodes and
+checks both datums, the list ascending): about 35,000 memory units per
 member.
 
 ## Correctness cases on the emulator

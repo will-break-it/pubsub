@@ -10,10 +10,12 @@ registry. It states
 4. what a transaction has to look like to be read as what it means to be.
 
 It is a proposal. The CIP gives the registry schemas as plain CBOR and
-leaves the datum shapes and the validators to the contracts. The contracts
-in this repository could not be compiled where the reference
-implementation was built, so nothing here has been run against a
-validator. Where a requirement comes from the CIP the section is named;
+leaves the datum shapes and the validators to the contracts. The Aiken
+validators in `contracts/` implement it (C1, C2, P1 to P5, N1 to N6, T1 to
+T4, T7) and are tested against the node's datum fixtures and the CIP's
+vectors; none has run on a ledger yet. `contracts/README.md` states the
+choices this document leaves open: how a validity range becomes slots, the
+asset name of the token, and how a script credential authorises. Where a requirement comes from the CIP the section is named;
 the rest follows from how the reader works (ADR 0054).
 
 It was written with the reader and completed with the rest of the node's
@@ -300,12 +302,16 @@ a validator computing a cutoff.
 
 ### The topic registry
 
-- **T1. Only the owner spends an entry** (CIP, "The topic registry", step 2
-  "Changing the publication policy"). *The reader inherits a topic's standing across a
+- **T1. Only the authority spends an entry** (CIP, "The topic registry",
+  step 2 "Changing the publication policy"). The CIP's owner is the
+  entry's `authority`: a key signs, a script runs, and a post-quantum
+  authority's verifier runs, with its co-signer if it has one. *The reader inherits a topic's standing across a
   continuation. If anyone could spend a topic's entry, anyone could set
   its policy.*
 - **T2. An update preserves the topic.** `topic_id` and `retention` are
-  unchanged. `owner` is unchanged or handed over by the owner. Removing
+  unchanged and `seq` grows by one. The authority changes only by a
+  hand-over the authority proposes and the new one accepts, or by a
+  post-quantum authority's recovery. Removing
   the last publisher leaves the policy restricted, with an empty list.
 - **T3. The end is announced with notice** (CIP, step 3 "Ending the
   topic", rules 2 and 5). `ends_at` is set, moved later or cleared only
@@ -314,16 +320,16 @@ a validator computing a cutoff.
   in (for a move, of both the old and the new epoch). `ends_at` is never
   brought forward.
 - **T4. The owner is not a publisher** (CIP, step 2 "Changing the
-  publication policy", rule 1). The owner credential is not the key hash of a listed
-  publisher key. *The reader does not check this.*
+  publication policy", rule 1). A key authority is not the key hash of a
+  listed Ed25519 publisher key. *The reader does not check this.*
 - **T7. A key is listed once.** No two entries of a publisher list hold
   the same key bytes, under the same scheme or different ones. *The reader
   does not rely on it: of two entries with the same key bytes, the first in
   list order that the node can use names the publisher and its scheme, and
   the later ones are skipped.*
 - **No validator proves possession of a publisher key.** The list is the
-  owner's statement. A validator cannot check an SLH-DSA key or signature
-  until the network offers the builtins CIP-0206 proposes, and the CIP
+  authority's statement. A validator does not check an SLH-DSA publisher
+  key (the verifier script checks only the authority's own events), and the CIP
   asks no proof of possession for Ed25519 either. A key nobody holds
   authorises nobody; a key someone else holds lets them publish.
 

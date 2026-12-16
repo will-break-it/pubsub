@@ -170,7 +170,10 @@ function buildTx(em, spec, budgets) {
   const body = CML.TransactionBody.new(list(CML.TransactionInputList, inputs.map(i => txIn(i.ref))), list(CML.TransactionOutputList, outs), fee);
   body.set_validity_interval_start(BigInt(spec.lower));
   body.set_ttl(BigInt(spec.upper));
-  if (spec.refInputs?.length) body.set_reference_inputs(list(CML.TransactionInputList, spec.refInputs.map(txIn)));
+  // Every registry script reads the parameter output.
+  const refs = [...(spec.refInputs ?? [])];
+  if (currentParamRef && !refs.some(r => r.txHash === currentParamRef.txHash && r.index === currentParamRef.index)) refs.push(currentParamRef);
+  if (refs.length) body.set_reference_inputs(list(CML.TransactionInputList, refs.map(txIn)));
   const redeemers = CML.MapRedeemerKeyToRedeemerVal.new();
   const units = key => budgets?.[key] ?? { memory: 8_000_000n, steps: 4_000_000_000n };
   const addRedeemer = (tag, index, data, key) => {
@@ -264,7 +267,7 @@ const Create = c(0);
 const tEpoch = 21_600n; // six hours of one-second slots
 const parameters = (anchorSlot) => c(0, [
   c(0, [N, T]), tEpoch, 0n, BigInt(anchorSlot), none, c(1, [c(0, [team[0].hash])]),
-  100n, 3_600n, 50_000_000n, 1n, c(1, [0n, 0n, 86_400n, 25_920n]),
+  100n, 120_000n, 50_000_000n, 1n, c(1, [0n, 0n, 86_400n, 25_920n]),
 ]);
 const slhKeys = n => Array.from({ length: n }, (_, i) => ({ alg: 4, key: b2b256(be(4, i)) }));
 
@@ -275,7 +278,10 @@ function topicEvent({ id, seq, kind, notAfter, prev, next }) {
 // ---------------------------------------------------------------------
 // Flows
 
+let currentParamRef = null;
+
 function deploy(em) {
+  currentParamRef = null;
   const r = ok('deployment: one-shot parameter token', submit(em, {
     inputs: [{ ref: seedRef }, { ref: fundRef }],
     refInputs: [refOf('parameter')],
@@ -283,7 +289,8 @@ function deploy(em) {
     mint: [{ policy: P, name: parameterToken, qty: 1n, redeemer: c(0) }],
     lower: em.getSlot(), upper: em.getSlot() + 600,
   }));
-  return { paramRef: { txHash: r.txHash, index: 0 }, fund: { txHash: r.txHash, index: 1 } };
+  currentParamRef = { txHash: r.txHash, index: 0 };
+  return { paramRef: currentParamRef, fund: { txHash: r.txHash, index: 1 } };
 }
 
 /** Creates a topic; returns its reference, identifier and datum. */

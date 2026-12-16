@@ -1,95 +1,105 @@
-//// The topic registry: one entry per topic, with its creation guard.
+//// The topic registry (CIP, "The topic registry"), with post-quantum
+//// authority (feature 019).
 ////
 //// One script, two handlers. As a minting policy it is the creation guard:
-//// a topic entry counts only if it holds the token this policy minted for
-//// it, whose asset name is the topic's identifier. As a spending validator
-//// it holds every change to an entry to the rules of contract-requirements
-//// section 4 and FR-005 of feature 019.
+//// creating a topic mints one token, named by the topic's identifier, into
+//// the entry's output, and a node counts only an entry that holds it. The
+//// guard checks at creation what the reader checks (contract requirements,
+//// section 3). As a spending validator it governs every change to an
+//// entry: requirements C1, C2, T1 to T4 and T7, and FR-005.
 ////
 //// The validator verifies no signature. For a post-quantum authority it
-//// requires that the verifier script named in the entry ran in the same
-//// transaction (withdraw-zero); the verifier rebuilds and checks the event.
+//// requires that the verifier script the authority names ran in the same
+//// transaction, as a zero withdrawal; that script rebuilds the event from
+//// this spend and checks the signature (`slhdsa_verifier`).
 
-use aiken/collection/dict
 use aiken/collection/list
-use cardano/address.{Script}
-use cardano/assets.{PolicyId}
+use aiken/collection/pairs
+use aiken/crypto.{blake2b_224}
+use cardano/assets
 use cardano/transaction.{Output, OutputReference, Transaction}
-use pubsub/ledger.{
-  epoch_start, inline_datum, inputs_at, lower_bound,
-  outputs_at, own_input, parameters, script_ran, signed_by, slot_of,
-  upper_bound, verifier_ran,
+use pubsub/authorisation.{acts, cosigned, verifier_ran}
+use pubsub/cip
+use pubsub/layout
+use pubsub/registry.{
+  at_script, continues, first_input, minted, only_token, own_hash, own_input,
+  pays, reference_parameters, topic_datum, upper_time,
 }
-use pubsub/preimage.{topic_id_v1, topic_id_v2}
-use pubsub/rules.{authority_ok, continues, fresh, is_u64, policy_ok}
+use pubsub/schedule
+use pubsub/testing.{
+  creating, from_slot, minting, not_after, owner, parameter_hash, pq_authority,
+  recovery_key, signing_key, slots, spending, topic_entry, topic_hash,
+  topic_output, verifier, wallet, with_withdrawal,
+}
 use pubsub/types.{
-  AcceptHandOver, Authority, Burn, Create, Ending, GuardRedeemer, HandOver,
-  KeyAuthority, Live, MoveEnd, NoHandOver, Parameters, PqAuthority,
-  ProposeHandOver, Recover, Remove, ScriptAuthority, SetPolicy, SlotClock,
-  SomeCosigner, SomePqKey, TopicAction, TopicRedeemer, TopicRegistration,
-  TopicState,
+  AcceptHandOver, Burn, Create, Ending, GuardRedeemer, KeyAuthority, Live,
+  MoveEnd, NoCosigner, NoPqKey, NoProposal, Parameters, PqAuthority, PqKey,
+  ProposeHandOver, Proposed, PublicationPolicy, PublisherEntry, Recover,
+  RemoveTopic, Restricted, SetPolicy, SlotClock, SomeCosigner, SomePqKey,
+  TopicAction, TopicRedeemer, TopicRegistration, TopicState,
 }
 
-/// `deployment`: the parameter script's hash, which is also its token's
-/// policy. `clock`: the network's slot clock.
-validator topic_registry(deployment: PolicyId, clock: SlotClock) {
-  mint(redeemer: GuardRedeemer, own: PolicyId, self: Transaction) {
+/// `parameter` is the deployment's parameter script, whose output is given
+/// as a reference input; `clock` turns the validity range into slots.
+validator topic_registry(parameter: ByteArray, clock: SlotClock) {
+  mint(redeemer: GuardRedeemer, own: ByteArray, self: Transaction) {
     when redeemer is {
-      Create -> create(own, self)
-      Burn ->
-        list.all(
-          dict.values(assets.tokens(self.mint, own)),
-          fn(quantity) { quantity < 0 },
-        )
+      Create -> create(parameter, own, self)
+      Burn -> list.all(pairs.values(minted(self, own)), fn(q) { q < 0 })
     }
   }
 
   spend(
     datum: Option<TopicRegistration>,
     redeemer: TopicRedeemer,
-    own_ref: OutputReference,
+    utxo: OutputReference,
     self: Transaction,
   ) {
-    expect Some(old) = datum
-    let input = own_input(self, own_ref)
-    expect Script(own) = input.output.address.payment_credential
-    // FR-005: exactly one registry input, at most one registry output.
-    expect [_] = inputs_at(self, own)
+    expect Some(entry) = datum
+    let input = own_input(self, utxo)
+    let hash = own_hash(input)
+    let p = reference_parameters(self, parameter)
+    expect p.registries.topic_registry == hash
+    // C2 and FR-005: this is the transaction's one registry input, and at
+    // most one registry output follows it.
+    expect list.count(self.inputs, fn(i) { at_script(i.output, hash) }) == 1
+    let continuing = list.filter(self.outputs, fn(o) { at_script(o, hash) })
     let action = redeemer.action
     and {
-      upper_bound(self) <= redeemer.not_after,
-      authorised(self, old, action),
+      // The event is used no later than it says.
+      upper_time(self) <= redeemer.not_after,
+      // T1: the authority agrees, by the means the kind calls for.
+      authorised(entry, action, self),
       when action is {
-        Remove { refund } -> {
-          expect [] = outputs_at(self, own)
-          let params = parameters(self, deployment)
-          expect Ending { ends_at } = old.state
+        // The entry leaves the chain once its end has come, its token is
+        // burnt and its value goes where the event says.
+        RemoveTopic { refund } -> {
+          expect Ending { ends_at } = entry.state
           and {
-            // The topic has ended.
-            slot_of(clock, lower_bound(self)) >= epoch_start(params, ends_at),
-            assets.quantity_of(self.mint, own, old.topic_id) == -1,
+            continuing == [],
+            schedule.started(
+              p,
+              ends_at,
+              schedule.earliest_slot(clock, self.validity_range),
+            ),
+            minted(self, hash) == [Pair(entry.topic_id, -1)],
             list.any(
               self.outputs,
-              fn(output: Output) {
-                output.address == refund && assets.lovelace_of(output.value) >= assets.lovelace_of(
-                  input.output.value,
-                )
-              },
+              fn(o) { pays(o, refund, assets.lovelace_of(input.output.value)) },
             ),
           }
         }
         _ -> {
-          expect [output] = outputs_at(self, own)
-          expect new: TopicRegistration = inline_datum(output)
+          expect [output] = continuing
+          expect Some(next) = topic_datum(output)
           and {
-            continues(input.output, output, own, old.topic_id),
-            new.topic_id == old.topic_id,
-            new.retention == old.retention,
-            new.seq == old.seq + 1,
-            is_u64(new.seq),
-            // Nothing may be minted under the policy beside an update.
-            dict.is_empty(assets.tokens(self.mint, own)),
-            transition(self, deployment, clock, old, new, action),
+            // C1: a datum the reader reads, with a policy it reads alike
+            // (T4, T7).
+            layout.topic(next),
+            continues(input.output, output, entry.topic_id),
+            minted(self, hash) == [],
+            next.seq == entry.seq + 1,
+            transition(p, clock, entry, next, action, self),
           }
         }
       },
@@ -101,170 +111,793 @@ validator topic_registry(deployment: PolicyId, clock: SlotClock) {
   }
 }
 
-// ---------------------------------------------------------------------
-// Creation
+// ---- creation ----------------------------------------------------------------
 
-/// The creation guard: one topic, its identifier derived from the first
-/// spending input (version 2 when the authority is post-quantum), sequence
-/// 0, live, no hand-over pending, a policy nodes read alike, and the token
-/// named by the identifier in the new output.
-fn create(own: PolicyId, self: Transaction) -> Bool {
-  expect [Pair(name, 1)] = dict.to_pairs(assets.tokens(self.mint, own))
-  expect [] = inputs_at(self, own)
-  expect [output] = outputs_at(self, own)
-  expect [first, ..] = self.inputs
-  let data = inline_datum(output)
-  expect topic: TopicRegistration = data
-  let authority: Data = topic.authority
+/// The creation guard: one topic per transaction, its identifier derived
+/// from the transaction's first input (version 2 when the authority is
+/// post-quantum), sequence 0, live, nothing proposed, a datum nodes read,
+/// and the token named by the identifier in the entry's output alone.
+fn create(parameter: ByteArray, own: ByteArray, self: Transaction) -> Bool {
+  let p = reference_parameters(self, parameter)
+  expect [Pair(name, 1)] = minted(self, own)
+  expect [output] = list.filter(self.outputs, fn(o) { at_script(o, own) })
+  expect Some(topic) = topic_datum(output)
+  let seed = first_input(self)
   let derived =
     when topic.authority is {
-      PqAuthority { .. } -> topic_id_v2(first.output_reference, authority)
-      _ -> topic_id_v1(first.output_reference)
+      PqAuthority { .. } -> cip.topic_id_v2(seed, topic.authority)
+      _ -> cip.topic_id(seed)
     }
   and {
+    p.registries.topic_registry == own,
+    !list.any(self.inputs, fn(i) { at_script(i.output, own) }),
     topic.topic_id == derived,
     name == derived,
     topic.seq == 0,
     topic.state == Live,
-    topic.pending == NoHandOver,
-    topic.retention >= 1,
-    is_u64(topic.retention),
-    authority_ok(topic.authority),
-    policy_ok(topic.policy, topic.authority),
-    fresh(output, own, name),
+    topic.pending == NoProposal,
+    layout.topic(topic),
+    only_token(output.value, own, name),
+    output.reference_script == None,
   }
 }
 
-// ---------------------------------------------------------------------
-// Authorisation
+// ---- authorisation -------------------------------------------------------------
 
-/// Who must agree to a change, by kind.
-///
-/// - A key authority signs; a script authority runs.
-/// - A post-quantum authority's named verifier runs (it checks the event
-///   and picks the key by kind), and its co-signer, if any, signs.
-/// - Acceptance of a hand-over is authorised by the proposed authority,
-///   with the current co-signer.
-/// - Recovery needs a post-quantum authority with a recovery key.
+/// Who agrees to a change. A post-quantum authority's co-signer, if any,
+/// signs every change. Accepting a hand-over is the proposed authority's
+/// act; recovering needs a post-quantum authority with a recovery key,
+/// whose verifier checks the recovery key's signature. Everything else is
+/// the current authority's act.
 fn authorised(
-  self: Transaction,
-  old: TopicRegistration,
+  entry: TopicRegistration,
   action: TopicAction,
+  self: Transaction,
 ) -> Bool {
-  let cosigned =
-    when old.authority is {
-      PqAuthority { cosigner: SomeCosigner { cosigner: key }, .. } -> signed_by(self, key)
-      _ -> True
+  cosigned(entry.authority, self) && when action is {
+    AcceptHandOver -> {
+      expect Proposed { to, .. } = entry.pending
+      acts(to, self)
     }
-  let by =
-    when action is {
-      AcceptHandOver -> {
-        expect HandOver { to, .. } = old.pending
-        acts(self, to)
+    Recover ->
+      when entry.authority is {
+        PqAuthority { recovery: SomePqKey { .. }, verifier, .. } ->
+          verifier_ran(verifier, self)
+        _ -> False
       }
-      Recover ->
-        when old.authority is {
-          PqAuthority { recovery: SomePqKey { .. }, verifier, .. } ->
-            verifier_ran(self, verifier)
-          _ -> False
-        }
-      _ -> acts(self, old.authority)
-    }
-  cosigned && by
-}
-
-/// Whether an authority acts in this transaction.
-fn acts(self: Transaction, authority: Authority) -> Bool {
-  when authority is {
-    KeyAuthority { key_hash: key } -> signed_by(self, key)
-    ScriptAuthority { script_hash: script } -> script_ran(self, script)
-    PqAuthority { verifier, .. } -> verifier_ran(self, verifier)
+    _ -> acts(entry.authority, self)
   }
 }
 
-// ---------------------------------------------------------------------
-// Transitions
+// ---- transitions ----------------------------------------------------------------
 
+/// T2 and T3, and the hand-over and recovery of feature 019. The
+/// identifier and the retention never change; each kind changes its own
+/// fields and nothing else.
 fn transition(
-  self: Transaction,
-  deployment: PolicyId,
+  p: Parameters,
   clock: SlotClock,
-  old: TopicRegistration,
-  new: TopicRegistration,
+  entry: TopicRegistration,
+  next: TopicRegistration,
   action: TopicAction,
+  self: Transaction,
 ) -> Bool {
+  let seq = next.seq
   when action is {
-    SetPolicy -> and {
-        new.authority == old.authority,
-        new.state == old.state,
-        new.pending == old.pending,
-        policy_ok(new.policy, new.authority),
-      }
+    SetPolicy -> next == TopicRegistration { ..entry, policy: next.policy, seq }
     MoveEnd -> and {
-        new.authority == old.authority,
-        new.policy == old.policy,
-        new.pending == old.pending,
-        new.state != old.state,
-        end_moved_with_notice(self, deployment, clock, old.state, new.state),
+        next == TopicRegistration { ..entry, state: next.state, seq },
+        end_moved(
+          p,
+          entry.state,
+          next.state,
+          schedule.latest_slot(clock, self.validity_range),
+        ),
       }
+    // A new proposal, or none to withdraw one.
     ProposeHandOver -> and {
-        new.authority == old.authority,
-        new.policy == old.policy,
-        new.state == old.state,
-        // A new proposal, or none to withdraw the current one.
-        when new.pending is {
-          HandOver { to, expires } -> and {
-              authority_ok(to),
-              expires >= upper_bound(self),
-              is_u64(expires),
-            }
-          NoHandOver -> True
+        next == TopicRegistration { ..entry, pending: next.pending, seq },
+        when next.pending is {
+          Proposed { expires, .. } -> expires >= upper_time(self)
+          NoProposal -> True
         },
       }
     AcceptHandOver -> {
-      expect HandOver { to, expires } = old.pending
+      expect Proposed { to, expires } = entry.pending
       and {
-        upper_bound(self) <= expires,
-        new.authority == to,
-        new.pending == NoHandOver,
-        new.policy == old.policy,
-        new.state == old.state,
-        policy_ok(new.policy, new.authority),
+        upper_time(self) <= expires,
+        next == TopicRegistration {
+          ..entry,
+          authority: to,
+          pending: NoProposal,
+          seq,
+        },
       }
     }
-    Recover -> and {
-        authority_ok(new.authority),
-        new.pending == NoHandOver,
-        new.policy == old.policy,
-        new.state == old.state,
-        policy_ok(new.policy, new.authority),
+    Recover ->
+      next == TopicRegistration {
+        ..entry,
+        authority: next.authority,
+        pending: NoProposal,
+        seq,
       }
-    Remove { .. } -> False
+    RemoveTopic { .. } -> False
   }
 }
 
-/// T3: the end is set, moved later or cleared only with notice, and never
-/// brought forward. Every epoch the change touches starts at least
-/// `min_notice` slots after the transaction's upper validity bound.
-fn end_moved_with_notice(
-  self: Transaction,
-  deployment: PolicyId,
-  clock: SlotClock,
-  old: TopicState,
-  new: TopicState,
+/// T3: the end is announced, moved later or cancelled with notice for
+/// every epoch it touches, and never brought forward.
+fn end_moved(
+  p: Parameters,
+  from: TopicState,
+  to: TopicState,
+  latest: Int,
 ) -> Bool {
-  let params = parameters(self, deployment)
-  let deadline = slot_of(clock, upper_bound(self)) + params.min_notice
-  let noticed = fn(epoch) { epoch_start(params, epoch) >= deadline }
-  when (old, new) is {
-    (Live, Ending { ends_at }) -> is_u64(ends_at) && noticed(ends_at)
+  when (from, to) is {
+    (Live, Ending { ends_at }) -> schedule.with_notice(p, ends_at, latest)
     (Ending { ends_at: before }, Ending { ends_at: after }) -> and {
-        is_u64(after),
         after > before,
-        noticed(before),
-        noticed(after),
+        schedule.with_notice(p, before, latest),
+        schedule.with_notice(p, after, latest),
       }
-    (Ending { ends_at }, Live) -> noticed(ends_at)
+    (Ending { ends_at }, Live) -> schedule.with_notice(p, ends_at, latest)
     _ -> False
   }
+}
+
+// ---- tests ------------------------------------------------------------------
+
+const key_1 =
+  #"1111111111111111111111111111111111111111111111111111111111111111"
+
+const key_2 =
+  #"2222222222222222222222222222222222222222222222222222222222222222"
+
+fn spend_with(
+  entry: TopicRegistration,
+  action: TopicAction,
+  self: Transaction,
+) -> Bool {
+  topic_registry.spend(
+    parameter_hash,
+    testing.clock,
+    Some(entry),
+    TopicRedeemer { action, not_after },
+    testing.reference(0),
+    self,
+  )
+}
+
+fn next_of(entry: TopicRegistration) -> TopicRegistration {
+  TopicRegistration { ..entry, seq: entry.seq + 1 }
+}
+
+fn tx(
+  entry: TopicRegistration,
+  outputs: List<TopicRegistration>,
+  signers: List<ByteArray>,
+  range,
+) -> Transaction {
+  spending(topic_output(entry), list.map(outputs, topic_output), signers, range)
+}
+
+fn run_on(
+  entry: TopicRegistration,
+  action: TopicAction,
+  outputs: List<TopicRegistration>,
+  signers: List<ByteArray>,
+  range,
+) -> Bool {
+  spend_with(entry, action, tx(entry, outputs, signers, range))
+}
+
+fn set_policy(next: TopicRegistration) -> Bool {
+  run_on(topic_entry, SetPolicy, [next_of(next)], [owner], slots(0, 1))
+}
+
+fn restricted(keys: List<ByteArray>) -> PublicationPolicy {
+  Restricted(list.map(keys, fn(key) { PublisherEntry { alg_id: 0, key } }), 1)
+}
+
+fn slh(keys: List<ByteArray>, quorum: Int) -> PublicationPolicy {
+  Restricted(
+    list.map(keys, fn(key) { PublisherEntry { alg_id: 4, key } }),
+    quorum,
+  )
+}
+
+test policy_becomes_restricted() {
+  set_policy(
+    TopicRegistration { ..topic_entry, policy: restricted([key_1, key_2]) },
+  )
+}
+
+test policy_becomes_restricted_to_no_one() {
+  set_policy(TopicRegistration { ..topic_entry, policy: restricted([]) })
+}
+
+test policy_names_a_key_once() fail {
+  set_policy(
+    TopicRegistration { ..topic_entry, policy: restricted([key_1, key_1]) },
+  )
+}
+
+test policy_lists_keys_in_order() fail {
+  set_policy(
+    TopicRegistration { ..topic_entry, policy: restricted([key_2, key_1]) },
+  )
+}
+
+test policy_names_a_key_once_across_schemes() fail {
+  set_policy(
+    TopicRegistration {
+      ..topic_entry,
+      policy: Restricted(
+        [
+          PublisherEntry { alg_id: 0, key: key_1 },
+          PublisherEntry { alg_id: 4, key: key_1 },
+        ],
+        1,
+      ),
+    },
+  )
+}
+
+test a_quorum_of_slh_dsa_publishers() {
+  set_policy(
+    TopicRegistration { ..topic_entry, policy: slh([key_1, key_2], 2) },
+  )
+}
+
+test a_quorum_is_at_most_the_list() fail {
+  set_policy(
+    TopicRegistration { ..topic_entry, policy: slh([key_1, key_2], 3) },
+  )
+}
+
+test a_quorum_is_at_least_one() fail {
+  set_policy(TopicRegistration { ..topic_entry, policy: slh([key_1], 0) })
+}
+
+test a_quorum_topic_has_no_ed25519_publisher() fail {
+  set_policy(
+    TopicRegistration {
+      ..topic_entry,
+      policy: Restricted(
+        [
+          PublisherEntry { alg_id: 0, key: key_1 },
+          PublisherEntry { alg_id: 4, key: key_2 },
+        ],
+        2,
+      ),
+    },
+  )
+}
+
+test the_owner_is_not_a_publisher() fail {
+  let owner_of_key_1 = blake2b_224(key_1)
+  let entry =
+    TopicRegistration { ..topic_entry, authority: KeyAuthority(owner_of_key_1) }
+  run_on(
+    entry,
+    SetPolicy,
+    [next_of(TopicRegistration { ..entry, policy: restricted([key_1]) })],
+    [owner_of_key_1],
+    slots(0, 1),
+  )
+}
+
+test policy_needs_the_owner() fail {
+  run_on(
+    topic_entry,
+    SetPolicy,
+    [next_of(TopicRegistration { ..topic_entry, policy: restricted([key_1]) })],
+    [],
+    slots(0, 1),
+  )
+}
+
+test update_counts_one_more() fail {
+  run_on(
+    topic_entry,
+    SetPolicy,
+    [TopicRegistration { ..topic_entry, policy: restricted([key_1]) }],
+    [owner],
+    slots(0, 1),
+  )
+}
+
+test update_keeps_the_retention() fail {
+  set_policy(TopicRegistration { ..topic_entry, retention: 3 })
+}
+
+test update_keeps_the_identifier() fail {
+  set_policy(TopicRegistration { ..topic_entry, topic_id: key_1 })
+}
+
+test update_does_not_end_the_topic() fail {
+  set_policy(TopicRegistration { ..topic_entry, state: Ending(9) })
+}
+
+test set_policy_does_not_hand_over() fail {
+  set_policy(
+    TopicRegistration {
+      ..topic_entry,
+      authority: KeyAuthority(testing.operator),
+    },
+  )
+}
+
+test event_not_used_after_its_time() fail {
+  topic_registry.spend(
+    parameter_hash,
+    testing.clock,
+    Some(topic_entry),
+    TopicRedeemer { action: SetPolicy, not_after: 500 },
+    testing.reference(0),
+    tx(topic_entry, [next_of(topic_entry)], [owner], slots(0, 1)),
+  )
+}
+
+test update_writes_one_registry_output() fail {
+  run_on(
+    topic_entry,
+    SetPolicy,
+    [next_of(topic_entry), next_of(topic_entry)],
+    [owner],
+    slots(0, 1),
+  )
+}
+
+test update_mints_nothing() fail {
+  spend_with(
+    topic_entry,
+    SetPolicy,
+    tx(topic_entry, [next_of(topic_entry)], [owner], slots(0, 1))
+      |> minting(topic_hash, key_1, 1),
+  )
+}
+
+test update_keeps_the_guard_token() fail {
+  spend_with(
+    topic_entry,
+    SetPolicy,
+    tx(topic_entry, [], [owner], slots(0, 1))
+      |> testing.paying(
+          testing.output_at(topic_hash, 2000000, next_of(topic_entry)),
+        ),
+  )
+}
+
+// ---- hand-over ----
+
+const proposal = Proposed { to: KeyAuthority(testing.operator), expires: 5000 }
+
+fn handed_over() -> TopicRegistration {
+  next_of(
+    TopicRegistration { ..topic_entry, authority: KeyAuthority(testing.operator) },
+  )
+}
+
+test hand_over_proposed() {
+  run_on(
+    topic_entry,
+    ProposeHandOver,
+    [next_of(TopicRegistration { ..topic_entry, pending: proposal })],
+    [owner],
+    slots(0, 1),
+  )
+}
+
+test hand_over_proposal_does_not_expire_before_it_is_made() fail {
+  run_on(
+    topic_entry,
+    ProposeHandOver,
+    [
+      next_of(
+        TopicRegistration {
+          ..topic_entry,
+          pending: Proposed { to: KeyAuthority(testing.operator), expires: 500 },
+        },
+      ),
+    ],
+    [owner],
+    slots(0, 1),
+  )
+}
+
+test hand_over_accepted_by_the_new_authority() {
+  let proposed = TopicRegistration { ..topic_entry, pending: proposal }
+  run_on(
+    proposed,
+    AcceptHandOver,
+    [handed_over()],
+    [testing.operator],
+    slots(0, 1),
+  )
+}
+
+test hand_over_not_accepted_by_the_old_authority() fail {
+  let proposed = TopicRegistration { ..topic_entry, pending: proposal }
+  run_on(proposed, AcceptHandOver, [handed_over()], [owner], slots(0, 1))
+}
+
+test hand_over_not_accepted_once_expired() fail {
+  let proposed = TopicRegistration { ..topic_entry, pending: proposal }
+  run_on(
+    proposed,
+    AcceptHandOver,
+    [handed_over()],
+    [testing.operator],
+    slots(5, 6),
+  )
+}
+
+test nothing_to_accept_without_a_proposal() fail {
+  run_on(
+    topic_entry,
+    AcceptHandOver,
+    [next_of(topic_entry)],
+    [owner],
+    slots(0, 1),
+  )
+}
+
+// ---- post-quantum authority ----
+
+const pq_entry = TopicRegistration { ..topic_entry, authority: pq_authority }
+
+fn pq_tx(outputs: List<TopicRegistration>, signers: List<ByteArray>) {
+  tx(pq_entry, outputs, signers, slots(0, 1)) |> with_withdrawal(verifier)
+}
+
+test pq_policy_set_when_the_verifier_runs() {
+  spend_with(
+    pq_entry,
+    SetPolicy,
+    pq_tx(
+      [
+        next_of(
+          TopicRegistration { ..pq_entry, policy: slh([key_1, key_2], 2) },
+        ),
+      ],
+      [],
+    ),
+  )
+}
+
+test pq_policy_needs_the_verifier() fail {
+  spend_with(
+    pq_entry,
+    SetPolicy,
+    tx(pq_entry, [next_of(pq_entry)], [owner], slots(0, 1)),
+  )
+}
+
+test pq_policy_needs_the_named_verifier() fail {
+  spend_with(
+    pq_entry,
+    SetPolicy,
+    tx(pq_entry, [next_of(pq_entry)], [], slots(0, 1))
+      |> with_withdrawal(testing.node_hash),
+  )
+}
+
+fn cosigned_entry() -> TopicRegistration {
+  TopicRegistration {
+    ..pq_entry,
+    authority: PqAuthority {
+      signing: signing_key,
+      recovery: SomePqKey(recovery_key),
+      cosigner: SomeCosigner(owner),
+      verifier,
+    },
+  }
+}
+
+test pq_change_needs_the_cosigner() fail {
+  let entry = cosigned_entry()
+  spend_with(
+    entry,
+    SetPolicy,
+    tx(entry, [next_of(entry)], [], slots(0, 1)) |> with_withdrawal(verifier),
+  )
+}
+
+test pq_change_with_the_cosigner() {
+  let entry = cosigned_entry()
+  spend_with(
+    entry,
+    SetPolicy,
+    tx(entry, [next_of(entry)], [owner], slots(0, 1))
+      |> with_withdrawal(verifier),
+  )
+}
+
+test pq_recovered() {
+  let recovered =
+    PqAuthority {
+      signing: recovery_key,
+      recovery: NoPqKey,
+      cosigner: NoCosigner,
+      verifier,
+    }
+  spend_with(
+    pq_entry,
+    Recover,
+    pq_tx([next_of(TopicRegistration { ..pq_entry, authority: recovered })], []),
+  )
+}
+
+test recovery_needs_a_recovery_key() fail {
+  let entry =
+    TopicRegistration {
+      ..pq_entry,
+      authority: PqAuthority {
+        signing: signing_key,
+        recovery: NoPqKey,
+        cosigner: NoCosigner,
+        verifier,
+      },
+    }
+  spend_with(
+    entry,
+    Recover,
+    tx(entry, [next_of(entry)], [], slots(0, 1)) |> with_withdrawal(verifier),
+  )
+}
+
+test a_key_authority_does_not_recover() fail {
+  run_on(topic_entry, Recover, [next_of(topic_entry)], [owner], slots(0, 1))
+}
+
+test pq_key_is_slh_dsa() fail {
+  let bad =
+    PqAuthority {
+      signing: PqKey { alg_id: 0, key: signing_key.key },
+      recovery: SomePqKey(recovery_key),
+      cosigner: NoCosigner,
+      verifier,
+    }
+  spend_with(
+    pq_entry,
+    Recover,
+    pq_tx([next_of(TopicRegistration { ..pq_entry, authority: bad })], []),
+  )
+}
+
+// ---- the end ----
+
+// Slots [1250, 1260): the last is 1259, so an epoch announced with notice
+// starts at 1409 or later: epoch 5 (at 1500) is, epoch 4 (at 1400) is not.
+fn move_end(from: TopicRegistration, to: TopicState) -> Bool {
+  run_on(
+    from,
+    MoveEnd,
+    [next_of(TopicRegistration { ..from, state: to })],
+    [owner],
+    slots(1250, 1260),
+  )
+}
+
+test end_announced_with_notice() {
+  move_end(topic_entry, Ending(5))
+}
+
+test end_not_announced_inside_the_notice() fail {
+  move_end(topic_entry, Ending(4))
+}
+
+test end_moved_later() {
+  move_end(TopicRegistration { ..topic_entry, state: Ending(5) }, Ending(7))
+}
+
+test end_not_brought_forward() fail {
+  move_end(TopicRegistration { ..topic_entry, state: Ending(7) }, Ending(6))
+}
+
+test end_not_moved_inside_the_notice() fail {
+  move_end(TopicRegistration { ..topic_entry, state: Ending(4) }, Ending(9))
+}
+
+test end_needs_an_upper_bound() fail {
+  run_on(
+    topic_entry,
+    MoveEnd,
+    [next_of(TopicRegistration { ..topic_entry, state: Ending(5) })],
+    [owner],
+    from_slot(1250),
+  )
+}
+
+test end_changes_nothing_else() fail {
+  run_on(
+    topic_entry,
+    MoveEnd,
+    [
+      next_of(
+        TopicRegistration {
+          ..topic_entry,
+          policy: restricted([key_1]),
+          state: Ending(5),
+        },
+      ),
+    ],
+    [owner],
+    slots(1250, 1260),
+  )
+}
+
+test end_cancelled_with_notice() {
+  move_end(TopicRegistration { ..topic_entry, state: Ending(5) }, Live)
+}
+
+test end_not_cancelled_inside_the_notice() fail {
+  move_end(TopicRegistration { ..topic_entry, state: Ending(4) }, Live)
+}
+
+test a_live_topic_has_no_end_to_cancel() fail {
+  move_end(topic_entry, Live)
+}
+
+// ---- removal ----
+
+const ending = TopicRegistration { ..topic_entry, state: Ending(5) }
+
+fn refund() -> Output {
+  Output {
+    ..testing.output_at(topic_hash, 2000000, ending),
+    address: wallet,
+    datum: transaction.NoDatum,
+  }
+}
+
+fn remove(
+  entry: TopicRegistration,
+  outputs: List<TopicRegistration>,
+  range,
+  burn: Int,
+) -> Bool {
+  spend_with(
+    entry,
+    RemoveTopic(wallet),
+    tx(entry, outputs, [owner], range)
+      |> testing.paying(refund())
+      |> minting(topic_hash, entry.topic_id, burn),
+  )
+}
+
+test removed_once_ended() {
+  remove(ending, [], slots(1500, 1600), -1)
+}
+
+test not_removed_before_its_end() fail {
+  remove(ending, [], slots(1499, 1600), -1)
+}
+
+test a_live_topic_is_not_removed() fail {
+  remove(topic_entry, [], slots(99999, 100000), -1)
+}
+
+test removal_leaves_no_continuation() fail {
+  remove(ending, [next_of(ending)], slots(1500, 1600), -1)
+}
+
+test removal_burns_the_token() fail {
+  remove(ending, [], slots(1500, 1600), 0)
+}
+
+test removal_refunds_the_value() fail {
+  spend_with(
+    ending,
+    RemoveTopic(wallet),
+    tx(ending, [], [owner], slots(1500, 1600))
+      |> minting(topic_hash, ending.topic_id, -1),
+  )
+}
+
+// ---- the creation guard ----
+
+/// The topic `creating` derives: its first input is the fee wallet's.
+fn created(authority) -> TopicRegistration {
+  let seed = testing.fuel(0).output_reference
+  TopicRegistration {
+    ..topic_entry,
+    authority,
+    topic_id: when authority is {
+      PqAuthority { .. } -> cip.topic_id_v2(seed, authority)
+      _ -> cip.topic_id(seed)
+    },
+  }
+}
+
+fn create_with(
+  entry: TopicRegistration,
+  name: ByteArray,
+  quantity: Int,
+) -> Bool {
+  topic_registry.mint(
+    parameter_hash,
+    testing.clock,
+    Create,
+    topic_hash,
+    creating([topic_output(entry)], [], slots(0, 1))
+      |> minting(topic_hash, name, quantity),
+  )
+}
+
+test a_topic_is_created_with_its_token() {
+  let entry = created(KeyAuthority(owner))
+  create_with(entry, entry.topic_id, 1)
+}
+
+test a_pq_topic_has_a_version_2_identifier() {
+  let entry = created(pq_authority)
+  create_with(entry, entry.topic_id, 1)
+}
+
+test a_pq_topic_with_a_version_1_identifier_is_refused() fail {
+  let entry =
+    TopicRegistration {
+      ..created(pq_authority),
+      topic_id: cip.topic_id(testing.fuel(0).output_reference),
+    }
+  create_with(entry, entry.topic_id, 1)
+}
+
+test a_topic_identifier_is_derived() fail {
+  let entry =
+    TopicRegistration { ..created(KeyAuthority(owner)), topic_id: key_1 }
+  create_with(entry, key_1, 1)
+}
+
+test one_token_per_topic() fail {
+  let entry = created(KeyAuthority(owner))
+  create_with(entry, entry.topic_id, 2)
+}
+
+test a_topic_starts_at_sequence_0() fail {
+  let entry = next_of(created(KeyAuthority(owner)))
+  create_with(entry, entry.topic_id, 1)
+}
+
+test a_topic_starts_live() fail {
+  let entry =
+    TopicRegistration { ..created(KeyAuthority(owner)), state: Ending(9) }
+  create_with(entry, entry.topic_id, 1)
+}
+
+test a_topic_starts_with_nothing_proposed() fail {
+  let entry =
+    TopicRegistration { ..created(KeyAuthority(owner)), pending: proposal }
+  create_with(entry, entry.topic_id, 1)
+}
+
+test a_topic_is_created_with_a_policy_nodes_read_alike() fail {
+  let entry =
+    TopicRegistration {
+      ..created(KeyAuthority(owner)),
+      policy: restricted([key_2, key_1]),
+    }
+  create_with(entry, entry.topic_id, 1)
+}
+
+test tokens_are_burnt() {
+  topic_registry.mint(
+    parameter_hash,
+    testing.clock,
+    Burn,
+    topic_hash,
+    creating([], [], slots(0, 1)) |> minting(topic_hash, key_1, -1),
+  )
+}
+
+test burning_mints_nothing() fail {
+  topic_registry.mint(
+    parameter_hash,
+    testing.clock,
+    Burn,
+    topic_hash,
+    creating([], [], slots(0, 1)) |> minting(topic_hash, key_1, 1),
+  )
 }

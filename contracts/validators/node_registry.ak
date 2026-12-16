@@ -1,127 +1,149 @@
-//// The node registry: one entry per node, with its creation guard.
+//// The node registry (CIP, "The node registry", "Lifecycle and the
+//// registration cutoff"), with post-quantum root keys (feature 019).
 ////
-//// As a minting policy it is the creation guard: a node entry counts only
-//// if it holds the token this policy minted for it, whose asset name is
-//// the node's identity key. The guard enforces at registration what the
-//// reader checks (contract-requirements, section 3) and the deployment's
-//// admission rule. As a spending validator it holds every change to an
-//// entry to N1 to N6 and, for an entry with a post-quantum root, requires
-//// that the root's verifier ran.
+//// One script, two handlers. As a minting policy it is the creation guard:
+//// registering mints one token, named by the node key, into the entry's
+//// output, and a node counts only an entry that holds it. The guard checks
+//// at registration what the reader checks (contract requirements, section
+//// 3) and the deployment's admission rule. As a spending validator it
+//// governs what happens to an entry once it exists: requirements C1, C2
+//// and N1 to N6, and, for an entry with a post-quantum root, that the
+//// root's verifier ran.
 
-use aiken/builtin
-use aiken/collection/dict
 use aiken/collection/list
-use aiken/crypto.{ScriptHash}
-use cardano/address.{Script, VerificationKey}
-use cardano/assets.{PolicyId}
-use cardano/transaction.{Output, OutputReference, Transaction}
-use pubsub/ledger.{
-  admitted, authorised_by, epoch_of, epoch_start, inline_datum, inputs_at,
-  lower_bound, outputs_at, own_input, parameters, signed_by, slot_of,
-  upper_bound, verifier_ran,
+use aiken/collection/pairs
+use cardano/address.{VerificationKey}
+use cardano/assets
+use cardano/transaction.{Input, Output, OutputReference, Transaction}
+use pubsub/authorisation.{admitted, key_signed, signed_by, verifier_ran}
+use pubsub/cip
+use pubsub/layout
+use pubsub/registry.{
+  at_script, continues, minted, node_datum, only_token, own_hash, own_input,
+  pays, reference_parameters, topic_datum, upper_time,
 }
-use pubsub/preimage.{registration_v1}
-use pubsub/rules.{continues, fresh, node_ok}
+use pubsub/schedule
+use pubsub/testing.{
+  creating, deposit, fuel, minting, node_entry, node_hash, node_output,
+  not_after, other_operator, other_proof, output_at, parameter_hash,
+  parameter_output, parameters, reference, signing_key, slots, spending,
+  topic_a, topic_b, topic_entry, topic_hash, topic_output, verifier, wallet,
+  with_withdrawal,
+}
 use pubsub/types.{
-  Active, Admission, Burn, Claim, Create, GuardRedeemer, Live, NoRoot,
-  NodeRedeemer, NodeRegistration, Parameters, PqRoot, Retire, Root,
-  SlotClock, TopicRegistration, Update, Withdrawing,
+  Active, Admission, Admitters, Burn, Claim, Create, Ending, Endpoint,
+  GuardRedeemer, HostName, Ipv4, Live, Never, NoRoot, NodeAction, NodeRedeemer,
+  NodeRegistration, OpenAdmission, OpensAt, Parameters, PqRoot, Retire, Root,
+  SlotClock, TopicRegistration, UpdateNode, Withdrawing,
 }
 
-/// `deployment`: the parameter script's hash and token policy. `clock`:
-/// the network's slot clock. `admission`: who may admit a node (fixed in
-/// the deployment; see `Admission`).
+/// `parameter` is the deployment's parameter script, whose output is given
+/// as a reference input; `clock` turns the validity range into slots;
+/// `admission` is who may register a node, fixed for the deployment.
 validator node_registry(
-  deployment: PolicyId,
+  parameter: ByteArray,
   clock: SlotClock,
   admission: Admission,
 ) {
-  mint(redeemer: GuardRedeemer, own: PolicyId, self: Transaction) {
+  mint(redeemer: GuardRedeemer, own: ByteArray, self: Transaction) {
     when redeemer is {
-      Create -> register(own, deployment, admission, self)
-      Burn ->
-        list.all(
-          dict.values(assets.tokens(self.mint, own)),
-          fn(quantity) { quantity < 0 },
-        )
+      Create -> register(parameter, clock, admission, own, self)
+      Burn -> list.all(pairs.values(minted(self, own)), fn(q) { q < 0 })
     }
   }
 
   spend(
     datum: Option<NodeRegistration>,
     redeemer: NodeRedeemer,
-    own_ref: OutputReference,
+    utxo: OutputReference,
     self: Transaction,
   ) {
-    expect Some(old) = datum
-    let input = own_input(self, own_ref)
-    expect Script(own) = input.output.address.payment_credential
-    expect [_] = inputs_at(self, own)
-    let params = parameters(self, deployment)
-    and {
-      upper_bound(self) <= redeemer.not_after,
-      // N1: only the operator spends an entry.
-      authorised_by(self, old.operator),
-      // With a post-quantum root, every change carries a node event.
-      root_acts(self, old.pq_root),
-      when redeemer.action is {
-        Claim { refund } -> {
-          expect [] = outputs_at(self, own)
-          expect Withdrawing { claimable_from } = old.state
-          and {
-            // N5: not before the claimable epoch starts.
-            slot_of(clock, lower_bound(self)) >= epoch_start(
-              params,
-              claimable_from,
-            ),
-            assets.quantity_of(self.mint, own, old.node_id) == -1,
-            list.any(
-              self.outputs,
-              fn(output: Output) {
-                output.address == refund && assets.lovelace_of(output.value) >= assets.lovelace_of(
-                  input.output.value,
-                )
-              },
-            ),
-          }
+    expect Some(entry) = datum
+    let input = own_input(self, utxo)
+    let hash = own_hash(input)
+    let p = reference_parameters(self, parameter)
+    expect p.registries.node_registry == hash
+    // N1: only the operator.
+    expect signed_by(entry.operator, self)
+    // With a post-quantum root, every change is a node event the root's
+    // verifier checks.
+    expect root_acts(entry.pq_root, self)
+    // The event is used no later than it says.
+    expect upper_time(self) <= redeemer.not_after
+    // C2 and FR-005: the transaction's one registry input, and at most one
+    // registry output after it.
+    expect list.count(self.inputs, fn(i) { at_script(i.output, hash) }) == 1
+    let continuing = list.filter(self.outputs, fn(o) { at_script(o, hash) })
+    when redeemer.action is {
+      // N5: no continuation, from the start of the claim epoch on; the
+      // token is burnt and the value goes where the event says.
+      Claim { refund } -> {
+        expect Withdrawing { claimable_from } = entry.state
+        and {
+          continuing == [],
+          schedule.started(
+            p,
+            claimable_from,
+            schedule.earliest_slot(clock, self.validity_range),
+          ),
+          minted(self, hash) == [Pair(entry.node_id, -1)],
+          list.any(
+            self.outputs,
+            fn(o) { pays(o, refund, assets.lovelace_of(input.output.value)) },
+          ),
         }
-        action -> {
-          expect [output] = outputs_at(self, own)
-          expect new: NodeRegistration = inline_datum(output)
-          and {
-            continues(input.output, output, own, old.node_id),
-            dict.is_empty(assets.tokens(self.mint, own)),
-            node_ok(new),
-            new.seq == old.seq + 1,
-            // N2: identity, deposit and root unchanged.
-            new.node_id == old.node_id,
-            new.deposit == old.deposit,
-            new.registered_epoch == old.registered_epoch,
-            new.pq_root == old.pq_root,
-            // N3: the deposit stays locked.
-            new.deposit >= params.deposit,
-            assets.lovelace_of(output.value) >= new.deposit,
-            when action is {
-              Update -> and {
-                  new.state == old.state,
-                  operator_kept_or_handed_over(self, old, new),
-                  topics_exist(self, params, list.difference(new.topics, old.topics)),
-                }
-              Retire -> and {
-                  old.state == Active,
-                  new.operator == old.operator,
-                  new.proof == old.proof,
-                  new.topics == old.topics,
-                  new.endpoints == old.endpoints,
-                  new.state == Withdrawing {
-                    claimable_from: claimable_from(self, params, clock),
+      }
+      action -> {
+        expect [output] = continuing
+        expect Some(next) = node_datum(output)
+        and {
+          // C1
+          layout.node(next),
+          continues(input.output, output, entry.node_id),
+          minted(self, hash) == [],
+          next.seq == entry.seq + 1,
+          // N3
+          deposit_locked(output, next, p),
+          when action is {
+            UpdateNode -> and {
+                // N2
+                next.node_id == entry.node_id,
+                next.registered_epoch == entry.registered_epoch,
+                next.deposit == entry.deposit,
+                next.state == entry.state,
+                next.pq_root == entry.pq_root,
+                operator_kept_or_handed_over(entry, next, self),
+                // N6
+                list.all(
+                  next.topics,
+                  fn(topic) {
+                    list.has(entry.topics, topic) || topic_live(
+                      self,
+                      p,
+                      clock,
+                      topic,
+                    )
                   },
-                }
-              Claim { .. } -> False
-            },
-          }
+                ),
+              }
+            // N4: withdrawing, with the claim epoch the CIP states, computed
+            // for the last slot the transaction can be in. Nothing else
+            // changes.
+            Retire -> {
+              expect Active = entry.state
+              let latest = schedule.latest_slot(clock, self.validity_range)
+              next == NodeRegistration {
+                ..entry,
+                state: Withdrawing {
+                  claimable_from: schedule.claimable_from(p, latest),
+                },
+                seq: next.seq,
+              }
+            }
+            Claim { .. } -> False
+          },
         }
-      },
+      }
     }
   }
 
@@ -130,142 +152,881 @@ validator node_registry(
   }
 }
 
-// ---------------------------------------------------------------------
-// Registration (the creation guard)
+// ---- registration (the creation guard) -------------------------------------
 
-/// One registration per transaction, admitted by the deployment's rule:
-/// a key operator that signs, an active state, sequence 0, the deposit
-/// locked, the node key's proof for the operator, listed topics live, and
-/// the token named by the node key in the new output.
+/// One registration per transaction, admitted by the deployment's rule: a
+/// key operator that signs, the node key's proof for it, an active state,
+/// sequence 0, the deposit locked, every listed topic live, a datum nodes
+/// read, and the token named by the node key in the entry's output alone.
 fn register(
-  own: PolicyId,
-  deployment: PolicyId,
+  parameter: ByteArray,
+  clock: SlotClock,
   admission: Admission,
+  own: ByteArray,
   self: Transaction,
 ) -> Bool {
-  expect [Pair(name, 1)] = dict.to_pairs(assets.tokens(self.mint, own))
-  expect [] = inputs_at(self, own)
-  expect [output] = outputs_at(self, own)
-  expect node: NodeRegistration = inline_datum(output)
-  // A script operator is not yet read by nodes (contract-requirements,
-  // section 3); the guard refuses one rather than mint for a non-entry.
+  let p = reference_parameters(self, parameter)
+  expect [Pair(name, 1)] = minted(self, own)
+  expect [output] = list.filter(self.outputs, fn(o) { at_script(o, own) })
+  expect Some(node) = node_datum(output)
+  // A node reads no script operator yet (contract requirements, section
+  // 3); the guard mints for none.
   expect VerificationKey(operator) = node.operator
-  let params = parameters(self, deployment)
   and {
-    admitted(self, admission),
+    p.registries.node_registry == own,
+    admitted(admission, self),
+    !list.any(self.inputs, fn(i) { at_script(i.output, own) }),
     name == node.node_id,
-    node_ok(node),
+    layout.node(node),
     node.state == Active,
     node.seq == 0,
-    signed_by(self, operator),
-    node.deposit >= params.deposit,
-    assets.lovelace_of(output.value) >= node.deposit,
-    fresh(output, own, name),
-    topics_exist(self, params, node.topics),
+    key_signed(node.operator, self),
+    deposit_locked(output, node, p),
+    only_token(output.value, own, name),
+    output.reference_script == None,
+    list.all(node.topics, fn(topic) { topic_live(self, p, clock, topic) }),
     // The proof last: it costs the most.
-    builtin.verify_ed25519_signature(
-      node.node_id,
-      registration_v1(node.node_id, operator),
-      node.proof,
-    ),
+    cip.proof_holds(node.node_id, operator, node.proof),
   }
 }
 
-// ---------------------------------------------------------------------
-// Rules
+// ---- rules ---------------------------------------------------------------------
 
 /// With a post-quantum root, the root's verifier runs.
-fn root_acts(self: Transaction, root: PqRoot) -> Bool {
+fn root_acts(root: PqRoot, self: Transaction) -> Bool {
   when root is {
     NoRoot -> True
-    Root { verifier, .. } -> verifier_ran(self, verifier)
+    Root { verifier, .. } -> verifier_ran(verifier, self)
   }
 }
 
-/// N2: the operator is unchanged with its proof, or handed to a new key
-/// operator that signs too, with the node key's proof for it.
+/// N2: the operator is kept, with its proof, or handed to a key that signs
+/// the transaction and that the node key has a proof for. The reader takes
+/// only a key operator.
 fn operator_kept_or_handed_over(
+  entry: NodeRegistration,
+  next: NodeRegistration,
   self: Transaction,
-  old: NodeRegistration,
-  new: NodeRegistration,
 ) -> Bool {
-  if new.operator == old.operator {
-    new.proof == old.proof
+  if next.operator == entry.operator {
+    next.proof == entry.proof
   } else {
-    expect VerificationKey(operator) = new.operator
-    and {
-      signed_by(self, operator),
-      builtin.verify_ed25519_signature(
-        new.node_id,
-        registration_v1(new.node_id, operator),
-        new.proof,
-      ),
-    }
-  }
-}
-
-/// N6: every topic named has a live entry holding its guard token, given
-/// as a reference input or created by the same transaction.
-fn topics_exist(
-  self: Transaction,
-  params: Parameters,
-  topics: List<ByteArray>,
-) -> Bool {
-  let registry = params.registries.topic_registry
-  let live =
-    list.foldr(
-      list.concat(
-        list.map(self.reference_inputs, fn(input) { input.output }),
-        self.outputs,
-      ),
-      [],
-      fn(output, acc) { live_topic(output, registry, acc) },
+    expect VerificationKey(operator) = next.operator
+    key_signed(next.operator, self) && cip.proof_holds(
+      next.node_id,
+      operator,
+      next.proof,
     )
-  list.all(topics, fn(topic) { list.has(live, topic) })
-}
-
-fn live_topic(
-  output: Output,
-  registry: ScriptHash,
-  acc: List<ByteArray>,
-) -> List<ByteArray> {
-  if output.address.payment_credential == Script(registry) {
-    expect entry: TopicRegistration = inline_datum(output)
-    if entry.state == Live && assets.quantity_of(
-      output.value,
-      registry,
-      entry.topic_id,
-    ) == 1 {
-      [entry.topic_id, ..acc]
-    } else {
-      acc
-    }
-  } else {
-    acc
   }
 }
 
-/// N4: the claimable epoch the CIP defines, from the transaction's upper
-/// validity bound `u` (the latest the retirement can be):
-///
-/// - `e_wait`, the first epoch starting at or after `u`;
-/// - `e_last`, the epoch holding `u + min_notice`, the last whose snapshot
-///   can already include the node (`min_notice` covers the cutoff lead);
-/// - `claimable_from = max(e_wait + withdrawal_delay, e_last + 1)`.
-fn claimable_from(self: Transaction, params: Parameters, clock: SlotClock) -> Int {
-  let u = slot_of(clock, upper_bound(self))
-  let e = epoch_of(params, u)
-  let e_wait =
-    if epoch_start(params, e) == u {
-      e
-    } else {
-      e + 1
+/// N3: the output holds the deposit its datum states, and that is at least
+/// the deployment's.
+fn deposit_locked(output: Output, next: NodeRegistration, p: Parameters) -> Bool {
+  assets.lovelace_of(output.value) >= next.deposit && next.deposit >= p.deposit
+}
+
+/// N6: `topic` has a live entry holding its guard token, given as a
+/// reference input or written by this transaction. The token means the
+/// topic registry ran for it: its creation guard, or its spending
+/// validator for an entry it continues. An entry whose end is announced is
+/// live until the end's epoch, counted from the last slot the transaction
+/// can be in.
+fn topic_live(
+  self: Transaction,
+  p: Parameters,
+  clock: SlotClock,
+  topic: ByteArray,
+) -> Bool {
+  let topics_hash = p.registries.topic_registry
+  let live = fn(output: Output) {
+    and {
+      at_script(output, topics_hash),
+      assets.quantity_of(output.value, topics_hash, topic) == 1,
+      when topic_datum(output) is {
+        Some(t) ->
+          t.topic_id == topic && layout.topic(t) && when t.state is {
+            Live -> True
+            Ending { ends_at } ->
+              ends_at > schedule.epoch_or_anchor(
+                p,
+                schedule.latest_slot(clock, self.validity_range),
+              )
+          }
+        None -> False
+      },
     }
-  let e_last = epoch_of(params, u + params.min_notice)
-  let by_delay = e_wait + params.withdrawal_delay
-  if by_delay > e_last + 1 {
-    by_delay
-  } else {
-    e_last + 1
   }
+  or {
+    list.any(self.reference_inputs, fn(input) { live(input.output) }),
+    list.any(self.outputs, live),
+  }
+}
+
+// ---- tests ------------------------------------------------------------------
+
+const operator_key = testing.operator
+
+fn run_on(
+  entry: NodeRegistration,
+  action: NodeAction,
+  self: Transaction,
+) -> Bool {
+  node_registry.spend(
+    parameter_hash,
+    testing.clock,
+    OpenAdmission,
+    Some(entry),
+    NodeRedeemer { action, not_after },
+    reference(0),
+    self,
+  )
+}
+
+fn run(action: NodeAction, self: Transaction) -> Bool {
+  run_on(node_entry, action, self)
+}
+
+fn next_of(entry: NodeRegistration) -> NodeRegistration {
+  NodeRegistration { ..entry, seq: entry.seq + 1 }
+}
+
+/// The entry spent and continued by `next`, signed by the operator.
+fn update_to(next: NodeRegistration) -> Transaction {
+  spending(
+    node_output(node_entry),
+    [node_output(next_of(next))],
+    [operator_key],
+    slots(1250, 1260),
+  )
+}
+
+fn with_reference(self: Transaction, output) -> Transaction {
+  Transaction {
+    ..self,
+    reference_inputs: [
+      Input { output_reference: reference(98), output },
+      ..self.reference_inputs
+    ],
+  }
+}
+
+test update_endpoints() {
+  run(
+    UpdateNode,
+    update_to(
+      NodeRegistration {
+        ..node_entry,
+        endpoints: [
+          Endpoint { host: Ipv4(#"7f000001"), port: 3001 },
+          Endpoint { host: HostName("b.example"), port: 1 },
+        ],
+      },
+    ),
+  )
+}
+
+test update_needs_the_operator() fail {
+  run(
+    UpdateNode,
+    spending(
+      node_output(node_entry),
+      [node_output(next_of(node_entry))],
+      [],
+      slots(0, 1),
+    ),
+  )
+}
+
+test update_counts_one_more() fail {
+  run(
+    UpdateNode,
+    spending(
+      node_output(node_entry),
+      [node_output(node_entry)],
+      [operator_key],
+      slots(0, 1),
+    ),
+  )
+}
+
+test event_not_used_after_its_time() fail {
+  node_registry.spend(
+    parameter_hash,
+    testing.clock,
+    OpenAdmission,
+    Some(node_entry),
+    NodeRedeemer { action: UpdateNode, not_after: 500 },
+    reference(0),
+    update_to(node_entry),
+  )
+}
+
+test update_keeps_the_deposit() fail {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, deposit: deposit + 1 }),
+  )
+}
+
+test update_keeps_the_registered_epoch() fail {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, registered_epoch: 2 }),
+  )
+}
+
+test update_keeps_the_state() fail {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, state: Withdrawing(9) }),
+  )
+}
+
+test update_keeps_the_proof() fail {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, proof: other_proof }),
+  )
+}
+
+test update_keeps_the_root() fail {
+  run(
+    UpdateNode,
+    update_to(
+      NodeRegistration {
+        ..node_entry,
+        pq_root: Root { root: signing_key, verifier },
+      },
+    ),
+  )
+}
+
+test update_keeps_the_deposit_locked() fail {
+  run(
+    UpdateNode,
+    spending(
+      node_output(node_entry),
+      [
+        Output {
+          ..node_output(next_of(node_entry)),
+          value: assets.add(
+            assets.from_lovelace(deposit - 1),
+            node_hash,
+            node_entry.node_id,
+            1,
+          ),
+        },
+      ],
+      [operator_key],
+      slots(0, 1),
+    ),
+  )
+}
+
+test update_keeps_the_guard_token() fail {
+  run(
+    UpdateNode,
+    spending(
+      node_output(node_entry),
+      [output_at(node_hash, deposit, next_of(node_entry))],
+      [operator_key],
+      slots(0, 1),
+    ),
+  )
+}
+
+test update_mints_nothing() fail {
+  run(UpdateNode, update_to(node_entry) |> minting(node_hash, topic_a, 1))
+}
+
+test update_writes_no_malformed_endpoint() fail {
+  run(
+    UpdateNode,
+    update_to(
+      NodeRegistration {
+        ..node_entry,
+        endpoints: [Endpoint { host: HostName("bad host"), port: 3001 }],
+      },
+    ),
+  )
+}
+
+test update_writes_no_ninth_endpoint() fail {
+  let e = Endpoint { host: Ipv4(#"7f000001"), port: 3001 }
+  run(
+    UpdateNode,
+    update_to(
+      NodeRegistration { ..node_entry, endpoints: [e, e, e, e, e, e, e, e, e] },
+    ),
+  )
+}
+
+test update_keeps_a_topic() fail {
+  run(UpdateNode, update_to(NodeRegistration { ..node_entry, topics: [] }))
+}
+
+test update_continues_into_one_output() fail {
+  run(
+    UpdateNode,
+    spending(
+      node_output(node_entry),
+      [node_output(next_of(node_entry)), node_output(next_of(node_entry))],
+      [operator_key],
+      slots(0, 1),
+    ),
+  )
+}
+
+test update_writes_no_datum_the_reader_cannot_read() fail {
+  run(
+    UpdateNode,
+    spending(
+      node_output(node_entry),
+      [node_output(next_of(node_entry)), output_at(node_hash, deposit, "junk")],
+      [operator_key],
+      slots(0, 1),
+    ),
+  )
+}
+
+test two_registry_inputs_are_not_spent_together() fail {
+  let tx = update_to(node_entry)
+  run(
+    UpdateNode,
+    Transaction {
+      ..tx,
+      inputs: [
+        Input {
+          output_reference: reference(1),
+          output: node_output(NodeRegistration { ..node_entry, node_id: topic_b }),
+        },
+        ..tx.inputs
+      ],
+    },
+  )
+}
+
+test update_lists_a_topic_given_by_reference() {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, topics: [topic_a, topic_b] })
+      |> with_reference(
+          topic_output(TopicRegistration { ..topic_entry, topic_id: topic_b }),
+        ),
+  )
+}
+
+test update_lists_no_topic_without_an_entry() fail {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, topics: [topic_a, topic_b] }),
+  )
+}
+
+test update_lists_no_topic_without_its_token() fail {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, topics: [topic_a, topic_b] })
+      |> with_reference(
+          output_at(
+            topic_hash,
+            2000000,
+            TopicRegistration { ..topic_entry, topic_id: topic_b },
+          ),
+        ),
+  )
+}
+
+test update_lists_no_ended_topic() fail {
+  // The transaction can be in slot 1259, epoch 2; the topic ended at 2.
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, topics: [topic_a, topic_b] })
+      |> with_reference(
+          topic_output(
+            TopicRegistration {
+              ..topic_entry,
+              topic_id: topic_b,
+              state: Ending(2),
+            },
+          ),
+        ),
+  )
+}
+
+test update_lists_a_topic_that_ends_later() {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, topics: [topic_a, topic_b] })
+      |> with_reference(
+          topic_output(
+            TopicRegistration {
+              ..topic_entry,
+              topic_id: topic_b,
+              state: Ending(3),
+            },
+          ),
+        ),
+  )
+}
+
+test update_lists_no_topic_from_another_registry() fail {
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, topics: [topic_a, topic_b] })
+      |> with_reference(
+          output_at(
+            node_hash,
+            2000000,
+            TopicRegistration { ..topic_entry, topic_id: topic_b },
+          ),
+        ),
+  )
+}
+
+test update_lists_a_topic_created_beside_it() {
+  let created = cip.topic_id(fuel(0).output_reference)
+  run(
+    UpdateNode,
+    update_to(NodeRegistration { ..node_entry, topics: [topic_a, created] })
+      |> testing.paying(
+          topic_output(TopicRegistration { ..topic_entry, topic_id: created }),
+        ),
+  )
+}
+
+test update_hands_over_to_a_key_with_a_proof() {
+  let tx =
+    update_to(
+      NodeRegistration {
+        ..node_entry,
+        operator: VerificationKey(other_operator),
+        proof: other_proof,
+      },
+    )
+  run(
+    UpdateNode,
+    Transaction { ..tx, extra_signatories: [operator_key, other_operator] },
+  )
+}
+
+test hand_over_needs_the_new_operator() fail {
+  run(
+    UpdateNode,
+    update_to(
+      NodeRegistration {
+        ..node_entry,
+        operator: VerificationKey(other_operator),
+        proof: other_proof,
+      },
+    ),
+  )
+}
+
+test hand_over_needs_a_proof_for_the_new_operator() fail {
+  let tx =
+    update_to(
+      NodeRegistration { ..node_entry, operator: VerificationKey(other_operator) },
+    )
+  run(
+    UpdateNode,
+    Transaction { ..tx, extra_signatories: [operator_key, other_operator] },
+  )
+}
+
+test update_reads_the_parameter_output() fail {
+  let tx = update_to(node_entry)
+  run(UpdateNode, Transaction { ..tx, reference_inputs: [] })
+}
+
+test update_reads_only_the_parameter_output_with_the_token() fail {
+  let tx = update_to(node_entry)
+  run(
+    UpdateNode,
+    Transaction {
+      ..tx,
+      reference_inputs: [
+        Input {
+          output_reference: reference(99),
+          output: output_at(parameter_hash, 2000000, parameters),
+        },
+      ],
+    },
+  )
+}
+
+test update_is_of_the_registry_the_parameters_name() fail {
+  let tx = update_to(node_entry)
+  run(
+    UpdateNode,
+    Transaction {
+      ..tx,
+      reference_inputs: [
+        Input {
+          output_reference: reference(99),
+          output: parameter_output(
+            Parameters {
+              ..parameters,
+              registries: types.Registries(topic_hash, topic_hash),
+            },
+          ),
+        },
+      ],
+    },
+  )
+}
+
+// ---- post-quantum root ----
+
+const rooted =
+  NodeRegistration { ..node_entry, pq_root: Root { root: signing_key, verifier } }
+
+fn rooted_update(signers: List<ByteArray>) -> Transaction {
+  spending(
+    node_output(rooted),
+    [node_output(next_of(rooted))],
+    signers,
+    slots(0, 1),
+  )
+}
+
+test a_rooted_entry_changes_when_the_verifier_runs() {
+  run_on(
+    rooted,
+    UpdateNode,
+    rooted_update([operator_key]) |> with_withdrawal(verifier),
+  )
+}
+
+test a_rooted_entry_needs_the_verifier() fail {
+  run_on(rooted, UpdateNode, rooted_update([operator_key]))
+}
+
+test a_rooted_entry_still_needs_the_operator() fail {
+  run_on(rooted, UpdateNode, rooted_update([]) |> with_withdrawal(verifier))
+}
+
+// ---- retirement ----
+
+// Slots [1250, 1260): the last slot is 1259, in epoch 2. The first epoch to
+// start after it is 3, so the delay of two ends with epoch 4; the last epoch
+// that starts less than 150 slots after it is 4 (at 1400). Claimable from 5.
+fn retire_with(next: NodeRegistration, range) -> Transaction {
+  spending(
+    node_output(node_entry),
+    [node_output(next_of(next))],
+    [operator_key],
+    range,
+  )
+}
+
+test retire_states_the_claim_epoch() {
+  run(
+    Retire,
+    retire_with(
+      NodeRegistration { ..node_entry, state: Withdrawing(5) },
+      slots(1250, 1260),
+    ),
+  )
+}
+
+test retire_states_no_earlier_claim_epoch() fail {
+  run(
+    Retire,
+    retire_with(
+      NodeRegistration { ..node_entry, state: Withdrawing(4) },
+      slots(1250, 1260),
+    ),
+  )
+}
+
+test retire_needs_an_upper_bound() fail {
+  run(
+    Retire,
+    retire_with(
+      NodeRegistration { ..node_entry, state: Withdrawing(5) },
+      testing.from_slot(1250),
+    ),
+  )
+}
+
+test retire_changes_nothing_else() fail {
+  run(
+    Retire,
+    retire_with(
+      NodeRegistration { ..node_entry, topics: [topic_b], state: Withdrawing(5) },
+      slots(1250, 1260),
+    ),
+  )
+}
+
+// ---- claim ----
+
+const withdrawing = NodeRegistration { ..node_entry, state: Withdrawing(5) }
+
+test a_withdrawing_entry_does_not_retire_again() fail {
+  run_on(
+    withdrawing,
+    Retire,
+    spending(
+      node_output(withdrawing),
+      [
+        node_output(
+          next_of(NodeRegistration { ..node_entry, state: Withdrawing(9) }),
+        ),
+      ],
+      [operator_key],
+      slots(1250, 1260),
+    ),
+  )
+}
+
+fn refund() -> Output {
+  Output {
+    ..output_at(node_hash, deposit, withdrawing),
+    address: wallet,
+    datum: transaction.NoDatum,
+  }
+}
+
+fn claim_tx(
+  entry: NodeRegistration,
+  outputs: List<NodeRegistration>,
+  signers: List<ByteArray>,
+  range,
+) -> Transaction {
+  spending(node_output(entry), list.map(outputs, node_output), signers, range)
+    |> testing.paying(refund())
+    |> minting(node_hash, entry.node_id, -1)
+}
+
+fn claim(range) -> Bool {
+  run_on(
+    withdrawing,
+    Claim(wallet),
+    claim_tx(withdrawing, [], [operator_key], range),
+  )
+}
+
+test claim_from_the_claim_epoch() {
+  claim(slots(1500, 1600))
+}
+
+test claim_not_before_the_claim_epoch() fail {
+  claim(slots(1499, 1600))
+}
+
+test claim_needs_the_operator() fail {
+  run_on(
+    withdrawing,
+    Claim(wallet),
+    claim_tx(withdrawing, [], [], slots(1500, 1600)),
+  )
+}
+
+test claim_leaves_no_continuation() fail {
+  run_on(
+    withdrawing,
+    Claim(wallet),
+    claim_tx(
+      withdrawing,
+      [next_of(withdrawing)],
+      [operator_key],
+      slots(1500, 1600),
+    ),
+  )
+}
+
+test claim_burns_the_token() fail {
+  run_on(
+    withdrawing,
+    Claim(wallet),
+    spending(node_output(withdrawing), [], [operator_key], slots(1500, 1600))
+      |> testing.paying(refund()),
+  )
+}
+
+test claim_refunds_the_deposit() fail {
+  run_on(
+    withdrawing,
+    Claim(wallet),
+    spending(node_output(withdrawing), [], [operator_key], slots(1500, 1600))
+      |> minting(node_hash, withdrawing.node_id, -1),
+  )
+}
+
+test an_active_entry_is_not_claimed() fail {
+  run_on(
+    node_entry,
+    Claim(wallet),
+    claim_tx(node_entry, [], [operator_key], slots(9999, 10000)),
+  )
+}
+
+test a_claim_epoch_before_a_promoted_anchor_has_started() {
+  let tx = claim_tx(withdrawing, [], [operator_key], slots(2000, 2100))
+  run_on(
+    withdrawing,
+    Claim(wallet),
+    Transaction {
+      ..tx,
+      reference_inputs: [
+        Input {
+          output_reference: reference(99),
+          output: parameter_output(
+            Parameters { ..parameters, anchor_epoch: 10, anchor_slot: 2000 },
+          ),
+        },
+      ],
+    },
+  )
+}
+
+// ---- the creation guard ----
+
+const admitter_1 = #"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+
+const admitter_2 = #"a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+
+const admitter_3 = #"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+
+const two_of_three =
+  Admitters {
+    signers: [admitter_1, admitter_2, admitter_3],
+    required: 2,
+    opens_at: Never,
+  }
+
+fn register_with(
+  admission: Admission,
+  entry: NodeRegistration,
+  signers: List<ByteArray>,
+  range,
+  quantity: Int,
+) -> Bool {
+  node_registry.mint(
+    parameter_hash,
+    testing.clock,
+    admission,
+    Create,
+    node_hash,
+    creating([node_output(entry)], signers, range)
+      |> with_reference(topic_output(topic_entry))
+      |> minting(node_hash, entry.node_id, quantity),
+  )
+}
+
+fn admit(admission: Admission, signers: List<ByteArray>) -> Bool {
+  register_with(admission, node_entry, signers, slots(0, 1), 1)
+}
+
+test a_node_registers_in_an_open_deployment() {
+  admit(OpenAdmission, [operator_key])
+}
+
+test registration_needs_the_operator() fail {
+  admit(OpenAdmission, [])
+}
+
+test registration_admitted_by_two_of_three() {
+  admit(two_of_three, [operator_key, admitter_1, admitter_3])
+}
+
+test registration_not_admitted_by_one_of_three() fail {
+  admit(two_of_three, [operator_key, admitter_2])
+}
+
+test one_admitter_counts_once() fail {
+  admit(
+    Admitters { signers: [admitter_1, admitter_1], required: 2, opens_at: Never },
+    [operator_key, admitter_1],
+  )
+}
+
+test registration_opens_at_its_time() {
+  register_with(
+    Admitters {
+      signers: [admitter_1, admitter_2, admitter_3],
+      required: 2,
+      opens_at: OpensAt(1000000),
+    },
+    node_entry,
+    [operator_key],
+    slots(1000, 1001),
+    1,
+  )
+}
+
+test registration_not_open_before_its_time() fail {
+  register_with(
+    Admitters {
+      signers: [admitter_1, admitter_2, admitter_3],
+      required: 2,
+      opens_at: OpensAt(1000000),
+    },
+    node_entry,
+    [operator_key],
+    slots(999, 1001),
+    1,
+  )
+}
+
+test registration_needs_the_proof() fail {
+  register_with(
+    OpenAdmission,
+    NodeRegistration { ..node_entry, proof: other_proof },
+    [operator_key],
+    slots(0, 1),
+    1,
+  )
+}
+
+test registration_starts_at_sequence_0() fail {
+  register_with(
+    OpenAdmission,
+    next_of(node_entry),
+    [operator_key],
+    slots(0, 1),
+    1,
+  )
+}
+
+test registration_starts_active() fail {
+  register_with(
+    OpenAdmission,
+    NodeRegistration { ..node_entry, state: Withdrawing(5) },
+    [operator_key],
+    slots(0, 1),
+    1,
+  )
+}
+
+test registration_mints_one_token() fail {
+  register_with(OpenAdmission, node_entry, [operator_key], slots(0, 1), 2)
+}
+
+test registration_lists_live_topics_only() fail {
+  register_with(
+    OpenAdmission,
+    NodeRegistration { ..node_entry, topics: [topic_b] },
+    [operator_key],
+    slots(0, 1),
+    1,
+  )
+}
+
+test registration_with_a_post_quantum_root() {
+  register_with(OpenAdmission, rooted, [operator_key], slots(0, 1), 1)
+}
+
+test tokens_are_burnt() {
+  node_registry.mint(
+    parameter_hash,
+    testing.clock,
+    OpenAdmission,
+    Burn,
+    node_hash,
+    creating([], [], slots(0, 1)) |> minting(node_hash, topic_a, -1),
+  )
 }

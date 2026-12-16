@@ -1043,8 +1043,12 @@ async fn a_node_restarted_on_its_data_directory_goes_on_with_its_stream() {
     let cursor = persist::decode_cursor(&std::fs::read(cursor).expect("the cursor file"))
         .expect("a sound cursor");
     assert_eq!(
-        (cursor.sequence, *cursor.hash.as_bytes()),
-        (first.sequence, first.hash.0)
+        (
+            cursor.sequence,
+            *cursor.hash.as_bytes(),
+            cursor.published_through
+        ),
+        (first.sequence, first.hash.0, Some(first.sequence))
     );
     a.shutdown().await;
     assert!(
@@ -1145,6 +1149,7 @@ async fn a_node_that_keeps_nothing_does_not_start_on_kept_cursors() {
     let cursor = pubsub_node::recovery::PublisherCursor {
         sequence: 3,
         hash: pubsub_node::MessageHash::new([0x33; 32]),
+        published_through: Some(3),
     };
     std::fs::write(
         data.join(runtime::RECOVERY_DIR)

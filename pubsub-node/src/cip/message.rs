@@ -23,7 +23,7 @@
 //!
 //! That is version 1, the CIP's, which an Ed25519 publisher sends. A
 //! publisher of another signature scheme sends version 2
-//! ([`message_v2`](super::message_v2)): an array of eight items, the
+//! ([`message_v2`]): an array of eight items, the
 //! scheme's identifier after the topic, and a signature of the scheme's
 //! length. [`decode_cbor`] reads both and tells them apart by the array
 //! head; a [`DecodedMessage`] states its scheme, and with it its version.
