@@ -17,6 +17,9 @@ The external evidence is IOG's
 [cardano-pq-explorations](https://github.com/input-output-hk/cardano-pq-explorations)
 (reports D1.1 and D3.1, experiments; commit 87cfed6, 11 December 2026).
 
+The requirements of committee publishers that these decisions serve are
+traced in [`spec.md`](spec.md), "Motivating use case" (CR1 to CR9).
+
 ## R1. Hash-only for authority
 
 **Decision**: SLH-DSA-SHA2-128s (FIPS 205) is the only scheme that decides

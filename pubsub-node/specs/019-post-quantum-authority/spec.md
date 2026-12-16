@@ -23,6 +23,31 @@ and then publish "valid" post-quantum messages. This feature makes authority
 over registry entries post-quantum, makes every node verify it, and lets a
 committee publish under a k-of-n quorum without threshold signatures.
 
+## Motivating use case: committee publishers
+
+The design is shaped by one class of publisher that pubsub should serve well:
+a **committee of independent operators** that guards assets or state on some
+chain (a bridge, a rollup's settlement layer, a custody service) and today
+signs under a classical threshold key, such as FROST Ed25519 at 12 of 16. Such
+a committee needs a channel for announcements that matter most exactly when
+classical keys fail. The requirements below are stated generally; each design
+choice is traced to the requirement it serves.
+
+| # | Requirement of a committee publisher | What the design provides | Where |
+| --- | --- | --- | --- |
+| CR1 | Keep "no single party can sign" without a post-quantum threshold scheme, which does not exist in practical form | k separate SLH-DSA members, counted per policy version; an optional classical threshold co-signer on authority changes until Ed25519 falls | ADR 0069, ADR 0067 |
+| CR2 | Announce the retirement of a key and its successor in a way that stays authentic after the retired key's algorithm is broken | Hash-only signatures for members and authority; member keys registered well before any break; the announcement also recorded as an authority event on chain | ADR 0067, ADR 0069 |
+| CR3 | Let watchers subscribe to events (a batch settled, an exit window opened) instead of polling chain state | Quorum topics with delivery on arrival and a `QuorumReached` event | ADR 0069 |
+| CR4 | Give evidence to consumers that cannot run a pubsub node: contracts or light clients on other chains, wallets | A quorum certificate by reference (k message identifiers) and retrieval of messages by identifier; every signature is checkable on its own | ADR 0069 |
+| CR5 | Never let silence pass for "nothing happened" when announcements protect funds | A quorum heartbeat each epoch and a missing-heartbeat notice, so suppression shows as an outage | ADR 0069, ADR 0071 |
+| CR6 | Survive the loss or leak of one key: a member's, or the committee's own authority key | Per-version counting, two-step rotation, a cold recovery key, two-step hand-over | ADR 0067, ADR 0069 |
+| CR7 | Keep the committee's own control of its topic independent of whoever runs the indexer or holds classical pool keys | Every node verifies authority events and refuses rollbacks | ADR 0067 |
+| CR8 | Let each operator hold one post-quantum key across roles (publishing here, approving spends elsewhere) without its signatures being confused | Every preimage a pubsub key signs starts with `LP(tag)` | DESIGN, principle 6 |
+| CR9 | Use pubsub before Cardano has post-quantum credentials or builtins, and move to them without re-creating topics | SLH-DSA verified in Plutus today through a verifier script; later schemes are new verifier scripts | ADR 0068, ADR 0070 |
+
+The same properties serve other announcement publishers: governance bodies,
+stake pool coordination in an emergency, and protocol upgrade notices.
+
 ## User stories
 
 ### US1 — A topic owner keeps control after Ed25519 falls (P1)
