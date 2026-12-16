@@ -10,7 +10,7 @@ asks of them, against the datum layouts the reference implementation reads.
 
 ## Status
 
-Compiled and tested, not deployed. `aiken check` runs 174 tests: the CIP's
+Compiled and tested, not deployed. `aiken check` runs 176 tests: the CIP's
 and the reference implementation's vectors (topic identifiers of versions 1
 and 2, registration proof, epoch schedule, claim epoch), the node's datum
 fixtures, and every rule below against transactions built in the tests. The

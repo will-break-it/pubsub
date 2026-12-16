@@ -115,8 +115,10 @@ as many as there are entries.
 
 These are the layouts the contracts in `contracts/` write. The node
 decodes all of them. It does not yet verify the signed events behind a
-post-quantum entry's changes (spec 019, PQ04.4): it relies on the
-validator and the creation guard for that.
+post-quantum entry (spec 019, PQ04.4). For changes it relies on the
+registry validators and the verifier script. For creation nothing checks
+the inception event yet: anyone can create a topic that names another
+party's post-quantum authority, and until PQ04.4 such a topic is counted.
 
 Every epoch in a datum is a dissemination epoch, except in the second
 beacon alternative, whose fields describe ledger epochs.
@@ -392,6 +394,12 @@ registry's script hash (`deployment.creation_guard`, on by default). The
 reader's own checks stay in place beside it. A devnet has no guard.
 
 ## 7. Open points
+
+- The creation guard checks the version 1 registration proof, which names
+  neither the deployment nor the node's post-quantum root. Spec 019
+  (ADR 0071, FR-009) asks for a version 2 proof that names both; the guard
+  and the reader move to it together (PQ04). Until then, whoever holds a
+  node's operator key can register the node again under another root.
 
 - Script credentials as operators (section 3).
 - A registration proof that names the deployment, or a way for a node key

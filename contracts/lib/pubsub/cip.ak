@@ -4,6 +4,7 @@ use aiken/cbor
 use aiken/crypto.{blake2b_256, verify_ed25519_signature}
 use aiken/primitive/bytearray
 use cardano/transaction.{OutputReference}
+use pubsub/types.{Authority, PqAuthority}
 
 /// `LP(x)`: a four-byte big-endian length, then the bytes (CIP, "Canonical
 /// encoding and domain separation").
@@ -85,4 +86,13 @@ pub fn event(
     |> bytearray.concat(bytearray.from_int_big_endian(not_after, 8))
     |> bytearray.concat(prev)
     |> bytearray.concat(next)
+}
+
+/// The identifier a topic created with `authority` from `seed` has:
+/// version 2 for a post-quantum authority, version 1 otherwise.
+pub fn topic_id_for(seed: OutputReference, authority: Authority) -> ByteArray {
+  when authority is {
+    PqAuthority { .. } -> topic_id_v2(seed, authority)
+    _ -> topic_id(seed)
+  }
 }

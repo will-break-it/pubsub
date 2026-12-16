@@ -185,41 +185,48 @@ pub fn publisher_entry(e: PublisherEntry) -> Bool {
 /// A publication policy every node reads alike, under `authority`:
 ///
 /// - the list is strictly ascending by key, so no key is listed twice,
-///   under one scheme or two (T7, checked in one pass);
+///   under one scheme or two (T7);
+/// - every entry is one a node reads (`publisher_entry`);
 /// - the quorum is at least 1; above 1, every entry is SLH-DSA and the
 ///   quorum is at most the list's length (DESIGN, "Quorum topics");
 /// - a key authority is not the hash of a listed Ed25519 key (T4).
+///
+/// One pass over the list: it is the per-publisher share of a policy
+/// change's budget.
 pub fn policy(p: PublicationPolicy, a: Authority) -> Bool {
   when p is {
     Open -> True
-    Restricted { publishers, quorum } -> and {
-        positive(quorum),
-        ascending(publishers),
-        list.all(publishers, publisher_entry),
-        quorum == 1 || and {
-          quorum <= list.length(publishers),
-          list.all(
-            publishers,
-            fn(e) { e.alg_id == alg_slh_dsa_sha2_128s },
-          ),
-        },
+    Restricted { publishers, quorum } -> {
+      let owner =
         when a is {
-          KeyAuthority { key_hash } ->
-            !list.any(
-              publishers,
-              fn(e) { e.alg_id == alg_ed25519 && blake2b_224(e.key) == key_hash },
-            )
-          _ -> True
-        },
-      }
+          KeyAuthority { key_hash } -> key_hash
+          _ -> #""
+        }
+      positive(quorum) && entries(publishers, #"", quorum == 1, owner, quorum)
+    }
   }
 }
 
-fn ascending(entries: List<PublisherEntry>) -> Bool {
-  when entries is {
-    [a, b, ..rest] ->
-      bytearray.compare(a.key, b.key) == Less && ascending([b, ..rest])
-    _ -> True
+/// Walks the list once: each entry after `previous` in key order, read by
+/// a node, SLH-DSA unless `any_scheme`, and not hashing to `owner`. Ends
+/// with `quorum` counted down to at most 0, so the list is no shorter than
+/// the quorum.
+fn entries(
+  rest: List<PublisherEntry>,
+  previous: ByteArray,
+  any_scheme: Bool,
+  owner: ByteArray,
+  quorum: Int,
+) -> Bool {
+  when rest is {
+    [] -> any_scheme || quorum <= 0
+    [e, ..more] -> and {
+        bytearray.compare(previous, e.key) == Less,
+        publisher_entry(e),
+        any_scheme || e.alg_id == alg_slh_dsa_sha2_128s,
+        owner == #"" || e.alg_id != alg_ed25519 || blake2b_224(e.key) != owner,
+        entries(more, e.key, any_scheme, owner, quorum - 1),
+      }
   }
 }
 

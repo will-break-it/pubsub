@@ -66,8 +66,10 @@ pub fn derive_from_inputs(inputs: &[OutputRef]) -> Option<[u8; 32]> {
 /// ```
 ///
 /// where `authority_hash` is `BLAKE2b-256` of the authority's
-/// `serialiseData` encoding. The identifier binds the authority, so nobody
-/// can create a topic in another authority's name.
+/// `serialiseData` encoding. The identifier binds the authority to the
+/// creating transaction. That a topic was created with its authority's
+/// consent is shown by the inception event, which this node does not check
+/// yet (spec 019, PQ04.4).
 #[must_use]
 pub fn derive_v2(seed: &OutputRef, authority_hash: &[u8; 32]) -> [u8; 32] {
     let mut preimage = Vec::with_capacity(4 + 15 + 32 + 4 + 32);

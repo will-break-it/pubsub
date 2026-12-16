@@ -18,7 +18,7 @@
 use aiken/collection/list
 use aiken/collection/pairs
 use aiken/primitive/bytearray
-use cardano/address.{Credential}
+use cardano/address.{Address, Credential}
 use cardano/certificate.{Certificate, RegisterCredential}
 use cardano/transaction.{InlineDatum, Input, Output, Spend, Transaction}
 use pubsub/cip
@@ -69,11 +69,28 @@ fn datum_of(output: Output) -> Data {
   data
 }
 
+/// The spend redeemer the registry input runs with.
+fn spend_redeemer(self: Transaction, input: Input) -> Data {
+  expect Some(raw) =
+    pairs.get_first(self.redeemers, Spend(input.output_reference))
+  raw
+}
+
 /// The hash of the next state: the registry output's datum, or for a
-/// removal or claim the refund address.
-fn next_hash(self: Transaction, registry: ByteArray) -> ByteArray {
-  expect [output] = list.filter(self.outputs, fn(o) { at_script(o, registry) })
-  cip.data_hash(datum_of(output))
+/// removal or claim (`refund` given) the refund address.
+fn next_hash(
+  self: Transaction,
+  registry: ByteArray,
+  refund: Option<Address>,
+) -> ByteArray {
+  when refund is {
+    Some(address) -> cip.data_hash(address)
+    None -> {
+      expect [output] =
+        list.filter(self.outputs, fn(o) { at_script(o, registry) })
+      cip.data_hash(datum_of(output))
+    }
+  }
 }
 
 fn topic_event(
@@ -83,36 +100,39 @@ fn topic_event(
   signature: ByteArray,
   self: Transaction,
 ) -> Bool {
-  expect Some(raw) =
-    pairs.get_first(self.redeemers, Spend(input.output_reference))
-  expect redeemer: TopicRedeemer = raw
+  expect redeemer: TopicRedeemer = spend_redeemer(self, input)
   let current = datum_of(input.output)
   expect entry: TopicRegistration = current
-  expect PqAuthority { signing, recovery, .. } = entry.authority
   let key =
     when redeemer.action is {
-      // Kinds 4 and 6: the recovery key when there is one. Without one the
-      // signing key proposes, and nothing recovers.
-      ProposeHandOver | Recover ->
-        when recovery is {
-          SomePqKey { pq_key } -> pq_key
-          NoPqKey -> {
-            expect ProposeHandOver = redeemer.action
-            signing
-          }
-        }
-      // Kind 5: the new signing key, which proves it works.
+      // Kind 5: the new signing key, which proves it works. The current
+      // authority may be classical: this is how a topic becomes
+      // post-quantum.
       AcceptHandOver -> {
-        expect Proposed { to: PqAuthority { signing: next_key, .. }, .. } =
-          entry.pending
-        next_key
+        expect Proposed { to: PqAuthority { signing, .. }, .. } = entry.pending
+        signing
       }
-      _ -> signing
+      action -> {
+        expect PqAuthority { signing, recovery, .. } = entry.authority
+        when action is {
+          // Kinds 4 and 6: the recovery key when there is one. Without one
+          // the signing key proposes, and nothing recovers.
+          ProposeHandOver | Recover ->
+            when recovery is {
+              SomePqKey { pq_key } -> pq_key
+              NoPqKey -> {
+                expect ProposeHandOver = action
+                signing
+              }
+            }
+          _ -> signing
+        }
+      }
     }
-  let next =
+  let refund =
     when redeemer.action is {
-      RemoveTopic { refund } -> cip.data_hash(refund)
-      _ -> next_hash(self, registry)
+      RemoveTopic { refund } -> Some(refund)
+      _ -> None
     }
   verify(
     key,
@@ -124,7 +144,7 @@ fn topic_event(
       topic_kind(redeemer.action),
       redeemer.not_after,
       cip.data_hash(current),
-      next,
+      next_hash(self, registry, refund),
     ),
     signature,
   )
@@ -137,16 +157,14 @@ fn node_event(
   signature: ByteArray,
   self: Transaction,
 ) -> Bool {
-  expect Some(raw) =
-    pairs.get_first(self.redeemers, Spend(input.output_reference))
-  expect redeemer: NodeRedeemer = raw
+  expect redeemer: NodeRedeemer = spend_redeemer(self, input)
   let current = datum_of(input.output)
   expect entry: NodeRegistration = current
   expect Root { root, .. } = entry.pq_root
-  let next =
+  let refund =
     when redeemer.action is {
-      Claim { refund } -> cip.data_hash(refund)
-      _ -> next_hash(self, registry)
+      Claim { refund } -> Some(refund)
+      _ -> None
     }
   verify(
     root,
@@ -158,7 +176,7 @@ fn node_event(
       node_kind(redeemer.action),
       redeemer.not_after,
       cip.data_hash(current),
-      next,
+      next_hash(self, registry, refund),
     ),
     signature,
   )

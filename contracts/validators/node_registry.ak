@@ -11,7 +11,6 @@
 //// root's verifier ran.
 
 use aiken/collection/list
-use aiken/collection/pairs
 use cardano/address.{VerificationKey}
 use cardano/assets
 use cardano/transaction.{Input, Output, OutputReference, Transaction}
@@ -19,8 +18,8 @@ use pubsub/authorisation.{admitted, key_signed, signed_by, verifier_ran}
 use pubsub/cip
 use pubsub/layout
 use pubsub/registry.{
-  at_script, continues, minted, node_datum, only_token, own_hash, own_input,
-  pays, reference_parameters, topic_datum, upper_time,
+  at_script, burns_only, closes, continues, minted, minted_entry, node_datum,
+  reference_parameters, sole_entry, topic_datum, upper_time,
 }
 use pubsub/schedule
 use pubsub/testing.{
@@ -48,7 +47,7 @@ validator node_registry(
   mint(redeemer: GuardRedeemer, own: ByteArray, self: Transaction) {
     when redeemer is {
       Create -> register(parameter, clock, admission, own, self)
-      Burn -> list.all(pairs.values(minted(self, own)), fn(q) { q < 0 })
+      Burn -> burns_only(self, own)
     }
   }
 
@@ -59,10 +58,12 @@ validator node_registry(
     self: Transaction,
   ) {
     expect Some(entry) = datum
-    let input = own_input(self, utxo)
-    let hash = own_hash(input)
     let p = reference_parameters(self, parameter)
-    expect p.registries.node_registry == hash
+    let hash = p.registries.node_registry
+    // C2 and FR-005: the spent entry is the transaction's one input at the
+    // registry the parameters name, and at most one registry output
+    // follows it.
+    let (input, continuing) = sole_entry(self, utxo, hash)
     // N1: only the operator.
     expect signed_by(entry.operator, self)
     // With a post-quantum root, every change is a node event the root's
@@ -70,48 +71,44 @@ validator node_registry(
     expect root_acts(entry.pq_root, self)
     // The event is used no later than it says.
     expect upper_time(self) <= redeemer.not_after
-    // C2 and FR-005: the transaction's one registry input, and at most one
-    // registry output after it.
-    expect list.count(self.inputs, fn(i) { at_script(i.output, hash) }) == 1
-    let continuing = list.filter(self.outputs, fn(o) { at_script(o, hash) })
     when redeemer.action is {
       // N5: no continuation, from the start of the claim epoch on; the
       // token is burnt and the value goes where the event says.
       Claim { refund } -> {
         expect Withdrawing { claimable_from } = entry.state
         and {
-          continuing == [],
           schedule.started(
             p,
             claimable_from,
             schedule.earliest_slot(clock, self.validity_range),
           ),
-          minted(self, hash) == [Pair(entry.node_id, -1)],
-          list.any(
-            self.outputs,
-            fn(o) { pays(o, refund, assets.lovelace_of(input.output.value)) },
-          ),
+          closes(self, input, continuing, hash, entry.node_id, refund),
         }
       }
       action -> {
         expect [output] = continuing
         expect Some(next) = node_datum(output)
+        let seq = next.seq
         and {
-          // C1
-          layout.node(next),
-          continues(input.output, output, entry.node_id),
+          continues(input.output, output, hash, entry.node_id),
           minted(self, hash) == [],
-          next.seq == entry.seq + 1,
+          seq == entry.seq + 1,
           // N3
           deposit_locked(output, next, p),
           when action is {
+            // N2: only the operator, its proof, the topics and the
+            // endpoints change. C1 for what changed; the rest equals the
+            // entry's.
             UpdateNode -> and {
-                // N2
-                next.node_id == entry.node_id,
-                next.registered_epoch == entry.registered_epoch,
-                next.deposit == entry.deposit,
-                next.state == entry.state,
-                next.pq_root == entry.pq_root,
+                next == NodeRegistration {
+                  ..entry,
+                  operator: next.operator,
+                  proof: next.proof,
+                  topics: next.topics,
+                  endpoints: next.endpoints,
+                  seq,
+                },
+                layout.node(next),
                 operator_kept_or_handed_over(entry, next, self),
                 // N6
                 list.all(
@@ -137,7 +134,7 @@ validator node_registry(
                 state: Withdrawing {
                   claimable_from: schedule.claimable_from(p, latest),
                 },
-                seq: next.seq,
+                seq,
               }
             }
             Claim { .. } -> False
@@ -166,8 +163,7 @@ fn register(
   self: Transaction,
 ) -> Bool {
   let p = reference_parameters(self, parameter)
-  expect [Pair(name, 1)] = minted(self, own)
-  expect [output] = list.filter(self.outputs, fn(o) { at_script(o, own) })
+  let (name, output) = minted_entry(self, own)
   expect Some(node) = node_datum(output)
   // A node reads no script operator yet (contract requirements, section
   // 3); the guard mints for none.
@@ -175,15 +171,12 @@ fn register(
   and {
     p.registries.node_registry == own,
     admitted(admission, self),
-    !list.any(self.inputs, fn(i) { at_script(i.output, own) }),
     name == node.node_id,
     layout.node(node),
     node.state == Active,
     node.seq == 0,
-    key_signed(node.operator, self),
+    list.has(self.extra_signatories, operator),
     deposit_locked(output, node, p),
-    only_token(output.value, own, name),
-    output.reference_script == None,
     list.all(node.topics, fn(topic) { topic_live(self, p, clock, topic) }),
     // The proof last: it costs the most.
     cip.proof_holds(node.node_id, operator, node.proof),
@@ -226,12 +219,12 @@ fn deposit_locked(output: Output, next: NodeRegistration, p: Parameters) -> Bool
   assets.lovelace_of(output.value) >= next.deposit && next.deposit >= p.deposit
 }
 
-/// N6: `topic` has a live entry holding its guard token, given as a
-/// reference input or written by this transaction. The token means the
-/// topic registry ran for it: its creation guard, or its spending
-/// validator for an entry it continues. An entry whose end is announced is
-/// live until the end's epoch, counted from the last slot the transaction
-/// can be in.
+/// N6: `topic` has a live entry, given as a reference input or written by
+/// this transaction. The entry holds the token named by `topic`, so the
+/// topic registry ran for it (its creation guard, or its spending validator
+/// for an entry it continues) and its datum is one a node reads. An entry
+/// whose end is announced is live until the end's epoch, counted from the
+/// last slot the transaction can be in.
 fn topic_live(
   self: Transaction,
   p: Parameters,
@@ -245,7 +238,7 @@ fn topic_live(
       assets.quantity_of(output.value, topics_hash, topic) == 1,
       when topic_datum(output) is {
         Some(t) ->
-          t.topic_id == topic && layout.topic(t) && when t.state is {
+          when t.state is {
             Live -> True
             Ending { ends_at } ->
               ends_at > schedule.epoch_or_anchor(

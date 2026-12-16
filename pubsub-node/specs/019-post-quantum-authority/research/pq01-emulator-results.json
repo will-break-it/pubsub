@@ -10,51 +10,99 @@
   },
   "scriptBytes": {
     "parameter": 3781,
-    "topic_registry": 7981,
-    "node_registry": 10052,
-    "slhdsa_verifier": 4943
+    "topic_registry": 7377,
+    "node_registry": 8573,
+    "slhdsa_verifier": 4955
   },
   "deployment": "d8c3a334a383b4d745b5f36f6c276debfab549906207e67cd1dcb306",
-  "topicRegistry": "32b201ec9c21b4a29b21ed9e020f265f1e1d46493c5ec538fd10206f",
-  "nodeRegistry": "5021528075d74fbb44b64f3f6f2a26a26e75702318e0e832fce7511e",
-  "verifier": "cdb098eee60b19f26a5a949bc92bfbb15f616d7e1abb2e3e7fa77df2",
+  "topicRegistry": "663b1731e2616e84b5fe597216d4dfe2423b1a0d5efdf8bcbd882f25",
+  "nodeRegistry": "5f9c63cdf813c61563b1ec68adec37c60ef436306702f33e5ae5f5f4",
+  "verifier": "0a4d5e1ae56c0dc796263f3a5040e899539ee77833b06ea9b652bd8d",
   "accepted": [
     "deployment: one-shot parameter token",
-    "topic creation, 15 members",
-    "set policy, 16 members, p95 signature (2025 chain steps)",
+    "topic creation, version 2 identifier",
+    "set policy, quorum 3 of 4 SLH-DSA members",
     "deployment: one-shot parameter token",
-    "topic creation, 15 members",
-    "set policy, 16 members, p50 signature (1875 chain steps)",
+    "topic creation with a co-signer",
+    "set policy with the co-signer",
     "deployment: one-shot parameter token",
-    "topic creation, 31 members",
-    "set policy, 32 members, p95 signature (2010 chain steps)",
-    "deployment: one-shot parameter token",
-    "topic creation, 63 members",
-    "set policy, 64 members, p95 signature (2025 chain steps)"
+    "topic creation, classical owner (version 1 identifier)",
+    "node registration admitted by 2 of 3",
+    "classical topic proposes a hand-over to a post-quantum authority",
+    "hand-over accepted by the new post-quantum signing key"
   ],
-  "refused": [],
+  "refused": [
+    {
+      "name": "set policy without the verifier",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "set policy signed by another key",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "set policy with a tampered signature",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "expired event (upper bound after not_after)",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "hostile wrapper: valid signature, other output datum",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "second registry output",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "quorum topic with an Ed25519 member",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "set policy without the co-signer",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "creation with a version 1 identifier for a post-quantum authority",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "creation with an unsorted publisher list",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "node registration with one admitter of two required",
+      "rule": "ScriptFailure"
+    },
+    {
+      "name": "hand-over accepted with a signature by another key",
+      "rule": "ScriptFailure"
+    }
+  ],
   "spike": [
     {
       "members": 16,
       "signature": "p95",
-      "chainSteps": 2025,
+      "chainSteps": 2010,
       "perScript": [
         {
           "purpose": "topic registry (spend)",
-          "memory": "1089077",
-          "steps": "380480908"
+          "memory": "961218",
+          "steps": "339803391"
         },
         {
           "purpose": "SLH-DSA verifier (withdraw-zero)",
-          "memory": "8913626",
-          "steps": "4022967541"
+          "memory": "8910865",
+          "steps": "4015118452"
         }
       ],
-      "memory": "10002703",
-      "steps": "4403448449",
+      "memory": "9872083",
+      "steps": "4354921843",
       "txBytes": 9499,
-      "memoryPct": 60.62,
-      "stepsPct": 44.03,
+      "memoryPct": 59.83,
+      "stepsPct": 43.54,
       "bytesPct": 57.98
     },
     {
@@ -64,20 +112,20 @@
       "perScript": [
         {
           "purpose": "topic registry (spend)",
-          "memory": "1089077",
-          "steps": "380480908"
+          "memory": "961218",
+          "steps": "339803391"
         },
         {
           "purpose": "SLH-DSA verifier (withdraw-zero)",
-          "memory": "8620726",
-          "steps": "3875263280"
+          "memory": "8655324",
+          "steps": "3883904538"
         }
       ],
-      "memory": "9709803",
-      "steps": "4255744188",
+      "memory": "9616542",
+      "steps": "4223707929",
       "txBytes": 9499,
-      "memoryPct": 58.84,
-      "stepsPct": 42.55,
+      "memoryPct": 58.28,
+      "stepsPct": 42.23,
       "bytesPct": 57.98
     },
     {
@@ -87,44 +135,51 @@
       "perScript": [
         {
           "purpose": "topic registry (spend)",
-          "memory": "1655765",
-          "steps": "577609740"
+          "memory": "1514834",
+          "steps": "531656351"
         },
         {
           "purpose": "SLH-DSA verifier (withdraw-zero)",
-          "memory": "9038337",
-          "steps": "4171348631"
+          "memory": "9020673",
+          "steps": "4167166720"
         }
       ],
-      "memory": "10694102",
-      "steps": "4748958371",
+      "memory": "10535507",
+      "steps": "4698823071",
       "txBytes": 10123,
-      "memoryPct": 64.81,
-      "stepsPct": 47.48,
+      "memoryPct": 63.85,
+      "stepsPct": 46.98,
       "bytesPct": 61.79
     },
     {
       "members": 64,
       "signature": "p95",
-      "chainSteps": 2025,
+      "chainSteps": 2010,
       "perScript": [
         {
           "purpose": "topic registry (spend)",
-          "memory": "2789141",
-          "steps": "971867404"
+          "memory": "2622066",
+          "steps": "915362271"
         },
         {
           "purpose": "SLH-DSA verifier (withdraw-zero)",
-          "memory": "9303950",
-          "steps": "4495397560"
+          "memory": "9293517",
+          "steps": "4485088875"
         }
       ],
-      "memory": "12093091",
-      "steps": "5467264964",
+      "memory": "11915583",
+      "steps": "5400451146",
       "txBytes": 11375,
-      "memoryPct": 73.29,
-      "stepsPct": 54.67,
+      "memoryPct": 72.21,
+      "stepsPct": 54,
       "bytesPct": 69.43
+    }
+  ],
+  "registrationBudget": [
+    {
+      "purpose": "mint:0",
+      "memory": "748792",
+      "steps": "294916145"
     }
   ]
 }

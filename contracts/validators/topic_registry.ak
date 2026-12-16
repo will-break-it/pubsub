@@ -14,16 +14,14 @@
 //// this spend and checks the signature (`slhdsa_verifier`).
 
 use aiken/collection/list
-use aiken/collection/pairs
 use aiken/crypto.{blake2b_224}
-use cardano/assets
 use cardano/transaction.{Output, OutputReference, Transaction}
 use pubsub/authorisation.{acts, cosigned, verifier_ran}
 use pubsub/cip
 use pubsub/layout
 use pubsub/registry.{
-  at_script, continues, first_input, minted, only_token, own_hash, own_input,
-  pays, reference_parameters, topic_datum, upper_time,
+  burns_only, closes, continues, first_input, minted, minted_entry,
+  reference_parameters, sole_entry, topic_datum, upper_time,
 }
 use pubsub/schedule
 use pubsub/testing.{
@@ -45,7 +43,7 @@ validator topic_registry(parameter: ByteArray, clock: SlotClock) {
   mint(redeemer: GuardRedeemer, own: ByteArray, self: Transaction) {
     when redeemer is {
       Create -> create(parameter, own, self)
-      Burn -> list.all(pairs.values(minted(self, own)), fn(q) { q < 0 })
+      Burn -> burns_only(self, own)
     }
   }
 
@@ -56,18 +54,17 @@ validator topic_registry(parameter: ByteArray, clock: SlotClock) {
     self: Transaction,
   ) {
     expect Some(entry) = datum
-    let input = own_input(self, utxo)
-    let hash = own_hash(input)
     let p = reference_parameters(self, parameter)
-    expect p.registries.topic_registry == hash
-    // C2 and FR-005: this is the transaction's one registry input, and at
-    // most one registry output follows it.
-    expect list.count(self.inputs, fn(i) { at_script(i.output, hash) }) == 1
-    let continuing = list.filter(self.outputs, fn(o) { at_script(o, hash) })
+    let hash = p.registries.topic_registry
+    // C2 and FR-005: the spent entry is the transaction's one input at the
+    // registry the parameters name, and at most one registry output
+    // follows it.
+    let (input, continuing) = sole_entry(self, utxo, hash)
+    let upper = upper_time(self)
     let action = redeemer.action
     and {
       // The event is used no later than it says.
-      upper_time(self) <= redeemer.not_after,
+      upper <= redeemer.not_after,
       // T1: the authority agrees, by the means the kind calls for.
       authorised(entry, action, self),
       when action is {
@@ -76,30 +73,25 @@ validator topic_registry(parameter: ByteArray, clock: SlotClock) {
         RemoveTopic { refund } -> {
           expect Ending { ends_at } = entry.state
           and {
-            continuing == [],
             schedule.started(
               p,
               ends_at,
               schedule.earliest_slot(clock, self.validity_range),
             ),
-            minted(self, hash) == [Pair(entry.topic_id, -1)],
-            list.any(
-              self.outputs,
-              fn(o) { pays(o, refund, assets.lovelace_of(input.output.value)) },
-            ),
+            closes(self, input, continuing, hash, entry.topic_id, refund),
           }
         }
         _ -> {
           expect [output] = continuing
           expect Some(next) = topic_datum(output)
           and {
-            // C1: a datum the reader reads, with a policy it reads alike
-            // (T4, T7).
-            layout.topic(next),
-            continues(input.output, output, entry.topic_id),
+            continues(input.output, output, hash, entry.topic_id),
             minted(self, hash) == [],
             next.seq == entry.seq + 1,
-            transition(p, clock, entry, next, action, self),
+            layout.unsigned(next.seq),
+            // C1, T4, T7: each kind checks the fields it changes; the rest
+            // equal the entry's, which its token shows were checked.
+            transition(p, clock, upper, entry, next, action, self),
           }
         }
       },
@@ -119,26 +111,17 @@ validator topic_registry(parameter: ByteArray, clock: SlotClock) {
 /// and the token named by the identifier in the entry's output alone.
 fn create(parameter: ByteArray, own: ByteArray, self: Transaction) -> Bool {
   let p = reference_parameters(self, parameter)
-  expect [Pair(name, 1)] = minted(self, own)
-  expect [output] = list.filter(self.outputs, fn(o) { at_script(o, own) })
+  let (name, output) = minted_entry(self, own)
   expect Some(topic) = topic_datum(output)
-  let seed = first_input(self)
-  let derived =
-    when topic.authority is {
-      PqAuthority { .. } -> cip.topic_id_v2(seed, topic.authority)
-      _ -> cip.topic_id(seed)
-    }
+  let derived = cip.topic_id_for(first_input(self), topic.authority)
   and {
     p.registries.topic_registry == own,
-    !list.any(self.inputs, fn(i) { at_script(i.output, own) }),
     topic.topic_id == derived,
     name == derived,
     topic.seq == 0,
     topic.state == Live,
     topic.pending == NoProposal,
     layout.topic(topic),
-    only_token(output.value, own, name),
-    output.reference_script == None,
   }
 }
 
@@ -173,10 +156,11 @@ fn authorised(
 
 /// T2 and T3, and the hand-over and recovery of feature 019. The
 /// identifier and the retention never change; each kind changes its own
-/// fields and nothing else.
+/// fields, checks them as a node reads them, and changes nothing else.
 fn transition(
   p: Parameters,
   clock: SlotClock,
+  upper: Int,
   entry: TopicRegistration,
   next: TopicRegistration,
   action: TopicAction,
@@ -184,7 +168,10 @@ fn transition(
 ) -> Bool {
   let seq = next.seq
   when action is {
-    SetPolicy -> next == TopicRegistration { ..entry, policy: next.policy, seq }
+    SetPolicy -> and {
+        next == TopicRegistration { ..entry, policy: next.policy, seq },
+        layout.policy(next.policy, next.authority),
+      }
     MoveEnd -> and {
         next == TopicRegistration { ..entry, state: next.state, seq },
         end_moved(
@@ -198,28 +185,37 @@ fn transition(
     ProposeHandOver -> and {
         next == TopicRegistration { ..entry, pending: next.pending, seq },
         when next.pending is {
-          Proposed { expires, .. } -> expires >= upper_time(self)
+          Proposed { to, expires } -> and {
+              layout.authority(to),
+              layout.unsigned(expires),
+              expires >= upper,
+            }
           NoProposal -> True
         },
       }
     AcceptHandOver -> {
       expect Proposed { to, expires } = entry.pending
       and {
-        upper_time(self) <= expires,
+        upper <= expires,
         next == TopicRegistration {
           ..entry,
           authority: to,
           pending: NoProposal,
           seq,
         },
+        // T4 under the new authority; `to` itself was checked when proposed.
+        layout.policy(next.policy, to),
       }
     }
-    Recover ->
-      next == TopicRegistration {
-        ..entry,
-        authority: next.authority,
-        pending: NoProposal,
-        seq,
+    Recover -> and {
+        next == TopicRegistration {
+          ..entry,
+          authority: next.authority,
+          pending: NoProposal,
+          seq,
+        },
+        layout.authority(next.authority),
+        layout.policy(next.policy, next.authority),
       }
     RemoveTopic { .. } -> False
   }
@@ -234,8 +230,10 @@ fn end_moved(
   latest: Int,
 ) -> Bool {
   when (from, to) is {
-    (Live, Ending { ends_at }) -> schedule.with_notice(p, ends_at, latest)
+    (Live, Ending { ends_at }) ->
+      layout.unsigned(ends_at) && schedule.with_notice(p, ends_at, latest)
     (Ending { ends_at: before }, Ending { ends_at: after }) -> and {
+        layout.unsigned(after),
         after > before,
         schedule.with_notice(p, before, latest),
         schedule.with_notice(p, after, latest),
@@ -533,6 +531,40 @@ test hand_over_not_accepted_once_expired() fail {
   )
 }
 
+test a_classical_topic_is_handed_to_a_pq_authority() {
+  let proposed =
+    TopicRegistration {
+      ..topic_entry,
+      pending: Proposed { to: pq_authority, expires: 5000 },
+    }
+  spend_with(
+    proposed,
+    AcceptHandOver,
+    tx(
+      proposed,
+      [next_of(TopicRegistration { ..topic_entry, authority: pq_authority })],
+      [],
+      slots(0, 1),
+    )
+      |> with_withdrawal(verifier),
+  )
+}
+
+test a_pq_hand_over_needs_the_new_verifier() fail {
+  let proposed =
+    TopicRegistration {
+      ..topic_entry,
+      pending: Proposed { to: pq_authority, expires: 5000 },
+    }
+  run_on(
+    proposed,
+    AcceptHandOver,
+    [next_of(TopicRegistration { ..topic_entry, authority: pq_authority })],
+    [owner],
+    slots(0, 1),
+  )
+}
+
 test nothing_to_accept_without_a_proposal() fail {
   run_on(
     topic_entry,
@@ -800,14 +832,10 @@ test removal_refunds_the_value() fail {
 
 /// The topic `creating` derives: its first input is the fee wallet's.
 fn created(authority) -> TopicRegistration {
-  let seed = testing.fuel(0).output_reference
   TopicRegistration {
     ..topic_entry,
     authority,
-    topic_id: when authority is {
-      PqAuthority { .. } -> cip.topic_id_v2(seed, authority)
-      _ -> cip.topic_id(seed)
-    },
+    topic_id: cip.topic_id_for(testing.fuel(0).output_reference, authority),
   }
 }
 

@@ -240,18 +240,15 @@ pub const wallet =
 
 /// `self` with the zero withdrawal that runs `script`.
 pub fn with_withdrawal(self: Transaction, script: ByteArray) -> Transaction {
+  let empty: Data = #""
   Transaction {
     ..self,
     withdrawals: [Pair(Script(script), 0), ..self.withdrawals],
     redeemers: [
-      Pair(Withdraw(Script(script)), as_data(#"")),
+      Pair(Withdraw(Script(script)), empty),
       ..self.redeemers
     ],
   }
-}
-
-fn as_data(d: Data) -> Data {
-  d
 }
 
 /// `self` minting `quantity` of `policy.name`.

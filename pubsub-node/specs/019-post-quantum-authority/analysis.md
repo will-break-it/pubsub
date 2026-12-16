@@ -5,8 +5,8 @@
 ## Decision
 
 **Go with SLH-DSA-SHA2-128s.** A set-policy transaction with a 16-member
-list, a 95th-percentile signature and the withdraw-zero verifier uses 60.6%
-of mainnet's memory limit, 44.0% of its CPU limit and 58.0% of its size
+list, a 95th-percentile signature and the withdraw-zero verifier uses 59.8%
+of mainnet's memory limit, 43.5% of its CPU limit and 58.0% of its size
 limit on the ledger emulator. SC-001 holds on the emulator, with room to
 spare at 64 members. The B-10 fallback is not needed.
 
@@ -42,24 +42,25 @@ Mainnet limits: 16,500,000 memory, 10,000,000,000 steps, 16,384 bytes.
 
 | Publishers | Signature | Registry memory | Verifier memory | Total memory | Memory | CPU | Size |
 |---|---|---|---|---|---|---|---|
-| 16 | p50 (1,875 steps) | 1,089,077 | 8,620,726 | 9,709,803 | 58.8% | 42.6% | 9,499 B (58.0%) |
-| 16 | p95 (2,025 steps) | 1,089,077 | 8,913,626 | 10,002,703 | 60.6% | 44.0% | 9,499 B (58.0%) |
-| 32 | p95 (2,010 steps) | 1,655,765 | 9,038,337 | 10,694,102 | 64.8% | 47.5% | 10,123 B (61.8%) |
-| 64 | p95 (2,025 steps) | 2,789,141 | 9,303,950 | 12,093,091 | 73.3% | 54.7% | 11,375 B (69.4%) |
+| 16 | p50 (1,875 steps) | 961,218 | 8,655,324 | 9,616,542 | 58.3% | 42.2% | 9,499 B (58.0%) |
+| 16 | p95 (2,010 steps) | 961,218 | 8,910,865 | 9,872,083 | 59.8% | 43.5% | 9,499 B (58.0%) |
+| 32 | p95 (2,010 steps) | 1,514,834 | 9,020,673 | 10,535,507 | 63.9% | 47.0% | 10,123 B (61.8%) |
+| 64 | p95 (2,010 steps) | 2,622,066 | 9,293,517 | 11,915,583 | 72.2% | 54.0% | 11,375 B (69.4%) |
 
 The suite takes a signature whose chain steps fall in the 95th-percentile
 band (2,010 to 2,030), so the step counts differ slightly between rows.
 
 The verifier's cost grows by about 2,069 memory units and 1.01M CPU steps
 per hash-chain step. A signature at the theoretical maximum of 3,675 steps
-would add about 3.4M memory, bringing the 64-member case to about 15.5M
-(94%), still under the limit. Such a signature is far outside anything the
+would add about 3.4M memory, bringing the 64-member case to about 15.3M
+(93%), still under the limit. Such a signature is far outside anything the
 Monte Carlo produced; the hedged signer (PQ06.1) can also re-sign to avoid
 the tail.
 
 The registry's own share grows with the publisher list (it decodes and
-checks both datums, the list ascending): about 35,000 memory units per
-member.
+checks both datums, the list ascending): about 34,500 memory units per
+member. Most of it is decoding the two datums; reading only the fields a
+change touches from the raw data would cut it further.
 
 ## Correctness cases on the emulator
 
@@ -67,7 +68,9 @@ The same suite (PQ03.3) shows that the validators accept and refuse what
 they should. Accepted: the one-shot deployment, topic creation with a
 version 1 and a version 2 identifier, set policy for a 3-of-4 SLH-DSA
 quorum, set policy with an Ed25519 co-signer, a classical topic, a node
-registration admitted by 2 of 3 admitters. Refused, each by a script
+registration admitted by 2 of 3 admitters, and a classical topic handed
+over to a post-quantum authority (proposed by its key, accepted with the
+new signing key's event). Refused, each by a script
 failure:
 
 - set policy without the verifier in the transaction;
@@ -81,7 +84,8 @@ failure:
 - set policy without the co-signer;
 - a post-quantum topic created with a version 1 identifier;
 - an unsorted publisher list;
-- a node registration with 1 of 2 required admitters.
+- a node registration with 1 of 2 required admitters;
+- a hand-over accepted with a signature by another key.
 
 The raw record is [`research/pq01-emulator-results.json`](research/pq01-emulator-results.json). Reproduce with `cd contracts && aiken build && cd emulator && npm ci && node suite.mjs`.
 

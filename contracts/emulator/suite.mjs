@@ -428,6 +428,36 @@ if (!spikeOnly) {
   refused('node registration with one admitter of two required', register([team[0]]));
   const reg = ok('node registration admitted by 2 of 3', register([team[0], team[2]]));
   results.registrationBudget = reg.budget.map(b => ({ purpose: b.purpose, memory: String(b.memory), steps: String(b.steps) }));
+
+  // -------------------------------------------------------------------
+  // 4. A classical topic becomes post-quantum: propose, then accept with
+  //    the new signing key's kind-5 event.
+  const pqTo = pqAuthority({ signing: 'handover-signing', recovery: 'handover-recovery' });
+  let lower = em3.getSlot();
+  const expires = slotTime(lower + 100_000);
+  const proposed = topicDatum({ id: classical.id, authority: classical.authority, policy: classical.policy, pending: c(1, [pqTo, expires]), seq: 1 });
+  const propose = ok('classical topic proposes a hand-over to a post-quantum authority', submit(em3, {
+    inputs: [{ ref: classical.ref, redeemer: topicRedeemer(c(3), slotTime(lower + 600)) }, { ref: { txHash: reg.txHash, index: 1 } }],
+    refInputs: [refOf('topic_registry')],
+    outputs: [output(scriptAddress(T), 20_000_000n, { assets: [[T, classical.id, 1n]], datum: proposed })],
+    signers: [operator],
+    lower, upper: lower + 600,
+  }));
+  lower = em3.getSlot();
+  const accepted = topicDatum({ id: classical.id, authority: pqTo, policy: classical.policy, seq: 2 });
+  const acceptSpec = (label) => {
+    const notAfter = slotTime(lower + 600);
+    const message = topicEvent({ id: classical.id, seq: 2, kind: 5, notAfter, prev: dataHash(proposed), next: dataHash(accepted) });
+    return {
+      inputs: [{ ref: { txHash: propose.txHash, index: 0 }, redeemer: topicRedeemer(c(4), notAfter) }, { ref: { txHash: propose.txHash, index: 1 } }],
+      refInputs: [refOf('topic_registry'), refOf('slhdsa_verifier')],
+      outputs: [output(scriptAddress(T), 20_000_000n, { assets: [[T, classical.id, 1n]], datum: accepted })],
+      withdrawals: [{ script: V, redeemer: signer({ action: 'sign', label, message }).signature }],
+      lower, upper: lower + 600, fee: 6_000_000n,
+    };
+  };
+  refused('hand-over accepted with a signature by another key', submit(em3, acceptSpec('handover-recovery')));
+  ok('hand-over accepted by the new post-quantum signing key', submit(em3, acceptSpec('handover-signing')));
 }
 
 writeFileSync(resultDir + '/results.json', JSON.stringify({
