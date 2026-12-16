@@ -75,19 +75,46 @@ Parameters        = C0 [ C0 [ node_registry: B28, topic_registry: B28 ]
 Endpoint          = C0 [ C0 [name: Bytes] | C1 [B4] | C2 [B16] , port: I ]
                     ; name: 1 to 255 bytes of ASCII letters, digits, '-' and '.'; port 1 to 65535
 
+PqKey             = C0 [ alg_id: I, key: Bytes ]
+                    ; in an authority or root: alg_id 4 (SLH-DSA-SHA2-128s), key B32
+
+PqRoot            = C0 []  |  C1 [ root: PqKey, verifier: B28 ]                  ; none | root key
+
 NodeRegistration  = C0 [ node_id: B32, operator: Credential, topics: List<B32>   ; at least one
                        , endpoints: List<Endpoint>, deposit: I, registered_epoch: I
                        , C0 []  |  C1 [ claimable_from: I ]                      ; active | withdrawing
-                       , proof: B64 ]
+                       , proof: B64
+                       , pq_root: PqRoot
+                       , seq: I ]              ; 0 at creation, +1 on every update
 
 PublisherEntry    = C0 [ alg_id: I, key: Bytes ]
                     ; alg_id 0 Ed25519 (32-byte key), 4 SLH-DSA-SHA2-128s (32-byte key)
 
-TopicRegistration = C0 [ topic_id: B32, owner: Credential
-                       , C0 []  |  C1 [ List<PublisherEntry> ]                   ; open | restricted
+Authority         = C0 [ B28 ]                 ; verification key hash
+                  | C1 [ B28 ]                 ; script hash
+                  | C2 [ signing: PqKey
+                       , C0 [] | C1 [ recovery: PqKey ]
+                       , C0 [] | C1 [ cosigner: B28 ]                            ; Ed25519 key hash
+                       , verifier: B28 ]       ; the SLH-DSA verifier script
+
+TopicRegistration = C0 [ topic_id: B32, authority: Authority
+                       , C0 []  |  C1 [ List<PublisherEntry>, quorum: I ]        ; open | restricted
                        , retention: I          ; epochs, at least 1
-                       , C0 []  |  C1 [ ends_at: I ] ]                           ; live | ending
+                       , C0 []  |  C1 [ ends_at: I ]                             ; live | ending
+                       , C0 []  |  C1 [ to: Authority, expires: I ]              ; pending hand-over
+                       , seq: I ]              ; 0 at creation, +1 on every update
 ```
+
+A topic with a post-quantum authority (`C2`) has a version 2 identifier:
+the version 1 preimage followed by `blake2b_256(serialiseData(authority))`,
+under the tag `pubsub/topic/v2`. Every other authority keeps version 1.
+A quorum above 1 needs every publisher entry to be SLH-DSA, and at most
+as many as there are entries.
+
+These are the layouts the contracts in `contracts/` write. The node
+decodes all of them. It does not yet verify the signed events behind a
+post-quantum entry's changes (spec 019, PQ04.4): it relies on the
+validator and the creation guard for that.
 
 Every epoch in a datum is a dissemination epoch, except in the second
 beacon alternative, whose fields describe ledger epochs.
@@ -123,8 +150,8 @@ are rule T7 below.
 ## 3. What the reader checks at creation
 
 These hold for every output the reader takes for an entry. A contract
-does not have to enforce them for the reader's sake. A creation guard
-(section 6) could enforce them on chain as well.
+does not have to enforce them for the reader's sake. The creation guard
+(section 6) enforces them on chain as well.
 
 | An output is… | only if |
 | --- | --- |
@@ -337,15 +364,26 @@ For those who build transactions, by hand or in a tool.
   the same transaction**, with the same `node_id` or `topic_id`.
 - **The parameter output comes first.**
 
-## 6. Later: a creation guard
+## 6. The creation guard
 
-A minting policy for each registry, with a token every entry has to
-hold, could enforce at creation what section 3 has the reader check: the
-proof, the operator's signature, the deposit, the identifier's
-derivation, one topic for one transaction. The reader's checks stay
-correct beside it and do not depend on it. With it, a reader could also
-accept script operators, since the policy would have seen the script's
-conditions met.
+Each registry is a multi-validator: its minting policy and its spending
+validator are one script, so the guard token's policy id is the
+registry's script hash. Creating an entry mints one token, named by the
+entry's identifier, into the entry's output; removing or claiming it
+burns the token. The policy checks at creation what section 3 has the
+reader check: the proof and the operator's signature, the deposit, the
+identifier's derivation from the first input, one entry per
+transaction, `seq` 0.
+
+Who may create a node registration is a parameter of the node registry
+(`Admission`): open, or a set of admitter key hashes of which a number
+must sign, optionally until a slot after which creation is open. The
+choice is fixed per deployment, because it changes the script hash.
+
+On a Cardano network a node counts only entries whose output holds
+exactly one guard token named by the entry's identifier, under the
+registry's script hash (`deployment.creation_guard`, on by default). The
+reader's own checks stay in place beside it. A devnet has no guard.
 
 ## 7. Open points
 
