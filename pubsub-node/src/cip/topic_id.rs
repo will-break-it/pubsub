@@ -58,6 +58,26 @@ pub fn derive_from_inputs(inputs: &[OutputRef]) -> Option<[u8; 32]> {
     inputs.iter().min().map(derive)
 }
 
+/// The version 2 identifier of a topic with a post-quantum authority
+/// (feature 019, DESIGN, "Identifier and inception"):
+///
+/// ```text
+/// BLAKE2b-256( LP("pubsub/topic/v2") ‖ txid ‖ uint32be(index) ‖ authority_hash )
+/// ```
+///
+/// where `authority_hash` is `BLAKE2b-256` of the authority's
+/// `serialiseData` encoding. The identifier binds the authority, so nobody
+/// can create a topic in another authority's name.
+#[must_use]
+pub fn derive_v2(seed: &OutputRef, authority_hash: &[u8; 32]) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(4 + 15 + 32 + 4 + 32);
+    lp_into(&mut preimage, tags::TOPIC_V2);
+    preimage.extend_from_slice(&seed.tx_id);
+    preimage.extend_from_slice(&seed.index.to_be_bytes());
+    preimage.extend_from_slice(authority_hash);
+    Blake2b256::digest(preimage).into()
+}
+
 /// The 55 bytes that are hashed.
 fn preimage(seed: &OutputRef) -> Vec<u8> {
     let mut out = Vec::with_capacity(PREIMAGE_LEN);
@@ -71,7 +91,7 @@ fn preimage(seed: &OutputRef) -> Vec<u8> {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{derive, derive_from_inputs, preimage, OutputRef};
+    use super::{derive, derive_from_inputs, derive_v2, preimage, OutputRef};
 
     fn array<const N: usize>(text: &str) -> [u8; N] {
         hex::decode(text)
@@ -110,6 +130,20 @@ mod tests {
         assert_eq!(
             derive(&cip_seed()),
             array::<32>("852f36c8c08fd0013031bbb81b7bd5ac397393cd784556adf54c506cad41d37a"),
+        );
+    }
+
+    /// The version 2 vector the contracts pin too
+    /// (`contracts/lib/pubsub/preimage.ak`, `topic_id_v2_vector`): the CIP's
+    /// seed and the hash of the authority
+    /// `C2 [ C0 [4, 00{16} 11{16}], C1 [C0 [4, 22{32}]], C0 [], ab{28} ]`.
+    #[test]
+    fn the_version_2_vector() {
+        let authority_hash =
+            array::<32>("eb07f1dffea51128080d163d154a64b38ef52aa20545d5328674c9bb97ce5a77");
+        assert_eq!(
+            derive_v2(&cip_seed(), &authority_hash),
+            array::<32>("4fa991a2bfca88cb7c50d314330e700a532ea6a911bd767c60f7d85ebb530e71"),
         );
     }
 

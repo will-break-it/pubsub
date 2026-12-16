@@ -2319,6 +2319,7 @@ fn deployment() -> DeploymentConfig {
     DeploymentConfig {
         parameter_script: PARAMETER_SCRIPT,
         parameter_token: Some((TOKEN_POLICY, b"PARAMS".to_vec())),
+        creation_guard: false,
     }
 }
 
@@ -2354,6 +2355,8 @@ fn registration(n: u8, operator: Hash28, topic: [u8; 32]) -> NodeDatum {
     let signer = Ed25519Signer::from_seed(&[n; 32]);
     NodeDatum {
         node_id: signer.public_key_bytes(),
+        pq_root: None,
+        seq: 0,
         operator: Credential::Key(operator),
         topics: BTreeSet::from([topic]),
         endpoints: Vec::new(),
@@ -2367,7 +2370,10 @@ fn registration(n: u8, operator: Hash28, topic: [u8; 32]) -> NodeDatum {
 fn topic(id: [u8; 32], policy: DatumPolicy) -> TopicDatum {
     TopicDatum {
         topic_id: id,
-        owner: Credential::Key([0x0e; 28]),
+        authority: pubsub_node::chain::TopicAuthority::of(Credential::Key([0x0e; 28])),
+        quorum: 1,
+        pending: None,
+        seq: 0,
         policy,
         retention: 3,
         state: TopicEntryState::Live,

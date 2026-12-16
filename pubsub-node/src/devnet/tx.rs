@@ -21,8 +21,8 @@ use blake2::{Blake2b, Digest};
 use crate::chain::devnet::MAX_DATUM_LEN;
 use crate::chain::{
     encode_node, encode_parameters, encode_topic, Credential, DatumPolicy, DevnetOutput, DevnetTx,
-    Endpoint, Hash28, NodeDatum, NodeEntryState, OutputRef, ParametersDatum, Slot, TopicDatum,
-    TopicEntryState, MAX_ENDPOINTS,
+    Endpoint, Hash28, NodeDatum, NodeEntryState, OutputRef, ParametersDatum, Slot, TopicAuthority,
+    TopicDatum, TopicEntryState, MAX_ENDPOINTS,
 };
 use crate::cip::{registration, topic_id};
 use crate::epoch::{EpochIndex, EpochSchedule};
@@ -229,7 +229,7 @@ fn own_topic<'a>(
     topic: &[u8; 32],
 ) -> Result<&'a (OutputRef, u64, TopicDatum), TxError> {
     let entry = ledger.topic(topic).ok_or(TxError::NoSuchEntry)?;
-    if entry.2.owner != registries.me() {
+    if entry.2.authority.credential() != Some(registries.me()) {
         return Err(TxError::NotOperator);
     }
     Ok(entry)
@@ -273,10 +273,13 @@ pub fn create_topic(
     let id = topic_id::derive(&fuel);
     let datum = TopicDatum {
         topic_id: id,
-        owner: registries.me(),
+        authority: TopicAuthority::of(registries.me()),
         policy,
+        quorum: 1,
         retention,
         state: TopicEntryState::Live,
+        pending: None,
+        seq: 0,
     };
     let tx = DevnetTx {
         inputs: vec![fuel],
@@ -319,6 +322,8 @@ pub fn register_node(
         registered_epoch: now,
         state: NodeEntryState::Active,
         proof,
+        pq_root: None,
+        seq: 0,
     };
     Ok(DevnetTx {
         inputs: vec![fuel],
@@ -343,6 +348,7 @@ pub fn update_node(
 ) -> Result<DevnetTx, TxError> {
     let (place, lovelace, datum) = own_node(registries, ledger, node)?;
     let mut datum = datum.clone();
+    datum.seq += 1;
     if let Some(topics) = topics {
         // Only the topics newly listed need a live entry.
         let new: BTreeSet<[u8; 32]> = topics.difference(&datum.topics).copied().collect();
@@ -382,6 +388,7 @@ pub fn retire_node(
     }
     let min_notice = parameters(ledger)?.min_notice;
     let mut datum = datum.clone();
+    datum.seq += 1;
     datum.state = NodeEntryState::Withdrawing {
         claimable_from: claimable_from(&schedule, min_notice, delay, now),
     };
@@ -453,8 +460,10 @@ pub fn set_policy(
     policy: DatumPolicy,
 ) -> Result<DevnetTx, TxError> {
     let (place, lovelace, datum) = own_topic(registries, ledger, topic)?;
-    check_owner(&datum.owner, &policy)?;
+    let owner = datum.authority.credential().ok_or(TxError::NotOperator)?;
+    check_owner(&owner, &policy)?;
     let mut datum = datum.clone();
+    datum.seq += 1;
     datum.policy = policy;
     let out = output(
         registries.topic_registry,
@@ -495,6 +504,7 @@ pub fn announce_end(
         return Err(TxError::InsideNotice);
     }
     let mut datum = datum.clone();
+    datum.seq += 1;
     datum.state = TopicEntryState::Ending { ends_at };
     let out = output(registries.topic_registry, *lovelace, encode_topic(&datum));
     Ok(continuing(registries, *place, vec![out]))
@@ -517,6 +527,7 @@ pub fn cancel_end(
         return Err(TxError::InsideNotice);
     }
     let mut datum = datum.clone();
+    datum.seq += 1;
     datum.state = TopicEntryState::Live;
     let out = output(registries.topic_registry, *lovelace, encode_topic(&datum));
     Ok(continuing(registries, *place, vec![out]))

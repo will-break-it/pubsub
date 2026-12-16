@@ -95,6 +95,7 @@ run one node on a data directory.
 | `parameter_script_hash` | yes | The hash of the deployment's parameter script: 56 hexadecimal digits. |
 | `parameter_token` | with `source = "koios"` | The token that marks the parameter output: the minting policy (56 hexadecimal digits), a dot, and the asset name in hexadecimal digits (32 bytes at most, and it may be empty). Optional on a devnet. |
 | `network_magic` | with `source = "koios"` | The network magic of the Cardano network (1 preprod, 2 preview). Refused on a devnet. |
+| `creation_guard` | no | `true` (the default on a Cardano network): a registry entry counts only if its output holds exactly one token of its registry's creation guard, the minting policy with the registry's script hash, named by the node identity key or the topic identifier. `false` reads entries without it, as before the contracts minted one. Refused as `true` on a devnet, whose ledger mints nothing. |
 
 Everything else about a deployment is read from the chain: the epoch
 length, the registry scripts, the topics and who may publish on them. None

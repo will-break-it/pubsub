@@ -70,7 +70,7 @@ use std::sync::Arc;
 
 use super::datum::{
     decode_node, decode_parameters, decode_topic, BeaconSource, Credential, DatumPolicy, NodeDatum,
-    NodeEntryState, ParametersDatum, TopicDatum,
+    NodeEntryState, ParametersDatum, TopicAuthority, TopicDatum,
 };
 use super::types::{ChainTx, Hash28, OutputRef, Token, TxOutput, TxPosition};
 use crate::cip::{registration, topic_id};
@@ -85,6 +85,12 @@ pub struct DeploymentConfig {
     /// parameter output. `None` only on a devnet, where every output at the
     /// script with a datum that decodes is taken for a parameter output.
     pub parameter_token: Option<(Hash28, Vec<u8>)>,
+    /// Whether the registries have creation guards: a registry entry then
+    /// counts only if its output holds exactly one token minted by its
+    /// registry's script (the policy is the registry's script hash) under
+    /// the entry's identifier (the node identity key or the topic
+    /// identifier). `false` on a devnet, whose ledger mints nothing.
+    pub creation_guard: bool,
 }
 
 /// The two checks of an entry that are computed from the CIP's encodings.
@@ -95,8 +101,10 @@ pub trait RegistryRules: Send + Sync {
     fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool;
 
     /// The identifier of a topic created by a transaction whose first
-    /// input, in the CIP's order, is `first_input`.
-    fn topic_id(&self, first_input: &OutputRef) -> [u8; 32];
+    /// input, in the CIP's order, is `first_input`, under `authority`: the
+    /// version 2 derivation for a post-quantum authority, which binds it,
+    /// and the CIP's for a classical one.
+    fn topic_id(&self, first_input: &OutputRef, authority: &TopicAuthority) -> [u8; 32];
 }
 
 /// The checks as the CIP states them: the registration proof is an Ed25519
@@ -112,8 +120,13 @@ impl RegistryRules for CipRules {
         registration::verify_proof(&Ed25519Verifier, node_id, hash, proof)
     }
 
-    fn topic_id(&self, first_input: &OutputRef) -> [u8; 32] {
-        topic_id::derive(first_input)
+    fn topic_id(&self, first_input: &OutputRef, authority: &TopicAuthority) -> [u8; 32] {
+        match authority {
+            TopicAuthority::PostQuantum { .. } => {
+                topic_id::derive_v2(first_input, &authority.hash())
+            }
+            TopicAuthority::Key(_) | TopicAuthority::Script(_) => topic_id::derive(first_input),
+        }
     }
 }
 
@@ -581,6 +594,11 @@ impl RegistryIndex {
         let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_node) else {
             return false;
         };
+        if self.config.creation_guard
+            && held(&output.tokens, &fixed.node_registry, &datum.node_id) != Some(1)
+        {
+            return false;
+        }
         let reference = reference(tx, output);
 
         let continued = spent.nodes.get(&datum.node_id);
@@ -654,14 +672,17 @@ impl RegistryIndex {
         let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_topic) else {
             return false;
         };
+        if self.config.creation_guard
+            && held(&output.tokens, &fixed.topic_registry, &datum.topic_id) != Some(1)
+        {
+            return false;
+        }
         let root = if let Some(line) = spent.topics.get(&datum.topic_id) {
             line.precedence.0
         } else {
-            let derived = tx
-                .inputs
-                .iter()
-                .min()
-                .is_some_and(|first| self.rules.topic_id(first) == datum.topic_id);
+            let derived = tx.inputs.iter().min().is_some_and(|first| {
+                self.rules.topic_id(first, &datum.authority) == datum.topic_id
+            });
             if !derived {
                 return false;
             }
@@ -729,8 +750,8 @@ mod tests {
         decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
         Authority, BeaconSource, ChainSource, ChainTx, ClockAnchor, Credential, DatumPolicy,
         Hash28, MemoryChain, MemoryOutput, MemoryTx, NetworkKind, NodeDatum, NodeEntryState,
-        OutputRef, ParametersDatum, PendingChange, Slot, Token, TopicDatum, TopicEntryState,
-        TxOutput, TxPosition,
+        OutputRef, ParametersDatum, PendingChange, Slot, Token, TopicAuthority, TopicDatum,
+        TopicEntryState, TxOutput, TxPosition,
     };
     use crate::cip::registration::{sign_proof, verify_proof};
     use crate::cip::topic_id;
@@ -794,6 +815,8 @@ mod tests {
         let (Credential::Key(hash) | Credential::Script(hash)) = operator;
         NodeDatum {
             node_id: key(n),
+            pq_root: None,
+            seq: 0,
             operator,
             topics: BTreeSet::from([[0x71; 32]]),
             endpoints: Vec::new(),
@@ -807,7 +830,10 @@ mod tests {
     fn topic(id: [u8; 32], policy: DatumPolicy) -> TopicDatum {
         TopicDatum {
             topic_id: id,
-            owner: Credential::Key([0x0e; 28]),
+            authority: crate::chain::TopicAuthority::of(Credential::Key([0x0e; 28])),
+            quorum: 1,
+            pending: None,
+            seq: 0,
             policy,
             retention: 3,
             state: TopicEntryState::Live,
@@ -920,6 +946,7 @@ mod tests {
         DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: None,
+            creation_guard: false,
         }
     }
 
@@ -927,6 +954,7 @@ mod tests {
         DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: Some((POLICY, NAME.to_vec())),
+            creation_guard: false,
         }
     }
 
@@ -1935,7 +1963,10 @@ mod tests {
                 .expect("the vector is hexadecimal")
                 .try_into()
                 .expect("32 bytes");
-        assert_eq!(CipRules.topic_id(&seed), id);
+        assert_eq!(
+            CipRules.topic_id(&seed, &crate::chain::TopicAuthority::Key([0; 28])),
+            id
+        );
 
         let mut reader = Reader::deployed();
         let entry = topic(id, restricted(&[7]));
@@ -1943,6 +1974,192 @@ mod tests {
         assert_eq!(reader.view().topics, BTreeMap::from([(id, entry)]));
         assert!(reader.view().nodes.is_empty());
         assert_eq!(applied.policies, [(id, Some(restricted(&[7])))]);
+    }
+
+    // ---- version 2 identifiers (feature 019) ----
+
+    fn pq_authority() -> TopicAuthority {
+        TopicAuthority::PostQuantum {
+            signing: [0x5a; 32],
+            recovery: Some([0x5b; 32]),
+            cosigner: None,
+            verifier: [0x5c; 28],
+        }
+    }
+
+    #[test]
+    fn a_post_quantum_topic_needs_the_identifier_that_binds_its_authority() {
+        let seed = r(1, 0);
+        let v2 = topic_id::derive_v2(&seed, &pq_authority().hash());
+        let mut reader = Reader::deployed();
+        let mut entry = topic(v2, restricted(&[7]));
+        entry.authority = pq_authority();
+        reader.apply(tx(1).spends_ref(seed).topic(&entry));
+        assert_eq!(reader.topic(v2), Some(entry));
+
+        // The version 1 identifier of the same seed names no post-quantum
+        // topic: anyone could have created it in the authority's name.
+        let mut reader = Reader::deployed();
+        let mut entry = topic(derived(seed), restricted(&[7]));
+        entry.authority = pq_authority();
+        reader.apply(tx(1).spends_ref(seed).topic(&entry));
+        assert!(reader.view().topics.is_empty());
+
+        // Nor does the identifier of another authority.
+        let mut other = pq_authority();
+        if let TopicAuthority::PostQuantum { signing, .. } = &mut other {
+            *signing = [0x5d; 32];
+        }
+        let mut reader = Reader::deployed();
+        let mut entry = topic(topic_id::derive_v2(&seed, &other.hash()), restricted(&[7]));
+        entry.authority = pq_authority();
+        reader.apply(tx(1).spends_ref(seed).topic(&entry));
+        assert!(reader.view().topics.is_empty());
+    }
+
+    // ---- the creation guard ----
+
+    fn guarded() -> DeploymentConfig {
+        DeploymentConfig {
+            creation_guard: true,
+            ..tokened()
+        }
+    }
+
+    fn guard(policy: Hash28, name: &[u8], quantity: u64) -> Token {
+        Token {
+            policy,
+            name: name.to_vec(),
+            quantity,
+        }
+    }
+
+    impl Tx {
+        /// Pays `datum` to `payment` holding `tokens`.
+        fn holding(
+            self,
+            payment: Hash28,
+            lovelace: u64,
+            datum: Vec<u8>,
+            tokens: Vec<Token>,
+        ) -> Self {
+            self.with(TxOutput {
+                index: 0,
+                payment,
+                lovelace,
+                tokens,
+                inline_datum: Some(datum),
+            })
+        }
+    }
+
+    fn guarded_reader() -> Reader {
+        let mut reader = Reader::of(guarded());
+        reader.apply(tx(0xd0).with(TxOutput {
+            index: 0,
+            payment: PARAMS,
+            lovelace: 2,
+            tokens: vec![guard(POLICY, NAME, 1)],
+            inline_datum: Some(encode_parameters(&parameters())),
+        }));
+        reader
+    }
+
+    #[test]
+    fn with_a_creation_guard_only_entries_holding_their_token_count() {
+        let seed = r(1, 0);
+        let id = derived(seed);
+        let entry = topic(id, restricted(&[7]));
+        let node = registration(1, Credential::Key(ALICE));
+        let cases: Vec<(&str, Vec<Token>, Vec<Token>, bool)> = vec![
+            ("no token", vec![], vec![], false),
+            (
+                "the token",
+                vec![guard(NODES, &key(1), 1)],
+                vec![guard(TOPICS, &id, 1)],
+                true,
+            ),
+            (
+                "two of the token",
+                vec![guard(NODES, &key(1), 2)],
+                vec![guard(TOPICS, &id, 2)],
+                false,
+            ),
+            (
+                "another entry's token",
+                vec![guard(NODES, &key(2), 1)],
+                vec![guard(TOPICS, &[0x99; 32], 1)],
+                false,
+            ),
+            (
+                "a token of another policy",
+                vec![guard(ELSEWHERE, &key(1), 1)],
+                vec![guard(ELSEWHERE, &id, 1)],
+                false,
+            ),
+            (
+                "the other registry's token",
+                vec![guard(TOPICS, &key(1), 1)],
+                vec![guard(NODES, &id, 1)],
+                false,
+            ),
+        ];
+        for (what, node_tokens, topic_tokens, counts) in cases {
+            let mut reader = guarded_reader();
+            reader.apply(tx(1).spends_ref(seed).holding(
+                TOPICS,
+                2,
+                encode_topic(&entry),
+                topic_tokens,
+            ));
+            reader.apply(tx(2).signed_by(ALICE).holding(
+                NODES,
+                DEPOSIT,
+                encode_node(&node),
+                node_tokens,
+            ));
+            assert_eq!(reader.topic(id).is_some(), counts, "topic, {what}");
+            assert_eq!(reader.node(1).is_some(), counts, "node, {what}");
+        }
+    }
+
+    #[test]
+    fn without_a_creation_guard_tokens_are_not_read() {
+        let seed = r(1, 0);
+        let id = derived(seed);
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).spends_ref(seed).topic(&topic(id, restricted(&[7]))));
+        reader.apply(
+            tx(2)
+                .signed_by(ALICE)
+                .node(&registration(1, Credential::Key(ALICE))),
+        );
+        assert!(reader.topic(id).is_some());
+        assert!(reader.node(1).is_some());
+    }
+
+    #[test]
+    fn a_continuation_without_the_token_ends_a_guarded_entry() {
+        let seed = r(1, 0);
+        let id = derived(seed);
+        let entry = topic(id, restricted(&[7]));
+        let mut reader = guarded_reader();
+        reader.apply(tx(1).spends_ref(seed).holding(
+            TOPICS,
+            2,
+            encode_topic(&entry),
+            vec![guard(TOPICS, &id, 1)],
+        ));
+        assert!(reader.topic(id).is_some());
+        let mut next = entry.clone();
+        next.policy = restricted(&[8]);
+        next.seq = 1;
+        reader.apply(
+            tx(2)
+                .spends(1, 0)
+                .holding(TOPICS, 2, encode_topic(&next), vec![]),
+        );
+        assert!(reader.topic(id).is_none());
     }
 
     #[test]
@@ -2833,6 +3050,8 @@ mod tests {
                     let (Credential::Key(hash) | Credential::Script(hash)) = operator;
                     let datum = NodeDatum {
                         node_id,
+                        pq_root: None,
+                        seq: 0,
                         operator,
                         topics: BTreeSet::from([[0x71; 32]]),
                         endpoints: Vec::new(),
