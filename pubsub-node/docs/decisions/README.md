@@ -6,7 +6,8 @@ writes it. There is one file per number and there are no records 0026 and 0027.
 
 Numbers 0049 to 0066 belong to feature 018 (the CIP reference implementation) and are written by
 the work packages named in `specs/018-cip-reference-node/design/PLAN.md`; each is added here by
-its package.
+its package. Records 0067 and 0068 belong to the on-chain contracts (`contracts/`) and the
+reader's side of them.
 
 | No. | Decision | Status |
 | --- | --- | --- |
@@ -74,3 +75,5 @@ its package.
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |
 | [0065](0065-publisher-signature-schemes-and-message-v2.md) | Publisher signature schemes and message version 2 | Accepted (in part) |
 | [0066](0066-frozen-snapshot-mode.md) | Frozen-snapshot mode | Accepted |
+| [0067](0067-script-credentials-authorise-by-withdrawal.md) | Script credentials authorise by a zero withdrawal only (refines ADR 0045) | Accepted |
+| [0068](0068-registry-creation-guards-and-entry-tokens.md) | Creation guards for both registries, with an entry token per entry | Accepted |

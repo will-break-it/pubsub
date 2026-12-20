@@ -10,11 +10,15 @@ registry. It states
 4. what a transaction has to look like to be read as what it means to be.
 
 It is a proposal. The CIP gives the registry schemas as plain CBOR and
-leaves the datum shapes and the validators to the contracts. The contracts
-in this repository could not be compiled where the reference
-implementation was built, so nothing here has been run against a
-validator. Where a requirement comes from the CIP the section is named;
-the rest follows from how the reader works (ADR 0054).
+leaves the datum shapes and the validators to the contracts. The Aiken
+validators in `contracts/` implement it (C1, C2, P1 to P5, N1 to N6, T1 to
+T4, T7, and the creation guards of section 6) and are tested against the
+node's datum fixtures and the CIP's vectors; none has run on a ledger yet.
+`contracts/README.md` states the choices this document leaves open: how a
+validity range becomes slots, the asset name of the token, and how a script
+credential authorises (by a zero withdrawal only, ADR 0067). Where a
+requirement comes from the CIP the section is named; the rest follows from
+how the reader works (ADR 0054).
 
 It was written with the reader and completed with the rest of the node's
 documentation; `docs/cip-feedback.md` carries the points of it that the
@@ -33,14 +37,18 @@ required signers. It follows three payment credentials:
   the parameter output.
 
 An output belongs to a script by its payment credential alone. The
-staking part of an address is not read.
+staking part of an address is not read: a node's deposit may sit at an
+enterprise address or a staked one (ADR 0046, addendum).
 
 The reader never sees a validator run. It sees only what the ledger
 accepted. Two consequences shape everything below.
 
 - **Creating an output runs no validator.** Anyone can pay to a script
   address with any datum. What makes a new output an entry is therefore
-  checked by the reader (section 3).
+  checked by the reader (section 3). Minting does run a policy: each
+  registry mints an entry token only for an output that passes the
+  checks of section 3, and on a Cardano network the reader takes no
+  output without its token for an entry (section 6).
 - **Spending an output runs its validator.** What may happen to an entry
   once it exists is therefore the validator's to enforce (section 4), and
   the reader takes it as enforced.
@@ -123,14 +131,15 @@ are rule T7 below.
 ## 3. What the reader checks at creation
 
 These hold for every output the reader takes for an entry. A contract
-does not have to enforce them for the reader's sake. A creation guard
-(section 6) could enforce them on chain as well.
+does not have to enforce them for the reader's sake. The creation guards
+(section 6) enforce them on chain as well, and on a deployment whose
+parameter output holds a token the reader also requires an entry's token.
 
 | An output is… | only if |
 | --- | --- |
 | the parameter output | it is at the parameter script, its datum decodes, and it holds exactly one of the deployment's token. There is exactly one such output. |
-| a node entry | it is at the node registry and its datum decodes; the operator is a verification key hash listed among the required signers of the transaction that registered it (or that last changed the operator); the registration stated the active state; the output holds at least `Parameters.deposit` lovelace and its datum states at least that; `proof` is the node identity key's signature binding the key to the operator (CIP, "Identity and keys"); and no earlier valid registration of the same `node_id` is still unspent. |
-| a topic entry | it is at the topic registry and its datum decodes; `topic_id` is the identifier the CIP derives from the first ordinary spending input of the transaction that created it (CIP, "Topic identifier derivation"); and no earlier such output with the same `topic_id` is still unspent. |
+| a node entry | it is at the node registry and its datum decodes; with entry tokens (section 6), it holds one token of the node registry's policy, named `node_id`, and no other of that policy; the operator is a verification key hash listed among the required signers of the transaction that registered it (or that last changed the operator); the registration stated the active state; the output holds at least `Parameters.deposit` lovelace and its datum states at least that; `proof` is the node identity key's signature binding the key to the operator (CIP, "Identity and keys"); and no earlier valid registration of the same `node_id` is still unspent. |
+| a topic entry | it is at the topic registry and its datum decodes; with entry tokens, it holds one token of the topic registry's policy, named `topic_id`, and no other of that policy; `topic_id` is the identifier the CIP derives from the first ordinary spending input of the transaction that created it (CIP, "Topic identifier derivation"); and no earlier such output with the same `topic_id` is still unspent. |
 
 "Earlier" is by the position of the registering transaction in the
 chain, then by output index. An output that continues an entry (section
@@ -178,7 +187,9 @@ either, the consequence is given.
 - **C2. One continuing output for one spent output.** A transaction that
   spends an entry and continues it creates exactly one output at the
   registry with that `node_id` or `topic_id`, and does not spend two
-  outputs with one identifier. *The reader stays deterministic without
+  outputs with one identifier. The validators count by the entry token:
+  one output receives it, and one spent output holds it, whatever the
+  datum of any other. *The reader stays deterministic without
   this: of several continuing outputs the one with the lowest output
   reference is the entry. An output that continues several node outputs
   with one key stands where the earliest registered of those that passed
@@ -221,7 +232,10 @@ either, the consequence is given.
 
 A node is to refuse, when it starts, a deployment whose `min_notice` is
 less than the longest lead of a registration cutoff under the
-deployment's beacon and margin. With that, "with notice" in P4, T3
+deployment's beacon and margin. The parameter script's minting policy
+refuses the same deployments, and those whose `cutoff_margin` is below
+its floor or whose anchor epoch's cutoff would fall before the beacon's
+first slot, so a token is never minted for a deployment no node runs. With that, "with notice" in P4, T3
 and N4 implies "before the registration cutoff" as the CIP asks, without
 a validator computing a cutoff.
 
@@ -267,7 +281,8 @@ a validator computing a cutoff.
   deposit cannot be recovered early is the validator's alone.*
 - **N6. Listed topics exist** (CIP, step 1 "Registration", rule 2; step 2
   "Update", rule 2). Every topic a registration newly lists has a live entry, given
-  as a reference input or created by the same transaction. *The reader
+  as a reference input or created by the same transaction: an output that
+  holds the topic's entry token. *The reader
   keeps a node's topics as listed. A topic with no entry has no members
   and no links, so a node listing one gains nothing.*
 
@@ -305,6 +320,18 @@ a validator computing a cutoff.
 For those who build transactions, by hand or in a tool.
 
 - **Datums are inline.**
+- **An entry holds its token.** A registration or a topic creation mints
+  one token of the registry's policy, named by the identity key or the
+  topic identifier, into the entry's output; every continuation keeps
+  it; the claim or the removal burns it. An output at a registry
+  without a token is no entry and its operator or owner takes it back
+  with `ReclaimNode` or `ReclaimTopic`.
+- **The deposit may be staked.** An entry's output may be at the
+  registry's enterprise address or at a base address with any staking
+  credential, and an update may move it.
+- **A script credential authorises by a zero withdrawal** from its reward
+  account (ADR 0067), which needs the script registered as a stake
+  credential. A spent input at the script is not authority.
 - **A node registration lists the operator's key hash as a required
   signer.** A signature alone is not enough: the reader reads the
   transaction's required-signers field, which the ledger holds every
@@ -337,15 +364,33 @@ For those who build transactions, by hand or in a tool.
   the same transaction**, with the same `node_id` or `topic_id`.
 - **The parameter output comes first.**
 
-## 6. Later: a creation guard
+## 6. Creation guards
 
-A minting policy for each registry, with a token every entry has to
-hold, could enforce at creation what section 3 has the reader check: the
-proof, the operator's signature, the deposit, the identifier's
-derivation, one topic for one transaction. The reader's checks stay
-correct beside it and do not depend on it. With it, a reader could also
-accept script operators, since the policy would have seen the script's
-conditions met.
+Each registry script is also the minting policy of its entries' tokens
+(ADR 0068): one token per entry, under the registry's script hash, named
+by the node identity key or the topic identifier.
+
+- **The node registry mints** a token only to the one output that holds
+  it, at the registry, with an inline datum for that key that has the
+  layout, is active, names a key operator that signs, carries the node
+  key's proof for that operator, and locks the deposit; every topic it
+  lists holds its own token (N6). Of two registrations of one key the
+  earlier is the entry, as before.
+- **The topic registry mints** at most one token per transaction, named
+  by the identifier the transaction's first input derives, to the one
+  output that holds it, live, with the layout and an owner that is no
+  listed publisher (CIP, "The topic registry", step 1).
+- **The token follows the entry**: updates, retirement and the end's
+  announcement keep it in the one continuation and mint none of its
+  name; the claim and the removal burn it.
+- **The reader requires it** on every deployment whose parameter output
+  is marked by a token, which the configuration requires on a Cardano
+  network. A node output without its token is no entry and hands nothing
+  on; a topic output without it is not read. The reader's own checks of
+  section 3 stay beside the token. A devnet has no tokens.
+
+A script operator stays out: the guard, like the reader, checks a key's
+signature (section 7).
 
 ## 7. Open points
 

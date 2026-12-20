@@ -12482,3 +12482,61 @@ the module doc says. No test: a flush cannot be seen from a test.
 linked to private items, a link that named its target twice, and
 `ledger`, both a module and a function. It gives none now, with and
 without features. CI does not build the docs.
+
+## PR 6 review of 15 December, fixed 20 December
+
+The contracts of PR 6 (`contracts/`) were reviewed against
+`docs/contract-requirements.md` and the CIP. The fixes touch the
+contracts, the chain reader and the documents; the design appendices
+are not edited, this record carries the differences.
+
+### C6-1 — a script credential authorises by a zero withdrawal only
+
+`contracts/lib/pubsub/authorisation.ak`. A spent input at a script was
+taken as that script's authority. Any output the script lets someone
+spend handed over every authority naming it, and a registry named as
+its own operator or owner authorised itself. ADR 0067 records the
+decision and why keys alone were not chosen.
+
+### C6-2 — the parameter token is minted only for a deployment a node runs
+
+`contracts/validators/parameter.ak`. The minting policy checked the
+notice against the cutoff lead but not the node's other start-up
+refusals (`deployment_refusal`): a `cutoff_margin` below three quarters
+of the stability window, rounded up, and an anchor whose cutoff falls
+before the beacon's first slot. A token minted for such a deployment
+could never be fixed (P2). The test fixture's stability window is now 6
+slots (margin floor 5, longest lead 110).
+
+### C6-3 — creation guards for both registries (C-N9, C-T7)
+
+`contracts/validators/node_registry.ak`, `topic_registry.ak`,
+`contracts/lib/pubsub/registry.ak`, `src/chain/index.rs`. ADR 0068.
+Each registry mints one entry token per entry; the reader requires it
+when the deployment has a parameter token. This also fixes three
+findings: an entry with a short deposit, an output with a datum hash and
+a malformed topic could not be spent and stayed at the registry for
+good (each is now no entry, minted none, and is taken back with
+`ReclaimNode` or `ReclaimTopic`); C2 counted inputs by inline datum,
+now by token; N6 took any live-looking output at the topic registry for
+a topic, now only one that holds the topic's token. The design's
+requirements C-N9 and C-T7 (runtime-devnet.md, table 7) are met.
+
+With entry tokens, a node output without its token hands nothing on to
+an output that continues it: a registration that spends a stray output
+of its key is judged as a registration of its own. On a devnet, which
+has no tokens, the earlier rule stands (ADR 0054).
+
+### C6-4 — the deposit may be staked (C-N8 dropped)
+
+Requirement C-N8 (no staking credential on an entry's output) is
+dropped. Enterprise and base addresses are both accepted and an update
+may move a deposit between them; tests cover registration, update,
+retirement, claim and reclaim from both. ADR 0046, addendum;
+`docs/cip-feedback.md`, item 44.
+
+### C6-5 — notice from the upper validity bound
+
+`contracts/lib/pubsub/schedule.ak`. `with_notice` measured the notice
+from the last slot of the validity range, one slot short of P4 and T3,
+which measure it from the (exclusive) upper bound.

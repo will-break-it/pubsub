@@ -2374,6 +2374,17 @@ fn topic(id: [u8; 32], policy: DatumPolicy) -> TopicDatum {
     }
 }
 
+/// `output` with the entry token `id` of the registry `registry`: the
+/// deployment marks its parameter output, so its registries mint them.
+fn entry_token(mut output: MemoryOutput, registry: Hash28, id: [u8; 32]) -> MemoryOutput {
+    output.tokens.push(Token {
+        policy: registry,
+        name: id.to_vec(),
+        quantity: 1,
+    });
+    output
+}
+
 /// Reads all of a source into an index as a reader that follows a chain
 /// does: it asks for the credentials the index says to watch, and when
 /// what it is given names the registries, it asks for the same blocks
@@ -2427,13 +2438,17 @@ fn registry_history() -> (History, [u8; 32]) {
         topic_inputs,
         vec![
             pays(ELSEWHERE, 1_000_000, None),
-            pays(
+            entry_token(
+                pays(
+                    TOPICS,
+                    2_000_000,
+                    Some(encode_topic(&topic(
+                        topic_id,
+                        DatumPolicy::restricted_ed25519([node_key(1)]),
+                    ))),
+                ),
                 TOPICS,
-                2_000_000,
-                Some(encode_topic(&topic(
-                    topic_id,
-                    DatumPolicy::restricted_ed25519([node_key(1)]),
-                ))),
+                topic_id,
             ),
         ],
         Vec::new(),
@@ -2443,10 +2458,14 @@ fn registry_history() -> (History, [u8; 32]) {
         Scripted::new(
             serial,
             vec![funding(10 + u32::from(n))],
-            vec![pays(
+            vec![entry_token(
+                pays(
+                    NODES,
+                    DEPOSIT,
+                    Some(encode_node(&registration(n, operator(n), topic_id))),
+                ),
                 NODES,
-                DEPOSIT,
-                Some(encode_node(&registration(n, operator(n), topic_id))),
+                node_key(n),
             )],
             vec![operator(n)],
             valid,
@@ -2458,10 +2477,14 @@ fn registry_history() -> (History, [u8; 32]) {
     let open_topic = Scripted::new(
         6,
         vec![create_topic.output(1)],
-        vec![pays(
+        vec![entry_token(
+            pays(
+                TOPICS,
+                2_000_000,
+                Some(encode_topic(&topic(topic_id, DatumPolicy::Open))),
+            ),
             TOPICS,
-            2_000_000,
-            Some(encode_topic(&topic(topic_id, DatumPolicy::Open))),
+            topic_id,
         )],
         Vec::new(),
         true,
