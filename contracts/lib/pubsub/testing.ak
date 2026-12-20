@@ -3,7 +3,7 @@
 //// into a validator.
 
 use aiken/interval.{Finite, Interval, IntervalBound, PositiveInfinity}
-use cardano/address.{Address, VerificationKey, from_script}
+use cardano/address.{Address, Inline, VerificationKey, from_script}
 use cardano/assets
 use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction,
@@ -56,7 +56,9 @@ pub const topic_b =
 pub const deposit = 10000000
 
 /// Epochs of 100 slots from slot 1000, a notice of 150 slots, a delay of
-/// two epochs, and the ledger's nonce over ledger epochs of 100 slots.
+/// two epochs, and the ledger's nonce over ledger epochs of 100 slots with a
+/// stability window of 6 slots: the margin's floor is 6 - 6 / 4 = 5, and the
+/// longest cutoff lead 99 + 6 + 5 = 110 slots.
 pub const parameters =
   Parameters {
     registries: Registries {
@@ -76,7 +78,7 @@ pub const parameters =
       zero_epoch: 0,
       zero_slot: 0,
       epoch_length: 100,
-      stabilisation_window: 40,
+      stabilisation_window: 6,
     },
   }
 
@@ -125,13 +127,46 @@ pub fn parameter_output(p: Parameters) -> Output {
   }
 }
 
+/// The entry `entry` at the node registry, holding its token.
 pub fn node_output(entry: NodeRegistration) -> Output {
-  output_at(node_hash, deposit, entry)
+  with_token(output_at(node_hash, deposit, entry), node_hash, entry.node_id)
 }
 
+/// The entry `entry` at the topic registry, holding its token.
 pub fn topic_output(entry: TopicRegistration) -> Output {
-  output_at(topic_hash, 2000000, entry)
+  with_token(output_at(topic_hash, 2000000, entry), topic_hash, entry.topic_id)
 }
+
+/// `output` with one more token `name` under `policy`.
+pub fn with_token(output: Output, policy: ByteArray, name: ByteArray) -> Output {
+  Output { ..output, value: assets.add(output.value, policy, name, 1) }
+}
+
+/// `output` without the tokens under `policy`.
+pub fn without_tokens(output: Output, policy: ByteArray) -> Output {
+  Output {
+    ..output,
+    value: assets.merge(
+      output.value,
+      assets.negate(assets.restricted_to(output.value, [policy])),
+    ),
+  }
+}
+
+/// `output` with its deposit delegated through `stake`: a base address.
+pub fn staked(output: Output, stake: ByteArray) -> Output {
+  Output {
+    ..output,
+    address: Address {
+      ..output.address,
+      stake_credential: Some(Inline(VerificationKey(stake))),
+    },
+  }
+}
+
+/// A stake key for the deposit.
+pub const stake_key =
+  #"5151515151515151515151515151515151515151515151515151515151"
 
 /// A wallet's output, to pay fees from.
 pub fn fuel(n: Int) -> Input {

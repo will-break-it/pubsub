@@ -2,10 +2,11 @@
 //// the script's own outputs, and the entries of a registry in a
 //// transaction.
 
+use aiken/collection/dict
 use aiken/collection/list
 use aiken/primitive/bytearray
 use cardano/address.{Script}
-use cardano/assets
+use cardano/assets.{Assets}
 use cardano/transaction.{
   InlineDatum, Input, Output, OutputReference, Transaction,
 }
@@ -103,84 +104,103 @@ pub fn topic_datum(output: Output) -> Option<TopicRegistration> {
   }
 }
 
-/// How many of `inputs` at the script `hash` state a node entry for
-/// `node_id` (C2).
-pub fn count_node_inputs(
+// ---- entry tokens ------------------------------------------------------------
+//
+// Every entry of a registry holds one token of the registry's own policy
+// (the registry script's hash), named by the entry's identifier: the node
+// identity key or the topic identifier. The policy mints one only for an
+// output that is an entry by every rule a registration has to meet (the
+// creation guard, contract requirements section 6), and burns it when the
+// entry leaves the chain; in between the token stays in the entry's one
+// continuing output. An output at a registry without its token is no entry,
+// to the validators and to the reader.
+
+/// How many tokens named `id` under the policy `hash` the value `value`
+/// holds.
+pub fn entry_tokens(value: Assets, hash: ByteArray, id: ByteArray) -> Int {
+  assets.quantity_of(value, hash, id)
+}
+
+/// Whether `output` holds no token of the policy `hash`.
+pub fn holds_no_entry_token(output: Output, hash: ByteArray) -> Bool {
+  dict.is_empty(assets.tokens(output.value, hash))
+}
+
+/// Whether `output` is an entry's output as far as its token goes: at the
+/// script `hash`, with an inline datum, holding one token of the policy
+/// `hash`, named `id`, and no other token of that policy.
+pub fn holds_entry(output: Output, hash: ByteArray, id: ByteArray) -> Bool {
+  and {
+    at_script(output, hash),
+    dict.to_pairs(assets.tokens(output.value, hash)) == [Pair(id, 1)],
+    when output.datum is {
+      InlineDatum(_) -> True
+      _ -> False
+    },
+  }
+}
+
+/// How many of `inputs` hold the token `id` of the policy `hash`, whatever
+/// their datum (C2).
+pub fn count_entry_inputs(
   inputs: List<Input>,
   hash: ByteArray,
-  node_id: ByteArray,
+  id: ByteArray,
 ) -> Int {
   list.count(
     inputs,
-    fn(input) {
-      at_script(input.output, hash) && when node_datum(input.output) is {
-        Some(n) -> n.node_id == node_id
-        None -> False
-      }
-    },
+    fn(input) { entry_tokens(input.output.value, hash, id) > 0 },
   )
 }
 
-/// How many of `inputs` at the script `hash` state a topic entry for
-/// `topic_id` (C2).
-pub fn count_topic_inputs(
-  inputs: List<Input>,
-  hash: ByteArray,
-  topic_id: ByteArray,
-) -> Int {
-  list.count(
-    inputs,
-    fn(input) {
-      at_script(input.output, hash) && when topic_datum(input.output) is {
-        Some(t) -> t.topic_id == topic_id
-        None -> False
-      }
-    },
-  )
-}
-
-/// The outputs at the script `hash` that carry a node entry for `node_id`,
-/// or whose datum does not decode as one. An output of the second kind is
-/// returned so that the caller refuses it: a continuation the reader
-/// cannot read ends the entry (C1).
-pub fn node_outputs(
+/// The one output of a transaction that holds the token `id` of the
+/// policy `hash`, which has to be an entry's output (`holds_entry`). Fails
+/// if there is none, or more than one.
+pub fn entry_output(
   outputs: List<Output>,
   hash: ByteArray,
-  node_id: ByteArray,
-) -> List<Output> {
-  list.filter(
+  id: ByteArray,
+) -> Output {
+  expect [output] = list.filter(
     outputs,
-    fn(output) {
-      at_script(output, hash) && when node_datum(output) is {
-        Some(n) -> n.node_id == node_id
-        None -> True
-      }
-    },
+    fn(output) { entry_tokens(output.value, hash, id) > 0 },
   )
-}
-
-/// As `node_outputs`, for topic entries.
-pub fn topic_outputs(
-  outputs: List<Output>,
-  hash: ByteArray,
-  topic_id: ByteArray,
-) -> List<Output> {
-  list.filter(
-    outputs,
-    fn(output) {
-      at_script(output, hash) && when topic_datum(output) is {
-        Some(t) -> t.topic_id == topic_id
-        None -> True
-      }
-    },
-  )
-}
-
-/// The single continuation of an entry: exactly one output in `outputs`,
-/// with an inline datum. Fails otherwise.
-pub fn single(outputs: List<Output>) -> Output {
-  expect [output] = outputs
+  expect holds_entry(output, hash, id)
   output
+}
+
+/// Whether no output of a transaction holds the token `id` of the policy
+/// `hash`.
+pub fn no_entry_output(
+  outputs: List<Output>,
+  hash: ByteArray,
+  id: ByteArray,
+) -> Bool {
+  !list.any(outputs, fn(output) { entry_tokens(output.value, hash, id) > 0 })
+}
+
+/// The quantity of the token `id` of the policy `hash` the transaction
+/// mints, negative if it burns.
+pub fn minted(self: Transaction, hash: ByteArray, id: ByteArray) -> Int {
+  assets.quantity_of(self.mint, hash, id)
+}
+
+/// The names the transaction mints under the policy `hash`. Fails if it
+/// mints more than one of a name. Names it burns are left out: a burn needs
+/// the token among the inputs, whose spending validator decides.
+pub fn minted_names(self: Transaction, hash: ByteArray) -> List<ByteArray> {
+  list.foldr(
+    dict.to_pairs(assets.tokens(self.mint, hash)),
+    [],
+    fn(Pair(name, quantity), names) {
+      if quantity > 0 {
+        expect quantity == 1
+        [name, ..names]
+      } else {
+        names
+      }
+    },
+  )
 }
 
 /// The first ordinary spending input of a transaction: the smallest by

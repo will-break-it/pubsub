@@ -166,6 +166,9 @@ pub type NodeAction {
   Retire
   /// Take the deposit back (N5).
   Claim
+  /// Take back an output at the registry that is no entry: it holds no
+  /// entry token. Only the operator its datum names.
+  ReclaimNode
 }
 
 /// What a spend of a topic entry does.
@@ -178,4 +181,7 @@ pub type TopicAction {
   CancelEnd
   /// Remove the entry once its end has come (CIP, "Step 3", rule 6).
   RemoveTopic
+  /// Take back an output at the registry that is no entry: it holds no
+  /// entry token. Only the owner its datum names.
+  ReclaimTopic
 }

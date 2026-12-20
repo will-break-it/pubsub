@@ -9,6 +9,7 @@
 
 use aiken/collection/dict
 use aiken/collection/list
+use aiken/math
 use cardano/address
 use cardano/assets.{PolicyId}
 use cardano/transaction.{Input, Output, OutputReference, Transaction}
@@ -139,16 +140,35 @@ validator parameter(seed: OutputReference, clock: SlotClock) {
 }
 
 /// What a parameter output has to state when it is created, beyond its
-/// layout: the ledger's nonce as the beacon, since a node on a Cardano
-/// network refuses the devnet's, and a notice at least as long as the
-/// longest lead of a registration cutoff, which a node also checks when it
-/// starts. With that, "with notice" implies "before the registration
-/// cutoff" (contract requirements, section 4).
+/// layout: what a node on a Cardano network checks of a deployment when it
+/// starts (`deployment_refusal` in `pubsub-node/src/chain/follower.rs`),
+/// since the token is minted once and none of these fields can change
+/// afterwards (P2), and an output a node refuses would end the deployment
+/// for good.
+///
+/// - The ledger's nonce as the beacon: a node refuses the devnet's.
+/// - A cutoff margin of at least three quarters of the stabilisation
+///   window, rounded up, and at least 1 (`cutoff_margin_floor`).
+/// - A notice at least as long as the longest lead of a registration
+///   cutoff (`max_cutoff_lead`). With that, "with notice" implies "before
+///   the registration cutoff" (contract requirements, section 4).
+/// - An anchor at or after the beacon's first ledger epoch, far enough on
+///   that the anchor epoch's cutoff is a slot: the cutoff of every later
+///   epoch is later, so a node can compute each (`cutoff_slot`).
 pub fn created(p: Parameters) -> Bool {
-  expect LedgerEpochNonce { epoch_length, stabilisation_window, .. } = p.beacon
+  expect LedgerEpochNonce { zero_slot, epoch_length, stabilisation_window, .. }
+    = p.beacon
+  // The first slot of the ledger epoch the anchor slot is in.
+  let ledger_start = p.anchor_slot - ( p.anchor_slot - zero_slot ) % epoch_length
   and {
     layout.parameters(p),
+    p.cutoff_margin >= math.max(
+      1,
+      stabilisation_window - stabilisation_window / 4,
+    ),
     p.min_notice >= epoch_length - 1 + stabilisation_window + p.cutoff_margin,
+    p.anchor_slot >= zero_slot,
+    ledger_start - stabilisation_window - p.cutoff_margin >= 0,
   }
 }
 
@@ -207,11 +227,11 @@ test not_created_with_the_devnet_beacon() fail {
 }
 
 test not_created_with_a_notice_shorter_than_a_cutoff_lead() fail {
-  // The longest lead is 99 + 40 + 5 = 144 slots.
+  // The longest lead is 99 + 6 + 5 = 110 slots.
   create(
     [fuel(0)],
     1,
-    [parameter_output(Parameters { ..parameters, min_notice: 143 })],
+    [parameter_output(Parameters { ..parameters, min_notice: 109 })],
   )
 }
 
@@ -219,7 +239,103 @@ test created_with_a_notice_as_long_as_a_cutoff_lead() {
   create(
     [fuel(0)],
     1,
-    [parameter_output(Parameters { ..parameters, min_notice: 144 })],
+    [parameter_output(Parameters { ..parameters, min_notice: 110 })],
+  )
+}
+
+test not_created_with_a_margin_under_its_floor() fail {
+  // Three quarters of a window of 6 slots, rounded up, is 5.
+  create(
+    [fuel(0)],
+    1,
+    [parameter_output(Parameters { ..parameters, cutoff_margin: 4 })],
+  )
+}
+
+test not_created_with_a_margin_under_its_floor_for_a_real_window() fail {
+  // A window of 129,600 slots, as on mainnet, needs a margin of 97,200.
+  create(
+    [fuel(0)],
+    1,
+    [
+      parameter_output(
+        Parameters {
+          ..parameters,
+          cutoff_margin: 97199,
+          min_notice: 1000000,
+          anchor_slot: 432000,
+          beacon: LedgerEpochNonce {
+            zero_epoch: 0,
+            zero_slot: 0,
+            epoch_length: 432000,
+            stabilisation_window: 129600,
+          },
+        },
+      ),
+    ],
+  )
+}
+
+test created_with_a_margin_at_its_floor_for_a_real_window() {
+  create(
+    [fuel(0)],
+    1,
+    [
+      parameter_output(
+        Parameters {
+          ..parameters,
+          t_epoch: 432000,
+          cutoff_margin: 97200,
+          min_notice: 1000000,
+          anchor_slot: 432000,
+          beacon: LedgerEpochNonce {
+            zero_epoch: 0,
+            zero_slot: 0,
+            epoch_length: 432000,
+            stabilisation_window: 129600,
+          },
+        },
+      ),
+    ],
+  )
+}
+
+test not_created_with_an_anchor_before_the_beacon() fail {
+  create(
+    [fuel(0)],
+    1,
+    [
+      parameter_output(
+        Parameters {
+          ..parameters,
+          beacon: LedgerEpochNonce {
+            zero_epoch: 0,
+            zero_slot: 2000,
+            epoch_length: 100,
+            stabilisation_window: 6,
+          },
+        },
+      ),
+    ],
+  )
+}
+
+test not_created_with_an_anchor_whose_cutoff_is_no_slot() fail {
+  // The anchor's ledger epoch starts at 0; its cutoff would be 11 slots
+  // before.
+  create(
+    [fuel(0)],
+    1,
+    [parameter_output(Parameters { ..parameters, anchor_slot: 50 })],
+  )
+}
+
+test created_with_the_first_anchor_whose_cutoff_is_a_slot() {
+  // The anchor's ledger epoch starts at 100; its cutoff is slot 89.
+  create(
+    [fuel(0)],
+    1,
+    [parameter_output(Parameters { ..parameters, anchor_slot: 100 })],
   )
 }
 
@@ -249,8 +365,8 @@ fn change(
   spend_to(from, action, [parameter_output(next)], [authority], range)
 }
 
-// Slots [1250, 1260): epoch 5 (at 1500) is at least 150 slots after 1259,
-// epoch 4 (at 1400) is not.
+// Slots [1250, 1260): epoch 5 (at 1500) starts at least 150 slots after the
+// upper bound 1260, epoch 4 (at 1400) does not.
 test change_announced_with_notice() {
   change(
     parameters,
@@ -489,6 +605,40 @@ test authority_by_a_script_that_runs() {
     Transaction {
       ..tx,
       withdrawals: [Pair(address.Script(testing.node_hash), 0)],
+    },
+  )
+}
+
+test authority_by_a_script_is_not_a_spent_input() fail {
+  // An output at the governing script, spent beside the parameter output,
+  // is no authority: whoever can spend any output there would otherwise
+  // hold it (ADR 0067).
+  let governed = Parameters {
+    ..parameters,
+    authority: Authorised(address.Script(testing.node_hash)),
+  }
+  let next = Parameters { ..governed, pending: Change(200, 5) }
+  let tx = spending(
+    parameter_output(governed),
+    [parameter_output(next)],
+    [],
+    slots(1250, 1260),
+  )
+  parameter.spend(
+    seed,
+    testing.clock,
+    Some(governed),
+    Announce(200, 5),
+    testing.reference(0),
+    Transaction {
+      ..tx,
+      inputs: [
+        Input {
+          output_reference: testing.reference(7),
+          output: output_at(testing.node_hash, 2000000, Void),
+        },
+        ..tx.inputs
+      ],
     },
   )
 }

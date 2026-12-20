@@ -7,17 +7,21 @@ use cardano/transaction.{Transaction}
 ///
 /// A verification key does so by being listed among the required signers,
 /// which the ledger holds every listed key to. A script does so by running
-/// in the transaction: as the withdrawal of its reward account (the
-/// "withdraw zero" pattern) or as the lock of an input it spends. Either
-/// way the ledger runs the script, so its own conditions hold.
+/// for this transaction as the withdrawal from its reward account (the
+/// "withdraw zero" pattern): the ledger runs the script, or checks a native
+/// script's conditions, for that purpose alone, so its own rules decide.
+///
+/// A spent input locked by the script does not count. Spending runs the
+/// script too, but for its own output and under its own rules for spending
+/// it, which need not have anything to do with this transaction's change:
+/// a governance script may let anyone spend some of its outputs, and an
+/// entry's own registry script lets its operator spend that entry. Taking
+/// such a spend for authorisation would hand the credential's authority to
+/// whoever can spend any one of its outputs (ADR 0067).
 pub fn signed_by(credential: Credential, self: Transaction) -> Bool {
   when credential is {
     VerificationKey(hash) -> list.has(self.extra_signatories, hash)
-    Script(_) ->
-      pairs.has_key(self.withdrawals, credential) || list.any(
-        self.inputs,
-        fn(input) { input.output.address.payment_credential == credential },
-      )
+    Script(_) -> pairs.has_key(self.withdrawals, credential)
   }
 }
 
