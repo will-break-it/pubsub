@@ -6,9 +6,9 @@ cited as `l.NNN`), with what the node does about each and what the CIP should sa
 "As built" paragraph describes what the reference node does in the code as it stands, which in some
 places differs from the design it was built from; those places cite the deviation record
 (`specs/018-cip-reference-node/deviations.md`, entries `Wnn-k`), the review findings
-(`analysis.md`, `Fnnn`) and the decision records (`docs/decisions/`, ADR 0049 to 0066).
+(`analysis.md`, `Fnnn`) and the decision records (`docs/decisions/`, ADR 0049 to 0068).
 
-Items 1 to 35 follow the list of DESIGN section 20 in its order. Items 36 to 43 were found later.
+Items 1 to 35 follow the list of DESIGN section 20 in its order. Items 36 to 45 were found later.
 The last section lists the decisions that are still open.
 
 ## Items from the design
@@ -244,7 +244,10 @@ an output at the registry script runs no validator, so the check cannot be a spe
 **As built.** The reader checks it when an entry's lineage is created: the operator must be a
 verification key whose hash is among the transaction's required signers. A script operator makes no
 entry (`src/chain/index.rs`, ADR 0054). The indexer endpoints that supply required signers are not
-yet verified against a real instance (W37-1).
+yet verified against a real instance (W37-1). Since ADR 0068 each registry is also a minting policy:
+a registration mints the entry's token only if the operator is a key that signs, its proof holds
+and the deposit is locked, and on a Cardano network the reader takes no output without its token
+for an entry. The reader's own check stays beside the token.
 
 **Feedback.** Say that entries are authenticated by a minting policy or by reader rules, and which.
 Say how a script operator is checked from chain data.
@@ -546,6 +549,37 @@ possible: a frozen node takes no tip view (W43-6; F-D6).
 **Feedback.** A CIP change for frozen mode needs this analysis, and a statement of which guarantees
 are suspended during a freeze.
 
+### 44. "Not delegated, earns nothing" and a staked deposit
+
+**Gap.** l.552 says the deposit "is neither pledge nor stake: it is not delegated, earns nothing,
+and confers no weight in the protocol". Read as a rule for the deposit's address, it forbids a
+staking credential on the entry's output, so the locked ada leaves Cardano's stake for as long as the
+entry stands. Read as a statement about the protocol, it says pubsub pays the deposit nothing and
+gives it no weight.
+
+**As built.** The second reading (ADR 0046, addendum of 2026-12-20). An entry's output may be at an
+enterprise address or at a base address with any staking credential, and an update may move it
+between the two; neither the validators nor the reader look at the staking part. The cost of an
+identity is the capital it locks. An earlier proposal to pin the staking part (C-N8 in the design's
+requirement table) is dropped.
+
+**Feedback.** Say "earns nothing from the protocol and confers no weight in it", and say that the
+deposit may be delegated on Cardano, or say why it may not.
+
+### 45. How a script credential authorises
+
+**Gap.** The CIP lets an operator, an owner and the parameter authority be a key or a script
+credential (l.519, l.538, l.651) and asks that "the corresponding script's authorisation conditions
+are satisfied" (l.538), without saying what makes a script's consent visible to a validator.
+
+**As built.** A script credential authorises a transaction only through a withdrawal from its reward
+account, usually of zero (ADR 0067). A spent input at the script does not count: the script then
+judges only its own input's spend, and any output it lets someone spend would hand over every
+authority that names it. Native multisig scripts registered as stake credentials work this way with
+no Plutus.
+
+**Feedback.** State the pattern, so that wallets and governance tools can build for it.
+
 ## Decisions still open
 
 Appendix F, F.6 (`design/post-quantum-frozen.md`):
@@ -566,7 +600,9 @@ DESIGN section 21, the owner's items that bear on the CIP:
 - **2**, script credentials as operators: refused by the reader; open (item 18).
 - **3**, Koios endpoints, including required signers: unverified; T133a open (item 18; W37-1).
 - **4**, contracts: the datum layouts and validator rules are proposals in
-  `docs/contract-requirements.md` (items 5, 18, 34).
+  `docs/contract-requirements.md` (items 5, 18, 34); implemented in `contracts/` with creation
+  guards for both registries (ADR 0068), script authority by withdrawal (ADR 0067, item 45) and
+  staked deposits allowed (item 44). Not deployed.
 - **6**, degraded-mode defaults: `hold` with `max_hold_epochs = 1`, `freeze` opt-in (item 11;
   ADR 0052, ADR 0066).
 - **7**, payload limit: 65,536 bytes as an implementation constant; belongs in the CIP (item 9).
