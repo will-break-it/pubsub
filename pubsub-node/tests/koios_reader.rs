@@ -2319,7 +2319,6 @@ fn deployment() -> DeploymentConfig {
     DeploymentConfig {
         parameter_script: PARAMETER_SCRIPT,
         parameter_token: Some((TOKEN_POLICY, b"PARAMS".to_vec())),
-        creation_guard: false,
     }
 }
 

@@ -117,7 +117,9 @@ pub type Authority {
 /// A node entry's post-quantum root.
 pub type PqRoot {
   NoRoot
-  Root { root: PqKey, verifier: ByteArray }
+  /// `recovery`, if any, alone may replace the root (`RecoverRoot`), so a
+  /// lost root does not lock the deposit.
+  Root { root: PqKey, recovery: MaybePqKey, verifier: ByteArray }
 }
 
 pub type PendingHandOver {
@@ -227,6 +229,9 @@ pub type NodeAction {
   /// Take back an output at the registry that is no entry: it holds no
   /// entry token. Only the operator its datum names, to `refund`.
   ReclaimNode { refund: Address }
+  /// Replace the post-quantum root, by its recovery key's signature: the
+  /// way back in when the root is lost.
+  RecoverRoot
 }
 
 /// A node entry's spend redeemer. `not_after` is the latest upper bound of

@@ -40,3 +40,18 @@ the attack.
 
 - **A write-once hash commitment** (design v1): replaceable through retire,
   claim and re-register, and never proven.
+
+## Addendum (2026-12-22): a recovery key for the root, and proof v2 in place
+
+- **The root may name a recovery key** (`Root { root, recovery, verifier }`).
+  A node event of kind 5 (`RecoverRoot`), signed by the recovery key,
+  replaces the root, with the node key's version 2 proof for the new root;
+  nothing else changes. Without a recovery key a lost root locks the deposit
+  for good, so operators should name one. The recovery key differs from the
+  root.
+- **Version 2 proofs are what the contracts and the reader check** on every
+  deployment with a parameter token (the creation guard, an operator
+  hand-over, a root recovery). A devnet, which runs no script, keeps the
+  CIP's version 1. `pubsub-node key registration-proof --deployment <hash>
+  [--root <key>]` prints a version 2 proof. The deployment is the parameter
+  script's hash.

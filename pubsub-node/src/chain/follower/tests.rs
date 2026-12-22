@@ -1514,7 +1514,14 @@ fn addresses_are_given_when_they_change_and_not_otherwise() {
 struct AnyProof;
 
 impl RegistryRules for AnyProof {
-    fn proof_valid(&self, _: &[u8; 32], _: &Credential, _: &[u8; 64]) -> bool {
+    fn proof_valid(
+        &self,
+        _: Option<&Hash28>,
+        _: &[u8; 32],
+        _: &Credential,
+        _: Option<&[u8; 32]>,
+        _: &[u8; 64],
+    ) -> bool {
         true
     }
 

@@ -44,6 +44,9 @@ tags! {
     pub const LINK_V3: &[u8] = b"pubsub/link/v3";
     /// The registration proof signed by a node identity key.
     pub const REGISTER_V1: &[u8] = b"pubsub/register/v1";
+    /// The registration proof of version 2, which also names the
+    /// deployment and the node's post-quantum root (spec 019, ADR 0073).
+    pub const REGISTER_V2: &[u8] = b"pubsub/register/v2";
     /// The topic identifier derivation.
     pub const TOPIC_V1: &[u8] = b"pubsub/topic/v1";
     /// The topic identifier derivation for a topic with a post-quantum
@@ -105,6 +108,7 @@ mod tests {
         ("GATE_RELAY_V1", "pubsub/gate/relay/v1"),
         ("LINK_V3", "pubsub/link/v3"),
         ("REGISTER_V1", "pubsub/register/v1"),
+        ("REGISTER_V2", "pubsub/register/v2"),
         ("TOPIC_V1", "pubsub/topic/v1"),
         ("TOPIC_V2", "pubsub/topic/v2"),
         ("SESSION_V1", "pubsub/session/v1"),

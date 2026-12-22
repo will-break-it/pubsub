@@ -10,7 +10,7 @@ asks of them, against the datum layouts the reference implementation reads.
 
 ## Status
 
-Compiled and tested, not deployed. `aiken check` runs TESTCOUNT tests: the
+Compiled and tested, not deployed. `aiken check` runs 215 tests: the
 CIP's and the reference implementation's vectors (topic identifiers of
 versions 1 and 2, registration proofs, epoch schedule, claim epoch), the
 node's datum fixtures, and every rule below against transactions built in
@@ -88,6 +88,14 @@ entries; the token's policy is the registry's hash and its name the node key.
     paid to `refund` (N5).
   - `ReclaimNode { refund }`: an output at the registry without its token
     is no entry; the operator its datum names takes it back at once.
+  - `RecoverRoot`: a post-quantum root that names a recovery key is
+    replaced by an event the recovery key signs (node kind 5), with the
+    node key's proof for the new root. A root without a recovery key cannot
+    be replaced: losing it locks the deposit, so name one.
+- Registration proofs are of version 2: `LP("pubsub/register/v2") ‖
+  LP(deployment) ‖ LP(node id) ‖ LP(operator) ‖ LP(root key, or empty)`,
+  the deployment being the parameter script's hash (ADR 0073). A proof
+  cannot be replayed into another deployment or under another root.
 
 **`topic_registry(parameter, clock)`**, likewise; the token's name is the
 topic identifier.
@@ -113,6 +121,9 @@ topic identifier.
     accepts before the proposal expires.
   - `Recover` (kind 6): a post-quantum authority with a recovery key
     replaces itself at once; a new co-signer signs too.
+- Every post-quantum authority the validators write (at creation, in a
+  proposal, by recovery) names a recovery key other than its signing key,
+  so a lost signing key never freezes a topic and its value.
   - `ReclaimTopic { refund }` (kind 7): an output at the registry without
     its token is no entry; the authority its datum names takes it back.
 - Nothing is locked by accident (ADR 0068): an output whose datum is
@@ -148,8 +159,14 @@ continuation describe. The creating transaction carries the inception
 event in metadata for nodes; no script verifies it.
 
 On the emulator with mainnet limits and a 95th-percentile signature, a
-set-policy transaction with 16 publishers uses about 60% of the memory
-limit and 64 publishers about 70%. The record is
+set-policy transaction with 16 publishers uses about 62% of the memory
+limit and 64 publishers about 78%.
+
+`emulator/preview.mjs` runs every action on chain, on preview or, to
+rehearse, on Lucid's ledger emulator: deployment, the parameter schedule's
+announce, move, cancel and promotion, every topic and node event kind,
+both reclaim paths and the sweep, in about 45 transactions over two
+phases (the second waits out the notice, about 37 hours on preview). The record is
 `pubsub-node/specs/019-post-quantum-authority/analysis.md`.
 
 ## Choices the requirements left open

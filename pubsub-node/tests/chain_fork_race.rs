@@ -169,7 +169,6 @@ fn config() -> FollowerConfig {
         deployment: DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: None,
-            creation_guard: false,
         },
         confirmation_depth: 2,
         poll_interval: Duration::from_millis(1),

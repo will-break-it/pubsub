@@ -143,7 +143,10 @@ function freshEmulator() {
     ...[T_code, N_code, V_code, P_code].map((s, i) => genesisUtxo({ txHash: refScripts.txHash, index: i }, output(funder.address, 60_000_000n, { scriptRef: s }))),
   ];
   return Emulator.create(info, {
-    slot: 1000, utxos,
+    // In ledger epoch 2: the anchor's ledger epoch starts a stabilisation
+    // window and a cutoff margin after the zero slot, as the parameter
+    // policy requires.
+    slot: 200_000, utxos,
     stakeRegistrations: [{ credentialType: 'script', credentialHash: V, rewards: 0n }],
     protocolParams: { maxTxExecutionMemory: limits.memory, maxTxExecutionSteps: limits.steps },
   });
@@ -257,7 +260,10 @@ const refused = (name, r, rule = 'ScriptFailure') => {
 // Datums
 
 const pq = key => c(0, [4n, key]);
-const pqAuthority = ({ signing, recovery, cosign }) =>
+// Every post-quantum authority the validators write names a recovery key
+// distinct from its signing key; `recovery: null` builds one without, which
+// the creation guard refuses.
+const pqAuthority = ({ signing, recovery = `${signing}-recovery`, cosign }) =>
   c(2, [pq(pqKey(signing)), recovery ? some(pq(pqKey(recovery))) : none, cosign ? some(cosign.hash) : none, V]);
 const restricted = (entries, quorum = 1n) => c(1, [[...entries].sort((a, b) => a.key < b.key ? -1 : 1).map(e => c(0, [BigInt(e.alg), e.key])), quorum]);
 const topicDatum = t => c(0, [t.id, t.authority, t.policy, t.retention ?? 4n, t.state ?? none, t.pending ?? none, BigInt(t.seq)]);
@@ -267,7 +273,10 @@ const Create = c(0);
 const tEpoch = 21_600n; // six hours of one-second slots
 const parameters = (anchorSlot) => c(0, [
   c(0, [N, T]), tEpoch, 0n, BigInt(anchorSlot), none, c(1, [c(0, [team[0].hash])]),
-  100n, 120_000n, 50_000_000n, 1n, c(1, [0n, 0n, 86_400n, 25_920n]),
+  // Preview's ledger epochs (86,400 slots, a stabilisation window of
+  // 25,920): the cutoff margin is at least three quarters of the window,
+  // and the notice at least a ledger epoch, the window and the margin.
+  19_440n, 132_000n, 50_000_000n, 1n, c(1, [0n, 0n, 86_400n, 25_920n]),
 ]);
 const slhKeys = n => Array.from({ length: n }, (_, i) => ({ alg: 4, key: b2b256(be(4, i)) }));
 
@@ -285,7 +294,7 @@ function deploy(em) {
   const r = ok('deployment: one-shot parameter token', submit(em, {
     inputs: [{ ref: seedRef }, { ref: fundRef }],
     refInputs: [refOf('parameter')],
-    outputs: [output(scriptAddress(P), 5_000_000n, { assets: [[P, parameterToken, 1n]], datum: parameters(1000) })],
+    outputs: [output(scriptAddress(P), 5_000_000n, { assets: [[P, parameterToken, 1n]], datum: parameters(em.getSlot()) })],
     mint: [{ policy: P, name: parameterToken, qty: 1n, redeemer: c(0) }],
     lower: em.getSlot(), upper: em.getSlot() + 600,
   }));
@@ -401,6 +410,8 @@ if (!spikeOnly) {
   const d3 = deploy(em3);
   refused('creation with a version 1 identifier for a post-quantum authority',
     createTopic(em3, d3.fund, authority, restricted(slhKeys(2), 1n), { idOverride: b2b256(lp(text('pubsub/topic/v1')) + d3.fund.txHash + be(4, d3.fund.index)) }).r);
+  refused('creation of a post-quantum topic without a recovery key',
+    createTopic(em3, d3.fund, pqAuthority({ signing: 'authority', recovery: null }), restricted(slhKeys(2), 1n)).r);
   refused('creation with an unsorted publisher list',
     createTopic(em3, d3.fund, authority, c(1, [[c(0, [4n, 'ff'.repeat(32)]), c(0, [4n, '00'.repeat(32)])], 1n])).r);
   const classical = createTopic(em3, d3.fund, c(0, [operator.hash]), restricted([{ alg: 0, key: nodeKey.pub }], 1n), { name: 'classical' });
@@ -411,7 +422,7 @@ if (!spikeOnly) {
   const node = (topicIds, seq = 0) => c(0, [
     nodeKey.pub, c(0, [operator.hash]), topicIds, [c(0, [c(0, [text('node.example')]), 3001n])],
     50_000_000n, 0n, none,
-    nodeKey.sign(lp(text('pubsub/register/v1')) + lp(nodeKey.pub) + lp(operator.hash)),
+    nodeKey.sign(lp(text('pubsub/register/v2')) + lp(P) + lp(nodeKey.pub) + lp(operator.hash) + lp('')),
     none, BigInt(seq),
   ]);
   const register = (admitters, { lowerSlot } = {}) => {

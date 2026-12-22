@@ -26,15 +26,16 @@ use pubsub/schedule
 use pubsub/testing.{
   creating, deposit, fuel, minting, node_entry, node_hash, node_output,
   not_after, other_operator, other_proof, output_at, parameter_hash,
-  parameter_output, parameters, reference, signing_key, slots, spending, topic_a,
-  topic_b, topic_entry, topic_hash, topic_output, verifier, wallet,
-  with_withdrawal,
+  parameter_output, parameters, recovered_proof, recovery_key, reference,
+  rooted_proof, signing_key, slots, spending, topic_a, topic_b, topic_entry,
+  topic_hash, topic_output, verifier, wallet, with_withdrawal,
 }
 use pubsub/types.{
   Active, Admission, Admitters, Burn, Claim, Create, Ending, Endpoint,
-  GuardRedeemer, HostName, Ipv4, Live, Never, NoRoot, NodeAction, NodeRedeemer,
-  NodeRegistration, OpenAdmission, OpensAt, Parameters, PqRoot, ReclaimNode,
-  Retire, Root, SlotClock, TopicRegistration, UpdateNode, Withdrawing,
+  GuardRedeemer, HostName, Ipv4, Live, Never, NoPqKey, NoRoot, NodeAction,
+  NodeRedeemer, NodeRegistration, OpenAdmission, OpensAt, Parameters, PqRoot,
+  ReclaimNode, RecoverRoot, Retire, Root, SlotClock, SomePqKey,
+  TopicRegistration, UpdateNode, Withdrawing,
 }
 
 /// `parameter` is the deployment's parameter script, whose output is given
@@ -131,7 +132,7 @@ validator node_registry(
                       seq,
                     },
                     layout.node(next),
-                    operator_kept_or_handed_over(entry, next, self),
+                    operator_kept_or_handed_over(parameter, entry, next, self),
                     // N6
                     list.all(
                       next.topics,
@@ -157,6 +158,24 @@ validator node_registry(
                       claimable_from: schedule.claimable_from(p, latest),
                     },
                     seq,
+                  }
+                }
+                // Only the root changes, by the old root's recovery key,
+                // which the verifier checks, with the node key's proof for
+                // the new root. The new root may name a new recovery key.
+                RecoverRoot -> {
+                  expect Root { recovery: SomePqKey { .. }, .. } = entry.pq_root
+                  expect Root { .. } = next.pq_root
+                  expect VerificationKey(operator) = next.operator
+                  and {
+                    next == NodeRegistration {
+                      ..entry,
+                      pq_root: next.pq_root,
+                      proof: next.proof,
+                      seq,
+                    },
+                    layout.root(next.pq_root),
+                    proven(parameter, next, operator),
                   }
                 }
                 _ -> False
@@ -203,11 +222,26 @@ fn register(
     deposit_locked(output, node, p),
     list.all(node.topics, fn(topic) { topic_live(self, p, clock, topic) }),
     // The proof last: it costs the most.
-    cip.proof_holds(node.node_id, operator, node.proof),
+    proven(parameter, node, operator),
   }
 }
 
 // ---- rules ---------------------------------------------------------------------
+
+/// The node key's registration proof of version 2 for `operator`, in this
+/// deployment (named by the parameter script's hash) and under the entry's
+/// root, if any (ADR 0073).
+fn proven(
+  parameter: ByteArray,
+  node: NodeRegistration,
+  operator: ByteArray,
+) -> Bool {
+  let root = when node.pq_root is {
+    NoRoot -> ""
+    Root { root, .. } -> root.key
+  }
+  cip.proof_v2_holds(parameter, node.node_id, operator, root, node.proof)
+}
 
 /// With a post-quantum root, the root's verifier runs.
 fn root_acts(root: PqRoot, self: Transaction) -> Bool {
@@ -221,6 +255,7 @@ fn root_acts(root: PqRoot, self: Transaction) -> Bool {
 /// the transaction and that the node key has a proof for. The reader takes
 /// only a key operator.
 fn operator_kept_or_handed_over(
+  parameter: ByteArray,
   entry: NodeRegistration,
   next: NodeRegistration,
   self: Transaction,
@@ -229,11 +264,7 @@ fn operator_kept_or_handed_over(
     next.proof == entry.proof
   } else {
     expect VerificationKey(operator) = next.operator
-    key_signed(next.operator, self) && cip.proof_holds(
-      next.node_id,
-      operator,
-      next.proof,
-    )
+    key_signed(next.operator, self) && proven(parameter, next, operator)
   }
 }
 
@@ -414,7 +445,11 @@ test update_keeps_the_root() fail {
     update_to(
       NodeRegistration {
         ..node_entry,
-        pq_root: Root { root: signing_key, verifier },
+        pq_root: Root {
+          root: signing_key,
+          recovery: SomePqKey(recovery_key),
+          verifier,
+        },
       },
     ),
   )
@@ -700,7 +735,12 @@ test update_is_of_the_registry_the_parameters_name() fail {
 const rooted =
   NodeRegistration {
     ..node_entry,
-    pq_root: Root { root: signing_key, verifier },
+    pq_root: Root {
+      root: signing_key,
+      recovery: SomePqKey(recovery_key),
+      verifier,
+    },
+    proof: rooted_proof,
   }
 
 fn rooted_update(signers: List<ByteArray>) -> Transaction {
@@ -726,6 +766,82 @@ test a_rooted_entry_needs_the_verifier() fail {
 
 test a_rooted_entry_still_needs_the_operator() fail {
   run_on(rooted, UpdateNode, rooted_update([]) |> with_withdrawal(verifier))
+}
+
+fn recover_root(from: NodeRegistration, to: PqRoot) -> Bool {
+  recover_root_with(from, to, recovered_proof)
+}
+
+fn recover_root_with(
+  from: NodeRegistration,
+  to: PqRoot,
+  proof: ByteArray,
+) -> Bool {
+  run_on(
+    from,
+    RecoverRoot,
+    spending(
+      node_output(from),
+      [node_output(next_of(NodeRegistration { ..from, pq_root: to, proof }))],
+      [operator_key],
+      slots(0, 1),
+    )
+      |> with_withdrawal(verifier),
+  )
+}
+
+const new_root =
+  Root { root: recovery_key, recovery: SomePqKey(signing_key), verifier }
+
+test a_root_is_recovered_by_its_recovery_key() {
+  recover_root(rooted, new_root)
+}
+
+test a_root_without_a_recovery_key_is_not_recovered() fail {
+  recover_root(
+    NodeRegistration {
+      ..rooted,
+      pq_root: Root { root: signing_key, recovery: NoPqKey, verifier },
+    },
+    new_root,
+  )
+}
+
+test an_entry_without_a_root_recovers_none() fail {
+  recover_root(node_entry, new_root)
+}
+
+test recovery_does_not_drop_the_root() fail {
+  recover_root(rooted, NoRoot)
+}
+
+test recovery_changes_only_the_root() fail {
+  run_on(
+    rooted,
+    RecoverRoot,
+    spending(
+      node_output(rooted),
+      [
+        node_output(
+          next_of(NodeRegistration { ..rooted, pq_root: new_root, topics: [] }),
+        ),
+      ],
+      [operator_key],
+      slots(0, 1),
+    )
+      |> with_withdrawal(verifier),
+  )
+}
+
+test a_recovered_root_needs_the_node_keys_proof_for_it() fail {
+  recover_root_with(rooted, new_root, rooted_proof)
+}
+
+test a_root_recovery_key_differs_from_the_root() fail {
+  recover_root(
+    rooted,
+    Root { root: recovery_key, recovery: SomePqKey(recovery_key), verifier },
+  )
 }
 
 // ---- retirement ----
@@ -1115,5 +1231,30 @@ test an_output_holding_a_token_is_not_swept() fail {
   sweep(
     Some(as_data(42)),
     testing.with_token(output_at(node_hash, deposit, 42), node_hash, "x"),
+  )
+}
+
+// The CIP's version 1 proof for the same key and operator names neither
+// the deployment nor the root: the guard takes only version 2.
+test a_version_1_proof_is_refused() fail {
+  register_with(
+    OpenAdmission,
+    NodeRegistration {
+      ..node_entry,
+      proof: #"ceabc60d953f93a083c4ee2a7c2ac79d365c273dbac6e23df88da8017315920eaef7108d60678f12eaf6b94942148cab8b3dca6e6cbd09f7feedde01d35d1006",
+    },
+    [operator_key],
+    slots(0, 1),
+    1,
+  )
+}
+
+test a_proof_without_the_root_is_refused_for_a_rooted_entry() fail {
+  register_with(
+    OpenAdmission,
+    NodeRegistration { ..rooted, proof: testing.proof },
+    [operator_key],
+    slots(0, 1),
+    1,
   )
 }

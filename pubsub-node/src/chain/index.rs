@@ -108,8 +108,18 @@ pub struct DeploymentConfig {
 /// They are a trait so that the index can be tested apart from them.
 pub trait RegistryRules: Send + Sync {
     /// Whether `proof` is a signature by the node identity key `node_id`
-    /// that binds it to `operator`.
-    fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool;
+    /// that binds it to `operator`: of version 2, binding it also to the
+    /// deployment `deployment` (the parameter script's hash) and to the
+    /// post-quantum root `root`, when `deployment` is given, and of the
+    /// CIP's version 1 when it is not.
+    fn proof_valid(
+        &self,
+        deployment: Option<&Hash28>,
+        node_id: &[u8; 32],
+        operator: &Credential,
+        root: Option<&[u8; 32]>,
+        proof: &[u8; 64],
+    ) -> bool;
 
     /// The identifier of a topic created by a transaction whose first
     /// input, in the CIP's order, is `first_input`, under `authority`: the
@@ -126,9 +136,26 @@ pub trait RegistryRules: Send + Sync {
 pub struct CipRules;
 
 impl RegistryRules for CipRules {
-    fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool {
+    fn proof_valid(
+        &self,
+        deployment: Option<&Hash28>,
+        node_id: &[u8; 32],
+        operator: &Credential,
+        root: Option<&[u8; 32]>,
+        proof: &[u8; 64],
+    ) -> bool {
         let (Credential::Key(hash) | Credential::Script(hash)) = operator;
-        registration::verify_proof(&Ed25519Verifier, node_id, hash, proof)
+        match deployment {
+            Some(deployment) => registration::verify_proof_v2(
+                &Ed25519Verifier,
+                deployment,
+                node_id,
+                hash,
+                root,
+                proof,
+            ),
+            None => registration::verify_proof(&Ed25519Verifier, node_id, hash, proof),
+        }
     }
 
     fn topic_id(&self, first_input: &OutputRef, authority: &TopicAuthority) -> [u8; 32] {
@@ -651,9 +678,13 @@ impl RegistryIndex {
             && registered_active
             && output.lovelace >= deposit
             && datum.deposit >= deposit
-            && self
-                .rules
-                .proof_valid(&datum.node_id, &datum.operator, &datum.proof);
+            && self.rules.proof_valid(
+                self.entry_tokens().then_some(&self.config.parameter_script),
+                &datum.node_id,
+                &datum.operator,
+                datum.pq_root.as_ref().map(|root| &root.key),
+                &datum.proof,
+            );
 
         self.replace(&reference);
         if valid {
@@ -787,7 +818,7 @@ mod tests {
         OutputRef, ParametersDatum, PendingChange, Slot, Token, TopicAuthority, TopicDatum,
         TopicEntryState, TxOutput, TxPosition,
     };
-    use crate::cip::registration::{sign_proof, verify_proof};
+    use crate::cip::registration::{sign_proof, sign_proof_v2, verify_proof};
     use crate::cip::topic_id;
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
     use crate::epoch::EpochIndex;
@@ -841,6 +872,17 @@ mod tests {
     /// The proof by node `n`'s key that binds it to `operator`.
     fn proof(n: u8, operator: &Hash28) -> [u8; 64] {
         sign_proof(&signer(n), operator).expect("an Ed25519 signer")
+    }
+
+    /// The registration of node `n` under `operator` on a deployment with
+    /// entry tokens: its proof is of version 2, for the deployment `PARAMS`
+    /// and no root.
+    fn registration_v2(n: u8, operator: Credential) -> NodeDatum {
+        let (Credential::Key(hash) | Credential::Script(hash)) = operator;
+        NodeDatum {
+            proof: sign_proof_v2(&signer(n), &PARAMS, &hash, None).expect("an Ed25519 signer"),
+            ..registration(n, operator)
+        }
     }
 
     /// The registration of node `n` under `operator`, with its proof and
@@ -2439,7 +2481,7 @@ mod tests {
     /// the registry mints only through its script. Every other rule holds.
     #[test]
     fn with_entry_tokens_a_registration_needs_its_own_token() {
-        let entry = registration(1, Credential::Key(ALICE));
+        let entry = registration_v2(1, Credential::Key(ALICE));
         let refused: Vec<(&str, Vec<Token>)> = vec![
             ("no token", vec![]),
             ("the token of another key", vec![token(NODES, &key(2), 1)]),
@@ -2520,11 +2562,11 @@ mod tests {
     /// it is judged as one, and is the entry.
     #[test]
     fn with_entry_tokens_an_output_without_a_token_hands_nothing_on() {
-        let mut stray = registration(1, Credential::Key(ALICE));
+        let mut stray = registration_v2(1, Credential::Key(ALICE));
         stray.state = NodeEntryState::Withdrawing {
             claimable_from: EpochIndex::new(9),
         };
-        let entry = registration(1, Credential::Key(ALICE));
+        let entry = registration_v2(1, Credential::Key(ALICE));
 
         let mut reader = guarded();
         reader.apply(tx(1).signed_by(ALICE).with(node_output(&stray, vec![])));
@@ -2550,8 +2592,8 @@ mod tests {
     /// own does not take its place.
     #[test]
     fn with_entry_tokens_a_continuation_keeps_its_place() {
-        let first = registration(1, Credential::Key(ALICE));
-        let mut second = registration(1, Credential::Key(ALICE));
+        let first = registration_v2(1, Credential::Key(ALICE));
+        let mut second = registration_v2(1, Credential::Key(ALICE));
         second.topics = BTreeSet::from([[0x72; 32]]);
         let mut moved = first.clone();
         moved.topics = BTreeSet::from([[0x73; 32]]);

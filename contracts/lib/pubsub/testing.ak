@@ -30,21 +30,29 @@ pub const topic_hash =
 pub const authority =
   #"a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
 
-/// RFC 8032 test 1's key, and its proofs for two operators (the first is
-/// the reference implementation's vector).
+/// RFC 8032 test 1's key, and its registration proofs of version 2 for two
+/// operators in the deployment `parameter_hash`, with no root.
 pub const node_key =
   #"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 
 pub const operator = #"e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafb"
 
 pub const proof =
-  #"ceabc60d953f93a083c4ee2a7c2ac79d365c273dbac6e23df88da8017315920eaef7108d60678f12eaf6b94942148cab8b3dca6e6cbd09f7feedde01d35d1006"
+  #"eac5f8f8df6084c905159dd745fd0ec3db00284377655cc9a22da6614f2f380ea958b0073ca30fa1998074dfd6459a94605726283f139d21c787c10592c5530c"
 
 pub const other_operator =
   #"101112131415161718191a1b1c1d1e1f202122232425262728292a2b"
 
 pub const other_proof =
-  #"5bc78d32d5e4facc600439ed6ea7eb55c263cc9afd1e76ef6e061b0b235f3846b602bf609d9212f2253fa4c2c2d765d1b4850b994e36655eab7cd39bf7a15b07"
+  #"92b1ae2ea4662f2777fb957c08e37b82cb2f2dcb353e9b1553a594fb53cb26248645782df11f818b5d5ebf2c756b4cdcccc30f2f68c42d18e79287f9bd73be0d"
+
+/// The node key's proof for `operator` under the root `signing_key`.
+pub const rooted_proof =
+  #"b7043f779416efe62992731bdd96cf210d1217ae079705788f0b1432b4bf67b17c7c5592603d0d6e4951874bc756f6d4a04795e626e56a5ac673ceddae467c0d"
+
+/// The node key's proof for `operator` under the root `recovery_key`.
+pub const recovered_proof =
+  #"481ab6a46d75a0fcdefb6b6d40ec46e077e5c1d371df62b610cb9287f37d5b095642ef81b2b14ebfd96bbee16af4355ff882d3b8189179ba000b9eeb53dde103"
 
 pub const owner = #"01010101010101010101010101010101010101010101010101010101"
 

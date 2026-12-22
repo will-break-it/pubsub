@@ -45,7 +45,7 @@
 //!                        , endpoints: List<Endpoint>, deposit: I, registered_epoch: I
 //!                        , C0 []  |  C1 [ claimable_from: I ]                      ; active | withdrawing
 //!                        , proof: B64
-//!                        , C0 []  |  C1 [ PqKey, verifier: B28 ]                   ; post-quantum root
+//!                        , C0 []  |  C1 [ PqKey, C0 [] | C1 [ PqKey ], verifier: B28 ] ; post-quantum root, its recovery key
 //!                        , seq: I ]
 //!
 //! PublisherEntry    = C0 [ alg_id: I, key: Bytes ]
@@ -218,12 +218,14 @@ pub enum NodeEntryState {
 }
 
 /// A post-quantum root key over a node entry: the key, SLH-DSA-SHA2-128s
-/// (`PK.seed ‖ PK.root`), and the script that checks its node events on
-/// chain.
+/// (`PK.seed ‖ PK.root`), an optional recovery key, and the script that
+/// checks its node events on chain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PqRoot {
     /// The root key.
     pub key: [u8; 32],
+    /// The key that alone may replace the root, if the root is lost.
+    pub recovery: Option<[u8; 32]>,
     /// The hash of the verifier script.
     pub verifier: Hash28,
 }
@@ -709,9 +711,13 @@ fn node_from(data: &PlutusData) -> Result<NodeDatum, DatumError> {
         state: node_state_from(state)?,
         proof: fixed(proof, "registration proof")?,
         pq_root: maybe(pq_root, "post-quantum root", |fields| {
-            let [key, verifier] = arity(fields, "post-quantum root")?;
+            let [key, recovery, verifier] = arity(fields, "post-quantum root")?;
             Ok(PqRoot {
                 key: pq_key_from(key)?,
+                recovery: maybe(recovery, "root recovery key", |fields| {
+                    let [key] = arity(fields, "root recovery key")?;
+                    pq_key_from(key)
+                })?,
                 verifier: fixed(verifier, "root verifier")?,
             })
         })?,
@@ -1009,9 +1015,17 @@ fn node_to_data(datum: &NodeDatum) -> PlutusData {
             bytes(&datum.proof),
             match &datum.pq_root {
                 None => PlutusData::Constr(0, vec![]),
-                Some(root) => {
-                    PlutusData::Constr(1, vec![pq_key_to_data(&root.key), bytes(&root.verifier)])
-                }
+                Some(root) => PlutusData::Constr(
+                    1,
+                    vec![
+                        pq_key_to_data(&root.key),
+                        match &root.recovery {
+                            None => PlutusData::Constr(0, vec![]),
+                            Some(key) => PlutusData::Constr(1, vec![pq_key_to_data(key)]),
+                        },
+                        bytes(&root.verifier),
+                    ],
+                ),
             },
             int(datum.seq),
         ],
@@ -2152,13 +2166,21 @@ mod tests {
     #[test]
     fn a_node_with_a_post_quantum_root() {
         let mut tree = Datum::Node.tree();
-        *at(&mut tree, &[8]) = Constr(1, vec![pq_key(0x41), Bytes(vec![0x42; 28])]);
+        *at(&mut tree, &[8]) = Constr(
+            1,
+            vec![
+                pq_key(0x41),
+                Constr(1, vec![pq_key(0x43)]),
+                Bytes(vec![0x42; 28]),
+            ],
+        );
         *at(&mut tree, &[9]) = Int(3);
         let node = decode_node(&plutus_data::encode(&tree)).expect("decodes");
         assert_eq!(
             node.pq_root,
             Some(PqRoot {
                 key: [0x41; 32],
+                recovery: Some([0x43; 32]),
                 verifier: [0x42; 28],
             })
         );

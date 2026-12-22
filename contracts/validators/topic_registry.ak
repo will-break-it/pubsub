@@ -31,10 +31,11 @@ use pubsub/testing.{
 }
 use pubsub/types.{
   AcceptHandOver, Burn, Create, Ending, GuardRedeemer, KeyAuthority, Live,
-  MoveEnd, NoCosigner, NoPqKey, NoProposal, Parameters, PqAuthority, PqKey,
-  ProposeHandOver, Proposed, PublicationPolicy, PublisherEntry, ReclaimTopic,
-  Recover, RemoveTopic, Restricted, SetPolicy, SlotClock, SomeCosigner,
-  SomePqKey, TopicAction, TopicRedeemer, TopicRegistration, TopicState,
+  MaybePqKey, MoveEnd, NoCosigner, NoPqKey, NoProposal, Parameters, PqAuthority,
+  PqKey, ProposeHandOver, Proposed, PublicationPolicy, PublisherEntry,
+  ReclaimTopic, Recover, RemoveTopic, Restricted, SetPolicy, SlotClock,
+  SomeCosigner, SomePqKey, TopicAction, TopicRedeemer, TopicRegistration,
+  TopicState,
 }
 
 /// `parameter` is the deployment's parameter script, whose output is given
@@ -143,6 +144,7 @@ fn create(parameter: ByteArray, own: ByteArray, self: Transaction) -> Bool {
     topic.state == Live,
     topic.pending == NoProposal,
     layout.topic(topic),
+    layout.recoverable(topic.authority),
   }
 }
 
@@ -210,6 +212,7 @@ fn transition(
         when next.pending is {
           Proposed { to, expires } -> and {
               layout.authority(to),
+              layout.recoverable(to),
               layout.unsigned(expires),
               expires >= upper,
             }
@@ -238,6 +241,7 @@ fn transition(
           seq,
         },
         layout.authority(next.authority),
+        layout.recoverable(next.authority),
         layout.policy(next.policy, next.authority),
         // The new co-signer, if any, signs too.
         cosigned(next.authority, self),
@@ -517,6 +521,29 @@ test hand_over_proposed() {
   )
 }
 
+test a_pq_hand_over_names_a_recovery_key() fail {
+  let to = PqAuthority {
+    signing: signing_key,
+    recovery: NoPqKey,
+    cosigner: NoCosigner,
+    verifier,
+  }
+  run_on(
+    topic_entry,
+    ProposeHandOver,
+    [
+      next_of(
+        TopicRegistration {
+          ..topic_entry,
+          pending: Proposed { to, expires: 5000 },
+        },
+      ),
+    ],
+    [owner],
+    slots(0, 1),
+  )
+}
+
 test hand_over_proposal_does_not_expire_before_it_is_made() fail {
   run_on(
     topic_entry,
@@ -709,10 +736,10 @@ test pq_change_with_the_cosigner() {
   )
 }
 
-test pq_recovered() {
+fn recover_to(recovery: MaybePqKey) -> Bool {
   let recovered = PqAuthority {
     signing: recovery_key,
-    recovery: NoPqKey,
+    recovery,
     cosigner: NoCosigner,
     verifier,
   }
@@ -721,6 +748,18 @@ test pq_recovered() {
     Recover,
     pq_tx([next_of(TopicRegistration { ..pq_entry, authority: recovered })], []),
   )
+}
+
+test pq_recovered() {
+  recover_to(SomePqKey(signing_key))
+}
+
+test recovery_keeps_a_recovery_key() fail {
+  recover_to(NoPqKey)
+}
+
+test recovery_key_differs_from_the_signing_key() fail {
+  recover_to(SomePqKey(recovery_key))
 }
 
 fn recover_to_cosigned(signers: List<ByteArray>) -> Bool {
@@ -966,6 +1005,18 @@ test a_topic_is_created_with_its_token() {
 
 test a_pq_topic_has_a_version_2_identifier() {
   let entry = created(pq_authority)
+  create_with(entry, entry.topic_id, 1)
+}
+
+test a_pq_topic_is_created_with_a_recovery_key() fail {
+  let entry = created(
+    PqAuthority {
+      signing: signing_key,
+      recovery: NoPqKey,
+      cosigner: NoCosigner,
+      verifier,
+    },
+  )
   create_with(entry, entry.topic_id, 1)
 }
 

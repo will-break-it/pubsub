@@ -127,7 +127,7 @@ A node registration can name a post-quantum root key, proven at registration and
 
 ```text
 NodeRegistration = C0 [ ...fields as today...
-                      , pq_root: C0 [] | C1 [ PqKey, verifier: B28 ]
+                      , pq_root: C0 [] | C1 [ PqKey, recovery: C0 [] | C1 [ PqKey ], verifier: B28 ]
                       , seq: I ]
 
 registration preimage v2 = LP("pubsub/register/v2") ‖ LP(deployment) ‖ LP(node_id)

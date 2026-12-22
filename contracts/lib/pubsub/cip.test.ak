@@ -2,7 +2,8 @@ use aiken/cbor
 use aiken/primitive/bytearray
 use cardano/transaction.{OutputReference}
 use pubsub/cip.{
-  event, proof_holds, proof_preimage, topic_event_tag, topic_id, topic_id_v2,
+  event, proof_holds, proof_preimage, proof_v2_holds, topic_event_tag, topic_id,
+  topic_id_v2,
 }
 use pubsub/types.{NoCosigner, PqAuthority, PqKey, SomePqKey}
 
@@ -81,4 +82,39 @@ test an_event_has_its_fixed_length() {
   bytearray.length(
     event(topic_event_tag, zero28, zero32, 1, 1, 0, zero32, zero32),
   ) == 166
+}
+
+// The version 2 registration proof, shared with the node's tests
+// (`pubsub-node/src/cip/registration.rs`, `version_2_vector`): the node key
+// from the seed 11 × 32, deployment d0 × 28, operator 0e × 28, root 41 × 32.
+const v2_node =
+  #"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+
+const v2_proof =
+  #"937c8168f9bc9b6113f6af2993403c1acfe1f46d7a7f8a04ba7451008740d372155d7a8bf754bdb254dec0227b5c966a76a3b391e6024a151847a1e45d75720e"
+
+const v2_deployment =
+  #"d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0"
+
+const v2_operator = #"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e"
+
+const v2_root =
+  #"4141414141414141414141414141414141414141414141414141414141414141"
+
+test registration_proof_v2_vector() {
+  proof_v2_holds(v2_deployment, v2_node, v2_operator, v2_root, v2_proof)
+}
+
+test a_v2_proof_is_bound_to_its_deployment() {
+  !proof_v2_holds(
+    #"d1d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+    v2_node,
+    v2_operator,
+    v2_root,
+    v2_proof,
+  )
+}
+
+test a_v2_proof_is_bound_to_its_root() {
+  !proof_v2_holds(v2_deployment, v2_node, v2_operator, "", v2_proof)
 }
