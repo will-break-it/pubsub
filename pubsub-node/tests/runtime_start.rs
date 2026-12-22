@@ -24,7 +24,7 @@ use pubsub_node::chain::{
 use pubsub_node::cip::registration::sign_proof;
 use pubsub_node::cip::topic_id;
 use pubsub_node::config::{self, ControlAddr, NodeConfig};
-use pubsub_node::control::{ControlClient, PhaseView, StreamEvent};
+use pubsub_node::control::{ControlClient, PhaseView, Published, StreamEvent};
 use pubsub_node::crypto::keyfile;
 use pubsub_node::epoch::{SystemClock, WallClock};
 use pubsub_node::recovery::{persist, PersistError};
@@ -699,6 +699,22 @@ async fn until_no_session(node: &RunningNode, peer: &pubsub_node::PeerId) {
     assert!(gone.is_ok(), "the session ends");
 }
 
+/// Waits until `node` has been handed nothing for half a second: what two
+/// nodes ask each other once they are linked is over. An epoch lasts two
+/// seconds, so there is such a time in each.
+async fn until_quiet(node: &RunningNode) {
+    let quiet = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let before = node.transport_stats().frames_in;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if node.transport_stats().frames_in == before {
+                return;
+            }
+        }
+    });
+    assert!(quiet.await.is_ok(), "the exchange ends");
+}
+
 // Shut down, a node tells every peer it holds a link with that the link
 // ends: the peer is handed a message for it before the session goes.
 // Dropped without a shutdown, the node tells it nothing. And the local
@@ -711,6 +727,7 @@ async fn shutdown_sends_terminated_on_every_link_and_removes_the_socket() {
     let socket = socket_path(&a);
     assert!(socket.exists());
 
+    until_quiet(&b).await;
     let before = b.transport_stats().frames_in;
     a.shutdown().await;
     until_no_session(&b, &a_id).await;
@@ -730,6 +747,7 @@ async fn shutdown_sends_terminated_on_every_link_and_removes_the_socket() {
     let mut devnet = Devnet::new();
     let (a, b) = two_linked_nodes(&mut devnet).await;
     let a_id = a.node().id().clone();
+    until_quiet(&b).await;
     let before = b.transport_stats().frames_in;
     drop(a);
     until_no_session(&b, &a_id).await;
@@ -756,6 +774,28 @@ async fn until_caught_up(node: &RunningNode, topic: [u8; 32]) {
     })
     .await;
     assert!(caught_up.is_ok(), "the node catches up");
+}
+
+/// Has `node` publish on `topic`. A round that ended was not always enough
+/// for the node to number its stream: it may have had its answer from a
+/// peer the node did not pick itself. The node then says to ask again
+/// after the next, and this does.
+async fn publish_once_ready(node: &RunningNode, topic: [u8; 32], payload: &[u8]) -> Published {
+    let mut client = client(node).await;
+    let published = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match client.publish(topic, payload, None).await {
+                Err(refused) if refused.code() == Some("catch_up_pending") => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    });
+    published
+        .await
+        .expect("the node can number its stream")
+        .expect("the node publishes")
 }
 
 /// A sink that panics at the first notification, on the node's event
@@ -840,11 +880,7 @@ async fn the_node_keeps_no_list_of_received_deliveries() {
         .expect("b's notifications");
     let topic_bytes = *topic.id().expect("a topic of the CIP");
     until_caught_up(&a, topic_bytes).await;
-    client(&a)
-        .await
-        .publish(topic_bytes, b"to b", None)
-        .await
-        .expect("a publishes");
+    publish_once_ready(&a, topic_bytes, b"to b").await;
     let delivered = tokio::time::timeout(PATIENCE, events.next())
         .await
         .expect("b is told");
@@ -1028,11 +1064,7 @@ async fn a_node_restarted_on_its_data_directory_goes_on_with_its_stream() {
     assert!(recovery.join("deployment").is_file(), "the state is opened");
     let topic = devnet.deploy(&[(0, a.listen_addr()), (1, b.listen_addr())]);
     until_caught_up(&a, topic).await;
-    let first = client(&a)
-        .await
-        .publish(topic, b"before", None)
-        .await
-        .expect("a publishes");
+    let first = publish_once_ready(&a, topic, b"before").await;
     let cursors: Vec<_> = std::fs::read_dir(recovery.join("publisher"))
         .expect("the publisher directory")
         .map(|entry| entry.expect("an entry").path())
@@ -1059,11 +1091,7 @@ async fn a_node_restarted_on_its_data_directory_goes_on_with_its_stream() {
         .await
         .expect("a starts again");
     until_caught_up(&a, topic).await;
-    let next = client(&a)
-        .await
-        .publish(topic, b"after", None)
-        .await
-        .expect("a publishes again");
+    let next = publish_once_ready(&a, topic, b"after").await;
     assert_eq!(next.sequence, first.sequence + 1);
     assert!(!a.node().persistence_degraded());
     a.shutdown().await;
