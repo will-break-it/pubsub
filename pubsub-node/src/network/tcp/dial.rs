@@ -53,7 +53,7 @@ use zeroize::Zeroizing;
 use super::admission::Unreached;
 use super::fabric::Fabric;
 use super::limits::QueueBound;
-use super::peer::{run_session, Lane};
+use super::peer::{run_session, Route};
 use super::session::{Initiator, SessionKeys, EPHEMERAL_LEN, REPLY_LEN};
 use super::Shared;
 use crate::chain::{Endpoint, HostAddr};
@@ -206,19 +206,19 @@ pub(crate) fn system_resolver() -> Resolver {
 /// the moment it was offered and the queue of the session it is for.
 #[derive(Default)]
 pub(crate) struct DialQueue {
-    frames: VecDeque<(Instant, Lane, Vec<u8>)>,
+    frames: VecDeque<(Instant, Route, Vec<u8>)>,
     bytes: usize,
 }
 
 impl DialQueue {
-    /// Adds `payload`, offered at `now` for the queue `lane` of the
+    /// Adds `payload`, offered at `now` for the queue `route` names of the
     /// session to come, unless the queue would then hold more than `bound`
     /// allows. `false` when it was not added: the queue keeps what waited
     /// longer.
     pub(crate) fn push(
         &mut self,
         now: Instant,
-        lane: Lane,
+        route: impl Into<Route>,
         payload: Vec<u8>,
         bound: QueueBound,
     ) -> bool {
@@ -229,7 +229,7 @@ impl DialQueue {
             return false;
         }
         self.bytes = bytes;
-        self.frames.push_back((now, lane, payload));
+        self.frames.push_back((now, route.into(), payload));
         true
     }
 
@@ -241,15 +241,15 @@ impl DialQueue {
     /// Takes every frame out, oldest first, in two parts: those that have
     /// waited no longer than `age` at `now`, in order, and how many had
     /// waited longer.
-    pub(crate) fn drain(&mut self, now: Instant, age: Duration) -> (Vec<(Lane, Vec<u8>)>, usize) {
+    pub(crate) fn drain(&mut self, now: Instant, age: Duration) -> (Vec<(Route, Vec<u8>)>, usize) {
         self.bytes = 0;
         let mut expired = 0usize;
         let mut fresh = Vec::with_capacity(self.frames.len());
-        for (offered, lane, payload) in self.frames.drain(..) {
+        for (offered, route, payload) in self.frames.drain(..) {
             if now.saturating_duration_since(offered) > age {
                 expired = expired.saturating_add(1);
             } else {
-                fresh.push((lane, payload));
+                fresh.push((route, payload));
             }
         }
         (fresh, expired)
@@ -714,7 +714,8 @@ mod tests {
     use proptest::prelude::*;
     use tokio::time::Instant;
 
-    use super::{address_allowed, fresh_secret, target_of, DialQueue, Lane, Target};
+    use super::super::peer::Lane;
+    use super::{address_allowed, fresh_secret, target_of, DialQueue, Route, Target};
     use crate::chain::{Endpoint, HostAddr};
     use crate::network::tcp::limits::QueueBound;
 
@@ -865,8 +866,10 @@ mod tests {
     }
 
     /// `payloads` as a queue of data frames gives them back.
-    fn data(payloads: Vec<Vec<u8>>) -> Vec<(Lane, Vec<u8>)> {
-        let with_lane = payloads.into_iter().map(|payload| (Lane::Data, payload));
+    fn data(payloads: Vec<Vec<u8>>) -> Vec<(Route, Vec<u8>)> {
+        let with_lane = payloads
+            .into_iter()
+            .map(|payload| (Lane::Data.into(), payload));
         with_lane.collect()
     }
 
@@ -882,7 +885,8 @@ mod tests {
             (Lane::Control, vec![2]),
             (Lane::Recovery, vec![3]),
             (Lane::Control, vec![4]),
-        ];
+        ]
+        .map(|(lane, payload)| (Route::from(lane), payload));
         for (lane, payload) in offered.clone() {
             assert!(queue.push(now, lane, payload, bound(10, 100)));
         }

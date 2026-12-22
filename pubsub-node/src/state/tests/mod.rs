@@ -24,6 +24,7 @@ mod cip_session_loss;
 mod cip_session_pairs;
 mod cip_session_policy;
 mod cip_status;
+mod cip_topic_budget;
 mod connection;
 mod drop_causes;
 mod epoch_context;
@@ -37,6 +38,7 @@ mod shutdown;
 mod symmetric_links;
 
 use super::*;
+use crate::recovery::config::{MAX_TOPIC_BURST_BYTES, MAX_TOPIC_RATE_BYTES};
 
 pub(crate) use crate::chain::Slot;
 pub(crate) use crate::connection_state::test_support::{
@@ -198,7 +200,20 @@ fn cip_state_recovering(
 /// What the fixtures' states enter the CIP profile with, under the
 /// recovery settings given: the fixtures' deployment, the default epoch
 /// settings, every population and no publisher key beside the identity.
-fn cip_parts(recovery: RecoveryConfig) -> CipParts {
+///
+/// Settings that leave the budget of a topic at its default get the
+/// widest there is: the tests of a stream's own allowance, of the store
+/// and of recovery fill them with one publisher, which the budget of an
+/// open topic would stop first. The tests of the budget
+/// (`cip_topic_budget`) state one.
+fn cip_parts(mut recovery: RecoveryConfig) -> CipParts {
+    let default = RecoveryConfig::default();
+    if (recovery.topic_rate_bytes, recovery.topic_burst_bytes)
+        == (default.topic_rate_bytes, default.topic_burst_bytes)
+    {
+        recovery.topic_rate_bytes = MAX_TOPIC_RATE_BYTES;
+        recovery.topic_burst_bytes = MAX_TOPIC_BURST_BYTES;
+    }
     CipParts {
         profile: CipProfile {
             deployment: cip_deployment(),

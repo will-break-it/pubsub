@@ -33,7 +33,7 @@ mod in_memory;
 pub(crate) mod probe;
 pub(crate) mod tcp;
 
-pub use directory::{PeerDirectory, SessionPolicy};
+pub use directory::{PeerDirectory, SessionFlow, SessionPolicy, TopicFlow};
 pub use in_memory::InMemoryNetwork;
 pub use tcp::{
     QueueBound, Rate, TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats,

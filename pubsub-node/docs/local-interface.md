@@ -439,7 +439,8 @@ connection.
  "registered":true,
  "topics":[{"topic":"…","members":5,"bucket_count":1,"population_in_range":true,"policy":"open",
             "retention":3,"links":[{"peer":"…","state":"active"}],"admissions_granted":2,
-            "revoked":[],"revoked_total":0}],
+            "revoked":[],"revoked_total":0,
+            "refused_messages":0,"refused_bytes":0}],
  "recovery":{"streams":2,"cached_messages":31,"cached_bytes":4096,"declared_gaps":1,
              "outstanding_requests":0,"struck_peers":0},
  "listen":"127.0.0.1:4100","connected_peers":["…"],"caught_up":["…"],
@@ -465,6 +466,7 @@ connection.
 | `topics[].links` | the node's links on the topic, by peer: `awaiting_accept` or `active` |
 | `topics[].admissions_granted` | how many peers the node admitted on the topic in this epoch |
 | `topics[].revoked`, `revoked_total` | publisher keys the epoch's snapshot permits and the chain has since revoked: the first sixteen, and how many there are |
+| `topics[].refused_messages`, `refused_bytes` | what the node refused of its peers' messages because the topic's budget (`topic_rate_bytes`) did not cover them, and its bytes. A message that several peers brought counts for each. Numbers that grow say that the topic is flooded |
 | `recovery` | counters of what the node holds and misses |
 | `listen` | where the node listens for its peers, once it does |
 | `connected_peers` | the peers the node holds a session with |

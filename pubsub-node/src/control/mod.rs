@@ -666,6 +666,11 @@ pub struct TopicView {
     pub revoked: Vec<Hex32>,
     /// How many such keys there are.
     pub revoked_total: u64,
+    /// How many messages of peers the node refused because the topic's
+    /// budget did not cover them, once for each peer that brought one.
+    pub refused_messages: u64,
+    /// Their bytes, as the budget counts them.
+    pub refused_bytes: u64,
 }
 
 /// The counters of a node's recovery state.

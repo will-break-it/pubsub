@@ -78,6 +78,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::budget::{BucketRate, RateBucket};
 use super::config::RecoveryConfig;
 use super::persist::{ContentsSnapshot, StreamSnapshot};
 use super::types::{GapEntry, SeqRange, StreamKey, Tick, UnrecoverableReason};
@@ -212,39 +213,11 @@ impl Contents {
     }
 }
 
-/// A stream's acceptance allowance: bytes it may still have accepted,
-/// regained per tick up to a capacity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RateBucket {
-    /// The bytes left at tick `at`.
-    tokens: u64,
-    at: Tick,
-}
-
-impl RateBucket {
-    const fn full(now: Tick) -> Self {
-        Self {
-            tokens: ACCEPT_BUCKET_CAPACITY,
-            at: now,
-        }
-    }
-
-    /// The bytes the stream may have accepted at `now`.
-    fn available(&self, now: Tick) -> u64 {
-        let regained = now
-            .saturating_sub(self.at)
-            .saturating_mul(ACCEPT_BUCKET_REFILL);
-        self.tokens
-            .saturating_add(regained)
-            .min(ACCEPT_BUCKET_CAPACITY)
-    }
-
-    /// Take `bytes` from the allowance, down to nothing.
-    fn take(&mut self, now: Tick, bytes: u64) {
-        self.tokens = self.available(now).saturating_sub(bytes);
-        self.at = self.at.max(now);
-    }
-}
+/// The acceptance allowance of a stream.
+const STREAM_RATE: BucketRate = BucketRate {
+    capacity: ACCEPT_BUCKET_CAPACITY,
+    refill: ACCEPT_BUCKET_REFILL,
+};
 
 /// What the node knows of one stream.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -314,7 +287,7 @@ impl StreamTrack {
             abandoned: BTreeMap::new(),
             epoch_heads: VecDeque::new(),
             contents: BTreeMap::new(),
-            bucket: RateBucket::full(now),
+            bucket: RateBucket::full(now, STREAM_RATE),
             held_until: EpochIndex::ZERO,
         };
         let revealed = sequence.checked_sub(1).map(|last| (0, last));
@@ -787,12 +760,12 @@ impl StreamTrack {
     /// Whether the stream's allowance at `now` covers a message accounted
     /// at `bytes`.
     pub(crate) fn allows(&self, now: Tick, bytes: u64) -> bool {
-        self.bucket.available(now) >= bytes
+        self.bucket.available(now, STREAM_RATE) >= bytes
     }
 
     /// Take `bytes` from the stream's allowance.
     pub(crate) fn charge(&mut self, now: Tick, bytes: u64) {
-        self.bucket.take(now, bytes);
+        self.bucket.take(now, STREAM_RATE, bytes);
     }
 
     /// The highest sequence number accepted on the stream.
@@ -924,7 +897,7 @@ impl StreamTrack {
                     )
                 })
                 .collect(),
-            bucket: RateBucket::full(now),
+            bucket: RateBucket::full(now, STREAM_RATE),
             held_until: *held_until,
         };
         let mut untold = Vec::new();

@@ -214,9 +214,9 @@ use crate::recovery::{
     accounted_size, bound_below, catch_up_response_bytes, check_edges, check_heads, check_run,
     largest_accounted, range_response_bytes, serve_heads, serve_range, AppNotification, AskLimits,
     CatchUpRequest, CatchUpResponse, ChainCheck, Charge, Completed, Contents, Delivery,
-    DeliveryRecord, DeliverySource, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd, PeerClass,
-    PersistenceMode, RangeAsk, RangeOutcome, RangeRequest, RangeResponse, Recovery,
-    RecoveryMessage, ResponseStatus, SeqRange, SlotClass, SlotVerdict, Sought, StreamKey,
+    DeliveryRecord, DeliverySource, Draw, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd,
+    PeerClass, PersistenceMode, Publishers, RangeAsk, RangeOutcome, RangeRequest, RangeResponse,
+    Recovery, RecoveryMessage, ResponseStatus, SeqRange, SlotClass, SlotVerdict, Sought, StreamKey,
     StreamTrack, Tick, TrackEvent, TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY,
     ACCEPT_HEAD_RESERVE,
 };
@@ -297,6 +297,8 @@ pub(crate) enum AcceptRefusal {
     StreamLimit,
     /// The stream's acceptance allowance does not cover the message now.
     RateLimited,
+    /// The budget of the message's topic does not cover the message now.
+    TopicRateLimited,
     /// The node has no acceptance point now: it is in no dissemination
     /// epoch, so there is no epoch to count the retention from, or it
     /// keeps no message store.
@@ -312,6 +314,7 @@ impl From<AcceptRefusal> for DropCause {
             AcceptRefusal::GapLimit => Self::GapLimit,
             AcceptRefusal::StreamLimit => Self::StreamLimit,
             AcceptRefusal::RateLimited => Self::RateLimited,
+            AcceptRefusal::TopicRateLimited => Self::TopicRateLimited,
             AcceptRefusal::NotParticipating => Self::NotParticipating,
         }
     }
@@ -326,6 +329,9 @@ struct Decision {
     /// Whether the body goes to the store. Not so for a second content
     /// whose first the store's slot does not record.
     stored: bool,
+    /// What the message is taken from in its topic's budget; nothing for
+    /// a publication made at the node.
+    draw: Option<Draw>,
     /// The streams that made room for this one, each with its head.
     displaced: Vec<(PublisherId, u64)>,
 }
@@ -353,6 +359,7 @@ pub(crate) fn accept(
         .map(|context| context.index)
         .ok_or(AcceptRefusal::NotParticipating)?;
     let topic_retention = state.topic_retention(&message.plain.topic);
+    let publishers = state.publishers_of(&message.plain.topic);
     let Some(recovery) = state.recovery.as_mut() else {
         return Err(AcceptRefusal::NotParticipating);
     };
@@ -363,7 +370,10 @@ pub(crate) fn accept(
         recovery.saw_own(&stream, sequence, &hash); // Taken or not, it signed it.
     }
 
-    let decision = decide(recovery, message, &hash, source, own)?;
+    let decision = decide(recovery, message, &hash, source, own, publishers)?;
+    if let Some(draw) = decision.draw {
+        recovery.charge_topic(&stream, publishers, accounted_size(message), draw);
+    }
     for (publisher, head) in &decision.displaced {
         log_untracked(
             &state.self_id,
@@ -531,17 +541,62 @@ fn is_own(
     key == self_id.as_public_key() || local_signers.contains_key(key)
 }
 
+/// Whether the budget of the message's topic, and the allowance of its
+/// stream, leave room for it: looked at before the signature, so that
+/// what is over them costs no signature check. A message the budget does
+/// not cover is counted. Nothing is charged.
+///
+/// A publication made at the node is exempt. So is a message of a stream
+/// of the node's own: the node looks at each that it signed, taken or
+/// not, to number the next.
+pub(super) fn has_room_for(
+    state: &mut NodeState,
+    message: &SignedMessage,
+    source: DeliverySource,
+) -> Result<(), AcceptRefusal> {
+    let publishers = state.publishers_of(&message.plain.topic);
+    let stream = StreamKey::of(message);
+    let own = is_own(&state.self_id, &state.local_signers, &stream);
+    let Some(recovery) = state.recovery.as_mut() else {
+        return Ok(());
+    };
+    if own || source == DeliverySource::Publish {
+        return Ok(());
+    }
+    let size = accounted_size(message);
+    // A message for a position that is taken has another answer than that
+    // the allowance is spent, and the acceptance point gives it.
+    let track = recovery.tracks.get(&stream);
+    let taken = matches!(
+        StreamTrack::classify(track, message.plain.sequence),
+        SlotClass::Accepted | SlotClass::Settled
+    );
+    if !taken && track.is_some_and(|track| !track.allows(recovery.now, size)) {
+        return Err(AcceptRefusal::RateLimited);
+    }
+    if recovery
+        .draw_on_topic(&stream, publishers, size, source.is_recovered())
+        .is_none()
+    {
+        recovery.refuse_on_topic(&stream.topic, publishers, size);
+        return Err(AcceptRefusal::TopicRateLimited);
+    }
+    Ok(())
+}
+
 /// Decide whether the message is accepted, in the order the module
 /// states. A refusal changes nothing. The one change an acceptance makes
 /// here is the last step's: room for a new stream, which may remove
-/// tracks that are idle. `own` says that the stream is one of a key the
-/// node signs with.
+/// tracks that are idle; and a message that its topic's budget does not
+/// cover is counted. `own` says that the stream is one of a key the node
+/// signs with, and `publishers` who may publish on the topic.
 fn decide(
     recovery: &mut Recovery,
     message: &SignedMessage,
     hash: &MessageHash,
     source: DeliverySource,
     own: bool,
+    publishers: Publishers,
 ) -> Result<Decision, AcceptRefusal> {
     let stream = StreamKey::of(message);
     let sequence = message.plain.sequence;
@@ -574,7 +629,9 @@ fn decide(
         return Err(AcceptRefusal::GapLimit);
     }
 
-    // A publication made at the node is exempt from the allowance.
+    // A publication made at the node is exempt from the allowance, and
+    // from the budget of its topic.
+    let mut draw = None;
     if source != DeliverySource::Publish {
         let size = accounted_size(message);
         // What may be the stream's present uses the whole allowance: a
@@ -597,6 +654,11 @@ fn decide(
         if !covered {
             return Err(AcceptRefusal::RateLimited);
         }
+        draw = recovery.draw_on_topic(&stream, publishers, size, source.is_recovered());
+        if draw.is_none() {
+            recovery.refuse_on_topic(&stream.topic, publishers, size);
+            return Err(AcceptRefusal::TopicRateLimited);
+        }
     }
 
     let stored = first.as_ref().is_none_or(|first| slot.contains(first));
@@ -613,6 +675,7 @@ fn decide(
         class,
         first,
         stored,
+        draw,
         displaced,
     })
 }
@@ -642,7 +705,7 @@ impl Recorded {
     /// exempt from the allowance.
     fn of(source: DeliverySource, first_epoch: EpochIndex, retention: u64) -> Self {
         Self {
-            immediate: matches!(source, DeliverySource::CatchUp | DeliverySource::Recovery),
+            immediate: source.is_recovered(),
             charged: source != DeliverySource::Publish,
             first_epoch,
             retention,
@@ -807,6 +870,7 @@ pub(super) fn on_tick(state: &mut NodeState, now: Tick) -> Vec<Effect> {
         return Vec::new();
     };
     recovery.now = recovery.now.max(now);
+    recovery.forget_full_allowances(|topic| state.publishers_of(topic));
     let mut effects: Vec<Effect> = recovery
         .tracks
         .declare_due(recovery.now)
@@ -1037,6 +1101,7 @@ fn restore_body(
         class,
         first,
         stored: true,
+        draw: None,
         displaced: Vec::new(),
     };
     record(
@@ -1157,35 +1222,38 @@ fn survey_ranges(recovery: &mut Recovery) {
 /// acceptance point takes it only while the reserve of its stream's
 /// allowance is left after it. A stream is ready to be asked about when
 /// its allowance covers the reserve and the largest message its
-/// publisher's scheme can send: the first message of an answer is then
+/// publisher's scheme can send, and the topic's budget covers that
+/// message: the first message of an answer is then
 /// accepted, whatever its size.
 fn pursue_ranges(state: &NodeState, recovery: &mut Recovery, epoch: EpochIndex) -> Vec<Effect> {
     survey_ranges(recovery);
     let limits = AskLimits::of(&recovery.config);
     // The scheme the topic gives the publisher; Ed25519 for a topic the
     // node no longer holds, whose ranges are not asked for anyway.
-    let needed = |stream: &StreamKey| {
+    let largest_of = |stream: &StreamKey| {
         let scheme = state
             .registered_topics
             .get(&stream.topic)
             .map_or(SignatureScheme::Ed25519, |entry| {
                 entry.scheme_of(stream.publisher.as_public_key())
             });
-        ACCEPT_HEAD_RESERVE.saturating_add(largest_accounted(scheme))
+        largest_accounted(scheme)
     };
-    let Recovery {
-        requester,
-        tracks,
-        now,
-        ..
-    } = recovery;
-    let now = *now;
+    // Out of the state for as long as the rest of it is read.
+    let mut requester = std::mem::take(&mut recovery.requester);
+    let now = recovery.now;
     let ready = |stream: &StreamKey| {
-        tracks
+        let largest = largest_of(stream);
+        recovery
+            .tracks
             .get(stream)
-            .is_some_and(|track| track.allows(now, needed(stream)))
+            .is_some_and(|track| track.allows(now, ACCEPT_HEAD_RESERVE.saturating_add(largest)))
+            && recovery
+                .draw_on_topic(stream, state.publishers_of(&stream.topic), largest, true)
+                .is_some()
     };
     let sweep = requester.ask_ranges(now, epoch, &limits, &Links { state, epoch }, &ready);
+    recovery.requester = requester;
     let mut effects = Vec::new();
     for ended in sweep.ended {
         recovery.tracks.note_on(&ended.stream, |track| {
@@ -1709,7 +1777,7 @@ fn take_recovered(
 ) -> Recovered {
     let checked = match validate_dissemination(state, &signed.plain) {
         Some(cause) => Err((cause, Recovered::PublisherRefused)),
-        None => authenticate(state, signed).map_err(|cause| {
+        None => authenticate(state, signed, source).map_err(|cause| {
             let what = if cause == DropCause::InvalidSignature {
                 Recovered::Forged
             } else {
@@ -2044,10 +2112,11 @@ fn answer_to_range(
         for message in std::iter::once(member).chain(conflicts.get(&sequence).copied()) {
             match take_recovered(state, from, message, DeliverySource::Recovery, &mut effects) {
                 Recovered::Accepted => filled.push(sequence),
-                // The stream's allowance is used up for now: what is left
+                // The stream's allowance or the topic's budget is used up
+                // for now: what is left
                 // of the run would be refused as well, and is asked for
                 // again when the allowance covers it.
-                Recovered::Refused(DropCause::RateLimited) => {
+                Recovered::Refused(DropCause::RateLimited | DropCause::TopicRateLimited) => {
                     held_back = true;
                     break 'run;
                 }

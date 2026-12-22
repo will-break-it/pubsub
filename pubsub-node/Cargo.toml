@@ -79,3 +79,11 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+# The MAC of every frame and the check of every signature. The run that
+# floods whole nodes over the transport spends its time in these two.
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3

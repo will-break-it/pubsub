@@ -1,6 +1,6 @@
 # ADR 0074: Per-topic flood limits, publisher shares and a priority lane
 
-**Status**: Proposed
+**Status**: Proposed, built (see "As built")
 **Date**: 2026-12-22
 **Feature**: hardening ([plan](../hardening-plan.md)); amends ADR 0056 ("What a peer may send") and ADR 0058 (the acceptance allowance)
 **Source**: readiness review of 2026-12-22, flooding runs on a 14-node devnet; `src/network/tcp/peer.rs` (`read_frames`, `Allowance`, `Outbound`); `src/recovery/mod.rs` (`ACCEPT_BUCKET_*`)
@@ -80,6 +80,32 @@ but breaks no rule.
   budget.
 - A local publication stays exempt from refusal, but the writer paces it
   like any other.
+
+## As built
+
+- The settings are `topic_rate_bytes` (32 KiB to 64 MiB a tick) and
+  `topic_burst_bytes` (147,168 bytes, two of the largest messages, to
+  256 MiB) under `[recovery]`. The acceptance point counts by the tick and
+  the transport by the second; on a deployment whose slot is not a second
+  the two differ by that factor.
+- A message costs at least 256 bytes when it is written, as it does at the
+  acceptance point. The session's allowance in frames follows from its
+  allowance in bytes at that size.
+- A node learns that a session carries another topic within a second, when
+  the next published message arrives on it.
+- A session's allowance follows from the settings of the node that reads.
+  A peer that runs with a larger `topic_rate_bytes` writes faster and can
+  be held up, once several such topics exceed today's limits.
+- A share holds one message of the largest size and no more once there are
+  seven listed publishers or more, so two large messages within a tick can
+  leave the second to the common half.
+- A copy of a message that was refused is counted again for each peer that
+  brings it.
+- The flood run is `src/network/tcp/tests/flood.rs`: six nodes, four
+  hostile ones, 64 identities, 4 MB/s for 20 seconds on a paused clock. The
+  code before this change delivers 165 of 400 alerts within a second, the
+  code after it all 400. It measures the limits and not a machine: on a
+  paused clock work costs no time.
 
 ## Done when
 

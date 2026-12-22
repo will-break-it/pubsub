@@ -170,6 +170,12 @@ pub struct TopicStatus {
     pub revoked: Vec<PublicKey>,
     /// How many such keys there are.
     pub revoked_total: usize,
+    /// How many messages of peers the node refused because the topic's
+    /// budget did not cover them, since the node became a member. A
+    /// message that several peers brought counts for each.
+    pub refused_messages: u64,
+    /// Their bytes, as the budget counts them.
+    pub refused_bytes: u64,
 }
 
 /// One link of a node on a topic.
@@ -287,6 +293,10 @@ impl NodeState {
                 }
             }
         }
+        let (refused_messages, refused_bytes) = self
+            .recovery
+            .as_ref()
+            .map_or((0, 0), |recovery| recovery.refused_on_topic(topic));
         Some(TopicStatus {
             topic: topic.clone(),
             members,
@@ -307,6 +317,8 @@ impl NodeState {
             admissions_granted,
             revoked,
             revoked_total,
+            refused_messages,
+            refused_bytes,
         })
     }
 }

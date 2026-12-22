@@ -94,7 +94,7 @@ use tokio::time::Instant;
 use super::admission::{Source, Unreached};
 use super::dial::DialQueue;
 use super::frame::CloseReason;
-use super::peer::{Lane, Offered, Outbound, Running, SessionHandle};
+use super::peer::{Lane, Offered, Outbound, Route, Running, SessionHandle};
 use super::session::{resolve_collision, Collision};
 use super::Shared;
 use crate::error::NetworkError;
@@ -238,13 +238,13 @@ impl Shared {
 
     /// Offers `payload` to `outbound`, and says how many frames were
     /// dropped by it: the payload itself, or the frames that went for it.
-    fn queue(&self, outbound: &Outbound, lane: Lane, payload: Vec<u8>) -> (usize, Offered) {
-        let bound = match lane {
+    fn queue(&self, outbound: &Outbound, route: Route, payload: Vec<u8>) -> (usize, Offered) {
+        let bound = match route.lane {
             Lane::Control => self.limits.control_queue,
             Lane::Data => self.limits.data_queue,
             Lane::Recovery => self.limits.recovery_queue,
         };
-        let offered = outbound.offer(lane, payload, bound);
+        let offered = outbound.offer(route, payload, bound);
         let dropped = match offered {
             Offered::Queued { evicted } => evicted,
             Offered::Refused | Offered::NotReading => 1,
@@ -252,7 +252,7 @@ impl Shared {
         (dropped, offered)
     }
 
-    /// The send path: `payload` goes to the queue of `lane` of the session
+    /// The send path: `payload` goes to the queue `route` names of the session
     /// with `to`; with no session it waits for the dial to `to`, which is
     /// started if none is under way. A payload for a peer that is left
     /// alone after a violation is dropped, and starts no dial; so is one
@@ -263,7 +263,7 @@ impl Shared {
     pub(super) fn offer(
         &self,
         to: &PeerId,
-        lane: Lane,
+        route: Route,
         payload: Vec<u8>,
     ) -> Result<(), NetworkError> {
         if *to == self.self_id {
@@ -281,7 +281,7 @@ impl Shared {
         let entry = table.peers.entry(to.clone()).or_default();
         if let Some(session) = &entry.session {
             session.activity.store(self.now_ms(), Ordering::Relaxed);
-            let (dropped, offered) = self.queue(&session.outbound, lane, payload);
+            let (dropped, offered) = self.queue(&session.outbound, route, payload);
             if offered == Offered::NotReading {
                 session.close(CloseReason::Timeout);
             }
@@ -291,7 +291,7 @@ impl Shared {
         }
         let bound = self.limits.dial_queue;
         if let Some(dial) = &mut entry.dial {
-            let room = dial.waiting.push(Instant::now(), lane, payload, bound);
+            let room = dial.waiting.push(Instant::now(), route, payload, bound);
             drop(table);
             self.dropped_for_want_of_room(to, "dial", usize::from(!room));
             return Ok(());
@@ -305,7 +305,7 @@ impl Shared {
             return Ok(());
         }
         let mut waiting = DialQueue::default();
-        let room = waiting.push(Instant::now(), lane, payload, bound);
+        let room = waiting.push(Instant::now(), route, payload, bound);
         // Counted here and not by the dial's task, which runs later: the
         // node may shut down before it does.
         entry.dial = Some(Dialling {
@@ -532,8 +532,8 @@ impl Shared {
             Some(held) if !keeps_new(collision, held.dialled, session.dialled) => {
                 // The new one goes. What waited for the dial, if this was
                 // the dial, is the held session's to write.
-                for (lane, payload) in fresh {
-                    let (lost, _) = self.queue(&held.outbound, lane, payload);
+                for (route, payload) in fresh {
+                    let (lost, _) = self.queue(&held.outbound, route, payload);
                     dropped.refused = dropped.refused.saturating_add(lost);
                 }
                 entry.session = Some(held);
@@ -556,8 +556,8 @@ impl Shared {
             old.close(CloseReason::Duplicate);
             old.gate.close(|| self.say_disconnected(peer));
         }
-        for (lane, payload) in moved.into_iter().chain(fresh) {
-            let (lost, _) = self.queue(&session.outbound, lane, payload);
+        for (route, payload) in moved.into_iter().chain(fresh) {
+            let (lost, _) = self.queue(&session.outbound, route, payload);
             dropped.refused = dropped.refused.saturating_add(lost);
         }
         session.gate.open();

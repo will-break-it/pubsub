@@ -258,7 +258,7 @@ default in place. A count is 1 at the least, except the frame size.
 | `close_drain_ms` | 2,000 | The time a session this node closes has to finish what it was writing and say that it closes. |
 | `inbound_window` | 1,024 | Frames delivered to the node and not yet applied by it. Beyond that the node reads nothing more from its peers. At most 1,048,576. |
 | `control_queue` | `[256, 1048576]` | Link messages that wait to be written on one session, as `[frames, bytes]`. None is dropped: a session whose peer lets this queue fill is closed. |
-| `data_queue` | `[1024, 8388608]` | Publications that wait to be written on one session. When one more does not fit, the oldest are dropped for it. |
+| `data_queue` | `[1024, 8388608]` | Publications that wait to be written on one session. They wait by topic. When one more does not fit, the oldest of the topic with the most bytes waiting are dropped for it. |
 | `recovery_queue` | `[64, 16777216]` | Recovery messages that wait to be written on one session. One offered beyond it is dropped. |
 | `shutdown_flush_ms` | 2,000 | The time the sessions have, when the node stops, to write what waits on them and say that they close. |
 | `dial_queue` | `[256, 1048576]` | What may wait for a dial to one peer to complete. A frame offered beyond it is dropped. |
@@ -274,8 +274,8 @@ default in place. A count is 1 at the least, except the frame size.
 | `stable_after_ms` | 30,000 | The time after which a session counts as stable, and the waits between dials of its peer start anew. |
 | `violation_cooloff_ms` | 60,000 | The time a peer that broke the protocol is not dialled or accepted. |
 | `control_in` | `[256, 32]` | Link messages taken from one session. |
-| `data_in_frames` | `[2048, 256]` | Publications taken from one session, in frames. |
-| `data_in_bytes` | `[8388608, 1048576]` | Publications taken from one session, in bytes. |
+| `data_in_frames` | `[2048, 256]` | Publications taken from one session, in frames. At the least: a session that carries several topics may bring half as much again as their budgets (`topic_rate_bytes`, `topic_burst_bytes`) add up to, counted at 256 bytes a frame. |
+| `data_in_bytes` | `[8388608, 1048576]` | Publications taken from one session, in bytes. At the least, as above. |
 | `recovery_request_in` | `[2, 4]` | Recovery requests taken from one session. |
 | `recovery_response_in_frames` | `[2, 16]` | Recovery responses taken from one session, in frames. |
 | `recovery_response_in_bytes` | `[526336, 4194304]` | Recovery responses taken from one session, in bytes. |
@@ -387,6 +387,8 @@ complete epochs.
 | `gap_horizon_extra_epochs` | 1 | How many epochs beyond the retention a position may stay missing before the node stops asking. |
 | `max_gaps_per_stream` | 64 | Missing ranges tracked for one stream. At least 1. |
 | `max_streams_per_topic` | 65,536 | Streams tracked on one topic. At least 1. |
+| `topic_rate_bytes` | 262,144 | What the node accepts from its peers of one topic in a tick, over all its publishers, and what it writes of it to a peer in a second. From 32,768 to 67,108,864. |
+| `topic_burst_bytes` | 1,048,576 | The most it accepts of one topic at once. From 147,168 to 268,435,456. |
 | `default_retention_epochs` | 2 | The retention of a topic that states none. At least 1. |
 | `max_retention_epochs` | 64 | The longest retention the node honours. At least 1. |
 | `store_max_bytes` | 536,870,912 | The most bytes of messages the node keeps. |
@@ -399,7 +401,7 @@ complete epochs.
 | `snapshot_interval_ticks` | 30 | How often the sequence tracking is written while it has changed. |
 | `fresh_start` | `false` | `true` is your statement that the keys of this node have never published in this deployment. Without it a node that has no record of its own publications does not publish until its peers have told it where it stood. |
 
-A setting below its minimum, or one of the two relations not held, is
+A setting below its minimum or above its maximum, or one of the two relations not held, is
 reported under the key `recovery` with the name of the setting.
 
 With `persistence` other than `"off"` the node keeps its recovery state

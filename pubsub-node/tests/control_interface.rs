@@ -516,6 +516,8 @@ fn the_status_is_shown_as_its_line() {
                 admissions_granted: 2,
                 revoked: Vec::new(),
                 revoked_total: 0,
+                refused_messages: 12,
+                refused_bytes: 9_000,
             },
             TopicStatus {
                 topic: TopicId::from_id(T3),
@@ -528,6 +530,8 @@ fn the_status_is_shown_as_its_line() {
                 admissions_granted: 0,
                 revoked: vec![PublicKey::new(K4.to_vec())],
                 revoked_total: 17,
+                refused_messages: 0,
+                refused_bytes: 0,
             },
         ],
         recovery: Some(RecoveryStatus {

@@ -130,17 +130,51 @@ impl TokenBucket {
     /// More than the bucket holds is asked as all it holds: a frame larger
     /// than a burst passes when the bucket is full, and empties it.
     pub(crate) fn take(&mut self, n: u64, now_ms: u64) -> Result<(), u64> {
+        match self.wait(n, now_ms) {
+            0 => {
+                self.drain(n, now_ms);
+                Ok(())
+            }
+            wait => Err(wait),
+        }
+    }
+
+    /// In how many milliseconds [`take`](Self::take) would give `n`
+    /// tokens; zero if it would now. Takes nothing.
+    pub(crate) fn wait(&mut self, n: u64, now_ms: u64) -> u64 {
         self.refilled(now_ms);
         let need = u128::from(n).saturating_mul(self.token).min(self.capacity);
-        if self.credit >= need {
-            self.credit = self.credit.saturating_sub(need);
-            return Ok(());
-        }
         let short = need.saturating_sub(self.credit);
-        if self.refill == 0 {
-            return Err(u64::MAX);
+        if short == 0 {
+            return 0;
         }
-        Err(u64::try_from(short.div_ceil(self.refill)).unwrap_or(u64::MAX))
+        if self.refill == 0 {
+            return u64::MAX;
+        }
+        u64::try_from(short.div_ceil(self.refill)).unwrap_or(u64::MAX)
+    }
+
+    /// Takes `n` tokens, or what there is of them.
+    pub(crate) fn drain(&mut self, n: u64, now_ms: u64) {
+        self.refilled(now_ms);
+        let asked = u128::from(n).saturating_mul(self.token);
+        self.credit = self.credit.saturating_sub(asked);
+    }
+
+    /// The bucket is of `rate` from `now_ms` on. What a larger burst has
+    /// more, it has at once.
+    pub(crate) fn become_of(&mut self, rate: Rate, now_ms: u64) {
+        self.refilled(now_ms);
+        let used = self.capacity.saturating_sub(self.credit);
+        let new = Self::new(rate, self.last_ms);
+        let used = used
+            .saturating_mul(new.token)
+            .checked_div(self.token)
+            .unwrap_or_default();
+        *self = Self {
+            credit: new.capacity.saturating_sub(used),
+            ..new
+        };
     }
 
     /// Whether the bucket holds all it can at `now_ms`: one that does is
@@ -306,10 +340,12 @@ pub struct TransportLimits {
     pub dead_after: Duration,
     /// The link messages a peer may send on one session.
     pub control_in: Rate,
-    /// The published messages a peer may send on one session.
+    /// The published messages a peer may send on one session, at the
+    /// least: a session that carries topics with a budget may bring half as
+    /// much again as the budgets add up to (ADR 0074).
     pub data_in_frames: Rate,
     /// The bytes of the published messages a peer may send on one
-    /// session. A message of a kind this code does not know is counted
+    /// session, at the least, as above. A message of a kind this code does not know is counted
     /// here too.
     pub data_in_bytes: Rate,
     /// The requests of the recovery exchange a peer may send on one
@@ -717,6 +753,33 @@ mod tests {
         backoff_delay, Counters, QueueBound, Rate, TokenBucket, TransportLimits, TransportStats,
     };
     use crate::wire::MAX_FRAME_PAYLOAD;
+
+    // A bucket that becomes one of another rate has what a larger burst
+    // has more at once, and owes what it owed.
+    #[test]
+    fn a_bucket_takes_another_rate_and_keeps_what_was_used() {
+        let mut bucket = TokenBucket::new(Rate::per_second(10, 1), 0);
+        assert_eq!(bucket.take(7, 0), Ok(()));
+        bucket.become_of(Rate::per_second(20, 4), 0);
+        assert_eq!(bucket.wait(13, 0), 0);
+        assert_eq!(bucket.wait(14, 0), 250);
+        bucket.become_of(Rate::per_second(5, 1), 0);
+        assert_eq!(bucket.wait(1, 0), 1_000, "nothing is left of five");
+        // The same rate again changes nothing.
+        bucket.become_of(Rate::per_second(5, 1), 500);
+        assert_eq!(bucket.wait(1, 500), 500);
+    }
+
+    #[test]
+    fn a_wait_takes_nothing_and_a_drain_takes_what_there_is() {
+        let mut bucket = TokenBucket::new(Rate::per_second(10, 1), 0);
+        assert_eq!(bucket.wait(10, 0), 0);
+        assert_eq!(bucket.wait(10, 0), 0);
+        bucket.drain(4, 0);
+        assert_eq!(bucket.wait(7, 0), 1_000);
+        bucket.drain(100, 0);
+        assert_eq!(bucket.wait(1, 0), 1_000);
+    }
 
     // The defaults are the values the reference implementation runs with,
     // stated here a second time, and they are already effective.

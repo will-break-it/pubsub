@@ -73,6 +73,10 @@ pub enum DropCause {
     /// The acceptance allowance of the publisher's stream does not cover
     /// the message now.
     RateLimited,
+    /// The budget of the message's topic, over all its publishers, does
+    /// not cover the message now (ADR 0074). Before the signature, which
+    /// is then not checked, or after it.
+    TopicRateLimited,
     /// A link message reached a node in the prototype profile, which does
     /// not speak the link vocabulary.
     LinkVocabularyDisabled,
@@ -133,6 +137,7 @@ impl DropCause {
             Self::GapLimit => "gap_limit",
             Self::StreamLimit => "stream_limit",
             Self::RateLimited => "rate_limited",
+            Self::TopicRateLimited => "topic_rate_limited",
             Self::LinkVocabularyDisabled => "link_vocabulary_disabled",
             Self::PrototypeVocabularyDisabled => "prototype_vocabulary_disabled",
             Self::EmitterNotSender => "emitter_not_sender",
@@ -182,7 +187,7 @@ mod tests {
 
     /// Every cause, written out: a cause added to the enum is added here by
     /// the `match` below, which does not compile without it.
-    const ALL: [DropCause; 28] = [
+    const ALL: [DropCause; 29] = [
         DropCause::NotLinked,
         DropCause::TopicNotSubscribed,
         DropCause::TopicNotRegistered,
@@ -199,6 +204,7 @@ mod tests {
         DropCause::GapLimit,
         DropCause::StreamLimit,
         DropCause::RateLimited,
+        DropCause::TopicRateLimited,
         DropCause::LinkVocabularyDisabled,
         DropCause::PrototypeVocabularyDisabled,
         DropCause::EmitterNotSender,
@@ -233,18 +239,19 @@ mod tests {
             DropCause::GapLimit => 13,
             DropCause::StreamLimit => 14,
             DropCause::RateLimited => 15,
-            DropCause::LinkVocabularyDisabled => 16,
-            DropCause::PrototypeVocabularyDisabled => 17,
-            DropCause::EmitterNotSender => 18,
-            DropCause::SelfEmitter => 19,
-            DropCause::InvalidLinkSignature => 20,
-            DropCause::EpochMismatch => 21,
-            DropCause::NotParticipating => 22,
-            DropCause::RecoveryDisabled => 23,
-            DropCause::MalformedRequest => 24,
-            DropCause::ServeBudgetExhausted => 25,
-            DropCause::UnsolicitedResponse => 26,
-            DropCause::MalformedResponse => 27,
+            DropCause::TopicRateLimited => 16,
+            DropCause::LinkVocabularyDisabled => 17,
+            DropCause::PrototypeVocabularyDisabled => 18,
+            DropCause::EmitterNotSender => 19,
+            DropCause::SelfEmitter => 20,
+            DropCause::InvalidLinkSignature => 21,
+            DropCause::EpochMismatch => 22,
+            DropCause::NotParticipating => 23,
+            DropCause::RecoveryDisabled => 24,
+            DropCause::MalformedRequest => 25,
+            DropCause::ServeBudgetExhausted => 26,
+            DropCause::UnsolicitedResponse => 27,
+            DropCause::MalformedResponse => 28,
         }
     }
 

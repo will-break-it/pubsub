@@ -7,6 +7,7 @@
 //! can therefore say what no node would.
 
 mod backoff;
+mod flood;
 mod limits;
 mod room;
 
@@ -47,7 +48,7 @@ use crate::message::{
     ConnectionAction, LinkMessage, Message, MessagePayload, PlainLink, PlainMessage, PublisherId,
 };
 use crate::network::{
-    Inbound, Network, NetworkHandle, NetworkSender, PeerDirectory, SessionPolicy,
+    Inbound, Network, NetworkHandle, NetworkSender, PeerDirectory, SessionFlow, SessionPolicy,
 };
 use crate::peer::PeerId;
 use crate::profile::{CipProfile, DeploymentId, Profile};
@@ -299,6 +300,8 @@ impl PeerDirectory for Registry {
 struct Answers {
     admissible: Mutex<BTreeSet<PeerId>>,
     linked: Mutex<BTreeSet<PeerId>>,
+    /// What the topics of any session add up to.
+    flow: Mutex<Option<SessionFlow>>,
 }
 
 impl Answers {
@@ -339,6 +342,10 @@ impl SessionPolicy for Answers {
 
     fn linked(&self) -> BTreeSet<PeerId> {
         self.linked.lock().expect("not poisoned").clone()
+    }
+
+    fn session_flow(&self, _peer: &PeerId) -> Option<SessionFlow> {
+        *self.flow.lock().expect("not poisoned")
     }
 }
 
