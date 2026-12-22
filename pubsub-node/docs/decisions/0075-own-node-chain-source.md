@@ -16,8 +16,8 @@ wait for it equally long.
   takes it down stops the network: a node that cannot prepare its next
   epoch holds for one epoch, about six hours, and then stops. An indexer
   that lies can forge a snapshot.
-- **The request count.** At the default 5-second poll
-  a node makes at least 34,500 requests a day, by the review's count. Koios
+- **The request count.** At the default 5-second poll a
+  node makes at least 34,500 requests a day, by the review's count. Koios
   allows 5,000 a day without registration and 50,000 with a free account.
   A node without an account is cut off within hours, and an account serves
   one node only.
@@ -28,7 +28,7 @@ Calidus registrations to what has to be read.
 ## Decision
 
 1. **Now: poll once a minute on Cardano networks.** `poll_interval_ms`
-   becomes 60,000 in the example configuration: about 2,900 requests a day
+   defaults to 60,000 with an indexer: about 2,900 requests a day
    by the same count. A cutoff is final minutes after it passes and epochs
    are hours long, so nothing depends on polling faster, except that a
    revoked publisher is refused up to a minute later. The node counts its
