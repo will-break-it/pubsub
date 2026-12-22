@@ -606,8 +606,10 @@ with 30% of the nodes silent.
 
 **As built.** Table 2.
 
-**Feedback.** State the target by year and with downtime included, number the table so that a
-deployment can name the one it uses, and consider the table of ADR 0075.
+**Feedback.** State the target by year and with downtime included, and give the profile (picks,
+buckets and admission budgets) a number, so that a deployment can name the one it uses. Consider the
+table of ADR 0075. Its admission budget grows with the topic: with one budget for all sizes the
+honest requests that full nodes refuse take large topics over the target.
 
 ### 48. One class of member, priced by a deposit
 
@@ -625,7 +627,8 @@ free test ada needs one.
 
 **As built.** The contracts take an admission rule with an optional opening date.
 
-**Feedback.** Describe the phase, and require a fixed end on a public network (ADR 0078).
+**Feedback.** Describe the phase, and require a fixed end on a public network that is meant to open
+(ADR 0078).
 
 ## Decisions still open
 

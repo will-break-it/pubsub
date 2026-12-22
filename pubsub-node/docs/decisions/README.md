@@ -89,7 +89,7 @@ Proposed; [`../hardening-plan.md`](../hardening-plan.md) gives their order.
 | [0072](0072-slh-dsa-signing-mode-and-algorithm-ids.md) | SLH-DSA signing mode for authority keys, and pubsub's own algorithm ids | Proposed |
 | [0073](0073-node-post-quantum-root-key.md) | Node entries guarded by a post-quantum root key | Proposed |
 | [0074](0074-per-topic-flood-limits.md) | Per-topic flood limits, publisher shares and a priority lane (amends ADRs 0056 and 0058) | Proposed, built |
-| [0075](0075-sizing-profile-2-yearly-target.md) | Sizing profile 2: a yearly failure target, 12 picks and a wider link filter | Proposed |
+| [0075](0075-sizing-profile-2-yearly-target.md) | Sizing profile 2: a yearly failure target, 12 picks and a wider link filter (amends ADR 0049) | Proposed |
 | [0076](0076-stake-backed-core-membership.md) | Stake-backed core members, capped per operator, with an open edge (amends ADR 0046, would withdraw ADR 0047) | Proposed |
 | [0077](0077-own-node-chain-source.md) | Chain data from the operator's own Cardano node, indexers as backup (amends ADRs 0054 and 0063) | Proposed |
 | [0078](0078-control-keys-and-admission-phase.md) | Control keys: separate roles, outside signers, and an end to admission (amends ADR 0045) | Proposed |
