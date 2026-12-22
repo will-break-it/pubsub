@@ -1,8 +1,8 @@
-# ADR 0077: Paying operators by stake and observed service
+# ADR 0079: Paying operators by stake and observed service
 
 **Status**: Proposed (rules 1 to 5); Experimental (rule 6)
 **Date**: 2026-12-22
-**Feature**: hardening ([plan](../hardening-plan.md)); needs ADR 0074; keeps ADR 0046's "no slashing"
+**Feature**: hardening ([plan](../hardening-plan.md)); needs ADR 0076; keeps ADR 0046's "no slashing"
 **Source**: readiness review of 2026-12-22, "Paying operators"; the testnet proposal of 2026-12-14; `docs/incentive-model.md`
 
 ## Context
@@ -18,7 +18,7 @@ delivery depends on. A payout for each node pays for the attack.
 
 ## Decision
 
-1. **Pools are paid, not nodes.** Only core members (ADR 0074) are paid, one
+1. **Pools are paid, not nodes.** Only core members (ADR 0076) are paid, one
    share for a pool, in proportion to active stake up to a cap of 5% of a
    topic's payout. Splitting a pool earns nothing more. What the cap cuts
    off stays in the fund.
@@ -61,7 +61,7 @@ delivery depends on. A payout for each node pays for the attack.
    outside the protocol. This is safe because each is known by name.
 2. **Beside it**: rules 1 to 6 are computed off chain with worthless test
    ada, published every epoch, with a reward for whoever cheats them.
-3. **Mainnet**: rules 1 to 5 with a contract, once ADR 0074 is live, the
+3. **Mainnet**: rules 1 to 5 with a contract, once ADR 0076 is live, the
    contract is audited and at least one payer has committed.
 
 ## Consequences

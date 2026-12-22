@@ -6,7 +6,7 @@
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 11.1 to 11.5, 19 and 21; `design/epochs-chain.md` decisions D5 and D12 to D18, sections 2.5 to 2.7 and 7
 **Related**: ADR 0048 (the epoch as a slot schedule), ADR 0049 (the CIP's encodings), ADR 0050 (which 32 bytes are a node key), ADR 0053 (the beacon, the registration cutoff, `ChainError` and the ledger nonce source)
 
-> **Proposed amendment (2026-12-22).** ADR 0075 (Proposed) would add a source over the operator's own Cardano node and slow the polling of indexers.
+> **Proposed amendment (2026-12-22).** ADR 0077 (Proposed) would add a source over the operator's own Cardano node and slow the polling of indexers.
 
 ## Context
 

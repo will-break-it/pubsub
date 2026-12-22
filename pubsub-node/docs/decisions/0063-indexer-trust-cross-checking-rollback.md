@@ -5,7 +5,7 @@
 **Feature**: 018-cip-reference-node (work package WP38, which wires the ledger's epoch nonces, the cross-check of two indexers and the rules a deployment is held to; the deep rollback was built by WP17 and is hardened here)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 10.3, 11.7, 11.8, 11.9, 15.3 and 19; `design/epochs-chain.md` section 2.8 and appendix B (R-B2, R-B3); `specs/018-cip-reference-node/deviations.md`, WP38
 
-> **Proposed amendment (2026-12-22).** ADR 0075 (Proposed) would put the operator's own node before the indexers.
+> **Proposed amendment (2026-12-22).** ADR 0077 (Proposed) would put the operator's own node before the indexers.
 
 ## Context
 

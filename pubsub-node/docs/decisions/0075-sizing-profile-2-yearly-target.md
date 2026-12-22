@@ -1,4 +1,4 @@
-# ADR 0073: Sizing profile 2: a yearly failure target, 12 picks and a wider link filter
+# ADR 0075: Sizing profile 2: a yearly failure target, 12 picks and a wider link filter
 
 **Status**: Proposed
 **Date**: 2026-12-22
@@ -89,7 +89,7 @@ measured each row's floor and the 2,877 point.
   about 18, and at most 44 where it was 34. Traffic grows with it.
 - Halving *B* lets each hostile identity reach twice as many targets. An
   attack on one chosen node gets cheaper by about that factor. Stake-backed
-  membership (ADR 0074) is what pays for this; the two belong together.
+  membership (ADR 0076) is what pays for this; the two belong together.
 - A testnet of up to 40 nodes behaves the same under both tables: the
   filter is off. The number should still be in the parameter output from the
   first deployment, since adding a field later means deploying again.

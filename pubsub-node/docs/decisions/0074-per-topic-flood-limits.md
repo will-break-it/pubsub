@@ -1,4 +1,4 @@
-# ADR 0072: Per-topic flood limits, publisher shares and a priority lane
+# ADR 0074: Per-topic flood limits, publisher shares and a priority lane
 
 **Status**: Proposed
 **Date**: 2026-12-22
@@ -101,5 +101,5 @@ but breaks no rule.
   multiplies sockets and handshakes and leaves the flood unbounded.
 - **Dropping frames in the reader**: the bytes have already used the link,
   and the receiver cannot tell an honest forwarder from the source.
-- **Limits by stake or fee**: useful later for open topics (ADR 0074);
+- **Limits by stake or fee**: useful later for open topics (ADR 0076);
   they are not needed to protect other topics.

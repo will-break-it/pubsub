@@ -1,4 +1,4 @@
-# ADR 0076: Control keys: separate roles, outside signers, and an end to admission
+# ADR 0078: Control keys: separate roles, outside signers, and an end to admission
 
 **Status**: Proposed
 **Date**: 2026-12-22
@@ -17,7 +17,7 @@ A deployment has two standing powers.
   changed: a lost or stolen key is answered only by a new deployment.
 
 The testnet proposal gives both to the same two-of-three team keys. Two
-stolen keys would then decide who is in the network. With ADR 0074 the
+stolen keys would then decide who is in the network. With ADR 0076 the
 parameter authority also gains the membership policy.
 
 ## Decision
@@ -33,7 +33,7 @@ parameter authority also gains the membership policy.
 3. **Admission ends on a date.** `opens_at` is always a time, never
    `Never`, except on a testnet that is announced as closed. On mainnet it
    is at most twelve months after launch. No key can move it.
-4. **Mainnet does not open on the deposit alone.** ADR 0074 has to be live
+4. **Mainnet does not open on the deposit alone.** ADR 0076 has to be live
    before `opens_at`.
 5. **A hand-over is announced.** The authority names its successor, and the
    change takes effect after `min_notice`. Until then the old authority may

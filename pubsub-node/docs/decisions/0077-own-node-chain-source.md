@@ -1,4 +1,4 @@
-# ADR 0075: Chain data from the operator's own Cardano node, indexers as backup
+# ADR 0077: Chain data from the operator's own Cardano node, indexers as backup
 
 **Status**: Proposed
 **Date**: 2026-12-22
@@ -22,7 +22,7 @@ wait for it equally long.
   A node without an account is cut off within hours, and an account serves
   one node only.
 
-A stake pool operator already runs a Cardano node. ADR 0074 adds stake and
+A stake pool operator already runs a Cardano node. ADR 0076 adds stake and
 Calidus registrations to what has to be read.
 
 ## Decision
@@ -48,7 +48,7 @@ Calidus registrations to what has to be read.
    and a difference is an alarm in the status, not a halt.
 5. **When the own node is away**, the node goes on with the indexers only if
    two are configured and agree. With one it holds, as today.
-6. **Core members (ADR 0074) are expected to use their own node.** Nobody
+6. **Core members (ADR 0076) are expected to use their own node.** Nobody
    can check this from outside, so it is a rule of the operator guide.
 
 ## To settle before building

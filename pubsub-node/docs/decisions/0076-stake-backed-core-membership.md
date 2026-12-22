@@ -1,4 +1,4 @@
-# ADR 0074: Stake-backed core members, capped per operator, with an open edge
+# ADR 0076: Stake-backed core members, capped per operator, with an open edge
 
 **Status**: Proposed
 **Date**: 2026-12-22
@@ -54,14 +54,14 @@ A Plutus script cannot read a pool's stake. Nodes can, from the ledger.
    list says so. The list can only join groups: at worst it brings an
    operator down to the cap, and it cannot shut one out.
 6. **Links.** A core node picks 12 core nodes; the filter and the table of
-   ADR 0073 count core members only. An edge node picks 12 core nodes under
+   ADR 0075 count core members only. An edge node picks 12 core nodes under
    a filter of its own domain. A core node serves edge nodes from a separate
    budget, `edge_admissions` (64 by default). Edge nodes do not link with
    each other and forward nothing. Nothing an edge node does can use up a
    place meant for the core.
 7. **Where the policy lives.** `stake_floor`, the cap and the group list are
    in a *membership policy output* with its own token, under the parameter
-   authority (ADR 0076). A change is announced at least one ledger epoch
+   authority (ADR 0078). A change is announced at least one ledger epoch
    ahead.
 8. **The fee of ADR 0047 is not built.** It charges honest operators and
    does not change the attacker's ratio.
@@ -94,7 +94,7 @@ and makes a share of the core cheaper:
 - A topic needs core members. One with none does not run, and the node says
   so. Application topics therefore need pools that agree to carry them.
 - The node reads two more things from the chain: stake by pool and Calidus
-  registrations (ADR 0075). The snapshot digest covers both.
+  registrations (ADR 0077). The snapshot digest covers both.
 - The node entry's layout changes, which means a new deployment.
 - The CIP has one kind of member. This changes it (feedback item 46).
 

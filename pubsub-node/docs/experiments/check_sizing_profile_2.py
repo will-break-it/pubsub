@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the bucket table proposed by ADR 0073 (sizing profile 2).
+"""Check the bucket table proposed by ADR 0075 (sizing profile 2).
 
     python3 -B pubsub-node/docs/experiments/check_sizing_profile_2.py
 

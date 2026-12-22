@@ -5,7 +5,7 @@
 **Feature**: 018-cip-reference-node (work package WP08; the acceptance point, the tracker and persistence are built under this record by WP09, WP31 and WP35, and WP26 added the node's own numbering of its streams)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 3.2, 14.1 to 14.4, 14.10, 17 and 19; `design/recovery.md` decisions R1 to R8 and R15 to R17, sections 2.2 to 2.5
 
-> **Proposed amendment (2026-12-22).** ADR 0072 (Proposed) would add an allowance for each topic beside the one for each stream.
+> **Proposed amendment (2026-12-22).** ADR 0074 (Proposed) would add an allowance for each topic beside the one for each stream.
 
 ## Context
 

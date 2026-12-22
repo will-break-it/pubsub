@@ -9,8 +9,8 @@ places differs from the design it was built from; those places cite the deviatio
 (`analysis.md`, `Fnnn`) and the decision records (`docs/decisions/`, ADR 0049 to 0066).
 
 Items 1 to 35 follow the list of DESIGN section 20 in its order. Items 36 to 43 were found later.
-Items 44 to 47 come from the readiness review of 2026-12-22 and rest on Proposed records (ADR 0072 to
-0076); nothing in them is built.
+Items 44 to 47 come from the readiness review of 2026-12-22 and rest on Proposed records (ADR 0074 to
+0078); nothing in them is built.
 The last section lists the decisions that are still open.
 
 ## Items from the design
@@ -557,7 +557,7 @@ sessions are held up.
 **As built.** A limit for each publisher and for each session, none for a topic.
 
 **Feedback.** Require a budget for each topic at acceptance, and state that full coverage is claimed
-only for topics within it (ADR 0072).
+only for topics within it (ADR 0074).
 
 ### 45. The failure target is stated per epoch, without downtime
 
@@ -568,7 +568,7 @@ with 30% of the nodes silent.
 **As built.** Table 2.
 
 **Feedback.** State the target by year and with downtime included, number the table so that a
-deployment can name the one it uses, and consider the table of ADR 0073.
+deployment can name the one it uses, and consider the table of ADR 0075.
 
 ### 46. One class of member, priced by a deposit
 
@@ -577,7 +577,7 @@ node. No deposit makes the assumed share of hostile nodes expensive relative to 
 
 **As built.** One class of member, by deposit.
 
-**Feedback.** Consider a core of members backed by stake and an edge open to all (ADR 0074).
+**Feedback.** Consider a core of members backed by stake and an edge open to all (ADR 0076).
 
 ### 47. Who admits nodes, and until when
 
@@ -586,7 +586,7 @@ free test ada needs one.
 
 **As built.** The contracts take an admission rule with an optional opening date.
 
-**Feedback.** Describe the phase, and require a fixed end on a public network (ADR 0076).
+**Feedback.** Describe the phase, and require a fixed end on a public network (ADR 0078).
 
 ## Decisions still open
 

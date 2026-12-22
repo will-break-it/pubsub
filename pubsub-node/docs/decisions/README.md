@@ -11,9 +11,9 @@ its package.
 Numbers 0067 to 0071 belong to feature 019 (post-quantum authority) and are Proposed until its
 work packages in `specs/019-post-quantum-authority/plan.md` build them.
 
-Numbers 0072 to 0077 are the hardening decisions of the readiness review of 2026-12-22. All are
-Proposed; [`../hardening-plan.md`](../hardening-plan.md) gives their order. PR 6 uses 0067 and 0068
-for two other records, which need new numbers when the branches are brought together.
+Numbers 0074 to 0079 are the hardening decisions of the readiness review of 2026-12-22. All are
+Proposed; [`../hardening-plan.md`](../hardening-plan.md) gives their order. When PR 6 is
+merged into PR 7, its records keep 0067 and 0068 and those of feature 019 move to 0069 to 0073.
 
 | No. | Decision | Status |
 | --- | --- | --- |
@@ -86,9 +86,9 @@ for two other records, which need new numbers when the branches are brought toge
 | [0069](0069-quorum-topics.md) | Quorum topics: k separate SLH-DSA members instead of threshold signatures | Proposed |
 | [0070](0070-slh-dsa-signing-mode-and-algorithm-ids.md) | SLH-DSA signing mode for authority keys, and pubsub's own algorithm ids | Proposed |
 | [0071](0071-node-post-quantum-root-key.md) | Node entries guarded by a post-quantum root key | Proposed |
-| [0072](0072-per-topic-flood-limits.md) | Per-topic flood limits, publisher shares and a priority lane (amends ADRs 0056 and 0058) | Proposed |
-| [0073](0073-sizing-profile-2-yearly-target.md) | Sizing profile 2: a yearly failure target, 12 picks and a wider link filter | Proposed |
-| [0074](0074-stake-backed-core-membership.md) | Stake-backed core members, capped per operator, with an open edge (amends ADR 0046, would withdraw ADR 0047) | Proposed |
-| [0075](0075-own-node-chain-source.md) | Chain data from the operator's own Cardano node, indexers as backup (amends ADRs 0054 and 0063) | Proposed |
-| [0076](0076-control-keys-and-admission-phase.md) | Control keys: separate roles, outside signers, and an end to admission (amends ADR 0045) | Proposed |
-| [0077](0077-operator-payouts.md) | Paying operators by stake and observed service | Proposed |
+| [0074](0074-per-topic-flood-limits.md) | Per-topic flood limits, publisher shares and a priority lane (amends ADRs 0056 and 0058) | Proposed |
+| [0075](0075-sizing-profile-2-yearly-target.md) | Sizing profile 2: a yearly failure target, 12 picks and a wider link filter | Proposed |
+| [0076](0076-stake-backed-core-membership.md) | Stake-backed core members, capped per operator, with an open edge (amends ADR 0046, would withdraw ADR 0047) | Proposed |
+| [0077](0077-own-node-chain-source.md) | Chain data from the operator's own Cardano node, indexers as backup (amends ADRs 0054 and 0063) | Proposed |
+| [0078](0078-control-keys-and-admission-phase.md) | Control keys: separate roles, outside signers, and an end to admission (amends ADR 0045) | Proposed |
+| [0079](0079-operator-payouts.md) | Paying operators by stake and observed service | Proposed |
