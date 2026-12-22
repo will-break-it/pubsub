@@ -9,6 +9,8 @@ places differs from the design it was built from; those places cite the deviatio
 (`analysis.md`, `Fnnn`) and the decision records (`docs/decisions/`, ADR 0049 to 0066).
 
 Items 1 to 35 follow the list of DESIGN section 20 in its order. Items 36 to 43 were found later.
+Items 44 to 47 come from the readiness review of 2026-12-22 and rest on Proposed records (ADR 0072 to
+0076); nothing in them is built.
 The last section lists the decisions that are still open.
 
 ## Items from the design
@@ -545,6 +547,46 @@ possible: a frozen node takes no tip view (W43-6; F-D6).
 
 **Feedback.** A CIP change for frozen mode needs this analysis, and a statement of which guarantees
 are suspended during a freeze.
+
+### 44. No limit on a topic's total traffic
+
+**Gap.** The CIP leaves rate limits open (item 25). A limit for each publisher does not bound a topic:
+many registered publishers together can fill the sessions of honest nodes, and other topics on those
+sessions are held up.
+
+**As built.** A limit for each publisher and for each session, none for a topic.
+
+**Feedback.** Require a budget for each topic at acceptance, and state that full coverage is claimed
+only for topics within it (ADR 0072).
+
+### 45. The failure target is stated per epoch, without downtime
+
+**Gap.** 10^-4 an epoch is about 14% a year at four epochs a day, and Table 2 assumes no honest node is
+offline. At 2,877 members, just above the step to 128 buckets, the coverage law gives about 61% a year
+with 30% of the nodes silent.
+
+**As built.** Table 2.
+
+**Feedback.** State the target by year and with downtime included, number the table so that a
+deployment can name the one it uses, and consider the table of ADR 0073.
+
+### 46. One class of member, priced by a deposit
+
+**Gap.** The deposit is the whole of the Sybil resistance, and an attacker pays the same as an honest
+node. No deposit makes the assumed share of hostile nodes expensive relative to the honest ones.
+
+**As built.** One class of member, by deposit.
+
+**Feedback.** Consider a core of members backed by stake and an edge open to all (ADR 0074).
+
+### 47. Who admits nodes, and until when
+
+**Gap.** The CIP does not describe a phase in which registration needs approval, though a testnet with
+free test ada needs one.
+
+**As built.** The contracts take an admission rule with an optional opening date.
+
+**Feedback.** Describe the phase, and require a fixed end on a public network (ADR 0076).
 
 ## Decisions still open
 

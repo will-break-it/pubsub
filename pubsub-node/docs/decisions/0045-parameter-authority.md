@@ -5,6 +5,8 @@
 **Feature**: the on-chain parameter output (deployment record), CIP-0201
 "Remaining design choices — Authority over the parameter output".
 
+> **Proposed amendment (2026-12-22).** ADR 0076 (Proposed) would split the control keys into two roles and announce a hand-over before it takes effect.
+
 ## Context
 
 The parameter output is the one shared record whose value every node reads and
