@@ -58,6 +58,8 @@ fn registration(n: u8, topic: [u8; 32]) -> NodeDatum {
     let signer = Ed25519Signer::from_seed(&[n; 32]);
     NodeDatum {
         node_id: signer.public_key_bytes(),
+        pq_root: None,
+        seq: 0,
         operator: Credential::Key(OPERATOR),
         topics: BTreeSet::from([topic]),
         endpoints: Vec::new(),
@@ -84,7 +86,10 @@ fn genesis() -> MemoryTx {
                 2,
                 encode_topic(&TopicDatum {
                     topic_id: topic,
-                    owner: Credential::Key([0x0e; 28]),
+                    authority: pubsub_node::chain::TopicAuthority::of(Credential::Key([0x0e; 28])),
+                    quorum: 1,
+                    pending: None,
+                    seq: 0,
                     policy: DatumPolicy::Open,
                     retention: 3,
                     state: TopicEntryState::Live,

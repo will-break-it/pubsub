@@ -112,3 +112,13 @@ registry's payment credential and the policy id of its tokens.
   neither.
 - *A token per registry with the identifier in the datum only*: the token
   would then not say which entry it marks, and C2 could not count by it.
+
+## Addendum (2026-12-22): with the post-quantum contracts
+
+The guards and `ReclaimNode`/`ReclaimTopic` carry over to the post-quantum
+validators of spec 019, where the two reclaims are event kinds 4 (node) and
+7 (topic) for a post-quantum authority. One more lock-up is closed: an
+output at a registry that holds no token of the registry and whose datum is
+missing or is no registration may be spent by anyone, as nobody can claim
+it otherwise. The reader's token rule replaced the node's own
+`deployment.creation_guard` switch, which is gone.

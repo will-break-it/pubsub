@@ -2354,20 +2354,27 @@ fn registration(n: u8, operator: Hash28, topic: [u8; 32]) -> NodeDatum {
     let signer = Ed25519Signer::from_seed(&[n; 32]);
     NodeDatum {
         node_id: signer.public_key_bytes(),
+        pq_root: None,
+        seq: 0,
         operator: Credential::Key(operator),
         topics: BTreeSet::from([topic]),
         endpoints: Vec::new(),
         deposit: DEPOSIT,
         registered_epoch: EpochIndex::new(3),
         state: NodeEntryState::Active,
-        proof: registration::sign_proof(&signer, &operator).expect("an Ed25519 signer"),
+        // Version 2: the deployment has a parameter token (ADR 0073).
+        proof: registration::sign_proof_v2(&signer, &PARAMETER_SCRIPT, &operator, None)
+            .expect("an Ed25519 signer"),
     }
 }
 
 fn topic(id: [u8; 32], policy: DatumPolicy) -> TopicDatum {
     TopicDatum {
         topic_id: id,
-        owner: Credential::Key([0x0e; 28]),
+        authority: pubsub_node::chain::TopicAuthority::of(Credential::Key([0x0e; 28])),
+        quorum: 1,
+        pending: None,
+        seq: 0,
         policy,
         retention: 3,
         state: TopicEntryState::Live,

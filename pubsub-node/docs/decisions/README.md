@@ -9,6 +9,9 @@ the work packages named in `specs/018-cip-reference-node/design/PLAN.md`; each i
 its package. Records 0067 and 0068 belong to the on-chain contracts (`contracts/`) and the
 reader's side of them.
 
+Numbers 0067 to 0071 belong to feature 019 (post-quantum authority) and are Proposed until its
+work packages in `specs/019-post-quantum-authority/plan.md` build them.
+
 | No. | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-async-runtime-tokio.md) | Async runtime — tokio | Accepted |
@@ -77,3 +80,8 @@ reader's side of them.
 | [0066](0066-frozen-snapshot-mode.md) | Frozen-snapshot mode | Accepted |
 | [0067](0067-script-credentials-authorise-by-withdrawal.md) | Script credentials authorise by a zero withdrawal only (refines ADR 0045) | Accepted |
 | [0068](0068-registry-creation-guards-and-entry-tokens.md) | Creation guards for both registries, with an entry token per entry | Accepted |
+| [0069](0069-post-quantum-authority-events-verified-by-nodes.md) | Post-quantum authority as signed events that every node verifies | Proposed |
+| [0070](0070-registry-validators-without-cryptography.md) | Registry validators without cryptography; signatures checked by verifier scripts | Proposed |
+| [0071](0071-quorum-topics.md) | Quorum topics: k separate SLH-DSA members instead of threshold signatures | Proposed |
+| [0072](0072-slh-dsa-signing-mode-and-algorithm-ids.md) | SLH-DSA signing mode for authority keys, and pubsub's own algorithm ids | Proposed |
+| [0073](0073-node-post-quantum-root-key.md) | Node entries guarded by a post-quantum root key | Proposed |

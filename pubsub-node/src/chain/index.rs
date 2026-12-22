@@ -84,7 +84,7 @@ use std::sync::Arc;
 
 use super::datum::{
     decode_node, decode_parameters, decode_topic, BeaconSource, Credential, DatumPolicy, NodeDatum,
-    NodeEntryState, ParametersDatum, TopicDatum,
+    NodeEntryState, ParametersDatum, TopicAuthority, TopicDatum,
 };
 use super::types::{ChainTx, Hash28, OutputRef, Token, TxOutput, TxPosition};
 use crate::cip::{registration, topic_id};
@@ -108,12 +108,24 @@ pub struct DeploymentConfig {
 /// They are a trait so that the index can be tested apart from them.
 pub trait RegistryRules: Send + Sync {
     /// Whether `proof` is a signature by the node identity key `node_id`
-    /// that binds it to `operator`.
-    fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool;
+    /// that binds it to `operator`: of version 2, binding it also to the
+    /// deployment `deployment` (the parameter script's hash) and to the
+    /// post-quantum root `root`, when `deployment` is given, and of the
+    /// CIP's version 1 when it is not.
+    fn proof_valid(
+        &self,
+        deployment: Option<&Hash28>,
+        node_id: &[u8; 32],
+        operator: &Credential,
+        root: Option<&[u8; 32]>,
+        proof: &[u8; 64],
+    ) -> bool;
 
     /// The identifier of a topic created by a transaction whose first
-    /// input, in the CIP's order, is `first_input`.
-    fn topic_id(&self, first_input: &OutputRef) -> [u8; 32];
+    /// input, in the CIP's order, is `first_input`, under `authority`: the
+    /// version 2 derivation for a post-quantum authority, which binds it,
+    /// and the CIP's for a classical one.
+    fn topic_id(&self, first_input: &OutputRef, authority: &TopicAuthority) -> [u8; 32];
 }
 
 /// The checks as the CIP states them: the registration proof is an Ed25519
@@ -124,13 +136,35 @@ pub trait RegistryRules: Send + Sync {
 pub struct CipRules;
 
 impl RegistryRules for CipRules {
-    fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool {
+    fn proof_valid(
+        &self,
+        deployment: Option<&Hash28>,
+        node_id: &[u8; 32],
+        operator: &Credential,
+        root: Option<&[u8; 32]>,
+        proof: &[u8; 64],
+    ) -> bool {
         let (Credential::Key(hash) | Credential::Script(hash)) = operator;
-        registration::verify_proof(&Ed25519Verifier, node_id, hash, proof)
+        match deployment {
+            Some(deployment) => registration::verify_proof_v2(
+                &Ed25519Verifier,
+                deployment,
+                node_id,
+                hash,
+                root,
+                proof,
+            ),
+            None => registration::verify_proof(&Ed25519Verifier, node_id, hash, proof),
+        }
     }
 
-    fn topic_id(&self, first_input: &OutputRef) -> [u8; 32] {
-        topic_id::derive(first_input)
+    fn topic_id(&self, first_input: &OutputRef, authority: &TopicAuthority) -> [u8; 32] {
+        match authority {
+            TopicAuthority::PostQuantum { .. } => {
+                topic_id::derive_v2(first_input, &authority.hash())
+            }
+            TopicAuthority::Key(_) | TopicAuthority::Script(_) => topic_id::derive(first_input),
+        }
     }
 }
 
@@ -644,9 +678,13 @@ impl RegistryIndex {
             && registered_active
             && output.lovelace >= deposit
             && datum.deposit >= deposit
-            && self
-                .rules
-                .proof_valid(&datum.node_id, &datum.operator, &datum.proof);
+            && self.rules.proof_valid(
+                self.entry_tokens().then_some(&self.config.parameter_script),
+                &datum.node_id,
+                &datum.operator,
+                datum.pq_root.as_ref().map(|root| &root.key),
+                &datum.proof,
+            );
 
         self.replace(&reference);
         if valid {
@@ -696,11 +734,9 @@ impl RegistryIndex {
         let root = if let Some(line) = spent.topics.get(&datum.topic_id) {
             line.precedence.0
         } else {
-            let derived = tx
-                .inputs
-                .iter()
-                .min()
-                .is_some_and(|first| self.rules.topic_id(first) == datum.topic_id);
+            let derived = tx.inputs.iter().min().is_some_and(|first| {
+                self.rules.topic_id(first, &datum.authority) == datum.topic_id
+            });
             if !derived {
                 return false;
             }
@@ -779,10 +815,10 @@ mod tests {
         decode_node, decode_parameters, decode_topic, encode_node, encode_parameters, encode_topic,
         Authority, BeaconSource, ChainSource, ChainTx, ClockAnchor, Credential, DatumPolicy,
         Hash28, MemoryChain, MemoryOutput, MemoryTx, NetworkKind, NodeDatum, NodeEntryState,
-        OutputRef, ParametersDatum, PendingChange, Slot, Token, TopicDatum, TopicEntryState,
-        TxOutput, TxPosition,
+        OutputRef, ParametersDatum, PendingChange, Slot, Token, TopicAuthority, TopicDatum,
+        TopicEntryState, TxOutput, TxPosition,
     };
-    use crate::cip::registration::{sign_proof, verify_proof};
+    use crate::cip::registration::{sign_proof, sign_proof_v2, verify_proof};
     use crate::cip::topic_id;
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
     use crate::epoch::EpochIndex;
@@ -838,12 +874,25 @@ mod tests {
         sign_proof(&signer(n), operator).expect("an Ed25519 signer")
     }
 
+    /// The registration of node `n` under `operator` on a deployment with
+    /// entry tokens: its proof is of version 2, for the deployment `PARAMS`
+    /// and no root.
+    fn registration_v2(n: u8, operator: Credential) -> NodeDatum {
+        let (Credential::Key(hash) | Credential::Script(hash)) = operator;
+        NodeDatum {
+            proof: sign_proof_v2(&signer(n), &PARAMS, &hash, None).expect("an Ed25519 signer"),
+            ..registration(n, operator)
+        }
+    }
+
     /// The registration of node `n` under `operator`, with its proof and
     /// the deposit.
     fn registration(n: u8, operator: Credential) -> NodeDatum {
         let (Credential::Key(hash) | Credential::Script(hash)) = operator;
         NodeDatum {
             node_id: key(n),
+            pq_root: None,
+            seq: 0,
             operator,
             topics: BTreeSet::from([[0x71; 32]]),
             endpoints: Vec::new(),
@@ -857,7 +906,10 @@ mod tests {
     fn topic(id: [u8; 32], policy: DatumPolicy) -> TopicDatum {
         TopicDatum {
             topic_id: id,
-            owner: Credential::Key([0x0e; 28]),
+            authority: crate::chain::TopicAuthority::of(Credential::Key([0x0e; 28])),
+            quorum: 1,
+            pending: None,
+            seq: 0,
             policy,
             retention: 3,
             state: TopicEntryState::Live,
@@ -1985,7 +2037,10 @@ mod tests {
                 .expect("the vector is hexadecimal")
                 .try_into()
                 .expect("32 bytes");
-        assert_eq!(CipRules.topic_id(&seed), id);
+        assert_eq!(
+            CipRules.topic_id(&seed, &crate::chain::TopicAuthority::Key([0; 28])),
+            id
+        );
 
         let mut reader = Reader::deployed();
         let entry = topic(id, restricted(&[7]));
@@ -1993,6 +2048,47 @@ mod tests {
         assert_eq!(reader.view().topics, BTreeMap::from([(id, entry)]));
         assert!(reader.view().nodes.is_empty());
         assert_eq!(applied.policies, [(id, Some(restricted(&[7])))]);
+    }
+
+    // ---- version 2 identifiers (feature 019) ----
+
+    fn pq_authority() -> TopicAuthority {
+        TopicAuthority::PostQuantum {
+            signing: [0x5a; 32],
+            recovery: Some([0x5b; 32]),
+            cosigner: None,
+            verifier: [0x5c; 28],
+        }
+    }
+
+    #[test]
+    fn a_post_quantum_topic_needs_the_identifier_that_binds_its_authority() {
+        let seed = r(1, 0);
+        let v2 = topic_id::derive_v2(&seed, &pq_authority().hash());
+        let mut reader = Reader::deployed();
+        let mut entry = topic(v2, restricted(&[7]));
+        entry.authority = pq_authority();
+        reader.apply(tx(1).spends_ref(seed).topic(&entry));
+        assert_eq!(reader.topic(v2), Some(entry));
+
+        // The version 1 identifier of the same seed names no post-quantum
+        // topic: anyone could have created it in the authority's name.
+        let mut reader = Reader::deployed();
+        let mut entry = topic(derived(seed), restricted(&[7]));
+        entry.authority = pq_authority();
+        reader.apply(tx(1).spends_ref(seed).topic(&entry));
+        assert!(reader.view().topics.is_empty());
+
+        // Nor does the identifier of another authority.
+        let mut other = pq_authority();
+        if let TopicAuthority::PostQuantum { signing, .. } = &mut other {
+            *signing = [0x5d; 32];
+        }
+        let mut reader = Reader::deployed();
+        let mut entry = topic(topic_id::derive_v2(&seed, &other.hash()), restricted(&[7]));
+        entry.authority = pq_authority();
+        reader.apply(tx(1).spends_ref(seed).topic(&entry));
+        assert!(reader.view().topics.is_empty());
     }
 
     #[test]
@@ -2385,7 +2481,7 @@ mod tests {
     /// the registry mints only through its script. Every other rule holds.
     #[test]
     fn with_entry_tokens_a_registration_needs_its_own_token() {
-        let entry = registration(1, Credential::Key(ALICE));
+        let entry = registration_v2(1, Credential::Key(ALICE));
         let refused: Vec<(&str, Vec<Token>)> = vec![
             ("no token", vec![]),
             ("the token of another key", vec![token(NODES, &key(2), 1)]),
@@ -2466,11 +2562,11 @@ mod tests {
     /// it is judged as one, and is the entry.
     #[test]
     fn with_entry_tokens_an_output_without_a_token_hands_nothing_on() {
-        let mut stray = registration(1, Credential::Key(ALICE));
+        let mut stray = registration_v2(1, Credential::Key(ALICE));
         stray.state = NodeEntryState::Withdrawing {
             claimable_from: EpochIndex::new(9),
         };
-        let entry = registration(1, Credential::Key(ALICE));
+        let entry = registration_v2(1, Credential::Key(ALICE));
 
         let mut reader = guarded();
         reader.apply(tx(1).signed_by(ALICE).with(node_output(&stray, vec![])));
@@ -2496,8 +2592,8 @@ mod tests {
     /// own does not take its place.
     #[test]
     fn with_entry_tokens_a_continuation_keeps_its_place() {
-        let first = registration(1, Credential::Key(ALICE));
-        let mut second = registration(1, Credential::Key(ALICE));
+        let first = registration_v2(1, Credential::Key(ALICE));
+        let mut second = registration_v2(1, Credential::Key(ALICE));
         second.topics = BTreeSet::from([[0x72; 32]]);
         let mut moved = first.clone();
         moved.topics = BTreeSet::from([[0x73; 32]]);
@@ -3057,6 +3153,8 @@ mod tests {
                     let (Credential::Key(hash) | Credential::Script(hash)) = operator;
                     let datum = NodeDatum {
                         node_id,
+                        pq_root: None,
+                        seq: 0,
                         operator,
                         topics: BTreeSet::from([[0x71; 32]]),
                         endpoints: Vec::new(),

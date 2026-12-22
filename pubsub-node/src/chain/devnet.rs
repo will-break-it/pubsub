@@ -4129,11 +4129,18 @@ mod tests {
     struct Rules;
 
     impl RegistryRules for Rules {
-        fn proof_valid(&self, _: &[u8; 32], _: &Credential, proof: &[u8; 64]) -> bool {
+        fn proof_valid(
+            &self,
+            _: Option<&Hash28>,
+            _: &[u8; 32],
+            _: &Credential,
+            _: Option<&[u8; 32]>,
+            proof: &[u8; 64],
+        ) -> bool {
             proof[0] == 1
         }
 
-        fn topic_id(&self, first_input: &OutputRef) -> [u8; 32] {
+        fn topic_id(&self, first_input: &OutputRef, _: &crate::chain::TopicAuthority) -> [u8; 32] {
             topic_id::derive(first_input)
         }
     }
@@ -4352,6 +4359,8 @@ mod tests {
                 Out::Node { key, proven, held } => {
                     let datum = NodeDatum {
                         node_id: [key; 32],
+                        pq_root: None,
+                        seq: 0,
                         operator: Credential::Key(ALICE),
                         topics: BTreeSet::from([[0x71; 32]]),
                         endpoints: Vec::new(),
@@ -4372,7 +4381,10 @@ mod tests {
                             Some(first) if derived => topic_id::derive(&first),
                             _ => [0x7b; 32],
                         },
-                        owner: Credential::Key([0x0e; 28]),
+                        authority: crate::chain::TopicAuthority::Key([0x0e; 28]),
+                        quorum: 1,
+                        pending: None,
+                        seq: 0,
                         policy: if restricted {
                             DatumPolicy::restricted_ed25519([[7; 32]])
                         } else {

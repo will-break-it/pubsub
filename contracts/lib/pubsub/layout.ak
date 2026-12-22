@@ -4,14 +4,23 @@
 //// reference implementation reads (C1).
 
 use aiken/collection/list
+use aiken/crypto.{blake2b_224}
 use aiken/primitive/bytearray
 use cardano/address.{Credential, Script, VerificationKey}
 use pubsub/types.{
-  Active, Authorised, Beacon, Change, Deterministic, Ending, Endpoint, Host,
-  HostName, Immutable, Ipv4, Ipv6, LedgerEpochNonce, Live, NoChange,
-  NodeRegistration, Open, Parameters, PublisherEntry, Restricted,
+  Active, Authorised, Authority, Beacon, Change, Deterministic, Ending, Endpoint,
+  Host, HostName, Immutable, Ipv4, Ipv6, KeyAuthority, LedgerEpochNonce, Live,
+  NoChange, NoCosigner, NoPqKey, NoProposal, NoRoot, NodeRegistration, Open,
+  Parameters, PqAuthority, PqKey, PqRoot, Proposed, PublicationPolicy,
+  PublisherEntry, Restricted, Root, ScriptAuthority, SomeCosigner, SomePqKey,
   TopicRegistration, Withdrawing,
 }
+
+/// pubsub's algorithm ids (DESIGN, "Signature scheme and algorithm ids"):
+/// 0 is Ed25519, 4 is CIP-0206's SLH-DSA-SHA2-128s.
+pub const alg_ed25519 = 0
+
+pub const alg_slh_dsa_sha2_128s = 4
 
 /// 2^64: every integer of a datum is below it.
 pub const word = 18446744073709551616
@@ -127,25 +136,135 @@ pub fn node(n: NodeRegistration) -> Bool {
       Withdrawing { claimable_from } -> unsigned(claimable_from)
     },
     bytes_of(n.proof, 64),
+    root(n.pq_root),
+    unsigned(n.seq),
   }
 }
 
-pub fn publisher_entry(e: PublisherEntry) -> Bool {
-  unsigned(e.alg_id)
+/// A post-quantum authority or root key: SLH-DSA-SHA2-128s, 32 bytes.
+pub fn pq_key(k: PqKey) -> Bool {
+  k.alg_id == alg_slh_dsa_sha2_128s && bytes_of(k.key, 32)
 }
 
+pub fn root(r: PqRoot) -> Bool {
+  when r is {
+    NoRoot -> True
+    Root { root: k, recovery, verifier } -> and {
+        pq_key(k),
+        when recovery is {
+          NoPqKey -> True
+          SomePqKey { pq_key: r } -> pq_key(r) && r.key != k.key
+        },
+        bytes_of(verifier, 28),
+      }
+  }
+}
+
+pub fn authority(a: Authority) -> Bool {
+  when a is {
+    KeyAuthority { key_hash } -> bytes_of(key_hash, 28)
+    ScriptAuthority { script_hash } -> bytes_of(script_hash, 28)
+    PqAuthority { signing, recovery, cosigner, verifier } -> and {
+        pq_key(signing),
+        when recovery is {
+          NoPqKey -> True
+          SomePqKey { pq_key: k } -> pq_key(k)
+        },
+        when cosigner is {
+          NoCosigner -> True
+          SomeCosigner { cosigner: hash } -> bytes_of(hash, 28)
+        },
+        bytes_of(verifier, 28),
+      }
+  }
+}
+
+/// A post-quantum authority that cannot lock its own entry: it has a
+/// recovery key, other than its signing key, so that losing the signing key
+/// does not freeze the topic and its deposit for good. Not a layout rule (a
+/// node reads either), but one every authority the validators write
+/// keeps. Key and script authorities have nothing to lose here.
+pub fn recoverable(a: Authority) -> Bool {
+  when a is {
+    PqAuthority { signing, recovery: SomePqKey { pq_key: k }, .. } ->
+      k.key != signing.key
+    PqAuthority { .. } -> False
+    _ -> True
+  }
+}
+
+/// An entry a node reads: Ed25519 and SLH-DSA keys are 32 bytes; another
+/// scheme's key is kept for later, and a node skips it until it knows it.
+pub fn publisher_entry(e: PublisherEntry) -> Bool {
+  unsigned(e.alg_id) && if e.alg_id == alg_ed25519 || e.alg_id == alg_slh_dsa_sha2_128s {
+    bytes_of(e.key, 32)
+  } else {
+    bytearray.length(e.key) > 0
+  }
+}
+
+/// A publication policy every node reads alike, under `authority`:
+///
+/// - the list is strictly ascending by key, so no key is listed twice,
+///   under one scheme or two (T7);
+/// - every entry is one a node reads (`publisher_entry`);
+/// - the quorum is at least 1; above 1, every entry is SLH-DSA and the
+///   quorum is at most the list's length (DESIGN, "Quorum topics");
+/// - a key authority is not the hash of a listed Ed25519 key (T4).
+///
+/// One pass over the list: it is the per-publisher share of a policy
+/// change's budget.
+pub fn policy(p: PublicationPolicy, a: Authority) -> Bool {
+  when p is {
+    Open -> True
+    Restricted { publishers, quorum } -> {
+      let owner = when a is {
+        KeyAuthority { key_hash } -> key_hash
+        _ -> #""
+      }
+      positive(quorum) && entries(publishers, #"", quorum == 1, owner, quorum)
+    }
+  }
+}
+
+/// Walks the list once: each entry after `previous` in key order, read by
+/// a node, SLH-DSA unless `any_scheme`, and not hashing to `owner`. Ends
+/// with `quorum` counted down to at most 0, so the list is no shorter than
+/// the quorum.
+fn entries(
+  rest: List<PublisherEntry>,
+  previous: ByteArray,
+  any_scheme: Bool,
+  owner: ByteArray,
+  quorum: Int,
+) -> Bool {
+  when rest is {
+    [] -> any_scheme || quorum <= 0
+    [e, ..more] -> and {
+        bytearray.compare(previous, e.key) == Less,
+        publisher_entry(e),
+        any_scheme || e.alg_id == alg_slh_dsa_sha2_128s,
+        owner == #"" || e.alg_id != alg_ed25519 || blake2b_224(e.key) != owner,
+        entries(more, e.key, any_scheme, owner, quorum - 1),
+      }
+  }
+}
+
+/// A topic entry a node reads, with a policy it reads alike.
 pub fn topic(t: TopicRegistration) -> Bool {
   and {
     bytes_of(t.topic_id, 32),
-    credential(t.owner),
-    when t.policy is {
-      Open -> True
-      Restricted { publishers } -> list.all(publishers, publisher_entry)
-    },
+    authority(t.authority),
+    policy(t.policy, t.authority),
     positive(t.retention),
     when t.state is {
       Live -> True
       Ending { ends_at } -> unsigned(ends_at)
     },
+    when t.pending is {
+      NoProposal -> True
+      Proposed { to, expires } -> authority(to) && unsigned(expires)
+    },
+    unsigned(t.seq),
   }
 }

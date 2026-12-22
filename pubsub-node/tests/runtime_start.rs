@@ -194,7 +194,10 @@ beacon_bias_bits = 0
         change(&mut parameters);
         let entry = TopicDatum {
             topic_id: topic,
-            owner: Credential::Key([0x0e; 28]),
+            authority: pubsub_node::chain::TopicAuthority::of(Credential::Key([0x0e; 28])),
+            quorum: 1,
+            pending: None,
+            seq: 0,
             policy: DatumPolicy::Open,
             retention: 3,
             state: TopicEntryState::Live,
@@ -209,6 +212,8 @@ beacon_bias_bits = 0
             };
             let datum = NodeDatum {
                 node_id: signer(*n).public_key_bytes(),
+                pq_root: None,
+                seq: 0,
                 operator: Credential::Key(OPERATOR),
                 topics: BTreeSet::from([topic]),
                 endpoints: vec![Endpoint {

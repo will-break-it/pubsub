@@ -752,6 +752,8 @@ impl World {
     fn registration(&self, n: u8) -> DevnetOutput {
         let datum = NodeDatum {
             node_id: signer(n).public_key_bytes(),
+            pq_root: None,
+            seq: 0,
             operator: Credential::Key(OPERATOR),
             topics: BTreeSet::from([self.topic.expect("the deployment is on the chain")]),
             endpoints: Vec::new(),
@@ -766,7 +768,10 @@ impl World {
     fn topic_entry(&self, policy: DatumPolicy) -> DevnetOutput {
         let datum = TopicDatum {
             topic_id: self.topic.expect("the deployment is on the chain"),
-            owner: Credential::Key(OWNER),
+            authority: pubsub_node::chain::TopicAuthority::of(Credential::Key(OWNER)),
+            quorum: 1,
+            pending: None,
+            seq: 0,
             policy,
             retention: 3,
             state: TopicEntryState::Live,

@@ -144,6 +144,8 @@ fn endpoint(last: u8, port: u16) -> Endpoint {
 fn registration(n: u8, endpoints: Vec<Endpoint>) -> NodeDatum {
     NodeDatum {
         node_id: node_id(n),
+        pq_root: None,
+        seq: 0,
         operator: Credential::Key(OPERATOR),
         topics: BTreeSet::from([topic_one()]),
         endpoints,
@@ -157,7 +159,10 @@ fn registration(n: u8, endpoints: Vec<Endpoint>) -> NodeDatum {
 fn topic_datum(id: [u8; 32], policy: DatumPolicy) -> TopicDatum {
     TopicDatum {
         topic_id: id,
-        owner: Credential::Key(OWNER),
+        authority: crate::chain::TopicAuthority::of(Credential::Key(OWNER)),
+        quorum: 1,
+        pending: None,
+        seq: 0,
         policy,
         retention: 3,
         state: TopicEntryState::Live,
@@ -1509,11 +1514,18 @@ fn addresses_are_given_when_they_change_and_not_otherwise() {
 struct AnyProof;
 
 impl RegistryRules for AnyProof {
-    fn proof_valid(&self, _: &[u8; 32], _: &Credential, _: &[u8; 64]) -> bool {
+    fn proof_valid(
+        &self,
+        _: Option<&Hash28>,
+        _: &[u8; 32],
+        _: &Credential,
+        _: Option<&[u8; 32]>,
+        _: &[u8; 64],
+    ) -> bool {
         true
     }
 
-    fn topic_id(&self, first_input: &OutputRef) -> [u8; 32] {
+    fn topic_id(&self, first_input: &OutputRef, _: &crate::chain::TopicAuthority) -> [u8; 32] {
         topic_id::derive(first_input)
     }
 }
@@ -1561,6 +1573,8 @@ fn an_entry_whose_identity_is_no_key_has_no_address() {
     );
     let odd = NodeDatum {
         node_id: no_key,
+        pq_root: None,
+        seq: 0,
         ..registration(1, vec![endpoint(7, 3007)])
     };
     world.block(900, vec![genesis().node(&odd)]);

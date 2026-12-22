@@ -1889,6 +1889,8 @@ mod tests {
     fn node_datum(id: [u8; 32], state: NodeEntryState, topics: &[[u8; 32]]) -> NodeDatum {
         NodeDatum {
             node_id: id,
+            pq_root: None,
+            seq: 0,
             operator: Credential::Key(OPERATOR),
             topics: topics.iter().copied().collect(),
             endpoints: Vec::new(),
@@ -1902,7 +1904,10 @@ mod tests {
     fn topic_datum(id: [u8; 32], policy: DatumPolicy, state: TopicEntryState) -> TopicDatum {
         TopicDatum {
             topic_id: id,
-            owner: Credential::Key([0x0e; 28]),
+            authority: crate::chain::TopicAuthority::of(Credential::Key([0x0e; 28])),
+            quorum: 1,
+            pending: None,
+            seq: 0,
             policy,
             retention: 3,
             state,

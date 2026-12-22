@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | `generate --out <file> [--public-out <file>] [--scheme <scheme>]` | makes a new key, writes its secret key file and prints the public key |
 //! | `show --key <file>` | prints the public key of a secret key file |
-//! | `registration-proof --key <file> --operator <hash>` | prints the proof that binds the key to an operator credential |
+//! | `registration-proof --key <file> --operator <hash> [--deployment <hash> [--root <key>]]` | prints the proof that binds the key to an operator credential: of version 2, for that deployment and post-quantum root, with `--deployment` |
 //!
 //! A public key is printed as two lines: its text form and its 64
 //! hexadecimal digits. The text form of an Ed25519 key is its Bech32 form
@@ -28,7 +28,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
-use crate::cip::registration::sign_proof;
+use crate::cip::registration::{sign_proof, sign_proof_v2};
 use crate::crypto::keyfile::{read_publisher_secret, read_secret, write_new_secret, KeyFileError};
 use crate::crypto::scheme::{key_text, SignatureScheme};
 use crate::crypto::Signer;
@@ -66,6 +66,16 @@ pub enum KeyCommand {
         /// digits.
         #[arg(long, value_parser = parse_hash28)]
         operator: [u8; 28],
+        /// The deployment's parameter script hash: 56 hexadecimal digits.
+        /// Given, the proof is of version 2, which every deployment of the
+        /// contracts requires; without it, the CIP's version 1, for a
+        /// devnet.
+        #[arg(long, value_parser = parse_hash28)]
+        deployment: Option<[u8; 28]>,
+        /// The node's post-quantum root key (SLH-DSA-SHA2-128s, 64
+        /// hexadecimal digits), if the registration names one.
+        #[arg(long, value_parser = parse_key32, requires = "deployment")]
+        root: Option<[u8; 32]>,
     },
 }
 
@@ -86,6 +96,14 @@ pub fn parse_hash28(text: &str) -> Result<[u8; 28], String> {
     hex::decode_to_slice(text, &mut hash)
         .map(|()| hash)
         .map_err(|_| "expected 56 hexadecimal digits (28 bytes)".to_owned())
+}
+
+/// A 32-byte key from 64 hexadecimal digits.
+pub fn parse_key32(text: &str) -> Result<[u8; 32], String> {
+    let mut key = [0_u8; 32];
+    hex::decode_to_slice(text, &mut key)
+        .map(|()| key)
+        .map_err(|_| "expected 64 hexadecimal digits (32 bytes)".to_owned())
 }
 
 /// Why a key command did not do what it was asked.
@@ -146,7 +164,12 @@ pub fn run(command: &KeyCommand, out: &mut dyn Write, err: &mut dyn Write) -> u8
             scheme,
         } => generate(secret, public_out.as_deref(), *scheme, out),
         KeyCommand::Show { key } => show(key, out),
-        KeyCommand::RegistrationProof { key, operator } => registration_proof(key, operator, out),
+        KeyCommand::RegistrationProof {
+            key,
+            operator,
+            deployment,
+            root,
+        } => registration_proof(key, operator, deployment.as_ref(), root.as_ref(), out),
     };
     match result {
         Ok(()) => EXIT_OK,
@@ -258,11 +281,17 @@ fn show(key: &Path, out: &mut dyn Write) -> Result<(), KeyCommandError> {
 fn registration_proof(
     key: &Path,
     operator: &[u8; 28],
+    deployment: Option<&[u8; 28]>,
+    root: Option<&[u8; 32]>,
     out: &mut dyn Write,
 ) -> Result<(), KeyCommandError> {
     let signer = read_secret(key)?;
     let signer: &dyn Signer = &signer;
-    let proof = sign_proof(signer, operator).ok_or(KeyCommandError::NoProof)?;
+    let proof = match deployment {
+        Some(deployment) => sign_proof_v2(signer, deployment, operator, root),
+        None => sign_proof(signer, operator),
+    }
+    .ok_or(KeyCommandError::NoProof)?;
     writeln!(out, "{}", hex::encode(proof))
         .and_then(|()| out.flush())
         .map_err(KeyCommandError::Output)
@@ -274,7 +303,7 @@ mod tests {
 
     use super::{parse_hash28, parse_scheme, run, KeyCommand};
     use crate::cip::bech32::decode_public_key;
-    use crate::cip::registration::verify_proof;
+    use crate::cip::registration::{verify_proof, verify_proof_v2};
     use crate::cli::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
     use crate::crypto::keyfile::{read_public, read_secret, write_new_secret, SECRET_HRP};
     use crate::crypto::scheme::SignatureScheme;
@@ -504,6 +533,8 @@ mod tests {
                 KeyCommand::RegistrationProof {
                     key: path.clone(),
                     operator: [0xdd; 28],
+                    deployment: None,
+                    root: None,
                 },
             ] {
                 let done = ran(&command);
@@ -537,6 +568,8 @@ mod tests {
         let done = ran(&KeyCommand::RegistrationProof {
             key: seed_one_key(dir.path()),
             operator,
+            deployment: None,
+            root: None,
         });
         assert_eq!(done.code, EXIT_OK, "{}", done.err);
         assert_eq!(
@@ -566,13 +599,35 @@ mod tests {
         let node_id = printed_key(&ran(&generate(&path, None)).out);
         let operator = [0x07; 28];
         let done = ran(&KeyCommand::RegistrationProof {
-            key: path,
+            key: path.clone(),
             operator,
+            deployment: None,
+            root: None,
         });
         assert_eq!(done.code, EXIT_OK, "{}", done.err);
         assert_eq!(done.out.len(), 129, "128 digits and a line end");
         let proof = hex::decode(done.out.trim_end()).expect("the proof is hex");
         assert!(verify_proof(&Ed25519Verifier, &node_id, &operator, &proof));
+
+        // With a deployment, version 2: for that deployment and root.
+        let (deployment, root) = ([0xd0; 28], [0x41; 32]);
+        let done = ran(&KeyCommand::RegistrationProof {
+            key: path,
+            operator,
+            deployment: Some(deployment),
+            root: Some(root),
+        });
+        assert_eq!(done.code, EXIT_OK, "{}", done.err);
+        let proof = hex::decode(done.out.trim_end()).expect("the proof is hex");
+        assert!(verify_proof_v2(
+            &Ed25519Verifier,
+            &deployment,
+            &node_id,
+            &operator,
+            Some(&root),
+            &proof
+        ));
+        assert!(!verify_proof(&Ed25519Verifier, &node_id, &operator, &proof));
     }
 
     // Nothing a key command prints holds the secret key: neither the text
@@ -590,6 +645,8 @@ mod tests {
             KeyCommand::RegistrationProof {
                 key: path.clone(),
                 operator: [0xdd; 28],
+                deployment: None,
+                root: None,
             },
         ] {
             let done = ran(&command);
@@ -643,6 +700,8 @@ mod tests {
             KeyCommand::RegistrationProof {
                 key: path.clone(),
                 operator: [0xdd; 28],
+                deployment: None,
+                root: None,
             },
         ] {
             let mut err = Vec::new();
@@ -729,6 +788,8 @@ mod tests {
         let proof = ran(&KeyCommand::RegistrationProof {
             key: secret.clone(),
             operator: [0xdd; 28],
+            deployment: None,
+            root: None,
         });
         assert_eq!(proof.code, EXIT_USAGE);
         assert!(proof.out.is_empty());
