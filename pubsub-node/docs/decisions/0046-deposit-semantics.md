@@ -5,6 +5,8 @@
 **Feature**: the node registry deposit, CIP-0201 "Remaining design choices —
 Deposit decay".
 
+> **Proposed amendment (2026-12-22).** ADR 0076 (Proposed) would keep the deposit as the price of an edge node and tie core membership to stake.
+
 ## Context
 
 The deposit is the protocol's Sybil resistance: one identity costs locked ada

@@ -5,6 +5,8 @@
 **Feature**: identity/Sybil cost, CIP-0201 "Remaining design choices — Deposit
 decay" and the deployment-profile open question (review: "how large a deposit").
 
+> **Proposed amendment (2026-12-22).** ADR 0076 (Proposed) would withdraw this record: the fee does not change what an attacker pays relative to honest operators. It has not been built.
+
 ## Context
 
 The deposit is the protocol's Sybil brake, but a pure locked deposit has two
