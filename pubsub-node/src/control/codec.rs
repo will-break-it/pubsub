@@ -1011,6 +1011,8 @@ pub fn status_view(
                 admissions_granted: wide(topic.admissions_granted),
                 revoked: topic.revoked.iter().filter_map(hex32_of_key).collect(),
                 revoked_total: wide(topic.revoked_total),
+                refused_messages: topic.refused_messages,
+                refused_bytes: topic.refused_bytes,
             })
         })
         .collect();

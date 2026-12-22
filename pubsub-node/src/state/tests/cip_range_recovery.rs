@@ -156,14 +156,14 @@ fn asked(effects: &[Effect]) -> Vec<u16> {
 }
 
 /// The one range request among `effects`, with its peer.
-fn the_ask(effects: &[Effect]) -> (u16, RangeRequest) {
+pub(super) fn the_ask(effects: &[Effect]) -> (u16, RangeRequest) {
     let mut asks = range_asks(effects);
     assert_eq!(asks.len(), 1, "one request: {:?}", asked(effects));
     asks.remove(0)
 }
 
 /// The sequence numbers `request` asks for.
-fn span(request: &RangeRequest) -> (u64, u64) {
+pub(super) fn span(request: &RangeRequest) -> (u64, u64) {
     (request.first, request.last)
 }
 
@@ -177,7 +177,11 @@ fn stream_of(publisher: u16) -> StreamKey {
 }
 
 /// A response to `request` as a scripted peer writes it.
-fn run_of(request: &RangeRequest, status: ResponseStatus, run: &[SignedMessage]) -> RangeResponse {
+pub(super) fn run_of(
+    request: &RangeRequest,
+    status: ResponseStatus,
+    run: &[SignedMessage],
+) -> RangeResponse {
     RangeResponse {
         request_id: request.request_id,
         status,
@@ -187,12 +191,12 @@ fn run_of(request: &RangeRequest, status: ResponseStatus, run: &[SignedMessage])
 }
 
 /// The response that says that the peer holds nothing of the range.
-fn empty(request: &RangeRequest) -> RangeResponse {
+pub(super) fn empty(request: &RangeRequest) -> RangeResponse {
     run_of(request, ResponseStatus::Empty, &[])
 }
 
 /// The response that says that the peer cannot answer now.
-fn busy(request: &RangeRequest) -> RangeResponse {
+pub(super) fn busy(request: &RangeRequest) -> RangeResponse {
     run_of(request, ResponseStatus::Busy, &[])
 }
 
@@ -216,7 +220,7 @@ fn honest(request: &RangeRequest, chain: &[SignedMessage]) -> RangeResponse {
 }
 
 /// Node `from` delivers `response` to `state`, through `apply`.
-fn respond(state: &mut NodeState, from: u16, response: RangeResponse) -> Vec<Effect> {
+pub(super) fn respond(state: &mut NodeState, from: u16, response: RangeResponse) -> Vec<Effect> {
     apply(
         state,
         Event::MessageReceived {
@@ -2557,7 +2561,7 @@ fn a_run_inside_the_one_range_of_a_stream_at_its_limit_is_refused_without_a_stri
 /// pending at node 1.
 fn asked_for_four_bulky() -> (NodeState, Vec<SignedMessage>, RangeRequest) {
     let chain = bulky_chain(40);
-    let mut state = seeker(paced(10, 1, 4), &[1]);
+    let mut state = seeker(with_wide_budget(paced(10, 1, 4)), &[1]);
     reveal(&mut state, &chain[4]);
     let (_, request) = the_ask(&at(&mut state, 1));
     assert_eq!(span(&request), (0, 3));

@@ -20,7 +20,9 @@ use crate::strategies::config::NodeStrategies;
 use crate::strategies::fanout::FanoutStrategy;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::network::{Inbound, Network, NetworkHandle, NetworkSender, SessionPolicy};
+use crate::network::{
+    Inbound, Network, NetworkHandle, NetworkSender, SessionFlow, SessionPolicy, TopicFlow,
+};
 use crate::peer::PeerId;
 use crate::received::ReceivedDelivery;
 use crate::recovery::persist::{
@@ -1257,6 +1259,14 @@ impl SessionPolicy for StatePolicy {
 
     fn linked(&self) -> BTreeSet<PeerId> {
         self.state().linked_peers()
+    }
+
+    fn topic_flow(&self, topic: &TopicId) -> Option<TopicFlow> {
+        self.state().topic_flow(topic)
+    }
+
+    fn session_flow(&self, peer: &PeerId) -> Option<SessionFlow> {
+        self.state().session_flow(peer)
     }
 }
 

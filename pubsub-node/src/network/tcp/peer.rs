@@ -13,17 +13,21 @@
 //! checked against the frame limit before anything else is read, then as
 //! many bytes as they announce and no more, then the tag. Only a frame
 //! whose tag verified is interpreted. The writer takes frames from the
-//! session's three queues ([`Outbound`]), each bounded in frames and in
-//! bytes: the link messages before the published messages, and those
-//! before the messages of the recovery exchange. It seals each frame when
-//! it writes it, and gives a frame a bounded time to be written.
+//! session's queues ([`Outbound`]), each bounded in frames and in bytes:
+//! the link messages before the published messages, and those before the
+//! messages of the recovery exchange. The published messages wait by
+//! topic, and each topic has a pace ([`DataQueue`]); so have the requests
+//! of the recovery exchange. The writer seals each frame when it writes
+//! it, and gives a frame a bounded time to be written.
 //!
 //! What a peer may send in a given time is bounded for each class of
 //! frame, on each session, by a count that fills again as time passes
 //! ([`TokenBucket`]). A frame beyond it is not dropped: the reader holds
 //! it, and reads nothing more, until the count allows it, so the peer's
-//! sends back up behind it in the peer's own queues. A Ping and a Pong
-//! count as link messages do. Two counts hold nothing back: a Ping
+//! sends back up behind it in the peer's own queues. An honest peer does
+//! not come to that with its published messages and its requests: its
+//! writer holds each back until this node may be expected to read it. A
+//! Ping and a Pong count as link messages do. Two counts hold nothing back: a Ping
 //! beyond what is answered is read and not answered, and a message of a
 //! kind this code does not know, which is skipped, is a violation beyond
 //! its count.
@@ -86,18 +90,20 @@ use tokio::task::unconstrained;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use super::admission::Source;
+use super::data_queue::{DataQueue, DataTopic, NextData};
 use super::dial::fresh_secret;
 use super::frame::{
     close_payload, parse_payload, ping_payload, pong_payload, CloseReason, FrameError,
     FramePayload, Opener, Sealer, LEN_LEN,
 };
-use super::limits::{QueueBound, TokenBucket, TransportLimits};
+use super::limits::{QueueBound, Rate, TokenBucket, TransportLimits};
 use super::manager::Installed;
 use super::session::{Hello, Responder, SessionKeys, FINISH_LEN, HELLO_LEN};
 use super::Shared;
 use crate::message::Message;
-use crate::network::{Inbound, RoutingFrame};
+use crate::network::{Inbound, RoutingFrame, SessionFlow};
 use crate::peer::PeerId;
+use crate::recovery::STORED_OVERHEAD_BYTES;
 use crate::wire::{self, convert, Decoded, FrameClass};
 
 /// How much of the buffer a frame was read into is kept for the next one.
@@ -111,17 +117,21 @@ const KEPT_BODY_BYTES: usize = 64 * 1024;
 /// not keep the task, and the thread it runs on, from everything else.
 const FRAMES_PER_TURN: u32 = 32;
 
-/// Which of a session's three queues a frame waits in. The writer takes
-/// from them in this order: every control frame before any data frame, and
-/// every data frame before any frame of the recovery exchange.
+/// Which of a session's queues a frame waits in. The writer takes from
+/// them in this order: every control frame before any data frame, every
+/// data frame before any frame of the recovery exchange, and of those the
+/// requests before the answers. A frame that has to wait for a pace is
+/// passed over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     /// Link handshake messages. Few, small, and what a link depends on.
     Control,
     /// Published messages.
     Data,
-    /// The requests and the answers of the recovery exchange.
-    Recovery,
+    /// The requests of the recovery exchange.
+    Request,
+    /// Its answers.
+    Answer,
 }
 
 impl Lane {
@@ -130,22 +140,37 @@ impl Lane {
         match class {
             FrameClass::Control => Self::Control,
             FrameClass::Data => Self::Data,
-            FrameClass::RecoveryRequest | FrameClass::RecoveryResponse => Self::Recovery,
+            FrameClass::RecoveryRequest => Self::Request,
+            FrameClass::RecoveryResponse => Self::Answer,
         }
+    }
+}
+
+/// Where a payload waits: in which queue, and of a published message
+/// under which topic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub(crate) lane: Lane,
+    pub(crate) topic: Option<Arc<DataTopic>>,
+}
+
+impl From<Lane> for Route {
+    fn from(lane: Lane) -> Self {
+        Self { lane, topic: None }
     }
 }
 
 /// What became of a payload offered to a session's queues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Offered {
-    /// It waits to be written. To make room for it, the `evicted` oldest
-    /// frames of its queue were dropped: only the data queue does that.
+    /// It waits to be written. To make room for it, `evicted` frames of
+    /// its queue were dropped: only the data queue does that.
     Queued {
         /// How many frames were dropped for it.
         evicted: usize,
     },
     /// Its queue has no room and keeps what it holds: the payload is
-    /// dropped. The recovery queue does that.
+    /// dropped. The queues of the recovery exchange do that.
     Refused,
     /// The control queue has no room: the peer is not reading. The payload
     /// is dropped, and the session is one to close.
@@ -182,38 +207,87 @@ impl Queue {
     }
 }
 
-/// The three queues, in the order the writer takes from them.
+/// The queues, in the order the writer takes from them.
 #[derive(Default)]
 struct Lanes {
     control: Queue,
-    data: Queue,
-    recovery: Queue,
+    data: DataQueue,
+    requests: Queue,
+    answers: Queue,
+    /// What the node may still ask the peer for now. `None` as long as it
+    /// asked for nothing on the session.
+    asking: Option<TokenBucket>,
 }
 
 impl Lanes {
-    fn of(&mut self, lane: Lane) -> &mut Queue {
-        match lane {
-            Lane::Control => &mut self.control,
-            Lane::Data => &mut self.data,
-            Lane::Recovery => &mut self.recovery,
+    /// Whether `len` more bytes in one more frame of the recovery exchange
+    /// are within `bound`, which its two queues have together.
+    fn recovery_has_room(&self, len: usize, bound: QueueBound) -> bool {
+        let left = QueueBound {
+            frames: bound.frames.saturating_sub(self.answers.frames.len()),
+            bytes: bound.bytes.saturating_sub(self.answers.bytes),
+        };
+        self.requests.has_room(len, left)
+    }
+
+    /// The next frame of the recovery exchange, or how long it has to wait.
+    ///
+    /// A request waits until the peer may be expected to read it: the peer
+    /// reads so many in a time, and while one more waits there it reads
+    /// nothing else of the session. How many the node does not know, and
+    /// reckons with what it reads itself
+    /// ([`recovery_request_in`](TransportLimits::recovery_request_in)).
+    /// Meanwhile an answer goes. Either is written only if the node may
+    /// write so many bytes of the exchange now, over all its sessions
+    /// ([`Shared::pace_recovery`]).
+    fn take_recovery(&mut self, shared: &Shared, now_ms: u64) -> Next {
+        let mut asking = None;
+        let mut until_asked = None;
+        if !self.requests.frames.is_empty() {
+            let rate = shared.limits.recovery_request_in;
+            let pace = self
+                .asking
+                .get_or_insert_with(|| TokenBucket::new(rate, now_ms));
+            match pace.wait(1, now_ms) {
+                0 => asking = Some(pace),
+                wait => until_asked = Some(wait),
+            }
         }
+        let queue = if asking.is_some() {
+            &mut self.requests
+        } else {
+            &mut self.answers
+        };
+        let Some(len) = queue.frames.front().map(Vec::len) else {
+            return until_asked.map_or(Next::Nothing, Next::Paced);
+        };
+        if let Err(wait) = shared.pace_recovery(len) {
+            return Next::Paced(until_asked.map_or(wait, |asked: u64| asked.min(wait)));
+        }
+        if let Some(pace) = asking {
+            // One is there: the look above said so.
+            let _ = pace.take(1, now_ms);
+        }
+        queue.pop().map_or(Next::Nothing, Next::Payload)
     }
 }
 
-/// The frames that wait to be written on one session: three queues, each
-/// bounded in frames and in bytes, and each with its own answer to a frame
-/// it has no room for.
+/// The frames that wait to be written on one session, in queues that are
+/// each bounded in frames and in bytes, and each with its own answer to a
+/// frame it has no room for.
 ///
 /// - **Control**: the session is closed. A link handshake that is dropped
 ///   leaves a link one end holds and the other does not, so no control
 ///   frame is ever dropped to make room, for another control frame or for
 ///   anything else; a peer that lets so many of them wait is not reading.
-/// - **Data**: the oldest frame is dropped. A published message that
-///   arrives tells its receiver which messages of the stream came before
-///   it, and the receiver asks for those it lacks; a message that never
-///   arrives tells nothing. So the queue keeps the newest.
-/// - **Recovery**: the frame offered is dropped. An answer is to a request
-///   the peer still waits on, oldest first.
+/// - **Data**: the oldest frame of the topic that has the most of what ran
+///   out is dropped ([`DataQueue`]). A published message that arrives
+///   tells its receiver which messages of the stream came before it, and
+///   the receiver asks for those it lacks; a message that never arrives
+///   tells nothing. So the queue keeps the newest.
+/// - **Request** and **Answer**, which have one bound together: the frame
+///   offered is dropped. An answer is to a request the peer still waits
+///   on, oldest first.
 ///
 /// The table of sessions offers to the queues and the session's writer
 /// takes from them; neither waits on the other while it holds the queues.
@@ -221,6 +295,8 @@ pub(super) struct Outbound {
     lanes: Mutex<Lanes>,
     /// Wakes the writer when a payload was queued.
     queued: Notify,
+    /// The moment the pace of the topics takes its time from.
+    since: Instant,
 }
 
 impl Outbound {
@@ -228,6 +304,7 @@ impl Outbound {
         Arc::new(Self {
             lanes: Mutex::new(Lanes::default()),
             queued: Notify::new(),
+            since: Instant::now(),
         })
     }
 
@@ -236,26 +313,36 @@ impl Outbound {
         self.lanes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Offers `payload` to the queue of `lane`, which holds no more than
-    /// `bound`. Never waits.
-    pub(super) fn offer(&self, lane: Lane, payload: Vec<u8>, bound: QueueBound) -> Offered {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Offers `payload` to the queue `route` names, which holds no more
+    /// than `bound`. Never waits.
+    pub(super) fn offer(
+        &self,
+        route: impl Into<Route>,
+        payload: Vec<u8>,
+        bound: QueueBound,
+    ) -> Offered {
+        let Route { lane, topic } = route.into();
+        let now_ms = self.now_ms();
         let mut lanes = self.lanes();
-        let queue = lanes.of(lane);
         let mut evicted = 0usize;
-        if !queue.has_room(payload.len(), bound) {
-            match lane {
-                Lane::Control => return Offered::NotReading,
-                Lane::Recovery => return Offered::Refused,
-                Lane::Data => {
-                    while !queue.has_room(payload.len(), bound) && queue.pop().is_some() {
-                        evicted = evicted.saturating_add(1);
-                    }
-                }
+        match lane {
+            Lane::Control if !lanes.control.has_room(payload.len(), bound) => {
+                return Offered::NotReading;
             }
+            Lane::Request | Lane::Answer if !lanes.recovery_has_room(payload.len(), bound) => {
+                return Offered::Refused;
+            }
+            Lane::Control => lanes.control.push(payload),
+            Lane::Request => lanes.requests.push(payload),
+            Lane::Answer => lanes.answers.push(payload),
+            // An empty data queue takes the payload whatever the bound says:
+            // the bound has room for one frame of the largest size.
+            Lane::Data => evicted = lanes.data.push(topic, payload, bound, now_ms),
         }
-        // An empty data queue takes the payload whatever the bound says: the
-        // bound has room for one frame of the largest size.
-        queue.push(payload);
         drop(lanes);
         self.queued.notify_one();
         Offered::Queued { evicted }
@@ -264,36 +351,38 @@ impl Outbound {
     /// The next payload to write, if one waits: a control frame before a
     /// data frame, a data frame before one of the recovery exchange.
     ///
-    /// That last queue is looked at when `paced_by` is given, and a frame
-    /// is taken from it only if the node may write so many bytes of the
-    /// recovery exchange now ([`Shared::pace_recovery`]): the pace is the
-    /// node's, over all its sessions.
+    /// With `paced_by` each topic waits for its pace ([`DataQueue`]), and
+    /// a frame of the recovery exchange for its own
+    /// ([`Lanes::take_recovery`]). Without it the session is closing: it
+    /// writes what waits of the first two, and leaves the last.
     fn take(&self, paced_by: Option<&Shared>) -> Next {
+        let now_ms = self.now_ms();
         let mut lanes = self.lanes();
         if let Some(payload) = lanes.control.pop() {
             return Next::Payload(payload);
         }
-        if let Some(payload) = lanes.data.pop() {
-            return Next::Payload(payload);
-        }
+        let data = match lanes.data.take(now_ms, paced_by.is_some()) {
+            NextData::Payload(payload) => return Next::Payload(payload),
+            NextData::Nothing => Next::Nothing,
+            NextData::Paced(wait) => Next::Paced(wait),
+        };
         let Some(shared) = paced_by else {
-            return Next::Nothing;
+            return data;
         };
-        let Some(len) = lanes.recovery.frames.front().map(Vec::len) else {
-            return Next::Nothing;
-        };
-        match shared.pace_recovery(len) {
-            Ok(()) => lanes.recovery.pop().map_or(Next::Nothing, Next::Payload),
-            Err(wait) => Next::Paced(wait),
+        match (lanes.take_recovery(shared, now_ms), data) {
+            (Next::Nothing, data) => data,
+            (Next::Paced(wait), Next::Paced(topic)) => Next::Paced(wait.min(topic)),
+            (recovery, _) => recovery,
         }
     }
 
     /// The next payload to write, when there is one. A caller that stops
     /// waiting has taken nothing.
     ///
-    /// A frame of the recovery exchange that has to wait for the node's
-    /// pace holds nothing else up: a link message or a published message
-    /// queued meanwhile is taken at once.
+    /// A published message that has to wait for its topic's pace, and a
+    /// frame of the recovery exchange that has to wait for its own, holds
+    /// nothing else up: a link message or a published message queued
+    /// meanwhile is taken at once.
     async fn next(&self, shared: &Shared) -> Vec<u8> {
         loop {
             match self.take(Some(shared)) {
@@ -310,25 +399,44 @@ impl Outbound {
     }
 
     /// Takes every payload out, each with its queue: the control frames
-    /// first, then the data frames, then those of the recovery exchange,
-    /// each queue oldest first.
-    pub(super) fn drain(&self) -> Vec<(Lane, Vec<u8>)> {
+    /// first, then the data frames, topic by topic, then the requests and
+    /// the answers of the recovery exchange, each queue oldest first.
+    pub(super) fn drain(&self) -> Vec<(Route, Vec<u8>)> {
         let mut lanes = self.lanes();
-        let mut all = Vec::new();
-        for lane in [Lane::Control, Lane::Data, Lane::Recovery] {
-            let queue = lanes.of(lane);
-            queue.bytes = 0;
-            all.extend(queue.frames.drain(..).map(|payload| (lane, payload)));
-        }
-        all
+        let Lanes {
+            control,
+            mut data,
+            requests,
+            answers,
+            asking: _,
+        } = std::mem::take(&mut *lanes);
+        drop(lanes);
+        let of = |queue: Queue, lane: Lane| {
+            let frames = queue.frames.into_iter();
+            frames.map(move |payload| (Route::from(lane), payload))
+        };
+        let published = data.drain().into_iter().map(|(topic, payload)| {
+            let lane = Lane::Data;
+            (Route { lane, topic }, payload)
+        });
+        of(control, Lane::Control)
+            .chain(published)
+            .chain(of(requests, Lane::Request))
+            .chain(of(answers, Lane::Answer))
+            .collect()
     }
 
     /// How many payloads wait in the queue of `lane`, and their bytes.
     #[cfg(test)]
     pub(super) fn waiting(&self, lane: Lane) -> (usize, usize) {
-        let mut lanes = self.lanes();
-        let queue = lanes.of(lane);
-        (queue.frames.len(), queue.bytes)
+        let lanes = self.lanes();
+        let of = |queue: &Queue| (queue.frames.len(), queue.bytes);
+        match lane {
+            Lane::Control => of(&lanes.control),
+            Lane::Data => lanes.data.waiting(),
+            Lane::Request => of(&lanes.requests),
+            Lane::Answer => of(&lanes.answers),
+        }
     }
 }
 
@@ -339,8 +447,8 @@ enum Next {
     Payload(Vec<u8>),
     /// Nothing waits.
     Nothing,
-    /// Only frames of the recovery exchange wait, and the node may write
-    /// the first of them in so many milliseconds.
+    /// Only frames wait that have to wait for a pace, and the first of
+    /// them may be written in so many milliseconds.
     Paced(u64),
 }
 
@@ -672,6 +780,38 @@ struct Allowance {
     response_bytes: TokenBucket,
     pings: TokenBucket,
     unknown_kinds: TokenBucket,
+    /// When the node was last asked which topics the session carries.
+    asked_ms: Option<u64>,
+}
+
+/// How often a session asks the node which topics it carries, while
+/// published messages arrive on it, in milliseconds.
+const FLOW_EVERY_MS: u64 = 1_000;
+
+/// What a peer may send of published messages on a session that carries
+/// topics whose budgets add up to `flow`: half as much again, so that a
+/// peer that writes each topic at its rate is never held up, and never
+/// less than the limits say. In frames, and in bytes.
+fn data_allowance(limits: &TransportLimits, flow: SessionFlow) -> (Rate, Rate) {
+    let half_more = |n: u64| n.saturating_add(n / 2);
+    let at_least = |least: Rate, burst: u64, refill: u64| {
+        // The topics' rates are a second's: with a limit over another
+        // time they are counted over that.
+        let per = u64::try_from(least.per.as_millis()).unwrap_or(u64::MAX);
+        let refill = refill.saturating_mul(per) / 1_000;
+        Rate {
+            burst: least.burst.max(burst),
+            refill: least.refill.max(refill),
+            per: least.per,
+        }
+    };
+    let (burst, rate) = (half_more(flow.burst), half_more(flow.rate));
+    // A message costs so many bytes of its topic's rate at the least.
+    let messages = |bytes: u64| bytes / STORED_OVERHEAD_BYTES;
+    (
+        at_least(limits.data_in_frames, messages(burst), messages(rate)),
+        at_least(limits.data_in_bytes, burst, rate),
+    )
 }
 
 impl Allowance {
@@ -688,12 +828,29 @@ impl Allowance {
             response_bytes: full(limits.recovery_response_in_bytes),
             pings: full(limits.ping_in),
             unknown_kinds: full(limits.unknown_kind_in),
+            asked_ms: None,
         }
     }
 
     /// The time, as the counts read it.
     fn now(&self) -> u64 {
         u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Has the allowance for published messages follow the topics the
+    /// session carries now, as the node says. The node is asked once in
+    /// [`FLOW_EVERY_MS`] at most.
+    fn follow_topics(&mut self, shared: &Shared, peer: &PeerId) {
+        let now = self.now();
+        let asked = self.asked_ms;
+        if asked.is_some_and(|asked| now.saturating_sub(asked) < FLOW_EVERY_MS) {
+            return;
+        }
+        self.asked_ms = Some(now);
+        let flow = shared.policy().and_then(|policy| policy.session_flow(peer));
+        let (frames, bytes) = data_allowance(&shared.limits, flow.unwrap_or_default());
+        self.data_frames.become_of(frames, now);
+        self.data_bytes.become_of(bytes, now);
     }
 
     /// Takes `n` of `bucket` when it has as many, and waits until then.
@@ -813,6 +970,9 @@ async fn read_frames<R: AsyncRead + Unpin>(
             }
             Read::Deliver(class, message) => (class, message),
         };
+        if class == FrameClass::Data {
+            allowance.follow_topics(shared, peer);
+        }
         if allowance.admit(class, len).await {
             shared.stats.frames_delayed_inbound.add();
         }
@@ -1301,7 +1461,7 @@ mod tests {
     use super::super::limits::Rate;
     use super::super::tests::{
         catch_up, caught_up, identity, link_message, payload_of, published, shared_of_a_node,
-        shared_of_a_paced_node, shared_of_no_transport,
+        shared_of_no_transport, shared_with,
     };
     use super::*;
 
@@ -1347,6 +1507,36 @@ mod tests {
 
     const QUEUED: Offered = Offered::Queued { evicted: 0 };
 
+    // The published messages a session may bring follow the topics it
+    // carries, and are never fewer than the limits say.
+    #[test]
+    fn the_allowance_of_a_session_follows_from_its_topics() {
+        let limits = TransportLimits::default();
+        let topics = |count: u64| SessionFlow {
+            rate: 262_144 * count,
+            burst: 1_048_576 * count,
+        };
+        for few in [0, 1, 2] {
+            let (frames, bytes) = data_allowance(&limits, topics(few));
+            assert_eq!(bytes, limits.data_in_bytes, "{few} topics");
+            assert!(frames.refill >= limits.data_in_frames.refill);
+        }
+        let (frames, bytes) = data_allowance(&limits, topics(8));
+        assert_eq!(bytes, Rate::per_second(12 * 1_048_576, 3 * 1_048_576));
+        // As many messages as the rates pay for, of the smallest.
+        assert_eq!(frames, Rate::per_second(49_152, 12_288));
+        // Limits over another time than a second.
+        let slow = TransportLimits {
+            data_in_bytes: Rate {
+                burst: 1,
+                refill: 1,
+                per: Duration::from_secs(5),
+            },
+            ..limits
+        };
+        assert_eq!(data_allowance(&slow, topics(1)).1.refill, 5 * 393_216);
+    }
+
     /// The payloads of `outbound`, in the order its writer would take
     /// them.
     fn taken(outbound: &Outbound) -> Vec<Vec<u8>> {
@@ -1367,13 +1557,14 @@ mod tests {
 
     // Each queue holds no more frames than its bound, and each answers a
     // frame it has no room for in its own way: the control queue says the
-    // peer is not reading and keeps what it holds, the recovery queue
-    // drops the frame offered, and the data queue drops its oldest.
+    // peer is not reading and keeps what it holds, a queue of the recovery
+    // exchange drops the frame offered, and the data queue drops its
+    // oldest.
     #[test]
     fn each_queue_is_bounded_in_frames_and_answers_a_frame_too_many_in_its_own_way() {
         let two = bound(2, 1_000);
         let outbound = Outbound::new();
-        for lane in [Lane::Control, Lane::Data, Lane::Recovery] {
+        for lane in [Lane::Control, Lane::Data, Lane::Answer] {
             assert_eq!(outbound.offer(lane, vec![1], two), QUEUED);
             assert_eq!(outbound.offer(lane, vec![2], two), QUEUED);
         }
@@ -1381,26 +1572,46 @@ mod tests {
             outbound.offer(Lane::Control, vec![3], two),
             Offered::NotReading
         );
-        assert_eq!(
-            outbound.offer(Lane::Recovery, vec![3], two),
-            Offered::Refused
-        );
+        assert_eq!(outbound.offer(Lane::Answer, vec![3], two), Offered::Refused);
         assert_eq!(
             outbound.offer(Lane::Data, vec![3], two),
             Offered::Queued { evicted: 1 }
         );
-        for lane in [Lane::Control, Lane::Data, Lane::Recovery] {
+        for lane in [Lane::Control, Lane::Data, Lane::Answer] {
             assert_eq!(outbound.waiting(lane), (2, 2), "{lane:?}");
         }
-        // Control as it was, the two newest of the data, recovery as it
-        // was.
+        // Control as it was, the two newest of the data, the answers as
+        // they were.
         assert_eq!(
             taken(&outbound),
             [vec![1], vec![2], vec![2], vec![3], vec![1], vec![2]]
         );
         // A frame taken makes room.
         assert_eq!(outbound.offer(Lane::Control, vec![4], two), QUEUED);
-        assert_eq!(outbound.offer(Lane::Recovery, vec![4], two), QUEUED);
+        assert_eq!(outbound.offer(Lane::Answer, vec![4], two), QUEUED);
+    }
+
+    // The requests and the answers of the recovery exchange have one bound
+    // together, on their frames and on their bytes: what waits of the one
+    // leaves so much less room for the other.
+    #[test]
+    fn the_requests_and_the_answers_have_one_bound_together() {
+        for (first, second) in [(Lane::Request, Lane::Answer), (Lane::Answer, Lane::Request)] {
+            let outbound = Outbound::new();
+            assert_eq!(outbound.offer(first, vec![1; 4], bound(2, 10)), QUEUED);
+            assert_eq!(
+                outbound.offer(second, vec![2; 7], bound(2, 10)),
+                Offered::Refused,
+                "more bytes than are left"
+            );
+            assert_eq!(outbound.offer(second, vec![2; 6], bound(2, 10)), QUEUED);
+            for lane in [first, second] {
+                let refused = outbound.offer(lane, Vec::new(), bound(2, 10));
+                assert_eq!(refused, Offered::Refused, "a third frame");
+            }
+            assert_eq!(outbound.waiting(first), (1, 4));
+            assert_eq!(outbound.waiting(second), (1, 6));
+        }
     }
 
     // Each queue holds no more bytes than its bound: the count is of what
@@ -1411,7 +1622,7 @@ mod tests {
     fn each_queue_is_bounded_in_bytes() {
         let ten = bound(100, 10);
         let outbound = Outbound::new();
-        for lane in [Lane::Control, Lane::Recovery] {
+        for lane in [Lane::Control, Lane::Answer] {
             let refused = outbound.offer(lane, vec![0; 11], ten);
             assert_ne!(refused, QUEUED, "{lane:?}: more than the queue holds");
             assert_eq!(outbound.offer(lane, vec![0; 6], ten), QUEUED);
@@ -1494,20 +1705,23 @@ mod tests {
         assert_eq!(taken(&outbound), [vec![1; 20]]);
     }
 
-    // The writer takes every control frame before any data frame, and
-    // every data frame before any frame of the recovery exchange, each
-    // queue oldest first; a control frame queued later overtakes the data
-    // that waited. A writer that is flushing leaves the recovery queue.
+    // The writer takes every control frame before any data frame, every
+    // data frame before any frame of the recovery exchange, and of those
+    // the requests before the answers, each queue oldest first; a control
+    // frame queued later overtakes the data that waited. A writer that is
+    // flushing leaves the recovery exchange.
     #[test]
     fn control_frames_overtake_queued_data_and_data_overtakes_recovery() {
         let wide = bound(100, 1_000);
         let outbound = Outbound::new();
         for (lane, payload) in [
-            (Lane::Recovery, b"r1"),
+            (Lane::Answer, b"a1"),
+            (Lane::Request, b"r1"),
             (Lane::Data, b"d1"),
             (Lane::Data, b"d2"),
             (Lane::Control, b"c1"),
-            (Lane::Recovery, b"r2"),
+            (Lane::Answer, b"a2"),
+            (Lane::Request, b"r2"),
         ] {
             assert_eq!(outbound.offer(lane, payload.to_vec(), wide), QUEUED);
         }
@@ -1519,8 +1733,9 @@ mod tests {
         assert_eq!(take(&outbound, paced), Some(b"c2".to_vec()));
         assert_eq!(take(&outbound, None), Some(b"d2".to_vec()));
         assert_eq!(take(&outbound, None), None, "recovery is left");
-        assert_eq!(take(&outbound, paced), Some(b"r1".to_vec()));
-        assert_eq!(take(&outbound, paced), Some(b"r2".to_vec()));
+        for expected in [b"r1", b"r2", b"a1", b"a2"] {
+            assert_eq!(take(&outbound, paced), Some(expected.to_vec()));
+        }
         assert_eq!(take(&outbound, paced), None);
     }
 
@@ -1533,7 +1748,8 @@ mod tests {
         let outbound = Outbound::new();
         for (lane, payload) in [
             (Lane::Data, b"d1"),
-            (Lane::Recovery, b"r1"),
+            (Lane::Answer, b"a1"),
+            (Lane::Request, b"r1"),
             (Lane::Control, b"c1"),
             (Lane::Data, b"d2"),
         ] {
@@ -1545,10 +1761,12 @@ mod tests {
                 (Lane::Control, b"c1".to_vec()),
                 (Lane::Data, b"d1".to_vec()),
                 (Lane::Data, b"d2".to_vec()),
-                (Lane::Recovery, b"r1".to_vec()),
+                (Lane::Request, b"r1".to_vec()),
+                (Lane::Answer, b"a1".to_vec()),
             ]
+            .map(|(lane, payload)| (Route::from(lane), payload))
         );
-        for lane in [Lane::Control, Lane::Data, Lane::Recovery] {
+        for lane in [Lane::Control, Lane::Data, Lane::Request, Lane::Answer] {
             assert_eq!(outbound.waiting(lane), (0, 0));
         }
         assert!(outbound.drain().is_empty());
@@ -1563,21 +1781,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_recovery_frame_waits_for_the_nodes_pace_and_holds_nothing_up() {
         let wide = bound(100, 1_000);
-        let world_of_one = shared_of_a_paced_node(Rate::per_second(10, 5));
-        let shared = &*world_of_one;
+        let node = shared_with(|limits| limits.recovery_out_rate = Rate::per_second(10, 5));
+        let shared = &*node;
         let (here, there) = (Outbound::new(), Outbound::new());
         for outbound in [&here, &there] {
-            assert_eq!(outbound.offer(Lane::Recovery, vec![7; 6], wide), QUEUED);
-            assert_eq!(outbound.offer(Lane::Recovery, vec![8; 4], wide), QUEUED);
+            assert_eq!(outbound.offer(Lane::Request, vec![7; 6], wide), QUEUED);
+            assert_eq!(outbound.offer(Lane::Answer, vec![8; 4], wide), QUEUED);
         }
         // Ten bytes at once, for the node: six and four of one session.
         assert_eq!(here.take(Some(shared)), Next::Payload(vec![7; 6]));
         assert_eq!(here.take(Some(shared)), Next::Payload(vec![8; 4]));
         assert_eq!(here.take(Some(shared)), Next::Nothing);
         // The other session's wait for the same pace: six bytes at five a
-        // second.
+        // second. The answer has fewer, and does not go before the request.
         assert_eq!(there.take(Some(shared)), Next::Paced(1_200));
-        assert_eq!(there.waiting(Lane::Recovery), (2, 10), "left where it is");
+        assert_eq!(there.waiting(Lane::Request), (1, 6), "left where it is");
         assert_eq!(there.offer(Lane::Data, vec![1], wide), QUEUED);
         assert_eq!(there.offer(Lane::Control, vec![2], wide), QUEUED);
         assert_eq!(there.take(Some(shared)), Next::Payload(vec![2]));
@@ -1600,6 +1818,63 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(1_200));
         assert_eq!(there.next(shared).await, vec![8; 4]);
         assert_eq!(started.elapsed(), Duration::from_secs(2));
+    }
+
+    // The node asks its peer no faster than it reads requests itself: two
+    // at once, and then one in a quarter of a second. An answer, a
+    // published message and a link message go past a request that waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_until_the_peer_reads_it_and_holds_nothing_up() {
+        let wide = bound(100, 1_000);
+        let shared = shared_of_no_transport();
+        let paced = Some(&*shared);
+        let outbound = Outbound::new();
+        for n in 1..=4 {
+            assert_eq!(outbound.offer(Lane::Request, vec![n], wide), QUEUED);
+        }
+        assert_eq!(outbound.offer(Lane::Answer, vec![0xa0], wide), QUEUED);
+        for expected in [1, 2, 0xa0] {
+            assert_eq!(outbound.take(paced), Next::Payload(vec![expected]));
+        }
+        assert_eq!(outbound.take(paced), Next::Paced(250));
+        assert_eq!(outbound.offer(Lane::Data, vec![0xda], wide), QUEUED);
+        assert_eq!(outbound.offer(Lane::Control, vec![0xc0], wide), QUEUED);
+        for expected in [0xc0, 0xda] {
+            assert_eq!(outbound.take(paced), Next::Payload(vec![expected]));
+        }
+        assert_eq!(outbound.waiting(Lane::Request), (2, 2));
+
+        let started = Instant::now();
+        assert_eq!(outbound.next(&shared).await, vec![3]);
+        assert_eq!(started.elapsed(), Duration::from_millis(250));
+        assert_eq!(outbound.next(&shared).await, vec![4]);
+        assert_eq!(started.elapsed(), Duration::from_millis(500));
+        assert_eq!(outbound.take(paced), Next::Nothing);
+    }
+
+    // A request that waits for the peer, and an answer that waits for the
+    // node's pace: the writer looks again when the first of them may go.
+    #[test]
+    fn of_a_request_and_an_answer_that_wait_the_sooner_says_how_long() {
+        for (bytes_a_second, sooner) in [(100, 100), (10, 250)] {
+            let node = shared_with(|limits| {
+                limits.recovery_out_rate = Rate::per_second(12, bytes_a_second);
+            });
+            let outbound = Outbound::new();
+            for (lane, len) in [
+                (Lane::Request, 1),
+                (Lane::Request, 1),
+                (Lane::Request, 1),
+                (Lane::Answer, 10),
+                (Lane::Answer, 10),
+            ] {
+                assert_eq!(outbound.offer(lane, vec![0; len], bound(9, 99)), QUEUED);
+            }
+            for len in [1, 1, 10] {
+                assert_eq!(outbound.take(Some(&node)), Next::Payload(vec![0; len]));
+            }
+            assert_eq!(outbound.take(Some(&node)), Next::Paced(sooner));
+        }
     }
 
     // A writer that waits for a frame is woken by one, also by one that
@@ -1634,8 +1909,8 @@ mod tests {
     fn the_class_of_a_message_is_its_queue() {
         assert_eq!(Lane::of(FrameClass::Control), Lane::Control);
         assert_eq!(Lane::of(FrameClass::Data), Lane::Data);
-        assert_eq!(Lane::of(FrameClass::RecoveryRequest), Lane::Recovery);
-        assert_eq!(Lane::of(FrameClass::RecoveryResponse), Lane::Recovery);
+        assert_eq!(Lane::of(FrameClass::RecoveryRequest), Lane::Request);
+        assert_eq!(Lane::of(FrameClass::RecoveryResponse), Lane::Answer);
     }
 
     /// A handle of a session nothing runs, and the end its task would
@@ -1803,7 +2078,8 @@ mod tests {
         let wide = bound(8, 1_000);
         let outbound = Outbound::new();
         for (lane, payload) in [
-            (Lane::Recovery, b"r1"),
+            (Lane::Request, b"r1"),
+            (Lane::Answer, b"a1"),
             (Lane::Data, b"d1"),
             (Lane::Control, b"c1"),
             (Lane::Data, b"d2"),
@@ -1815,7 +2091,8 @@ mod tests {
         let stopped = write_frames(&mut writer, &outbound, &shared, Writing::Out).await;
         assert_eq!(stopped, Stopped::Flushed);
         assert_eq!(shared.stats.snapshot().frames_out, 3);
-        assert_eq!(outbound.waiting(Lane::Recovery), (1, 2));
+        assert_eq!(outbound.waiting(Lane::Request), (1, 2));
+        assert_eq!(outbound.waiting(Lane::Answer), (1, 2));
         let again = write_frames(&mut writer, &outbound, &shared, Writing::Out).await;
         assert_eq!(again, Stopped::Flushed);
 
@@ -2113,7 +2390,8 @@ mod tests {
 
     proptest! {
         // Whatever is offered and taken, in whatever order: no queue ever
-        // holds more than its bound; every control frame that was queued
+        // holds more than its bound, and the two of the recovery exchange
+        // no more than one together; every control frame that was queued
         // is written, and every frame of the recovery exchange that was,
         // each queue in the order offered; the data written is in the
         // order offered, a data frame goes only for a newer one, and the
@@ -2121,17 +2399,19 @@ mod tests {
         // only while the queues before it are empty.
         #[test]
         fn the_queues_keep_their_bounds_and_what_they_promise(
-            steps in proptest::collection::vec((0u8..5, 2usize..12), 0..200),
+            steps in proptest::collection::vec((0u8..6, 2usize..12), 0..200),
             frames in 1usize..6,
             bytes in 12usize..40,
         ) {
-            const LANES: [Lane; 3] = [Lane::Control, Lane::Data, Lane::Recovery];
+            const LANES: [Lane; 4] = [Lane::Control, Lane::Data, Lane::Request, Lane::Answer];
             let limit = bound(frames, bytes);
             let outbound = Outbound::new();
-            let shared = shared_of_no_transport();
-            let place = |lane: Lane| LANES.iter().position(|l| *l == lane).expect("one of three");
-            let mut queued: [Vec<Vec<u8>>; 3] = Default::default();
-            let mut written: [Vec<Vec<u8>>; 3] = Default::default();
+            let shared = shared_with(|limits| {
+                limits.recovery_request_in = Rate::per_second(200, 1);
+            });
+            let place = |lane: Lane| LANES.iter().position(|l| *l == lane).expect("one of four");
+            let mut queued: [Vec<Vec<u8>>; 4] = Default::default();
+            let mut written: [Vec<Vec<u8>>; 4] = Default::default();
             let mut evicted = 0usize;
             let lane_of = |payload: &[u8]| LANES[usize::from(payload[1])];
             for (n, (step, len)) in steps.into_iter().enumerate() {
@@ -2140,12 +2420,12 @@ mod tests {
                     // queue.
                     let mut payload = vec![0; len];
                     payload[0] = u8::try_from(n).expect("fewer than 256 steps");
-                    payload[1] = u8::try_from(place(lane)).expect("one of three");
+                    payload[1] = u8::try_from(place(lane)).expect("one of four");
                     match (lane, outbound.offer(lane, payload.clone(), limit)) {
                         (_, Offered::Queued { evicted: 0 }) => {}
                         (Lane::Data, Offered::Queued { evicted: gone }) => evicted += gone,
                         (Lane::Control, Offered::NotReading)
-                        | (Lane::Recovery, Offered::Refused) => continue,
+                        | (Lane::Request | Lane::Answer, Offered::Refused) => continue,
                         (lane, other) => prop_assert!(false, "{lane:?}: {other:?}"),
                     }
                     queued[place(lane)].push(payload);
@@ -2156,20 +2436,22 @@ mod tests {
                         prop_assert!(before[..from].iter().all(|waiting| *waiting == 0));
                         written[from].push(payload);
                     } else {
-                        prop_assert_eq!(before, [0, 0, 0]);
+                        prop_assert_eq!(before, [0, 0, 0, 0]);
                     }
                 }
-                for lane in LANES {
-                    let (held, held_bytes) = outbound.waiting(lane);
-                    prop_assert!(held <= frames && held_bytes <= bytes, "{lane:?}");
+                let held = LANES.map(|lane| outbound.waiting(lane));
+                let recovery = (held[2].0 + held[3].0, held[2].1 + held[3].1);
+                for (held, held_bytes) in [held[0], held[1], recovery] {
+                    prop_assert!(held <= frames && held_bytes <= bytes, "{held} of {held_bytes}");
                 }
             }
-            for (lane, payload) in outbound.drain() {
+            for (Route { lane, .. }, payload) in outbound.drain() {
                 prop_assert_eq!(lane, lane_of(&payload));
                 written[place(lane)].push(payload);
             }
             prop_assert_eq!(&written[0], &queued[0], "control");
-            prop_assert_eq!(&written[2], &queued[2], "recovery");
+            prop_assert_eq!(&written[2], &queued[2], "requests");
+            prop_assert_eq!(&written[3], &queued[3], "answers");
             // The data: what was queued, less what was dropped, in order.
             let (data, offered) = (&written[1], &queued[1]);
             prop_assert_eq!(data.len() + evicted, offered.len());

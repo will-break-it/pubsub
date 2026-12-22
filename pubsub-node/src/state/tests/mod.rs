@@ -24,6 +24,7 @@ mod cip_session_loss;
 mod cip_session_pairs;
 mod cip_session_policy;
 mod cip_status;
+mod cip_topic_budget;
 mod connection;
 mod drop_causes;
 mod epoch_context;
@@ -37,6 +38,7 @@ mod shutdown;
 mod symmetric_links;
 
 use super::*;
+use crate::recovery::config::{MAX_TOPIC_BURST_BYTES, MAX_TOPIC_RATE_BYTES};
 
 pub(crate) use crate::chain::Slot;
 pub(crate) use crate::connection_state::test_support::{
@@ -193,6 +195,15 @@ fn cip_state_recovering(
     recovery: RecoveryConfig,
 ) -> NodeState {
     cip_state_of(verifier, signer, strategies, cip_parts(recovery))
+}
+
+/// `settings` with the widest budget a topic may have, for a test of what
+/// bounds one stream: the acceptance allowance of a stream is more than
+/// one publisher may have of a topic at once under the default budget.
+fn with_wide_budget(mut settings: RecoveryConfig) -> RecoveryConfig {
+    settings.topic_rate_bytes = MAX_TOPIC_RATE_BYTES;
+    settings.topic_burst_bytes = MAX_TOPIC_BURST_BYTES;
+    settings
 }
 
 /// What the fixtures' states enter the CIP profile with, under the

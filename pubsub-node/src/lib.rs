@@ -214,8 +214,9 @@ pub use message::{
     PlainConnection, PlainLink, PlainMessage, PublisherId, SignedMessage,
 };
 pub use network::{
-    InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, Rate, SessionPolicy,
-    TcpConfig, TcpNetwork, TransportError, TransportLimits, TransportStats,
+    InMemoryNetwork, Network, NetworkHandle, PeerDirectory, QueueBound, Rate, SessionFlow,
+    SessionPolicy, TcpConfig, TcpNetwork, TopicFlow, TransportError, TransportLimits,
+    TransportStats,
 };
 pub use node::{Node, NodeHandle, NodeParts};
 pub use peer::{PeerId, PeerIdError};

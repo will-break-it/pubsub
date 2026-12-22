@@ -26,11 +26,12 @@ use crate::message::{
     ConnectionAction, ConnectionMessage, HandshakeKind, LinkMessage, Message, PlainConnection,
     PlainLink, PlainMessage, SignedMessage,
 };
+use crate::network::{SessionFlow, TopicFlow};
 use crate::peer::PeerId;
 use crate::profile::{CipProfile, Profile, ProfileError};
 use crate::received::{Origin, ReceivedDelivery};
 use crate::recovery::persist::{PersistOp, RestoredRecovery};
-use crate::recovery::{AppNotification, DeliverySource, Recovery, RecoveryConfig};
+use crate::recovery::{AppNotification, DeliverySource, Publishers, Recovery, RecoveryConfig};
 use crate::strategies::acceptance::{Admission, ConnectionAcceptanceStrategy};
 use crate::strategies::config::NodeStrategies;
 use crate::strategies::connection::ConnectionStrategy;
@@ -597,6 +598,53 @@ impl NodeState {
         self.registered_topics
             .get(topic)
             .and_then(TopicEntry::retention)
+    }
+
+    /// Who may publish on `topic`, as far as its budget depends on it. A
+    /// topic the node does not know is taken for an open one.
+    pub(crate) fn publishers_of(&self, topic: &TopicId) -> Publishers {
+        match self.registered_topics.get(topic).map(TopicEntry::policy) {
+            Some(PublicationPolicy::Restricted(listed)) => Publishers::Listed(listed.len()),
+            Some(PublicationPolicy::Open) | None => Publishers::Open,
+        }
+    }
+
+    /// How the messages of `topic` are written to a peer: at the rate at
+    /// which the node takes them, the recovered ones among them, which it
+    /// sends on like any other. A tick is a second to the transport.
+    /// `None` in the prototype profile, which has no budgets.
+    pub(crate) fn topic_flow(&self, topic: &TopicId) -> Option<TopicFlow> {
+        let publishers = self.publishers_of(topic);
+        let total = self.recovery.as_ref()?.topic_rates(publishers).total();
+        Some(TopicFlow {
+            rate: total.refill,
+            burst: total.capacity,
+            restricted: matches!(publishers, Publishers::Listed(_)),
+        })
+    }
+
+    /// What a peer may be writing of the topics the node holds an entry
+    /// with `peer` on, added up; `None` with no such topic, and in the
+    /// prototype profile.
+    pub(crate) fn session_flow(&self, peer: &PeerId) -> Option<SessionFlow> {
+        let topics: BTreeSet<&TopicId> = self
+            .upstream
+            .keys()
+            .chain(self.downstream.keys())
+            .filter(|key| key.peer == *peer)
+            .map(|key| &key.topic)
+            .collect();
+        topics
+            .into_iter()
+            .filter_map(|topic| self.topic_flow(topic))
+            .map(|flow| SessionFlow {
+                rate: flow.rate,
+                burst: flow.burst,
+            })
+            .reduce(|sum, flow| SessionFlow {
+                rate: sum.rate.saturating_add(flow.rate),
+                burst: sum.burst.saturating_add(flow.burst),
+            })
     }
 
     /// A signed control message for `to` carrying `action`, in the
@@ -1686,13 +1734,22 @@ fn fanout(
 ///   [`DropCause::Duplicate`], and the verifier is not asked again. A known
 ///   hash under other signature bytes says nothing of those bytes, so they
 ///   are verified like any other.
+/// - A message for which its stream's allowance or its topic's budget
+///   leaves no room: [`DropCause::RateLimited`] or
+///   [`DropCause::TopicRateLimited`], and the verifier is not asked. Both
+///   are charged at the acceptance point, once the signature verified.
 /// - A message of a scheme the node has no verifier for:
 ///   [`DropCause::SchemeNotBuilt`], which says nothing of the signature.
 /// - A signature that does not verify under the message's scheme:
 ///   [`DropCause::InvalidSignature`].
 ///
-/// Reads the state and changes nothing.
-fn authenticate(state: &NodeState, signed: &SignedMessage) -> Result<MessageHash, DropCause> {
+/// `source` says what brought the message. Changes nothing but the count
+/// of what a topic's budget refused.
+fn authenticate(
+    state: &mut NodeState,
+    signed: &SignedMessage,
+    source: DeliverySource,
+) -> Result<MessageHash, DropCause> {
     let preimage = state
         .profile
         .message_preimage(&signed.plain)
@@ -1707,6 +1764,7 @@ fn authenticate(state: &NodeState, signed: &SignedMessage) -> Result<MessageHash
     if held_as_signed {
         return Err(DropCause::Duplicate);
     }
+    recovery::has_room_for(state, signed, &hash, source)?;
     state
         .verifiers
         .verify(
@@ -1847,7 +1905,7 @@ fn publish_message(state: &mut NodeState, signed: SignedMessage) -> (MessageOutc
     // plain drop like any other, not misbehavior (FR-004).
     let checked = match validate_dissemination(state, &signed.plain) {
         Some(cause) => Err(cause),
-        None => authenticate(state, &signed),
+        None => authenticate(state, &signed, DeliverySource::Publish),
     };
     match checked {
         Ok(hash) => record_and_fanout(state, signed, hash, Origin::Local, None),
@@ -1925,7 +1983,7 @@ fn receive_message(
     // signature-failure severance below stay path-specific.
     let checked = match validate_dissemination(state, &signed.plain) {
         Some(cause) => Err(cause),
-        None => authenticate(state, &signed),
+        None => authenticate(state, &signed, DeliverySource::Dissemination),
     };
     let hash = match checked {
         Ok(hash) => hash,

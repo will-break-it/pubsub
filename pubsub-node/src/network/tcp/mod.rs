@@ -53,6 +53,7 @@
 //! a row.
 
 pub(crate) mod admission;
+mod data_queue;
 pub(crate) mod dial;
 pub(crate) mod fabric;
 pub(crate) mod frame;
@@ -76,12 +77,13 @@ use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::time::{sleep_until, timeout_at, Instant};
 
 use self::admission::{Book, Cooled, Entered, Source};
+use self::data_queue::DataTopic;
 use self::dial::Resolver;
 use self::fabric::{Fabric, TcpFabric};
 use self::limits::{Counters, TokenBucket};
 pub use self::limits::{QueueBound, Rate, TransportLimits, TransportStats, MIN_PING_AFTER};
 use self::manager::Table;
-use self::peer::{accept_session, deadline, run_session, Lane, Refused};
+use self::peer::{accept_session, deadline, run_session, Lane, Refused, Route};
 use super::{
     Inbound, InboundWindow, Network, NetworkHandle, NetworkSender, PeerDirectory, SessionPolicy,
 };
@@ -91,6 +93,7 @@ use crate::error::NetworkError;
 use crate::message::Message;
 use crate::peer::PeerId;
 use crate::profile::DeploymentId;
+use crate::topic::TopicId;
 use crate::wire::{self, convert, WireError};
 
 /// How long the listener's loop waits before it asks again, after the
@@ -397,7 +400,11 @@ impl TcpSender {
                 got: payload.len().saturating_sub(1),
             }));
         }
-        self.shared.offer(to, lane, payload)
+        let topic = match message {
+            Message::Dissemination(signed) => Some(self.shared.data_topic(&signed.plain.topic)),
+            _ => None,
+        };
+        self.shared.offer(to, Route { lane, topic }, payload)
     }
 
     /// Gives the network the node's answers about its peers. From now on
@@ -528,6 +535,16 @@ impl Shared {
     fn policy(&self) -> Option<Arc<dyn SessionPolicy>> {
         let attached = self.policy.lock();
         attached.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// `topic` as the data queue of a session keeps it, with the budget
+    /// the node gives it.
+    fn data_topic(&self, topic: &TopicId) -> Arc<DataTopic> {
+        let flow = self.policy().and_then(|policy| policy.topic_flow(topic));
+        Arc::new(DataTopic {
+            topic: topic.clone(),
+            flow,
+        })
     }
 
     /// The time, as the transport's counts read it: the milliseconds

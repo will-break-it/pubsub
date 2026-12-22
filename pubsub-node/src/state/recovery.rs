@@ -25,24 +25,45 @@
 //!    position stays missing. Given up and remembered: accepted, marked
 //!    late. Above the head, or of a stream the node does not track:
 //!    accepted, and the positions before it are missing.
-//! 4. **The allowance.** A message a peer brought finds its stream's
-//!    acceptance allowance too low: refused. It is a gap later, and comes
-//!    back by recovery at the rate the allowance permits. A message above
-//!    the head of its stream, and one for a gap the node only suspects,
-//!    which may be the stream's messages out of order, may use the whole
-//!    allowance. One for a gap the application was told of, for a position
-//!    given up, or a second content has to leave [`ACCEPT_HEAD_RESERVE`]
-//!    of it, so that what a peer brings of a stream's past does not hold
-//!    up what the stream publishes now. The node knows a stream's past
-//!    only below the head it has: a message above it is taken for a new
-//!    one, whatever its age. A publication made at the node is exempt:
-//!    it is not held to the allowance and takes nothing from it, whoever
-//!    signed the message.
-//! 5. **Room.** The message is the first of a stream and its topic tracks
+//! 4. **The allowance of the stream.** A message a peer brought finds its
+//!    stream's acceptance allowance too low: refused. It is a gap later,
+//!    and comes back by recovery at the rate the allowance permits. A
+//!    message above the head of its stream, and one for a gap the node
+//!    only suspects, which may be the stream's messages out of order, may
+//!    use the whole allowance. One for a gap the application was told of,
+//!    for a position given up, or a second content has to leave
+//!    [`ACCEPT_HEAD_RESERVE`] of it, so that what a peer brings of a
+//!    stream's past does not hold up what the stream publishes now. The
+//!    node knows a stream's past only below the head it has: a message
+//!    above it is taken for a new one, whatever its age.
+//! 5. **The budget of the topic.** It bounds what the node accepts over
+//!    all publishers of the topic, and `recovery::budget` says what a
+//!    message is taken from. A new message a link brought that it does
+//!    not cover is refused, and counted for the operator; it is a gap
+//!    later, like one its stream's allowance did not cover. A message of
+//!    the past that a link brought and nobody asked for is taken only
+//!    from what new messages leave. What the node asked for is taken: it
+//!    asks for what the budget covers.
+//! 6. **Room.** The message is the first of a stream and its topic tracks
 //!    as many streams as the node tracks, none of which may go: refused.
 //!    A stream of a key the node signs with, its identity key or a
 //!    publisher key it was given a signer for, is exempt: it is tracked
 //!    beyond the limit and never makes room.
+//!
+//! Two kinds of message are exempt from steps 4 and 5. A publication made
+//! at the node is held to neither and takes nothing from either, whoever
+//! signed it. And the first second content of a stream in an epoch is
+//! taken whatever is left, and charged to both: it is what shows that the
+//! publisher signed two contents for one position, the position is filled
+//! and nobody would ask for it later, and a publisher could otherwise use
+//! its allowance up first and keep every node from seeing it. A second
+//! content after that is held to both like any message.
+//!
+//! Steps 4 and 5 are looked at once before, and nothing is charged, when
+//! the message arrives: what there is no room for costs no signature
+//! check. At that look nobody knows yet whether the publisher signed the
+//! message, so nothing follows from a refusal there but its count, and a
+//! catch-up round once a topic has had no more of them for a while.
 //!
 //! An accepted message is stored for its topic's retention, counted from
 //! the epoch the node is in; the track takes its position; its parent
@@ -165,10 +186,12 @@
 //! a range, the streams taking turns (`recovery::requester` says in what
 //! order, whom, how many at once, and what follows an answer that brought
 //! nothing). A stream whose acceptance allowance would not cover a
-//! recovered message now is passed over until it does. A look reads the
-//! tracks of the streams whose missing ranges changed since the last, and
-//! of no other: what a tick or a response costs does not grow with how
-//! much is missing.
+//! recovered message now is passed over until it does. A request takes
+//! what its answer may count for from the budget of its topic, and what
+//! the answer did not use goes back; where the budget covers no message,
+//! nothing is asked for until it does. A look reads the tracks of the
+//! streams whose missing ranges changed since the last, and of no other:
+//! what a tick or a response costs does not grow with how much is missing.
 //!
 //! A range response is taken as a catch-up response is: only as the
 //! answer to a request pending at its peer, only from a peer the node
@@ -212,13 +235,13 @@ use crate::received::{Origin, ReceivedDelivery};
 use crate::recovery::persist::{PersistOp, RestoredRecovery};
 use crate::recovery::{
     accounted_size, bound_below, catch_up_response_bytes, check_edges, check_heads, check_run,
-    largest_accounted, range_response_bytes, serve_heads, serve_range, AppNotification, AskLimits,
-    CatchUpRequest, CatchUpResponse, ChainCheck, Charge, Completed, Contents, Delivery,
-    DeliveryRecord, DeliverySource, Lapse, MessageStore, Neighbours, OwnKeys, PageEnd, PeerClass,
-    PersistenceMode, RangeAsk, RangeOutcome, RangeRequest, RangeResponse, Recovery,
-    RecoveryMessage, ResponseStatus, SeqRange, SlotClass, SlotVerdict, Sought, StreamKey,
-    StreamTrack, Tick, TrackEvent, TrackLimits, UnrecoverableReason, ACCEPT_BUCKET_CAPACITY,
-    ACCEPT_HEAD_RESERVE,
+    largest_accounted, range_response_bytes, serve_heads, serve_range, Allowances, AppNotification,
+    AskLimits, CatchUpRequest, CatchUpResponse, ChainCheck, Charge, Claim, Completed, Contents,
+    Delivery, DeliveryRecord, DeliverySource, Draw, Held, Lapse, Leave, MessageStore, Neighbours,
+    OwnKeys, PageEnd, PeerClass, PersistenceMode, Publishers, RangeAsk, RangeOutcome, RangeRequest,
+    RangeResponse, Recovery, RecoveryMessage, ResponseStatus, SeqRange, SlotClass, SlotVerdict,
+    Sought, StreamKey, StreamTrack, Tick, TrackEvent, TrackLimits, UnrecoverableReason,
+    ACCEPT_BUCKET_CAPACITY, ACCEPT_HEAD_RESERVE,
 };
 use crate::state::DropCause;
 use crate::topic::TopicId;
@@ -297,6 +320,8 @@ pub(crate) enum AcceptRefusal {
     StreamLimit,
     /// The stream's acceptance allowance does not cover the message now.
     RateLimited,
+    /// The budget of the message's topic does not cover the message now.
+    TopicRateLimited,
     /// The node has no acceptance point now: it is in no dissemination
     /// epoch, so there is no epoch to count the retention from, or it
     /// keeps no message store.
@@ -312,6 +337,7 @@ impl From<AcceptRefusal> for DropCause {
             AcceptRefusal::GapLimit => Self::GapLimit,
             AcceptRefusal::StreamLimit => Self::StreamLimit,
             AcceptRefusal::RateLimited => Self::RateLimited,
+            AcceptRefusal::TopicRateLimited => Self::TopicRateLimited,
             AcceptRefusal::NotParticipating => Self::NotParticipating,
         }
     }
@@ -326,6 +352,9 @@ struct Decision {
     /// Whether the body goes to the store. Not so for a second content
     /// whose first the store's slot does not record.
     stored: bool,
+    /// What the message is taken from in its topic's budget; nothing for
+    /// a publication made at the node.
+    draw: Option<Draw>,
     /// The streams that made room for this one, each with its head.
     displaced: Vec<(PublisherId, u64)>,
 }
@@ -353,6 +382,7 @@ pub(crate) fn accept(
         .map(|context| context.index)
         .ok_or(AcceptRefusal::NotParticipating)?;
     let topic_retention = state.topic_retention(&message.plain.topic);
+    let publishers = state.publishers_of(&message.plain.topic);
     let Some(recovery) = state.recovery.as_mut() else {
         return Err(AcceptRefusal::NotParticipating);
     };
@@ -363,7 +393,13 @@ pub(crate) fn accept(
         recovery.saw_own(&stream, sequence, &hash); // Taken or not, it signed it.
     }
 
-    let decision = decide(recovery, message, &hash, source, own)?;
+    let decision = decide(recovery, message, &hash, source, own, publishers)?;
+    if let Some(draw) = decision.draw {
+        recovery.charge_topic(&stream, publishers, accounted_size(message), draw);
+    }
+    if decision.first.is_some() {
+        recovery.equivocated.insert(stream.clone());
+    }
     for (publisher, head) in &decision.displaced {
         log_untracked(
             &state.self_id,
@@ -531,17 +567,170 @@ fn is_own(
     key == self_id.as_public_key() || local_signers.contains_key(key)
 }
 
+/// What the node knows of the position of a message.
+struct Place {
+    /// What the stream's track says of it.
+    class: SlotClass,
+    /// The hashes the store's slot records there.
+    slot: Vec<MessageHash>,
+    /// The hashes of the contents accepted there: those the track
+    /// remembers, or else those of the slot.
+    known: Vec<MessageHash>,
+}
+
+impl Place {
+    fn of(recovery: &Recovery, stream: &StreamKey, sequence: u64) -> Self {
+        let slot = recovery.store.slot_hashes(stream, sequence);
+        let track = recovery.tracks.get(stream);
+        let known = track
+            .and_then(|track| track.contents(sequence))
+            .map_or_else(|| slot.clone(), Contents::hashes);
+        Self {
+            class: StreamTrack::classify(track, sequence),
+            slot,
+            known,
+        }
+    }
+
+    /// The content accepted first, if the one with this hash would be the
+    /// second.
+    fn conflict_of(&self, hash: &MessageHash) -> Option<&MessageHash> {
+        match self.known.as_slice() {
+            [first] if first != hash => Some(first),
+            _ => None,
+        }
+    }
+
+    /// Whether a content was accepted there, whatever the node knows of it.
+    fn is_taken(&self) -> bool {
+        matches!(self.class, SlotClass::Accepted | SlotClass::Settled) || !self.known.is_empty()
+    }
+}
+
+/// What a message of a peer is taken from in the budget of its topic, if
+/// that budget and the allowance of its stream leave room for it. `class`
+/// is what the node knows of its position, and `second` whether it would
+/// be the second content there. Nothing is charged; a new message that
+/// the budget does not cover is counted.
+///
+/// This is asked twice of a message: before its signature is verified, so
+/// that what there is no room for costs no signature check, and by the
+/// decision.
+///
+/// The first second content of a stream in an epoch is taken whatever is
+/// left of either. Its position is filled, so nobody would ask for it
+/// again, and a publisher that uses up its own allowance or its topic's
+/// budget first would keep every node from seeing that it published two
+/// contents. The second content after it is one more message.
+fn room_for(
+    recovery: &mut Recovery,
+    stream: &StreamKey,
+    publishers: Publishers,
+    size: u64,
+    (class, second): (SlotClass, bool),
+    source: DeliverySource,
+) -> Result<Draw, AcceptRefusal> {
+    let evidence = second && !recovery.equivocated.contains(stream);
+    // What may be the stream's present uses the whole allowance: a
+    // message above the head, and one for a gap still in its grace
+    // period. What the node knows to be the stream's past leaves the
+    // reserve.
+    let live = matches!(
+        class,
+        SlotClass::New | SlotClass::Ahead | SlotClass::Missing { declared: false }
+    );
+    let needed = if live {
+        size
+    } else {
+        size.saturating_add(ACCEPT_HEAD_RESERVE)
+    };
+    // A stream the node does not track yet has its whole allowance.
+    let covered = evidence
+        || recovery
+            .tracks
+            .get(stream)
+            .map_or(needed <= ACCEPT_BUCKET_CAPACITY, |track| {
+                track.allows(recovery.now, needed)
+            });
+    if !covered {
+        return Err(AcceptRefusal::RateLimited);
+    }
+    let claim = match source {
+        DeliverySource::CatchUp => Claim::Head,
+        DeliverySource::Recovery => Claim::Asked,
+        DeliverySource::Dissemination | DeliverySource::Publish => {
+            if evidence {
+                Claim::Evidence
+            } else if live || second {
+                Claim::Live
+            } else {
+                Claim::Past
+            }
+        }
+    };
+    let draw = recovery.draw_on_topic(stream, publishers, size, claim);
+    if draw.is_none() && claim == Claim::Live {
+        recovery.refuse_on_topic(&stream.topic, publishers, size);
+    }
+    draw.ok_or(AcceptRefusal::TopicRateLimited)
+}
+
+/// Whether there is room for the message ([`room_for`]): looked at before
+/// its signature.
+///
+/// A publication made at the node is exempt. So is a message of a stream
+/// of the node's own: the node looks at each that it signed, taken or
+/// not, to number the next.
+pub(super) fn has_room_for(
+    state: &mut NodeState,
+    message: &SignedMessage,
+    hash: &MessageHash,
+    source: DeliverySource,
+) -> Result<(), AcceptRefusal> {
+    let publishers = state.publishers_of(&message.plain.topic);
+    let stream = StreamKey::of(message);
+    let own = is_own(&state.self_id, &state.local_signers, &stream);
+    let Some(recovery) = state.recovery.as_mut() else {
+        return Ok(());
+    };
+    if own || source == DeliverySource::Publish {
+        return Ok(());
+    }
+    let size = accounted_size(message);
+    let place = Place::of(recovery, &stream, message.plain.sequence);
+    let second = place.conflict_of(hash).is_some();
+    if place.is_taken() && !second {
+        // The acceptance point has another answer for it than that an
+        // allowance is used up, and takes it in no case. It costs a
+        // signature check all the same, so a topic over its budget does
+        // not get as far.
+        let claim = if source.is_recovered() {
+            Claim::Asked
+        } else {
+            Claim::Live
+        };
+        return recovery
+            .draw_on_topic(&stream, publishers, size, claim)
+            .map(|_| ())
+            .ok_or(AcceptRefusal::TopicRateLimited);
+    }
+    let kind = (place.class, second);
+    room_for(recovery, &stream, publishers, size, kind, source).map(|_| ())
+}
+
 /// Decide whether the message is accepted, in the order the module
 /// states. A refusal changes nothing. The one change an acceptance makes
 /// here is the last step's: room for a new stream, which may remove
-/// tracks that are idle. `own` says that the stream is one of a key the
-/// node signs with.
+/// tracks that are idle; and a new message that its topic's budget does
+/// not cover is counted. `own` says that the stream is one of a key the
+/// node signs with, and `publishers` who may publish on the topic.
 fn decide(
     recovery: &mut Recovery,
     message: &SignedMessage,
     hash: &MessageHash,
     source: DeliverySource,
     own: bool,
+    publishers: Publishers,
 ) -> Result<Decision, AcceptRefusal> {
     let stream = StreamKey::of(message);
     let sequence = message.plain.sequence;
@@ -549,20 +738,13 @@ fn decide(
     if recovery.store.contains(hash) {
         return Err(AcceptRefusal::Duplicate);
     }
-    let slot = recovery.store.slot_hashes(&stream, sequence);
-    let track = recovery.tracks.get(&stream);
-    let remembered = track
-        .and_then(|track| track.contents(sequence))
-        .map(Contents::hashes);
-    let known = remembered.as_ref().unwrap_or(&slot);
-    if known.contains(hash) {
+    let place = Place::of(recovery, &stream, sequence);
+    if place.known.contains(hash) {
         return Err(AcceptRefusal::Duplicate);
     }
-    let class = StreamTrack::classify(track, sequence);
-    let first = match known.as_slice() {
-        [] if matches!(class, SlotClass::Settled | SlotClass::Accepted) => {
-            return Err(AcceptRefusal::Settled);
-        }
+    let class = place.class;
+    let first = match place.known.as_slice() {
+        [] if place.is_taken() => return Err(AcceptRefusal::Settled),
         [] => None,
         [first] => Some(first.clone()),
         _ => return Err(AcceptRefusal::Excess),
@@ -570,36 +752,24 @@ fn decide(
     // A fill never gives a position up: where it would make one range
     // more than the stream tracks, the position stays missing.
     let limits = TrackLimits::of(&recovery.config);
+    let track = recovery.tracks.get(&stream);
     if !track.is_none_or(|track| track.fill_fits(sequence, &limits)) {
         return Err(AcceptRefusal::GapLimit);
     }
 
-    // A publication made at the node is exempt from the allowance.
-    if source != DeliverySource::Publish {
+    // A publication made at the node is exempt from the allowance, and
+    // from the budget of its topic.
+    let draw = if source == DeliverySource::Publish {
+        None
+    } else {
         let size = accounted_size(message);
-        // What may be the stream's present uses the whole allowance: a
-        // message above the head, and one for a gap still in its grace
-        // period. What the node knows to be the stream's past leaves the
-        // reserve.
-        let live = matches!(
-            class,
-            SlotClass::New | SlotClass::Ahead | SlotClass::Missing { declared: false }
-        );
-        let needed = if live {
-            size
-        } else {
-            size.saturating_add(ACCEPT_HEAD_RESERVE)
-        };
-        // A stream the node does not track yet has its whole allowance.
-        let covered = track.map_or(needed <= ACCEPT_BUCKET_CAPACITY, |track| {
-            track.allows(recovery.now, needed)
-        });
-        if !covered {
-            return Err(AcceptRefusal::RateLimited);
-        }
-    }
+        let kind = (class, first.is_some());
+        Some(room_for(recovery, &stream, publishers, size, kind, source)?)
+    };
 
-    let stored = first.as_ref().is_none_or(|first| slot.contains(first));
+    let stored = first
+        .as_ref()
+        .is_none_or(|first| place.slot.contains(first));
     let max_streams = recovery.config.max_streams_per_topic;
     let displaced = if class == SlotClass::New && !own {
         recovery
@@ -613,6 +783,7 @@ fn decide(
         class,
         first,
         stored,
+        draw,
         displaced,
     })
 }
@@ -642,7 +813,7 @@ impl Recorded {
     /// exempt from the allowance.
     fn of(source: DeliverySource, first_epoch: EpochIndex, retention: u64) -> Self {
         Self {
-            immediate: matches!(source, DeliverySource::CatchUp | DeliverySource::Recovery),
+            immediate: source.is_recovered(),
             charged: source != DeliverySource::Publish,
             first_epoch,
             retention,
@@ -807,6 +978,8 @@ pub(super) fn on_tick(state: &mut NodeState, now: Tick) -> Vec<Effect> {
         return Vec::new();
     };
     recovery.now = recovery.now.max(now);
+    recovery.forget_full_allowances(|topic| state.publishers_of(topic));
+    recovery.look_for_refused();
     let mut effects: Vec<Effect> = recovery
         .tracks
         .declare_due(recovery.now)
@@ -1037,6 +1210,7 @@ fn restore_body(
         class,
         first,
         stored: true,
+        draw: None,
         displaced: Vec::new(),
     };
     record(
@@ -1089,6 +1263,35 @@ impl Neighbours for Links<'_> {
             .connection_strategy
             .catch_up_offset(topic, self.epoch, round)
             .unwrap_or(0)
+    }
+}
+
+/// The budgets of the node's topics, as its look at the missing ranges
+/// uses them.
+struct Budgets<'a> {
+    state: &'a NodeState,
+    recovery: &'a mut Recovery,
+}
+
+impl Allowances for Budgets<'_> {
+    fn leave(&self, stream: &StreamKey) -> Leave {
+        // The scheme the topic gives the publisher; Ed25519 for a topic
+        // the node no longer holds, whose ranges are not asked for anyway.
+        let scheme = self
+            .state
+            .registered_topics
+            .get(&stream.topic)
+            .map_or(SignatureScheme::Ed25519, |entry| {
+                entry.scheme_of(stream.publisher.as_public_key())
+            });
+        let publishers = self.state.publishers_of(&stream.topic);
+        self.recovery
+            .leave_to_ask(stream, publishers, largest_accounted(scheme))
+    }
+
+    fn hold(&mut self, stream: &StreamKey, bytes: u64) -> Held {
+        let publishers = self.state.publishers_of(&stream.topic);
+        self.recovery.hold_on_topic(stream, publishers, bytes)
     }
 }
 
@@ -1155,37 +1358,26 @@ fn survey_ranges(recovery: &mut Recovery) {
 ///
 /// A recovered message is for a gap the application was told of, so the
 /// acceptance point takes it only while the reserve of its stream's
-/// allowance is left after it. A stream is ready to be asked about when
-/// its allowance covers the reserve and the largest message its
-/// publisher's scheme can send: the first message of an answer is then
-/// accepted, whatever its size.
+/// allowance is left after it. A stream can be asked about when its
+/// allowance covers the reserve and the largest message its publisher's
+/// scheme can send: the first message of an answer is then accepted,
+/// whatever its size. What the topic's budget has left for recovery says
+/// how many messages may be asked for ([`Budgets`]); it refuses none that
+/// comes.
 fn pursue_ranges(state: &NodeState, recovery: &mut Recovery, epoch: EpochIndex) -> Vec<Effect> {
     survey_ranges(recovery);
+    for (stream, held) in recovery.requester.take_released() {
+        let publishers = state.publishers_of(&stream.topic);
+        recovery.settle_on_topic(&stream, publishers, held, 0);
+    }
+    let now = recovery.now;
     let limits = AskLimits::of(&recovery.config);
-    // The scheme the topic gives the publisher; Ed25519 for a topic the
-    // node no longer holds, whose ranges are not asked for anyway.
-    let needed = |stream: &StreamKey| {
-        let scheme = state
-            .registered_topics
-            .get(&stream.topic)
-            .map_or(SignatureScheme::Ed25519, |entry| {
-                entry.scheme_of(stream.publisher.as_public_key())
-            });
-        ACCEPT_HEAD_RESERVE.saturating_add(largest_accounted(scheme))
-    };
-    let Recovery {
-        requester,
-        tracks,
-        now,
-        ..
-    } = recovery;
-    let now = *now;
-    let ready = |stream: &StreamKey| {
-        tracks
-            .get(stream)
-            .is_some_and(|track| track.allows(now, needed(stream)))
-    };
-    let sweep = requester.ask_ranges(now, epoch, &limits, &Links { state, epoch }, &ready);
+    let links = Links { state, epoch };
+    // Out of the state for as long as the rest of it is used.
+    let mut requester = std::mem::take(&mut recovery.requester);
+    let mut budgets = Budgets { state, recovery };
+    let sweep = requester.ask_ranges(now, epoch, &limits, &links, &mut budgets);
+    recovery.requester = requester;
     let mut effects = Vec::new();
     for ended in sweep.ended {
         recovery.tracks.note_on(&ended.stream, |track| {
@@ -1450,6 +1642,7 @@ pub(super) fn on_epoch_installed(state: &mut NodeState, current: EpochIndex) -> 
     recovery
         .evidence_logged
         .retain(|(_, epoch)| *epoch >= current);
+    recovery.equivocated.clear();
     effects.extend(snapshot(state, &mut recovery));
     if recovery.config.persistence == PersistenceMode::TrackerAndBodies {
         let first_epoch = recovery.store.min_first_epoch().unwrap_or(current);
@@ -1709,7 +1902,7 @@ fn take_recovered(
 ) -> Recovered {
     let checked = match validate_dissemination(state, &signed.plain) {
         Some(cause) => Err((cause, Recovered::PublisherRefused)),
-        None => authenticate(state, signed).map_err(|cause| {
+        None => authenticate(state, signed, source).map_err(|cause| {
             let what = if cause == DropCause::InvalidSignature {
                 Recovered::Forged
             } else {
@@ -1941,12 +2134,20 @@ fn range_response(
     let Some(ask) = recovery.requester.take_range(from, request_id) else {
         return (Err(DropCause::UnsolicitedResponse), Vec::new());
     };
-    let (dropped, ended, mut effects) = answer_to_range(state, from, &ask, response);
+    let Answered {
+        dropped,
+        ended,
+        used,
+        mut effects,
+    } = answer_to_range(state, from, &ask, response);
 
-    // The request has ended, and the ranges it was pending for take how.
+    // The request has ended: the budget of its topic takes back what the
+    // answer did not use, and the ranges it was pending for take how.
+    let publishers = state.publishers_of(&ask.stream.topic);
     let Some(mut recovery) = state.recovery.take() else {
         return (Err(DropCause::RecoveryDisabled), effects);
     };
+    recovery.settle_on_topic(&ask.stream, publishers, ask.held, used);
     if ended == RangeOutcome::Busy {
         let limits = AskLimits::of(&recovery.config);
         recovery
@@ -1968,65 +2169,70 @@ fn range_response(
     (dropped, effects)
 }
 
+/// What a range response came to.
+struct Answered {
+    /// What became of the response.
+    dropped: MessageOutcome,
+    /// How the request it answered ended for its range.
+    ended: RangeOutcome,
+    /// What the messages that were taken count for together.
+    used: u64,
+    /// Their effects, and what follows from the response.
+    effects: Vec<Effect>,
+}
+
+impl Answered {
+    /// No message was taken.
+    fn without(dropped: MessageOutcome, ended: RangeOutcome) -> Self {
+        Self {
+            dropped,
+            ended,
+            used: 0,
+            effects: Vec::new(),
+        }
+    }
+}
+
 /// What a range response of `from` to the request `ask`, which the node
-/// had pending at it, comes to: what became of the response, how the
-/// request ended for its range, and the effects of the messages that
-/// were taken.
+/// had pending at it, comes to.
 fn answer_to_range(
     state: &mut NodeState,
     from: &PeerId,
     ask: &RangeAsk,
     response: &RangeResponse,
-) -> (MessageOutcome, RangeOutcome, Vec<Effect>) {
+) -> Answered {
     let topic = &ask.stream.topic;
     // As for a catch-up response: a peer that gave its link up since it
     // was asked is not heard.
     if !is_linked(state, topic, from) {
         let ended = RangeOutcome::Failed(Lapse::LinkGone);
-        return (Err(DropCause::NotLinked), ended, Vec::new());
+        return Answered::without(Err(DropCause::NotLinked), ended);
     }
     let profile = state.profile;
     let well_formed = check_run(ask, response, &|message| {
         profile.message_hash(&message.plain)
     });
+    let refused = RangeOutcome::Failed(Lapse::Refused);
     let Some(recovery) = state.recovery.as_mut() else {
-        let ended = RangeOutcome::Failed(Lapse::Refused);
-        return (Err(DropCause::RecoveryDisabled), ended, Vec::new());
+        return Answered::without(Err(DropCause::RecoveryDisabled), refused);
     };
     if let Err(violation) = well_formed {
         recovery.requester.strike(from);
         log_strike(&state.self_id, from, topic, violation.log_tag());
-        return (
-            Err(DropCause::MalformedResponse),
-            RangeOutcome::Failed(Lapse::Refused),
-            vec![response_violation(from, topic)],
-        );
+        return Answered {
+            effects: vec![response_violation(from, topic)],
+            ..Answered::without(Err(DropCause::MalformedResponse), refused)
+        };
     }
     // The peer answers: whatever it failed to answer before is let go.
     recovery.requester.heard(from);
     match response.status {
-        ResponseStatus::Busy => return (Ok(()), RangeOutcome::Busy, Vec::new()),
-        ResponseStatus::Empty => return (Ok(()), RangeOutcome::Nothing, Vec::new()),
+        ResponseStatus::Busy => return Answered::without(Ok(()), RangeOutcome::Busy),
+        ResponseStatus::Empty => return Answered::without(Ok(()), RangeOutcome::Nothing),
         ResponseStatus::Complete | ResponseStatus::Partial => {}
     }
 
-    // A stream that tracks as many ranges as it may takes a message only
-    // at an end of a range. The run is consecutive, so it is taken from
-    // the end at which it meets its range: from its highest message
-    // down, which is where the highest positions of a range are asked
-    // for, unless only its lowest message lies at an end.
-    let limits = TrackLimits::of(&recovery.config);
-    let track = recovery.tracks.get(&ask.stream);
-    let fits = |message: Option<&SignedMessage>| {
-        message.is_some_and(|message| {
-            track.is_none_or(|track| track.fill_fits(message.plain.sequence, &limits))
-        })
-    };
-    let from_the_top = fits(response.run.last()) || !fits(response.run.first());
-    let mut run: Vec<&SignedMessage> = response.run.iter().collect();
-    if from_the_top {
-        run.reverse();
-    }
+    let run = as_it_is_taken(recovery, &ask.stream, &response.run);
     let conflicts: BTreeMap<u64, &SignedMessage> = response
         .conflicts
         .iter()
@@ -2035,15 +2241,25 @@ fn answer_to_range(
 
     let mut effects = Vec::new();
     let mut filled: Vec<u64> = Vec::new();
+    let mut used = 0_u64;
     let mut held_back = false;
     let mut forged = false;
     'run: for member in run {
         let sequence = member.plain.sequence;
         // Each message of the run is followed by the second content at
-        // its sequence number, if the peer holds one.
-        for message in std::iter::once(member).chain(conflicts.get(&sequence).copied()) {
+        // its sequence number, if the peer holds one. A position that is
+        // filled is not asked for again: both are taken or neither.
+        let conflict = conflicts.get(&sequence).copied();
+        if conflict.is_some_and(|conflict| !covers_both(state, member, conflict)) {
+            held_back = true;
+            break;
+        }
+        for message in std::iter::once(member).chain(conflict) {
             match take_recovered(state, from, message, DeliverySource::Recovery, &mut effects) {
-                Recovered::Accepted => filled.push(sequence),
+                Recovered::Accepted => {
+                    filled.push(sequence);
+                    used = used.saturating_add(accounted_size(message));
+                }
                 // The stream's allowance is used up for now: what is left
                 // of the run would be refused as well, and is asked for
                 // again when the allowance covers it.
@@ -2073,7 +2289,7 @@ fn answer_to_range(
         let whole = response.status == ResponseStatus::Complete;
         RangeOutcome::Progress { whole }
     } else if forged {
-        RangeOutcome::Failed(Lapse::Refused)
+        refused
     } else if held_back {
         RangeOutcome::Later
     } else {
@@ -2084,7 +2300,59 @@ fn answer_to_range(
     } else {
         Ok(())
     };
-    (dropped, ended, effects)
+    Answered {
+        dropped,
+        ended,
+        used,
+        effects,
+    }
+}
+
+/// The messages of `run`, which are consecutive ones of `stream`, in the
+/// order they are taken.
+///
+/// A stream that tracks as many ranges as it may takes a message only at
+/// an end of a range. So a run is taken from the end at which it meets its
+/// range: from its highest message down, which is where the highest
+/// positions of a range are asked for, unless only its lowest message lies
+/// at an end.
+fn as_it_is_taken<'a>(
+    recovery: &Recovery,
+    stream: &StreamKey,
+    run: &'a [SignedMessage],
+) -> Vec<&'a SignedMessage> {
+    let limits = TrackLimits::of(&recovery.config);
+    let track = recovery.tracks.get(stream);
+    let fits = |message: Option<&SignedMessage>| {
+        message.is_some_and(|message| {
+            track.is_none_or(|track| track.fill_fits(message.plain.sequence, &limits))
+        })
+    };
+    let from_the_top = fits(run.last()) || !fits(run.first());
+    let mut run: Vec<&SignedMessage> = run.iter().collect();
+    if from_the_top {
+        run.reverse();
+    }
+    run
+}
+
+/// Whether the allowance of their stream covers both contents of a missing
+/// position, `member` and the `conflict` that a response carries beside it.
+/// The first second content of a stream in an epoch needs none
+/// ([`room_for`]).
+fn covers_both(state: &NodeState, member: &SignedMessage, conflict: &SignedMessage) -> bool {
+    let Some(recovery) = state.recovery.as_ref() else {
+        return true;
+    };
+    let stream = StreamKey::of(member);
+    if !recovery.equivocated.contains(&stream) {
+        return true;
+    }
+    let both = accounted_size(member).saturating_add(accounted_size(conflict));
+    recovery
+        .tracks
+        .get(&stream)
+        .is_none_or(|track| track.allows(recovery.now, both.saturating_add(ACCEPT_HEAD_RESERVE)))
 }
 
 /// A range as it was reported missing before a response, with what the

@@ -233,6 +233,8 @@ table! {
         gap_horizon_extra_epochs: Option<u64>,
         max_gaps_per_stream: Option<u64>,
         max_streams_per_topic: Option<u64>,
+        topic_rate_bytes: Option<u64>,
+        topic_burst_bytes: Option<u64>,
         default_retention_epochs: Option<u64>,
         max_retention_epochs: Option<u64>,
         store_max_bytes: Option<u64>,

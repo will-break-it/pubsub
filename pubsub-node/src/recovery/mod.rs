@@ -18,6 +18,8 @@
 //!   holds. Which positions it accepted, which are missing, which it gave
 //!   up; the contents accepted at a few positions whose bodies are gone;
 //!   the stream's acceptance allowance.
+//! - `budget`: what a node accepts of one topic, over all its
+//!   publishers.
 //! - `chain`: the parent-hash checks between a message and its
 //!   neighbours in the store.
 //! - `serve`: what a node answers a request with from its store, and the
@@ -39,6 +41,7 @@
 //! The constants below are part of the recovery exchange: both ends respect
 //! them, so they are not configuration.
 
+mod budget;
 mod chain;
 pub mod config;
 pub mod persist;
@@ -65,6 +68,7 @@ use crate::epoch::EpochIndex;
 use crate::profile::DeploymentId;
 use crate::topic::TopicId;
 
+pub(crate) use budget::{Claim, Draw, Held, Leave, Publishers, TopicBudget, TopicRates};
 pub(crate) use chain::check_edges;
 pub use config::{DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError};
 pub(crate) use persist::{create_private_dir, sync_directory};
@@ -73,8 +77,8 @@ pub use persist::{
     RecoveryPersistence, RestoredRecovery, StreamSnapshot, TrackerSnapshot,
 };
 pub(crate) use requester::{
-    bound_below, check_heads, check_run, AskLimits, Completed, Gate, Lapse, Neighbours, OwnKeys,
-    PageEnd, RangeAsk, RangeOutcome, Requester, Sought,
+    bound_below, check_heads, check_run, Allowances, AskLimits, Completed, Gate, Lapse, Neighbours,
+    OwnKeys, PageEnd, RangeAsk, RangeOutcome, Requester, Sought,
 };
 pub(crate) use serve::{
     catch_up_response_bytes, range_response_bytes, serve_heads, serve_range, Charge, PeerClass,
@@ -144,6 +148,13 @@ pub const LARGEST_ACCOUNTED_BYTES: u64 = MAX_PAYLOAD_LEN as u64
     + STORED_OVERHEAD_BYTES
     + (SignatureScheme::LONGEST_SIGNATURE_LEN as u64 - COVERED_SIGNATURE_BYTES);
 
+/// What the messages of one answer count for at the most: a full response,
+/// and the overhead of each message, of which a run and its conflicts have
+/// [`MAX_RUN_MESSAGES`] each. The node may ask for that much on a topic at
+/// once.
+pub(crate) const LARGEST_ANSWER_BYTES: u64 =
+    MAX_RESPONSE_BYTES as u64 + 2 * MAX_RUN_MESSAGES as u64 * STORED_OVERHEAD_BYTES;
+
 /// The most bytes of messages one publisher can have accepted on one topic
 /// in a burst: the capacity of the stream's acceptance allowance. A message
 /// counts as it does in the store (see [`LARGEST_ACCOUNTED_BYTES`]). A
@@ -164,6 +175,14 @@ pub const ACCEPT_BUCKET_REFILL: u64 = 65_792;
 /// head, and one for a gap still in its grace period, may use all of it.
 /// A constant of the implementation, not a setting.
 pub const ACCEPT_HEAD_RESERVE: u64 = ACCEPT_BUCKET_CAPACITY / 2;
+
+/// The bytes a second of every restricted topic that a session writes
+/// before all other published messages (ADR 0074). An alert is small and
+/// fits.
+pub const PRIORITY_RATE_BYTES: u64 = 16_384;
+
+/// The bytes of a restricted topic that may be written so at once.
+pub const PRIORITY_BURST_BYTES: u64 = 131_072;
 
 /// Why the node cannot number its next publication on a stream.
 #[derive(Clone, Copy, Debug, thiserror::Error, Eq, PartialEq)]
@@ -229,6 +248,13 @@ pub(crate) struct Recovery {
     pub(crate) store: MessageStore,
     /// The streams the node tracks, by topic and publisher.
     pub(crate) tracks: Tracks,
+    /// What is left of the budget of each topic that had a message
+    /// charged or refused. A topic without an entry has all of it.
+    budgets: BTreeMap<TopicId, TopicBudget>,
+    /// The streams on which the node took a second content for a position
+    /// in the current epoch: it holds the evidence against their
+    /// publishers, and takes further conflicts like any other message.
+    pub(crate) equivocated: BTreeSet<StreamKey>,
     /// What the node may still serve its peers in this epoch.
     pub(crate) serve: ServeBudget,
     /// The latest tick the slot clock told the node. It never goes back.
@@ -292,6 +318,8 @@ impl Recovery {
             config,
             store,
             tracks: Tracks::default(),
+            budgets: BTreeMap::new(),
+            equivocated: BTreeSet::new(),
             serve,
             now: 0,
             cursors: BTreeMap::new(),
@@ -578,10 +606,160 @@ impl Recovery {
             store,
             tracks,
             cursors,
+            budgets,
             ..
         } = self;
+        budgets.remove(topic);
         tracks.end_topic(topic, current, &limits, |stream| {
             cursors.contains_key(stream) || store.highest_held(stream, u64::MAX).is_some()
+        })
+    }
+
+    /// The budget of a topic with these publishers, divided.
+    pub(crate) fn topic_rates(&self, publishers: Publishers) -> TopicRates {
+        TopicRates::of(self.config.topic_budget(), publishers)
+    }
+
+    /// What `read` finds in the budget of `topic`, whose rates are `rates`:
+    /// a full one if nothing was charged to it or refused for it yet.
+    fn read_budget<T>(
+        &self,
+        topic: &TopicId,
+        rates: &TopicRates,
+        read: impl Fn(&TopicBudget) -> T,
+    ) -> T {
+        self.budgets
+            .get(topic)
+            .map_or_else(|| read(&TopicBudget::full(self.now, rates)), &read)
+    }
+
+    /// What a message on `stream`, accounted at `bytes`, is taken from
+    /// now, for what it is to the budget of its topic; `None` if that
+    /// does not cover it.
+    pub(crate) fn draw_on_topic(
+        &self,
+        stream: &StreamKey,
+        publishers: Publishers,
+        bytes: u64,
+        claim: Claim,
+    ) -> Option<Draw> {
+        let rates = self.topic_rates(publishers);
+        self.read_budget(&stream.topic, &rates, |budget| {
+            budget.draw(self.now, &rates, &stream.publisher, bytes, claim)
+        })
+    }
+
+    /// How much of `stream` the node may ask for now, whose publisher's
+    /// largest message counts for `largest` bytes.
+    pub(crate) fn leave_to_ask(
+        &self,
+        stream: &StreamKey,
+        publishers: Publishers,
+        largest: u64,
+    ) -> Leave {
+        // A recovered message is of the stream's past, for which the
+        // stream's own allowance keeps its reserve.
+        let needed = ACCEPT_HEAD_RESERVE.saturating_add(largest);
+        let covered = self
+            .tracks
+            .get(stream)
+            .is_some_and(|track| track.allows(self.now, needed));
+        if !covered {
+            return Leave::NotStream;
+        }
+        let rates = self.topic_rates(publishers);
+        self.read_budget(&stream.topic, &rates, |budget| {
+            budget.leave(self.now, &rates, &stream.publisher, largest)
+        })
+    }
+
+    /// Take `bytes` from the budget of the topic for a request for
+    /// messages of `stream`: from what, for
+    /// [`settle_on_topic`](Self::settle_on_topic).
+    pub(crate) fn hold_on_topic(
+        &mut self,
+        stream: &StreamKey,
+        publishers: Publishers,
+        bytes: u64,
+    ) -> Held {
+        let rates = self.topic_rates(publishers);
+        let now = self.now;
+        self.budget_of(&stream.topic, &rates)
+            .hold(now, &rates, &stream.publisher, bytes)
+    }
+
+    /// The request for messages of `stream` that took `held` has ended, and
+    /// the messages it brought count for `used` bytes: what it did not use
+    /// goes back. Nothing does for a topic that has ended for the node
+    /// since, whose budget went with it.
+    pub(crate) fn settle_on_topic(
+        &mut self,
+        stream: &StreamKey,
+        publishers: Publishers,
+        held: Held,
+        used: u64,
+    ) {
+        let rates = self.topic_rates(publishers);
+        if let Some(budget) = self.budgets.get_mut(&stream.topic) {
+            budget.settle(self.now, &rates, &stream.publisher, held, used);
+        }
+    }
+
+    /// Take an accepted message from the budget of its topic.
+    pub(crate) fn charge_topic(
+        &mut self,
+        stream: &StreamKey,
+        publishers: Publishers,
+        bytes: u64,
+        draw: Draw,
+    ) {
+        let rates = self.topic_rates(publishers);
+        let now = self.now;
+        self.budget_of(&stream.topic, &rates)
+            .charge(now, &rates, &stream.publisher, bytes, draw);
+    }
+
+    /// Count a new message that the budget of its topic did not cover.
+    pub(crate) fn refuse_on_topic(&mut self, topic: &TopicId, publishers: Publishers, bytes: u64) {
+        let rates = self.topic_rates(publishers);
+        let now = self.now;
+        self.budget_of(topic, &rates).refuse(now, bytes);
+    }
+
+    fn budget_of(&mut self, topic: &TopicId, rates: &TopicRates) -> &mut TopicBudget {
+        let now = self.now;
+        self.budgets
+            .entry(topic.clone())
+            .or_insert_with(|| TopicBudget::full(now, rates))
+    }
+
+    /// Forget every publisher's allowance that is full again. `publishers`
+    /// says who may publish on a topic.
+    pub(crate) fn forget_full_allowances(&mut self, publishers: impl Fn(&TopicId) -> Publishers) {
+        let whole = self.config.topic_budget();
+        for (topic, budget) in &mut self.budgets {
+            budget.forget_full(self.now, &TopicRates::of(whole, publishers(topic)));
+        }
+    }
+
+    /// Have a catch-up round follow on every topic whose budget refused
+    /// new messages and has not for as long as a request has: what was
+    /// refused last is behind no later message that would show it to be
+    /// missing.
+    pub(crate) fn look_for_refused(&mut self) {
+        let quiet = self.config.request_timeout_ticks;
+        for (topic, budget) in &mut self.budgets {
+            if budget.refusals_ended(self.now, quiet) {
+                self.requester.look_soon(topic);
+            }
+        }
+    }
+
+    /// How many new messages the budget of `topic` did not cover, and
+    /// their accounted bytes.
+    pub(crate) fn refused_on_topic(&self, topic: &TopicId) -> (u64, u64) {
+        self.budgets.get(topic).map_or((0, 0), |budget| {
+            (budget.refused_messages, budget.refused_bytes)
         })
     }
 

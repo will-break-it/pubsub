@@ -1059,6 +1059,8 @@ fn recovery_config(raw: &RawRecovery) -> Result<RecoveryConfig, ConfigError> {
         catchup_refresh_ticks,
         backfill_window,
         gap_horizon_extra_epochs,
+        topic_rate_bytes,
+        topic_burst_bytes,
         default_retention_epochs,
         max_retention_epochs,
         store_max_bytes,

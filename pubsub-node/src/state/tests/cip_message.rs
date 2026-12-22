@@ -695,7 +695,7 @@ fn a_state_enters_the_cip_profile_with_a_store_and_a_prototype_state_has_none() 
     };
     let (state, _) = ready_with(settings.clone());
     let recovery = state.recovery.as_ref().expect("present");
-    assert_eq!(recovery.config, settings);
+    assert_eq!(recovery.config, cip_parts(settings).recovery);
     assert_eq!((recovery.store.len(), recovery.store.bytes()), (0, 0));
 }
 

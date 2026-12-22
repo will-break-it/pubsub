@@ -24,8 +24,9 @@ use pubsub_node::chain::{
 use pubsub_node::cip::registration::sign_proof;
 use pubsub_node::cip::topic_id;
 use pubsub_node::config::{self, ControlAddr, NodeConfig};
-use pubsub_node::control::{ControlClient, PhaseView, StreamEvent};
+use pubsub_node::control::{ControlClient, PhaseView, Published, StreamEvent};
 use pubsub_node::crypto::keyfile;
+use pubsub_node::devnet;
 use pubsub_node::epoch::{SystemClock, WallClock};
 use pubsub_node::recovery::{persist, PersistError};
 use pubsub_node::runtime::{
@@ -66,6 +67,8 @@ fn now_ms() -> u64 {
 struct Devnet {
     root: tempfile::TempDir,
     writer: DevnetChain,
+    /// Which clock its nodes read (`chain.devnet_clock`).
+    clock: &'static str,
 }
 
 impl Devnet {
@@ -83,7 +86,26 @@ impl Devnet {
         .expect("a new devnet");
         let writer = DevnetChain::open(&chain, Arc::new(SystemClock), Durability::NoSync)
             .expect("the devnet opens");
-        Self { root, writer }
+        Self {
+            root,
+            writer,
+            clock: "system",
+        }
+    }
+
+    /// A devnet whose time stands still: its nodes are in the slot of the
+    /// last record of its log until [`Devnet::pass`] writes a later one.
+    fn standing_still() -> Self {
+        Self {
+            clock: "chain-log",
+            ..Self::new()
+        }
+    }
+
+    /// Moves the time of a devnet that stands still on by `slots`. Returns
+    /// the slot it is in then.
+    fn pass(&self, slots: u64) -> Slot {
+        devnet::tick(&self.chain_dir(), slots).expect("a tick")
     }
 
     fn chain_dir(&self) -> PathBuf {
@@ -127,7 +149,7 @@ parameter_script_hash = "{params}"
 [chain]
 source = "devnet"
 devnet_dir = "{chain}"
-devnet_clock = "system"
+devnet_clock = "{clock}"
 poll_interval_ms = 50
 
 [transport]
@@ -148,6 +170,7 @@ beacon_bias_bits = 0
 "#,
             params = hex::encode(PARAMS),
             chain = self.chain_dir().display(),
+            clock = self.clock,
         )
     }
 
@@ -699,14 +722,80 @@ async fn until_no_session(node: &RunningNode, peer: &pubsub_node::PeerId) {
     assert!(gone.is_ok(), "the session ends");
 }
 
+/// Two nodes of a devnet that stands still, linked and with nothing left to
+/// say to each other: from here on neither sends the other anything of
+/// itself.
+///
+/// The time passes until both have linked and each can publish. From then
+/// on nothing begins, and what was on its way is waited for: `b` publishes
+/// and `a` is told, so that `a` has had all that `b` sent it and has written
+/// its answers; then `a` publishes and `b` is told, behind all of them.
+async fn two_nodes_at_rest(devnet: &mut Devnet) -> (RunningNode, RunningNode) {
+    let a = runtime::start(devnet.config(0)).await.expect("a starts");
+    let b = runtime::start(devnet.config(1)).await.expect("b starts");
+    let topic = devnet.deploy(&[(0, a.listen_addr()), (1, b.listen_addr())]);
+    let both = [(&a, b.node().id()), (&b, a.node().id())];
+    devnet.pass(FIRST_EPOCH_AFTER);
+    let ready = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let slot = devnet.pass(1);
+            let mut ready = true;
+            for (node, peer) in both {
+                until(node.node(), "the slot", |status| status.now_slot >= slot).await;
+                ready &= linked_with(&node.node().watch_status().borrow(), peer);
+            }
+            for (node, _) in both {
+                ready = ready && publishes(node, topic, b"ready").await;
+            }
+            if ready {
+                return;
+            }
+        }
+    });
+    assert!(ready.await.is_ok(), "both link and can publish");
+    for (from, to, last) in [(&b, &a, "b's last"), (&a, &b, "a's last")] {
+        let mut told = client(to)
+            .await
+            .subscribe(&[topic], None)
+            .await
+            .expect("the node's notifications");
+        assert!(publishes(from, topic, last.as_bytes()).await);
+        let heard = tokio::time::timeout(PATIENCE, async {
+            loop {
+                match told.next().await.expect("the stream reads") {
+                    Some(StreamEvent::Message(event)) if event.payload_hex.0 == last.as_bytes() => {
+                        return;
+                    }
+                    Some(_) => {}
+                    None => panic!("the stream ended"),
+                }
+            }
+        });
+        assert!(heard.await.is_ok(), "the peer is told");
+    }
+    (a, b)
+}
+
+/// Whether `node` took `payload` for publication on `topic`: not before a
+/// round of its own has told it where its stream stands.
+async fn publishes(node: &RunningNode, topic: [u8; 32], payload: &[u8]) -> bool {
+    match client(node).await.publish(topic, payload, None).await {
+        Ok(_) => true,
+        Err(refused) => {
+            assert_eq!(refused.code(), Some("catch_up_pending"), "{refused}");
+            false
+        }
+    }
+}
+
 // Shut down, a node tells every peer it holds a link with that the link
 // ends: the peer is handed a message for it before the session goes.
 // Dropped without a shutdown, the node tells it nothing. And the local
 // interface's socket is removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_sends_terminated_on_every_link_and_removes_the_socket() {
-    let mut devnet = Devnet::new();
-    let (a, b) = two_linked_nodes(&mut devnet).await;
+    let mut devnet = Devnet::standing_still();
+    let (a, b) = two_nodes_at_rest(&mut devnet).await;
     let a_id = a.node().id().clone();
     let socket = socket_path(&a);
     assert!(socket.exists());
@@ -727,8 +816,8 @@ async fn shutdown_sends_terminated_on_every_link_and_removes_the_socket() {
     b.shutdown().await;
 
     // The same, dropped: nothing is handed to the peer.
-    let mut devnet = Devnet::new();
-    let (a, b) = two_linked_nodes(&mut devnet).await;
+    let mut devnet = Devnet::standing_still();
+    let (a, b) = two_nodes_at_rest(&mut devnet).await;
     let a_id = a.node().id().clone();
     let before = b.transport_stats().frames_in;
     drop(a);
@@ -756,6 +845,28 @@ async fn until_caught_up(node: &RunningNode, topic: [u8; 32]) {
     })
     .await;
     assert!(caught_up.is_ok(), "the node catches up");
+}
+
+/// Has `node` publish on `topic`. A round that ended was not always enough
+/// for the node to number its stream: it may have had its answer from a
+/// peer the node did not pick itself. The node then says to ask again
+/// after the next, and this does.
+async fn publish_once_ready(node: &RunningNode, topic: [u8; 32], payload: &[u8]) -> Published {
+    let mut client = client(node).await;
+    let published = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match client.publish(topic, payload, None).await {
+                Err(refused) if refused.code() == Some("catch_up_pending") => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                outcome => return outcome,
+            }
+        }
+    });
+    published
+        .await
+        .expect("the node can number its stream")
+        .expect("the node publishes")
 }
 
 /// A sink that panics at the first notification, on the node's event
@@ -840,11 +951,7 @@ async fn the_node_keeps_no_list_of_received_deliveries() {
         .expect("b's notifications");
     let topic_bytes = *topic.id().expect("a topic of the CIP");
     until_caught_up(&a, topic_bytes).await;
-    client(&a)
-        .await
-        .publish(topic_bytes, b"to b", None)
-        .await
-        .expect("a publishes");
+    publish_once_ready(&a, topic_bytes, b"to b").await;
     let delivered = tokio::time::timeout(PATIENCE, events.next())
         .await
         .expect("b is told");
@@ -1028,11 +1135,7 @@ async fn a_node_restarted_on_its_data_directory_goes_on_with_its_stream() {
     assert!(recovery.join("deployment").is_file(), "the state is opened");
     let topic = devnet.deploy(&[(0, a.listen_addr()), (1, b.listen_addr())]);
     until_caught_up(&a, topic).await;
-    let first = client(&a)
-        .await
-        .publish(topic, b"before", None)
-        .await
-        .expect("a publishes");
+    let first = publish_once_ready(&a, topic, b"before").await;
     let cursors: Vec<_> = std::fs::read_dir(recovery.join("publisher"))
         .expect("the publisher directory")
         .map(|entry| entry.expect("an entry").path())
@@ -1059,11 +1162,7 @@ async fn a_node_restarted_on_its_data_directory_goes_on_with_its_stream() {
         .await
         .expect("a starts again");
     until_caught_up(&a, topic).await;
-    let next = client(&a)
-        .await
-        .publish(topic, b"after", None)
-        .await
-        .expect("a publishes again");
+    let next = publish_once_ready(&a, topic, b"after").await;
     assert_eq!(next.sequence, first.sequence + 1);
     assert!(!a.node().persistence_degraded());
     a.shutdown().await;

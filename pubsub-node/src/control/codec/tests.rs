@@ -1272,6 +1272,8 @@ fn any_topic_view() -> impl Strategy<Value = TopicView> {
             any::<u64>(),
             proptest::collection::vec(hex32(), 0..3),
             any::<u64>(),
+            any::<u64>(),
+            any::<u64>(),
         ),
     )
         .prop_map(
@@ -1280,7 +1282,7 @@ fn any_topic_view() -> impl Strategy<Value = TopicView> {
                 policy,
                 retention,
                 links,
-                (admissions_granted, revoked, revoked_total),
+                (admissions_granted, revoked, revoked_total, refused_messages, refused_bytes),
             )| TopicView {
                 topic,
                 members,
@@ -1292,6 +1294,8 @@ fn any_topic_view() -> impl Strategy<Value = TopicView> {
                 admissions_granted,
                 revoked,
                 revoked_total,
+                refused_messages,
+                refused_bytes,
             },
         )
 }

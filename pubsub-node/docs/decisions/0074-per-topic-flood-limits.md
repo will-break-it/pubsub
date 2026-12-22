@@ -1,7 +1,7 @@
 # ADR 0074: Per-topic flood limits, publisher shares and a priority lane
 
-**Status**: Proposed
-**Date**: 2026-12-22; rules 3 to 6, 8 and 10 changed or added the same day, after a review of the first code (PR 9)
+**Status**: Proposed, built (see "As built")
+**Date**: 2026-12-22; rules 3 to 6, 8 and 10 changed or added the same day, after a review of the first code
 **Feature**: hardening ([plan](../hardening-plan.md)); amends ADR 0056 ("What a peer may send") and ADR 0058 (the acceptance allowance)
 **Source**: readiness review of 2026-12-22, flooding runs on a 14-node devnet; `src/network/tcp/peer.rs` (`read_frames`, `Allowance`, `Outbound`); `src/recovery/mod.rs` (`ACCEPT_BUCKET_*`)
 
@@ -135,6 +135,42 @@ session together exceed today's limits.
   messages, at the earliest `retry_ticks` after it last did.
 - After the first double publication in an epoch, more of the same
   publisher follow the budget like any message. One is enough to convict.
+
+## As built
+
+- The settings are `topic_rate_bytes` (32 KiB to 64 MiB a tick, and no more
+  than the burst) and `topic_burst_bytes` (147,168 bytes, two of the
+  largest messages, to 256 MiB) under `[recovery]`. The acceptance point
+  counts by the tick and the transport by the second; on a deployment whose
+  slot is not a second the two differ by that factor.
+- A message with a signature longer than 64 bytes counts for the difference
+  as well. The largest counts for 65,792 bytes with an Ed25519 signature
+  and for 73,584 with the longest there is.
+- What a node may take of a topic at once is the burst, 294,912 bytes for
+  the largest answer, and on a restricted topic what the shares hold beyond
+  their half of the burst: 5.3 MiB with 64 listed publishers. The writer
+  may send as much at once, so an alert does not wait behind what the
+  other publishers of its topic sent just before.
+- A node learns that a session carries another topic within a second, when
+  the next published message arrives on it.
+- What was asked for may arrive at once, up to the largest answer for each
+  request pending: with `max_inflight_total` at 8, 2.25 MiB over all topics.
+  It was charged when it was asked for.
+- A share holds one message of the largest size and no second once there
+  are four listed publishers or more, so of two such messages within a tick
+  the second is left to the common half.
+- A copy of a message that was refused is counted again for each peer that
+  brings it. Old messages, and copies of what the node holds, are not
+  counted.
+- What the writer reckons a peer reads of requests is the node's own
+  setting, `recovery_request_in`.
+- The flood run is `src/network/tcp/tests/flood.rs`: six nodes, four
+  hostile ones, 64 identities, 4 MB/s for 20 seconds on a paused clock. The
+  code before this change delivers 165 of 400 alerts within a second, the
+  code after it all 400. It measures the limits and not a machine: on a
+  paused clock work costs no time. In the review's run with 25 ms on every
+  link each alert took those 25 ms; without rule 10 one in a hundred took a
+  quarter of a second more.
 
 ## Done when
 

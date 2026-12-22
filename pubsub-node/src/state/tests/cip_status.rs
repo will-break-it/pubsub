@@ -270,6 +270,8 @@ fn the_status_of_a_node_on_a_topic_with_its_links_and_admissions() {
                 admissions_granted: 1,
                 revoked: vec![],
                 revoked_total: 0,
+                refused_messages: 0,
+                refused_bytes: 0,
             }],
             recovery: Some(RecoveryStatus::default()),
         }

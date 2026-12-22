@@ -319,6 +319,8 @@ fn every_key(dir: &Path) -> NodeConfig {
             gap_horizon_extra_epochs: 2,
             max_gaps_per_stream: 65,
             max_streams_per_topic: 65_537,
+            topic_rate_bytes: 524_288,
+            topic_burst_bytes: 2_097_152,
             default_retention_epochs: 3,
             max_retention_epochs: 65,
             store_max_bytes: 268_435_456,
@@ -2892,6 +2894,8 @@ fn arb_recovery() -> impl Strategy<Value = RecoveryConfig> {
             ],
             0_u64..=1_000,
             any::<bool>(),
+            32_768_u64..=67_108_864,
+            147_168_u64..=268_435_456,
         ),
     )
         .prop_map(|(first, second, third, fourth, fifth)| {
@@ -2914,6 +2918,8 @@ fn arb_recovery() -> impl Strategy<Value = RecoveryConfig> {
                 gap_horizon_extra_epochs: third.3,
                 max_gaps_per_stream: third.4,
                 max_streams_per_topic: third.5,
+                topic_rate_bytes: fifth.3,
+                topic_burst_bytes: fifth.4.max(fifth.3),
                 default_retention_epochs: fourth.0,
                 max_retention_epochs: fourth.1,
                 store_max_bytes: stream_max_bytes.saturating_add(fourth.2),
@@ -3388,6 +3394,8 @@ fn render(config: &NodeConfig) -> toml::Table {
     );
     setting("max_gaps_per_stream", int(recovery.max_gaps_per_stream));
     setting("max_streams_per_topic", int(recovery.max_streams_per_topic));
+    setting("topic_rate_bytes", int(recovery.topic_rate_bytes));
+    setting("topic_burst_bytes", int(recovery.topic_burst_bytes));
     setting(
         "default_retention_epochs",
         int(recovery.default_retention_epochs),

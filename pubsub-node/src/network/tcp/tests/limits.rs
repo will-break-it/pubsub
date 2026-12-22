@@ -559,6 +559,41 @@ async fn the_bytes_of_published_messages_are_bounded_too() {
     assert_eq!(stats.frames_delayed_inbound, 1);
 }
 
+// The node says what topics the session carries, and the bounds follow:
+// what is held up without topics passes at once with them.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_carries_more_topics_may_bring_more() {
+    let sent: Vec<Message> = (0..4).map(|n| published(2, n, &[0x44; 300])).collect();
+    for (flow, delayed) in [
+        (None, true),
+        (
+            Some(SessionFlow {
+                rate: 262_144,
+                burst: 1_048_576,
+            }),
+            false,
+        ),
+    ] {
+        let world = World::new();
+        let mut a = world.start_with(1, |settings| {
+            settings.limits.data_in_frames = Rate::per_second(2, 1);
+            settings.limits.data_in_bytes = Rate::per_second(1_000, 500);
+        });
+        let answers = Answers::admitting([2]);
+        *answers.flow.lock().expect("not poisoned") = flow;
+        a.answers(&answers);
+        world.registry.set(2, Vec::new());
+        let mut raw = world.session_as(2, 1).await;
+        for message in &sent {
+            raw.send_message(message).await;
+        }
+        for _ in &sent {
+            a.next().await;
+        }
+        assert_eq!(a.stats().frames_delayed_inbound > 0, delayed, "{flow:?}");
+    }
+}
+
 // A message larger than the whole burst of bytes is not held for ever:
 // it passes when the count is full, and empties it.
 #[tokio::test(start_paused = true)]
@@ -581,6 +616,43 @@ async fn two_requests_of_the_recovery_exchange_pass_at_once_and_the_third_waits(
     let (at, stats) = arrivals(|_| {}, &sent).await;
     assert_eq!(at, [ms(0), ms(0), ms(250), ms(500)]);
     assert_eq!(stats.frames_delayed_inbound, 2);
+}
+
+// A node asks no faster than that: what it still has to ask waits at the
+// node and not in the peer's reader, which would read nothing else of the
+// session meanwhile. A published message sent after the requests is there
+// before the third.
+#[tokio::test(start_paused = true)]
+async fn what_a_node_asks_a_peer_for_holds_up_nothing_else_it_sends_it() {
+    let world = World::new();
+    let a = world.start(1);
+    let mut b = world.start(2);
+    let hello = published(1, 0, b"on a session");
+    a.send(&identity(2), &hello).await;
+    assert_eq!(b.next().await, (identity(1), hello));
+
+    let started = Instant::now();
+    let requests: Vec<Message> = (1..=4).map(catch_up).collect();
+    for request in &requests {
+        a.send(&identity(2), request).await;
+    }
+    settle().await;
+    let alert = published(1, 1, b"behind the requests");
+    a.send(&identity(2), &alert).await;
+    let [first, second, third, fourth] = &requests[..] else {
+        panic!("four requests");
+    };
+    for (expected, at) in [
+        (first, 0),
+        (second, 0),
+        (&alert, 0),
+        (third, 250),
+        (fourth, 500),
+    ] {
+        assert_eq!(b.next().await, (identity(1), expected.clone()));
+        assert_eq!(started.elapsed(), ms(at));
+    }
+    assert_eq!(b.stats().frames_delayed_inbound, 0);
 }
 
 // So with the answers, two at once, and with their bytes.

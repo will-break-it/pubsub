@@ -134,6 +134,17 @@
 //! not waited out: the next begins at the first tick a peer is there to
 //! ask.
 //!
+//! *After a flood.* A message that the budget of its topic did not cover
+//! is refused, and is seen to be missing when a later one of its
+//! publisher arrives. Behind the last one there is no later one. So once
+//! a topic's budget has refused new messages, and then none for
+//! `request_timeout_ticks`, the next round on the topic is due
+//! `retry_ticks` after the last and asks `catchup_peers`, whether or not
+//! the last sufficed ([`Requester::look_soon`]): a peer that would be
+//! asked alone may have refused the same. It is sooner by nothing if
+//! `catchup_refresh_ticks` is the shorter, and does not come at all if
+//! that setting is zero.
+//!
 //! # The gate
 //!
 //! Whether a round on a topic has ended in this process, and whether one
@@ -165,15 +176,33 @@
 //! ones a peer is most likely to hold still. What an answer leaves is
 //! asked for next. At most one request is pending for a range.
 //!
-//! **In what order.** The streams that have a range to ask for take
-//! turns, and a turn is one request. The stream whose turn came longest
-//! ago is the next; a stream the node begins to ask about comes after
-//! those that wait. A stream that cannot be asked about when its turn
-//! comes has had it: its allowance covers no recovered message, or no
-//! peer is free for any of its ranges. So one stream, whatever it has
-//! missing, takes one request in as many as there are streams that wait,
-//! and the ranges nobody can fill of some streams do not come before a
-//! range of another. Of the ranges of one stream the one the node has
+//! **How much.** The budget of a topic takes what was asked for whatever
+//! is left of it by then, so the node asks only for what it covers
+//! (`budget`, [`Allowances`]). A request takes what its answer may count
+//! for when it is made: as many of the largest messages of its publisher
+//! as it names, and no more than the largest answer. So what several
+//! requests bring together is covered, too, and nothing is thrown away
+//! that was fetched. Where the budget covers less than the largest
+//! answer, a request names fewer positions. What a request did not use
+//! goes back when it ends, however it ends. While it is pending the budget
+//! regains what it took: a peer that does not answer keeps the others
+//! waiting for as long as that takes, and not until its request runs out.
+//! Of the allowance of the stream itself the node asks only that it cover
+//! one message and the reserve that stays for new ones: what an answer
+//! brings beyond it is asked for again.
+//!
+//! **In what order.** The topics on which a range is to be asked for take
+//! turns, and on each topic its streams do. A turn is one request. The
+//! stream whose turn came longest ago is the next of its topic; a stream
+//! the node begins to ask about comes after those that wait. A stream
+//! that cannot be asked about when its turn comes has had it: its
+//! allowance covers no recovered message, or no peer is free for any of
+//! its ranges. Where the budget of the topic leaves nothing to ask for,
+//! the topic has had its turn and its streams keep theirs. So one topic,
+//! whatever is missing on it, takes one request in as many as there are
+//! topics that wait, one stream one in as many as there are streams on
+//! its topic, and the ranges nobody can fill of some streams do not come
+//! before a range of another. Of the ranges of one stream the one the node has
 //! known longest comes first. Of two ranges met at one look the higher is
 //! the older, a part of a range that a message split is as old as the
 //! range was, and a range whose pass ended without it is from then on the
@@ -319,8 +348,9 @@
 //! of the range, that did not answer in time, or that sent a response the
 //! node refuses, was asked. A peer whose session or link ended before it
 //! answered was not, and neither was a peer whose answer the stream's
-//! acceptance allowance did not cover: it is asked again when the
-//! allowance does ([`RangeOutcome::Later`]).
+//! acceptance allowance did not cover, having been used up by new
+//! messages meanwhile: it is asked again when the allowance does
+//! ([`RangeOutcome::Later`]).
 //!
 //! **Busy.** As in a round, a `Busy` is said of every request the node has
 //! pending at the peer, of both kinds, and is not an answer: the peer was
@@ -355,9 +385,9 @@
 //! does not grow with what is missing. It reads the tracks that changed.
 //! It turns to one stream for each request it makes and to [`LOOK_SPAN`]
 //! streams more at the most, and a stream it turned to goes to the end of
-//! the line, so the looks that follow come to every stream. It wakes the
-//! ranges whose rest is over at this tick, and no other. An epoch install
-//! goes through every range once.
+//! its topic's line, so the looks that follow come to every stream. It
+//! wakes the ranges whose rest is over at this tick, and no other. An
+//! epoch install goes through every range once.
 //!
 //! The price of that bound is paid by a stream that can be asked about
 //! behind streams that cannot. A stream that waits and cannot be asked
@@ -365,22 +395,28 @@
 //! message, no peer is free for any of its ranges, the node holds no
 //! link on its topic, or every linked peer was asked while the links of
 //! the epoch form. A look turns to [`LOOK_SPAN`] of them and stops, so
-//! behind `n` such streams a stream that can be asked about is reached
-//! at look `n / LOOK_SPAN + 1`: the first behind 31, the 32nd behind
-//! 1,000, and the 2,049th behind 65,536, which is as many streams as a
-//! topic may have under the default settings. A look is made at every
-//! tick and after every answer to a range request, so with no request
-//! pending that is as many ticks.
+//! behind `n` such streams of its topic a stream that can be asked about
+//! is reached at look `n / LOOK_SPAN + 1`: the first behind 31, the 32nd
+//! behind 1,000, and the 2,049th behind 65,536, which is as many streams
+//! as a topic may have under the default settings. A look is made at
+//! every tick and after every answer to a range request, so with no
+//! request pending that is as many ticks. Where `t` topics have such
+//! streams they share the turns of a look, and it is `t` times as many;
+//! the streams of another topic do not wait for them, since its turn
+//! comes after one of each.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
+use super::budget::{Held, Leave};
 use super::config::RecoveryConfig;
 use super::types::{GapEntry, SeqRange, StreamKey, Tick, UnrecoverableReason};
 use super::wire::{
     embedded_size, CatchUpRequest, CatchUpResponse, RangeRequest, RangeResponse, ResponseStatus,
 };
 use super::{
-    MAX_HEAD_MESSAGES, MAX_RANGE_LEN, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES, REQUEST_COST_BYTES,
+    LARGEST_ANSWER_BYTES, MAX_HEAD_MESSAGES, MAX_RANGE_LEN, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES,
+    REQUEST_COST_BYTES,
 };
 use crate::crypto::MessageHash;
 use crate::epoch::EpochIndex;
@@ -468,6 +504,18 @@ pub(crate) trait Neighbours {
     /// begins at: the node asks from the peer at this number modulo the
     /// count of its linked peers.
     fn offset(&self, topic: &TopicId, round: u64) -> u64;
+}
+
+/// What the budgets of the topics leave the node to ask for. The node's
+/// state answers it, which holds them.
+pub(crate) trait Allowances {
+    /// How much of `stream` may be asked for now.
+    fn leave(&self, stream: &StreamKey) -> Leave;
+
+    /// A request is made for messages of `stream` that count for `bytes`
+    /// at the most, as [`leave`](Self::leave) allows: they are taken from
+    /// the budget of its topic. Returns from what.
+    fn hold(&mut self, stream: &StreamKey, bytes: u64) -> Held;
 }
 
 /// The settings a round reads, taken from the recovery settings once.
@@ -721,6 +769,9 @@ struct Round {
     started_at: Tick,
     /// Whether the round follows one that sufficed and asks one peer.
     refresh: bool,
+    /// Whether the round that follows is wanted soon: the node refused
+    /// new messages of the topic since this one began.
+    soon: bool,
     /// Where a peer's walk begins, if not at the lowest key: the bound
     /// just below the node's own key.
     begin: Option<PublisherId>,
@@ -753,6 +804,7 @@ impl Round {
             number,
             started_at,
             refresh,
+            soon: false,
             begin,
             keys,
             ahead,
@@ -914,16 +966,24 @@ pub(crate) struct Requester {
     /// The requests for ranges sent and not answered, by id: at most
     /// `max_inflight_total`, one for each range that is being asked for.
     asking: BTreeMap<u64, RangeAsk>,
+    /// What the requests for ranges that ended without an answer had taken
+    /// from the budgets of their topics, until the node's state gives it
+    /// back ([`take_released`](Self::take_released)). A request enters it
+    /// once.
+    released: Vec<(StreamKey, Held)>,
     /// What the node is doing about the missing ranges it asks for, by
     /// stream, as the tracks had them when the stream was last looked at
     /// ([`survey`](Self::survey)). As many ranges as the tracks have
     /// declared.
     hunts: BTreeMap<StreamKey, Chase>,
     /// The streams that have a range nothing is being done about at the
-    /// moment, each under the number of its turn ([`Chase::turn`]): the
-    /// lowest is the next to be asked about. A look at the ranges reads
-    /// this and not every range.
-    queue: BTreeSet<(u64, StreamKey)>,
+    /// moment, by topic, each under the number of its turn
+    /// ([`Chase::turn`]): the lowest is the next of its topic to be asked
+    /// about. A look at the ranges reads this and not every range. A
+    /// topic without such a stream has no line.
+    lines: BTreeMap<TopicId, BTreeSet<(u64, StreamKey)>>,
+    /// The topic whose turn it was last: the next is the one after it.
+    last_topic: Option<TopicId>,
     /// The streams that have a range left alone, each under the tick at
     /// which one of its ranges is to be asked for again. An entry whose
     /// stream has no such range any more is dropped when its tick comes.
@@ -966,8 +1026,10 @@ impl Default for Requester {
             caught_up: BTreeMap::new(),
             lapses: Vec::new(),
             asking: BTreeMap::new(),
+            released: Vec::new(),
             hunts: BTreeMap::new(),
-            queue: BTreeSet::new(),
+            lines: BTreeMap::new(),
+            last_topic: None,
             wakes: BTreeSet::new(),
             next_turn: 0,
             next_age: 0,
@@ -1020,7 +1082,7 @@ impl Requester {
         // them is answered no more, whoever did not answer or was busy
         // may be another peer's link now, and every range is asked for
         // anew among the links of this epoch.
-        self.asking.clear();
+        self.take_asks(|_| true);
         self.excluded.clear();
         self.busy_until.clear();
         self.turns.clear();
@@ -1033,7 +1095,8 @@ impl Requester {
             for hunt in chase.ranges.values_mut() {
                 hunt.begin_anew();
             }
-            self.queue.insert((chase.turn, stream.clone()));
+            let line = self.lines.entry(stream.topic.clone()).or_default();
+            line.insert((chase.turn, stream.clone()));
         }
         self.caught_up.retain(|topic, _| topics.contains(topic));
         self.rounds = topics
@@ -1050,7 +1113,7 @@ impl Requester {
     pub(crate) fn stop(&mut self) {
         self.pending.clear();
         self.rounds.clear();
-        for (id, ask) in std::mem::take(&mut self.asking) {
+        for (id, ask) in self.take_asks(|_| true) {
             let hunts = self.hunts.get_mut(&ask.stream).into_iter();
             for hunt in hunts.flat_map(|chase| chase.ranges.values_mut()) {
                 if hunt.attempt == Attempt::InFlight(id) {
@@ -1161,18 +1224,29 @@ impl Requester {
         }
         let wait = if !ended.sufficed {
             limits.retry_ticks
-        } else if limits.refresh_ticks > 0 {
-            limits.refresh_ticks
-        } else {
+        } else if limits.refresh_ticks == 0 {
             return false;
+        } else if round.soon {
+            limits.retry_ticks.min(limits.refresh_ticks)
+        } else {
+            limits.refresh_ticks
         };
         now >= ended.at.saturating_add(wait)
+    }
+
+    /// The round that follows on `topic` is wanted soon, and is to ask as
+    /// many peers as a first one: the node refused new messages of the
+    /// topic, and any peer may have refused the same.
+    pub(crate) fn look_soon(&mut self, topic: &TopicId) {
+        if let Some(round) = self.rounds.get_mut(topic) {
+            round.soon = true;
+        }
     }
 
     /// Begin the round that follows the one that ended on `topic`, which
     /// is due ([`is_due`](Self::is_due)), if the node holds a link with a
     /// peer it may ask. A round that asks one peer follows one that
-    /// sufficed.
+    /// sufficed, unless it was wanted soon.
     fn begin_next(
         &mut self,
         topic: &TopicId,
@@ -1194,10 +1268,11 @@ impl Requester {
             return;
         }
         let number = round.number.saturating_add(1);
+        let refresh = ended.sufficed && !round.soon;
         let begin = self.begin_of(topic, own);
         self.rounds.insert(
             topic.clone(),
-            Round::new(number, now, ended.sufficed, begin, own.keys.clone()),
+            Round::new(number, now, refresh, begin, own.keys.clone()),
         );
     }
 
@@ -1670,9 +1745,9 @@ impl Requester {
 /// show for it, at the most. A stream that cannot be asked about at the
 /// moment passes its turn, and the look goes on with the next; this bounds
 /// what a look costs when many streams wait. Its price: a stream that
-/// can be asked about waits one look for every `LOOK_SPAN` streams
-/// before it that cannot, so it is reached at the 32nd look behind 1,000
-/// of them and at the 2,049th behind 65,536. A constant of the
+/// can be asked about waits one look for every `LOOK_SPAN` streams of its
+/// topic before it that cannot, so it is reached at the 32nd look behind
+/// 1,000 of them and at the 2,049th behind 65,536. A constant of the
 /// implementation, not a setting.
 const LOOK_SPAN: usize = 32;
 
@@ -1705,6 +1780,8 @@ pub(crate) struct RangeAsk {
     sent: Tick,
     /// The tick from which it is no longer waited for.
     deadline: Tick,
+    /// What it has taken from the budget of its topic for the answer.
+    pub(crate) held: Held,
 }
 
 impl RangeAsk {
@@ -2034,11 +2111,27 @@ enum Step {
     Waits,
 }
 
-/// The highest sequence numbers of the range from `first` to `last`, as
-/// many as one request may name.
-fn top_chunk(first: u64, last: u64) -> Option<SeqRange> {
-    let lowest = last.saturating_sub(MAX_RANGE_LEN.saturating_sub(1));
+/// The highest sequence numbers of the range from `first` to `last`: at
+/// most as many as one request may name, and at most `most`, of which
+/// there is one at the least.
+fn top_chunk(first: u64, last: u64, most: u64) -> Option<SeqRange> {
+    let count = most.clamp(1, MAX_RANGE_LEN);
+    let lowest = last.saturating_sub(count.saturating_sub(1));
     SeqRange::new(first.max(lowest), last)
+}
+
+/// What a look at the ranges hands the turn of a stream.
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    /// The peers the node holds a link with on the stream's topic.
+    linked: &'a [PeerId],
+    now: Tick,
+    epoch: EpochIndex,
+    limits: &'a AskLimits,
+    /// How many messages of the stream may be asked for, at the most.
+    most: u64,
+    /// What each may count for in the topic's budget.
+    each: u64,
 }
 
 impl Requester {
@@ -2139,7 +2232,7 @@ impl Requester {
         let mut kept_hints = self.hints.remove(stream).unwrap_or_default();
         let (mut known, turn) = match self.hunts.remove(stream) {
             Some(chase) => {
-                self.queue.remove(&(chase.turn, stream.clone()));
+                self.leave_line(chase.turn, stream);
                 (chase.ranges, Some(chase.turn))
             }
             None => (BTreeMap::new(), None),
@@ -2187,9 +2280,7 @@ impl Requester {
             self.hints.insert(stream.clone(), kept_hints);
         }
         let pending: BTreeSet<u64> = ranges.values().filter_map(Hunt::in_flight).collect();
-        for id in was_pending.difference(&pending) {
-            self.asking.remove(id);
-        }
+        self.take_asks_of(was_pending.difference(&pending).copied());
         if ranges.is_empty() {
             return;
         }
@@ -2220,17 +2311,43 @@ impl Requester {
         let Some(chase) = self.hunts.get(stream) else {
             return false;
         };
-        let entry = (chase.turn, stream.clone());
+        let turn = chase.turn;
         let waiting = chase
             .ranges
             .values()
             .any(|hunt| hunt.attempt == Attempt::Idle);
         if waiting {
-            self.queue.insert(entry);
+            let line = self.lines.entry(stream.topic.clone()).or_default();
+            line.insert((turn, stream.clone()));
         } else {
-            self.queue.remove(&entry);
+            self.leave_line(turn, stream);
         }
         waiting
+    }
+
+    /// `stream`, whose turn is numbered `turn`, waits in its topic's line
+    /// no longer, if it did.
+    fn leave_line(&mut self, turn: u64, stream: &StreamKey) {
+        if let Some(line) = self.lines.get_mut(&stream.topic) {
+            line.remove(&(turn, stream.clone()));
+            if line.is_empty() {
+                self.lines.remove(&stream.topic);
+            }
+        }
+    }
+
+    /// The topic whose turn it is: the first in the order of the
+    /// identifiers after the one whose turn it was last that has a stream
+    /// waiting, `done` left out.
+    fn next_topic(&self, done: &BTreeSet<TopicId>) -> Option<TopicId> {
+        let open = |topic: &&TopicId| !done.contains(*topic);
+        let after = self.last_topic.as_ref().and_then(|last| {
+            self.lines
+                .range((Bound::Excluded(last), Bound::Unbounded))
+                .map(|(topic, _)| topic)
+                .find(open)
+        });
+        after.or_else(|| self.lines.keys().find(open)).cloned()
     }
 
     /// The turn of `stream` has come: it is the last in line from here
@@ -2238,8 +2355,8 @@ impl Requester {
     fn pass_turn(&mut self, stream: &StreamKey) -> bool {
         let turn = self.take_turn_number();
         if let Some(chase) = self.hunts.get_mut(stream) {
-            self.queue.remove(&(chase.turn, stream.clone()));
-            chase.turn = turn;
+            let before = std::mem::replace(&mut chase.turn, turn);
+            self.leave_line(before, stream);
         }
         self.requeue(stream)
     }
@@ -2270,10 +2387,13 @@ impl Requester {
     /// Ask for the ranges that are to be asked for at `now`, in the epoch
     /// `epoch`, while fewer requests for ranges are pending than may be
     /// at once; and end the passes that have nobody left to ask. The
-    /// streams take turns, and a turn is one request. `ready` says
-    /// whether a stream's acceptance allowance covers a recovered message
-    /// now: a stream for which it does not passes its turn. The module's
-    /// documentation has the rules.
+    /// topics take turns, and the streams of each; a turn is one request.
+    /// `allowances` says how much of a stream may be asked for, and gives
+    /// each request what its answer may count for. A stream of which
+    /// nothing may be asked for passes its turn; where nothing may be
+    /// asked for on its topic at all, its streams keep theirs, and the
+    /// look is done with the topic. The module's documentation has the
+    /// rules.
     ///
     /// A look turns to a stream for each request it makes, and to
     /// [`LOOK_SPAN`] streams more at the most, however many wait.
@@ -2283,40 +2403,68 @@ impl Requester {
         epoch: EpochIndex,
         limits: &AskLimits,
         peers: &dyn Neighbours,
-        ready: &dyn Fn(&StreamKey) -> bool,
+        allowances: &mut dyn Allowances,
     ) -> Sweep {
         let mut sweep = Sweep::default();
         self.busy_until.retain(|_, until| *until > now);
         self.wake(now);
         let mut linked: BTreeMap<TopicId, Vec<PeerId>> = BTreeMap::new();
-        // The turns that brought no request: those in a row of streams
-        // that wait on, and all of them.
-        let (mut in_a_row, mut in_vain) = (0_usize, 0_usize);
-        while self.asking.len() < limits.ranges_total
-            && in_vain < LOOK_SPAN
-            && in_a_row < self.queue.len()
-        {
-            let Some((_, stream)) = self.queue.first().cloned() else {
+        // The topics with nothing more to ask for at this look, and of the
+        // others how many turns in a row brought no request and left
+        // their stream waiting.
+        let mut done: BTreeSet<TopicId> = BTreeSet::new();
+        let mut in_a_row: BTreeMap<TopicId, usize> = BTreeMap::new();
+        let mut in_vain = 0_usize;
+        while self.asking.len() < limits.ranges_total && in_vain < LOOK_SPAN {
+            let Some(topic) = self.next_topic(&done) else {
                 break;
             };
-            let linked = linked
-                .entry(stream.topic.clone())
-                .or_insert_with(|| peers.linked(&stream.topic));
-            let asked =
-                ready(&stream) && self.take_turn(&stream, linked, now, epoch, limits, &mut sweep);
+            self.last_topic = Some(topic.clone());
+            let next = self.lines.get(&topic).and_then(|line| line.first());
+            let Some((_, stream)) = next.cloned() else {
+                done.insert(topic);
+                continue;
+            };
+            let asked = match allowances.leave(&stream) {
+                Leave::NotTopic => {
+                    in_vain = in_vain.saturating_add(1);
+                    done.insert(topic);
+                    continue;
+                }
+                Leave::NotStream => false,
+                Leave::Messages { most, each } => {
+                    let linked = linked
+                        .entry(topic.clone())
+                        .or_insert_with(|| peers.linked(&topic));
+                    let look = Look {
+                        linked,
+                        now,
+                        epoch,
+                        limits,
+                        most,
+                        each,
+                    };
+                    self.take_turn(&stream, &look, allowances, &mut sweep)
+                }
+            };
             // Whether the stream waits on: the last in line, if it does.
             let waits_on = self.pass_turn(&stream);
+            let in_a_row = in_a_row.entry(topic.clone()).or_default();
             if asked {
-                in_a_row = 0;
-            } else {
-                in_vain = in_vain.saturating_add(1);
-                // The look has come round when every stream in line had
-                // its turn in vain. A stream whose ranges all went to
-                // rest at its turn has left the line, and is none of
-                // them: the streams behind it are still to come.
-                if waits_on {
-                    in_a_row = in_a_row.saturating_add(1);
-                }
+                *in_a_row = 0;
+                continue;
+            }
+            in_vain = in_vain.saturating_add(1);
+            // The look has come round when every stream in the topic's
+            // line had its turn in vain. A stream whose ranges all went
+            // to rest at its turn has left the line, and is none of them:
+            // the streams behind it are still to come.
+            if waits_on {
+                *in_a_row = in_a_row.saturating_add(1);
+            }
+            let waiting = self.lines.get(&topic).map_or(0, BTreeSet::len);
+            if *in_a_row >= waiting {
+                done.insert(topic);
             }
         }
         sweep
@@ -2328,10 +2476,8 @@ impl Requester {
     fn take_turn(
         &mut self,
         stream: &StreamKey,
-        linked: &[PeerId],
-        now: Tick,
-        epoch: EpochIndex,
-        limits: &AskLimits,
+        look: &Look<'_>,
+        allowances: &mut dyn Allowances,
         sweep: &mut Sweep,
     ) -> bool {
         let Some(chase) = self.hunts.get(stream) else {
@@ -2344,27 +2490,28 @@ impl Requester {
             .map(|(first, hunt)| (hunt.age, *first))
             .collect();
         due.sort_by(|a, b| (a.0, b.1).cmp(&(b.0, a.1)));
-        due.into_iter().any(|(_, first)| {
-            self.pursue(stream, first, linked, now, epoch, limits, sweep) == Step::Asked
-        })
+        due.into_iter()
+            .any(|(_, first)| self.pursue(stream, first, look, allowances, sweep) == Step::Asked)
     }
 
     /// Ask a peer for the range of `stream` that begins at `first`, or
     /// end its pass, or leave it for the next look.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one step of the look at the ranges, which hands it what the look was handed"
-    )]
     fn pursue(
         &mut self,
         stream: &StreamKey,
         first: u64,
-        linked: &[PeerId],
-        now: Tick,
-        epoch: EpochIndex,
-        limits: &AskLimits,
+        look: &Look<'_>,
+        allowances: &mut dyn Allowances,
         sweep: &mut Sweep,
     ) -> Step {
+        let Look {
+            linked,
+            now,
+            epoch,
+            limits,
+            most,
+            each,
+        } = *look;
         let Some(hunt) = self
             .hunts
             .get(stream)
@@ -2421,7 +2568,7 @@ impl Requester {
         let Some((peer, way)) = self.whom(hunt, &stream.topic, linked, now, limits) else {
             return Step::Waits;
         };
-        let Some(chunk) = top_chunk(first, range.last()) else {
+        let Some(chunk) = top_chunk(first, range.last(), most) else {
             return Step::Waits;
         };
         if way != Way::First {
@@ -2429,6 +2576,9 @@ impl Requester {
         }
         let request_id = self.next_request_id;
         self.next_request_id = request_id.wrapping_add(1).max(1);
+        // No answer brings more than the largest one, however many
+        // messages the request names.
+        let most_bytes = chunk.len().saturating_mul(each).min(LARGEST_ANSWER_BYTES);
         self.asking.insert(
             request_id,
             RangeAsk {
@@ -2437,6 +2587,7 @@ impl Requester {
                 range: chunk,
                 sent: now,
                 deadline: now.saturating_add(limits.timeout_ticks),
+                held: allowances.hold(stream, most_bytes),
             },
         );
         if let Some(hunt) = self.hunt_mut(stream, first) {
@@ -2585,7 +2736,8 @@ impl Requester {
 
     /// The request for a range `request_id` if it is pending at `from`:
     /// it is pending no longer, and the caller says how it ended
-    /// ([`range_ended`](Self::range_ended)). `None`, and nothing changes,
+    /// ([`range_ended`](Self::range_ended)) and settles what it had taken
+    /// from the budget of its topic. `None`, and nothing changes,
     /// for an id that is not pending and for one that is pending at
     /// another peer.
     pub(crate) fn take_range(&mut self, from: &PeerId, request_id: u64) -> Option<RangeAsk> {
@@ -2678,7 +2830,7 @@ impl Requester {
     }
 
     /// The requests for ranges that `of` holds for: they are pending no
-    /// longer.
+    /// longer, and were not answered.
     fn take_asks(&mut self, of: impl Fn(&RangeAsk) -> bool) -> Vec<(u64, RangeAsk)> {
         let ids: Vec<u64> = self
             .asking
@@ -2686,9 +2838,24 @@ impl Requester {
             .filter(|(_, ask)| of(ask))
             .map(|(id, _)| *id)
             .collect();
-        ids.into_iter()
+        self.take_asks_of(ids)
+    }
+
+    /// [`take_asks`](Self::take_asks), for the requests `ids`.
+    fn take_asks_of(&mut self, ids: impl IntoIterator<Item = u64>) -> Vec<(u64, RangeAsk)> {
+        let taken: Vec<(u64, RangeAsk)> = ids
+            .into_iter()
             .filter_map(|id| Some((id, self.asking.remove(&id)?)))
-            .collect()
+            .collect();
+        let held = taken.iter().map(|(_, ask)| (ask.stream.clone(), ask.held));
+        self.released.extend(held);
+        taken
+    }
+
+    /// What the requests that ended without an answer since this was last
+    /// asked had taken from the budgets of their topics: it goes back.
+    pub(crate) fn take_released(&mut self) -> Vec<(StreamKey, Held)> {
+        std::mem::take(&mut self.released)
     }
 
     /// The requests for ranges that were not answered by `now` have
@@ -2996,14 +3163,15 @@ pub(crate) fn bound_below(key: &[u8; 32]) -> Option<PublisherId> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use proptest::prelude::*;
 
     use super::{
-        bound_below, check_heads, check_run, pages_ahead, top_chunk, AskLimits, Completed, Gate,
-        GivenUp, Lapse, Neighbours, OwnKeys, PageEnd, PassEnded, RangeAsk, RangeOutcome, Requester,
-        Settled, Sought, Sweep, Violation, BUSY_RETRIES, LOOK_SPAN, PART_ANSWERS,
+        bound_below, check_heads, check_run, pages_ahead, top_chunk, Allowances, AskLimits,
+        Completed, Gate, GivenUp, Held, Lapse, Leave, Neighbours, OwnKeys, PageEnd, PassEnded,
+        RangeAsk, RangeOutcome, Requester, Settled, Sought, Sweep, Violation, BUSY_RETRIES,
+        LOOK_SPAN, PART_ANSWERS,
     };
     use crate::crypto::{MessageHash, PublicKey, Signature, Timestamp};
     use crate::epoch::EpochIndex;
@@ -3017,7 +3185,10 @@ mod tests {
     use crate::recovery::wire::{
         CatchUpRequest, CatchUpResponse, RangeRequest, RangeResponse, ResponseStatus,
     };
-    use crate::recovery::{MAX_HEAD_MESSAGES, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES};
+    use crate::recovery::{
+        Publishers, TopicBudget, TopicRates, LARGEST_ANSWER_BYTES, MAX_HEAD_MESSAGES,
+        MAX_RANGE_LEN, MAX_RESPONSE_BYTES, MAX_RUN_MESSAGES,
+    };
     use crate::topic::TopicId;
 
     // ---- fixtures ----------------------------------------------------------
@@ -3704,6 +3875,46 @@ mod tests {
         }
     }
 
+    // The round after one that sufficed asks one peer, when the refresh
+    // time is over. Where it is wanted soon it comes after the time a
+    // round that failed is given, if that is shorter, and asks as many
+    // peers as a first one. That is said of one round: the one after it
+    // is like any other. Without a refresh time no round follows.
+    #[test]
+    fn a_round_that_is_wanted_soon_asks_as_many_peers_as_a_first_one() {
+        let peers = Picks((1..=5).map(peer_of).collect());
+        let epoch = EpochIndex::new(7);
+        let own = OwnKeys::default();
+        let rounds_after = |refresh: u64, soon: bool| {
+            let limits = AskLimits::of(&RecoveryConfig {
+                catchup_refresh_ticks: refresh,
+                ..RecoveryConfig::default()
+            });
+            let mut requester = Requester::default();
+            requester.begin_epoch(&BTreeSet::from([topic(1)]), 0, &own);
+            let mut ended = 0;
+            requester.assume_answered(&topic(1), ended);
+            if soon {
+                requester.look_soon(&topic(1));
+            }
+            let mut rounds = Vec::new();
+            for now in 1..=1_250 {
+                let asks = requester.tick(now, epoch, &limits, &own, &peers).asks;
+                if !asks.is_empty() {
+                    rounds.push((now - ended, asks.len()));
+                    requester.assume_answered(&topic(1), now);
+                    ended = now;
+                }
+            }
+            rounds
+        };
+        assert_eq!(rounds_after(600, false), [(600, 1), (600, 1)]);
+        assert_eq!(rounds_after(600, true), [(60, 3), (600, 1)]);
+        assert_eq!(rounds_after(500, true), [(60, 3), (500, 1), (500, 1)]);
+        assert_eq!(rounds_after(50, true)[..2], [(50, 3), (50, 1)]);
+        assert_eq!(rounds_after(0, true), []);
+    }
+
     // The pages asked ahead of a walk are asked one after the other, in
     // the order of the keys, and a key that a page has passed already is
     // not asked at. After the last of them the walk begins, just below
@@ -4011,6 +4222,7 @@ mod tests {
             range: span(first, last),
             sent: 90,
             deadline: 100,
+            held: Held::default(),
         }
     }
 
@@ -4387,6 +4599,30 @@ mod tests {
         })
     }
 
+    /// As much of a stream as a request may name, if it is `ready`.
+    fn all_if(ready: bool) -> Leave {
+        if ready {
+            Leave::Messages {
+                most: MAX_RANGE_LEN,
+                each: 0,
+            }
+        } else {
+            Leave::NotStream
+        }
+    }
+
+    // Most tests say how much of a stream may be asked for, and what a
+    // request takes of a budget is nothing to them.
+    impl<F: Fn(&StreamKey) -> Leave> Allowances for F {
+        fn leave(&self, stream: &StreamKey) -> Leave {
+            self(stream)
+        }
+
+        fn hold(&mut self, _: &StreamKey, _: u64) -> Held {
+            Held::default()
+        }
+    }
+
     /// One look at the ranges `sought` at `now`.
     fn look(
         requester: &mut Requester,
@@ -4396,7 +4632,8 @@ mod tests {
         peers: &Picks,
     ) -> Sweep {
         requester.survey(sought);
-        requester.ask_ranges(now, EpochIndex::new(7), limits, peers, &|_| true)
+        let mut leave = |_: &StreamKey| all_if(true);
+        requester.ask_ranges(now, EpochIndex::new(7), limits, peers, &mut leave)
     }
 
     /// The requests of `sweep` as `(peer, first, last)`.
@@ -4426,7 +4663,10 @@ mod tests {
 
     #[test]
     fn a_request_names_the_highest_sequence_numbers_of_its_range() {
-        let chunk = |first, last| top_chunk(first, last).map(|chunk| (chunk.first(), chunk.last()));
+        let within = |first, last, most| {
+            top_chunk(first, last, most).map(|chunk| (chunk.first(), chunk.last()))
+        };
+        let chunk = |first, last| within(first, last, u64::MAX);
         assert_eq!(chunk(0, 149), Some((86, 149)));
         assert_eq!(chunk(0, 63), Some((0, 63)));
         assert_eq!(chunk(0, 64), Some((1, 64)));
@@ -4434,6 +4674,10 @@ mod tests {
         assert_eq!(chunk(0, u64::MAX), Some((u64::MAX - 63, u64::MAX)));
         assert_eq!(chunk(u64::MAX, u64::MAX), Some((u64::MAX, u64::MAX)));
         assert_eq!(chunk(9, 8), None);
+        // And no more than the node may ask for.
+        assert_eq!(within(0, 149, 4), Some((146, 149)));
+        assert_eq!(within(0, 1, 4), Some((0, 1)));
+        assert_eq!(within(0, 149, 0), Some((149, 149)));
     }
 
     // What the node knows of a range, it knows of every part of it: the
@@ -4553,7 +4797,8 @@ mod tests {
         ] {
             let mut requester = Requester::default();
             requester.survey(&[sought]);
-            let sweep = requester.ask_ranges(1, EpochIndex::new(7), &limits, &peers, &|_| ready);
+            let mut leave = |_: &StreamKey| all_if(ready);
+            let sweep = requester.ask_ranges(1, EpochIndex::new(7), &limits, &peers, &mut leave);
             assert_eq!(sweep.asks.len(), usize::from(asked), "{what}");
             assert!(sweep.ended.is_empty(), "{what}");
         }
@@ -5742,63 +5987,265 @@ mod tests {
         );
     }
 
+    /// A stream of topic `on`, the one numbered `n` of more than a byte
+    /// can count.
+    fn numbered(on: u8, n: usize) -> StreamKey {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&n.to_be_bytes());
+        StreamKey {
+            topic: topic(on),
+            publisher: PublisherId::new(PublicKey::new(key.to_vec())),
+        }
+    }
+
     // What the bound on a look costs. Streams that wait and cannot be
     // asked about take a turn each all the same, thirty-two of them at a
-    // look. Behind `n` of them a stream that can be asked about is
-    // reached at look `n / 32 + 1`: the first behind 31, the second
-    // behind 32, the thirty-second behind a thousand, and the 2,049th
-    // behind 65,536, which is as many streams as a topic may have under
-    // the default settings.
+    // look. Behind `n` of them on its topic a stream that can be asked
+    // about is reached at look `n / 32 + 1`: the first behind 31, the
+    // second behind 32, the thirty-second behind a thousand, and the
+    // 2,049th behind 65,536, which is as many streams as a topic may have
+    // under the default settings. A stream of another topic is reached at
+    // the first look, whatever waits on this one.
     #[test]
     fn a_stream_behind_others_that_cannot_be_asked_about_waits_a_look_for_every_thirty_two() {
         let peers = Picks(vec![peer_of(1)]);
         let limits = AskLimits::of(&RecoveryConfig::default());
         let epoch = EpochIndex::new(7);
-        // The look at which the stream behind `before` others is asked
-        // about, none of which can be.
-        let reached_at = |before: usize| {
+        // The look at which `wanted`, behind `before` streams of topic 1,
+        // is asked about, none of which can be.
+        let reached_at = |before: usize, wanted: StreamKey| {
             let mut requester = Requester::default();
-            let stock: Vec<Sought> = (0..=u8::MAX)
-                .flat_map(|on| (0..=u8::MAX).map(move |by| (on, by)))
-                .take(before)
-                .map(|(on, by)| {
-                    let stream = StreamKey {
-                        topic: topic(on),
-                        publisher: publisher(by),
-                    };
-                    sought(stream, &[(0, 0)])
-                })
+            let stock: Vec<Sought> = (0..before)
+                .map(|n| sought(numbered(1, n), &[(0, 0)]))
                 .collect();
-            assert_eq!(stock.len(), before);
             requester.survey(&stock);
-            // A topic none of the others is on.
-            let mut apart = [0; 32];
-            apart[0] = 1;
-            let wanted = StreamKey {
-                topic: TopicId::from_id(apart),
-                publisher: publisher(1),
-            };
             requester.survey(&[sought(wanted.clone(), &[(0, 0)])]);
-            let one_ready = |stream: &StreamKey| *stream == wanted;
+            let mut leave = |stream: &StreamKey| all_if(*stream == wanted);
             (1..=before / LOOK_SPAN + 2)
                 .find(|_| {
-                    let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &one_ready);
+                    let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &mut leave);
                     !sweep.asks.is_empty()
                 })
                 .expect("asked within the looks the count gives, and one more")
         };
+        let behind = |before| reached_at(before, numbered(1, usize::MAX));
         assert_eq!(LOOK_SPAN, 32);
-        assert_eq!(reached_at(31), 1);
-        assert_eq!(reached_at(32), 2);
-        assert_eq!(reached_at(1_000), 32);
+        assert_eq!(behind(31), 1);
+        assert_eq!(behind(32), 2);
+        assert_eq!(behind(1_000), 32);
         for before in [0, 63, 64, 999] {
-            assert_eq!(reached_at(before), before / LOOK_SPAN + 1, "{before}");
+            assert_eq!(behind(before), before / LOOK_SPAN + 1, "{before}");
         }
         // Behind as many as a topic may have streams by default: the
         // number the documentation gives.
         let most = RecoveryConfig::default().max_streams_per_topic;
         assert_eq!(most, 65_536);
-        assert_eq!(reached_at(most), 2_049);
+        assert_eq!(behind(most), 2_049);
+        assert_eq!(reached_at(most, numbered(2, 0)), 1);
+    }
+
+    // The topics take turns: what one of them has to ask for does not
+    // come before what another has.
+    #[test]
+    fn a_topic_with_much_to_ask_for_takes_every_other_turn() {
+        let peers = Picks((1..=8).map(peer_of).collect());
+        let limits = AskLimits::of(&RecoveryConfig::default());
+        let mut requester = Requester::default();
+        let mut all: Vec<Sought> = (0..100)
+            .map(|n| sought(numbered(1, n), &[(0, 0)]))
+            .collect();
+        all.extend((0..3).map(|n| sought(numbered(2, n), &[(0, 0)])));
+        let sweep = look(&mut requester, &all, 1, &limits, &peers);
+        let on_topic_2: Vec<bool> = sweep
+            .asks
+            .iter()
+            .map(|(_, request)| request.topic == topic(2))
+            .collect();
+        let expected = [false, true, false, true, false, true, false, false];
+        assert_eq!(on_topic_2, expected);
+    }
+
+    // Where nothing may be asked for on a topic, the look is done with
+    // it, and its streams keep their turns: whichever was first is first
+    // when the topic has something left again.
+    #[test]
+    fn a_topic_without_anything_left_keeps_the_turns_of_its_streams() {
+        use std::cell::RefCell;
+
+        let peers = Picks(vec![peer_of(1)]);
+        let limits = short();
+        let epoch = EpochIndex::new(7);
+        let mut requester = Requester::default();
+        let all: Vec<Sought> = [(1, 1), (1, 2), (2, 1)]
+            .map(|(on, n)| sought(numbered(on, n), &[(0, 0)]))
+            .to_vec();
+        requester.survey(&all);
+        let consulted = RefCell::new(Vec::new());
+        let mut spent = |stream: &StreamKey| {
+            consulted.borrow_mut().push(stream.clone());
+            Leave::NotTopic
+        };
+        for _ in 0..3 {
+            let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &mut spent);
+            assert!(sweep.asks.is_empty());
+        }
+        let consulted = consulted.into_inner();
+        assert_eq!(consulted.len(), 6);
+        for look in consulted.chunks(2) {
+            assert_eq!(look, [numbered(1, 1), numbered(2, 1)]);
+        }
+    }
+
+    /// The budgets of the topics, open ones under the default settings.
+    /// None of them has anything taken from it at first, and a message of
+    /// any publisher counts for 65,792 bytes at the most.
+    struct Budgets {
+        rates: TopicRates,
+        topics: BTreeMap<TopicId, TopicBudget>,
+    }
+
+    impl Budgets {
+        fn whole(topics: &[u8]) -> Self {
+            let whole = RecoveryConfig::default().topic_budget();
+            let rates = TopicRates::of(whole, Publishers::Open);
+            Self {
+                topics: topics
+                    .iter()
+                    .map(|n| (topic(*n), TopicBudget::full(1, &rates)))
+                    .collect(),
+                rates,
+            }
+        }
+    }
+
+    impl Allowances for Budgets {
+        fn leave(&self, stream: &StreamKey) -> Leave {
+            self.topics[&stream.topic].leave(1, &self.rates, &stream.publisher, 65_792)
+        }
+
+        fn hold(&mut self, stream: &StreamKey, bytes: u64) -> Held {
+            self.topics
+                .get_mut(&stream.topic)
+                .expect("a budget for each topic")
+                .hold(1, &self.rates, &stream.publisher, bytes)
+        }
+    }
+
+    // A request names no more than the budget of its topic covers, and
+    // takes what its answer may count for: sixty-four messages count for
+    // no more than the largest answer. The next request on the topic finds
+    // the rest of it, and one on another topic a budget of its own.
+    #[test]
+    fn a_request_takes_what_its_answer_may_count_for_from_the_budget_of_its_topic() {
+        let peers = Picks((1..=4).map(peer_of).collect());
+        let limits = AskLimits::of(&RecoveryConfig::default());
+        let mut budgets = Budgets::whole(&[1, 2]);
+        let mut requester = Requester::default();
+        let all: Vec<Sought> = [(1, 1), (1, 2), (1, 3), (1, 4), (2, 1)]
+            .map(|(on, n)| sought(numbered(on, n), &[(0, 99)]))
+            .to_vec();
+        requester.survey(&all);
+        let sweep = requester.ask_ranges(1, EpochIndex::new(7), &limits, &peers, &mut budgets);
+        let asked: Vec<(TopicId, PublisherId, u64, u64)> = sweep
+            .asks
+            .iter()
+            .map(|(_, request)| {
+                let RangeRequest {
+                    topic, publisher, ..
+                } = request.clone();
+                (topic, publisher, request.first, request.last)
+            })
+            .collect();
+        let request = |on, n, first| {
+            let StreamKey { topic, publisher } = numbered(on, n);
+            (topic, publisher, first, 99)
+        };
+        // Of topic 1 the node may ask for 294,912 bytes of its own and
+        // 524,288 of the upper half of the budget: for two of the largest
+        // answers, for three messages of the 229,376 that are left, and
+        // for one on the word of what is the fourth publisher's own.
+        assert_eq!(
+            asked,
+            [
+                request(1, 1, 36),
+                request(2, 1, 36),
+                request(1, 2, 36),
+                request(1, 3, 97),
+                request(1, 4, 99),
+            ]
+        );
+        let held: Vec<u64> = sweep
+            .asks
+            .iter()
+            .map(|(peer, request)| {
+                requester
+                    .take_range(peer, request.request_id)
+                    .expect("pending at its peer")
+                    .held
+                    .bytes()
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                LARGEST_ANSWER_BYTES,
+                LARGEST_ANSWER_BYTES,
+                LARGEST_ANSWER_BYTES,
+                3 * 65_792,
+                65_792,
+            ]
+        );
+        // They were taken as answered: what becomes of the rest is said
+        // with the answers.
+        assert!(requester.take_released().is_empty());
+    }
+
+    // What a request took goes back once when it ends without an answer,
+    // whatever ended it.
+    #[test]
+    fn what_a_request_took_goes_back_when_it_ends_without_an_answer() {
+        type End = fn(&mut Requester, &PeerId, &AskLimits, &Picks);
+        let ends: [(&str, End); 6] = [
+            ("its time is over", |requester, _, limits, peers| {
+                requester.tick(11, EpochIndex::new(7), limits, &no_keys(), peers);
+            }),
+            ("the session ended", |requester, peer, _, _| {
+                requester.peer_gone(peer);
+            }),
+            ("the peer is busy", |requester, peer, limits, _| {
+                requester.ranges_busy(peer, 2, limits);
+            }),
+            ("the range is gone", |requester, _, _, _| {
+                requester.survey(&[sought(stream(), &[])]);
+            }),
+            ("an epoch install", |requester, _, _, _| {
+                requester.begin_epoch(&BTreeSet::from([topic(1)]), 2, &no_keys());
+            }),
+            ("the node is in no epoch", |requester, _, _, _| {
+                requester.stop();
+            }),
+        ];
+        let peers = Picks(vec![peer_of(1)]);
+        let limits = AskLimits::of(&RecoveryConfig::default());
+        for (what, end) in ends {
+            let mut budgets = Budgets::whole(&[1]);
+            let mut requester = Requester::default();
+            requester.survey(&[sought(stream(), &[(0, 99)])]);
+            let epoch = EpochIndex::new(7);
+            let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &mut budgets);
+            assert_eq!(asks_of(&sweep), [(peer_of(1), 36, 99)]);
+            assert!(requester.take_released().is_empty(), "{what}: it is out");
+
+            end(&mut requester, &peer_of(1), &limits, &peers);
+            assert_eq!(requester.asking.len(), 0, "{what}");
+            let released: Vec<(StreamKey, u64)> = requester
+                .take_released()
+                .into_iter()
+                .map(|(stream, held)| (stream, held.bytes()))
+                .collect();
+            assert_eq!(released, [(stream(), LARGEST_ANSWER_BYTES)], "{what}");
+            assert!(requester.take_released().is_empty(), "{what}: once");
+        }
     }
 
     // The bound on a look holds for the passes it ends. A stream whose
@@ -5891,15 +6338,15 @@ mod tests {
 
         // No stream's allowance covers a message.
         let consulted = RefCell::new(Vec::new());
-        let none_ready = |stream: &StreamKey| {
+        let mut none_ready = |stream: &StreamKey| {
             consulted.borrow_mut().push(stream.clone());
-            false
+            all_if(false)
         };
-        let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &none_ready);
+        let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &mut none_ready);
         assert!(sweep.asks.is_empty());
         assert_eq!(consulted.borrow().len(), LOOK_SPAN);
         for _ in 0..6 {
-            requester.ask_ranges(1, epoch, &limits, &peers, &none_ready);
+            requester.ask_ranges(1, epoch, &limits, &peers, &mut none_ready);
         }
         let consulted = consulted.into_inner();
         assert_eq!(consulted.len(), 7 * LOOK_SPAN);
@@ -5912,10 +6359,10 @@ mod tests {
 
         // One stream can be asked about, far down the line.
         let wanted = consulted[150].clone();
-        let one_ready = |stream: &StreamKey| *stream == wanted;
+        let mut one_ready = |stream: &StreamKey| all_if(*stream == wanted);
         let looks = (1..=7)
             .find(|_| {
-                let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &one_ready);
+                let sweep = requester.ask_ranges(1, epoch, &limits, &peers, &mut one_ready);
                 !sweep.asks.is_empty()
             })
             .expect("asked within seven looks");

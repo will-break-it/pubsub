@@ -2162,6 +2162,29 @@ pub(crate) mod tests {
         );
     }
 
+    // The budget of a topic accounts a message by its payload and not by
+    // its encoding. The two differ by no more than the overhead, whatever
+    // the message is, so that the messages of an answer never count there
+    // for more than `LARGEST_ANSWER_BYTES`.
+    #[test]
+    fn a_message_is_accounted_at_no_more_than_its_encoding_and_the_overhead() {
+        use crate::recovery::{accounted_size, STORED_OVERHEAD_BYTES};
+        use crate::SignatureScheme;
+
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::SlhDsaSha2_128s] {
+            for len in [0, 1, 23, 24, 255, 256, 65_535, 65_536] {
+                let payload = MessagePayload::Opaque(Arc::from(vec![0x5a; len]));
+                // The shortest encoding a message of this length has.
+                let mut message = core_message(0, 0, payload);
+                message.plain.scheme = scheme;
+                message.signature = crate::crypto::Signature::new(vec![0; scheme.signature_len()]);
+                let most = embedded_size(&message) + STORED_OVERHEAD_BYTES;
+                let counts = accounted_size(&message);
+                assert!(counts <= most, "{scheme:?}, {len} bytes: {counts}");
+            }
+        }
+    }
+
     // ---- properties ----
 
     fn any_status() -> impl Strategy<Value = ResponseStatus> {

@@ -105,6 +105,13 @@ pub enum DeliverySource {
     Recovery,
 }
 
+impl DeliverySource {
+    /// Whether the node asked a peer for the message.
+    pub(crate) const fn is_recovered(self) -> bool {
+        matches!(self, Self::CatchUp | Self::Recovery)
+    }
+}
+
 /// The state of the parent-hash checks that touch a set of positions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChainCheck {
