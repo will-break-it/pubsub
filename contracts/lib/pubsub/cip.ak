@@ -40,6 +40,39 @@ pub fn proof_holds(
   verify_ed25519_signature(node_id, proof_preimage(node_id, operator), proof)
 }
 
+/// What a registration proof of version 2 signs (spec 019, ADR 0073):
+/// `LP("pubsub/register/v2") ‖ LP(deployment) ‖ LP(node id) ‖ LP(operator)
+/// ‖ LP(root)`, `deployment` the parameter script's hash and `root` the
+/// node's post-quantum root key, empty for none.
+pub fn proof_preimage_v2(
+  deployment: ByteArray,
+  node_id: ByteArray,
+  operator: ByteArray,
+  root: ByteArray,
+) -> ByteArray {
+  lp("pubsub/register/v2")
+    |> bytearray.concat(lp(deployment))
+    |> bytearray.concat(lp(node_id))
+    |> bytearray.concat(lp(operator))
+    |> bytearray.concat(lp(root))
+}
+
+/// Whether `proof` is the node key's proof of version 2 binding it to
+/// `operator` in `deployment` under the root key `root` (empty for none).
+pub fn proof_v2_holds(
+  deployment: ByteArray,
+  node_id: ByteArray,
+  operator: ByteArray,
+  root: ByteArray,
+  proof: ByteArray,
+) -> Bool {
+  verify_ed25519_signature(
+    node_id,
+    proof_preimage_v2(deployment, node_id, operator, root),
+    proof,
+  )
+}
+
 /// `BLAKE2b-256(serialiseData(d))`: how a datum, an authority or an
 /// address enters an identifier or an event.
 pub fn data_hash(d: Data) -> ByteArray {

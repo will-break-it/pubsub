@@ -922,7 +922,6 @@ pub async fn start_with(
         deployment: DeploymentConfig {
             parameter_script: config.deployment.parameter_script_hash,
             parameter_token: config.deployment.parameter_token.clone(),
-            creation_guard: config.deployment.creation_guard,
         },
         confirmation_depth: config.profile.confirmation_depth,
         poll_interval,

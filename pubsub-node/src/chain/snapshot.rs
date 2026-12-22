@@ -2227,7 +2227,6 @@ mod tests {
         let config = DeploymentConfig {
             parameter_script: DEPLOYMENT,
             parameter_token: None,
-            creation_guard: false,
         };
         let mut index = RegistryIndex::new(config, Arc::new(CipRules));
         let mut height = 0;

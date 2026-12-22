@@ -149,7 +149,14 @@ pub fn pq_key(k: PqKey) -> Bool {
 pub fn root(r: PqRoot) -> Bool {
   when r is {
     NoRoot -> True
-    Root { root: k, verifier } -> pq_key(k) && bytes_of(verifier, 28)
+    Root { root: k, recovery, verifier } -> and {
+        pq_key(k),
+        when recovery is {
+          NoPqKey -> True
+          SomePqKey { pq_key: r } -> pq_key(r) && r.key != k.key
+        },
+        bytes_of(verifier, 28),
+      }
   }
 }
 
@@ -169,6 +176,20 @@ pub fn authority(a: Authority) -> Bool {
         },
         bytes_of(verifier, 28),
       }
+  }
+}
+
+/// A post-quantum authority that cannot lock its own entry: it has a
+/// recovery key, other than its signing key, so that losing the signing key
+/// does not freeze the topic and its deposit for good. Not a layout rule (a
+/// node reads either), but one every authority the validators write
+/// keeps. Key and script authorities have nothing to lose here.
+pub fn recoverable(a: Authority) -> Bool {
+  when a is {
+    PqAuthority { signing, recovery: SomePqKey { pq_key: k }, .. } ->
+      k.key != signing.key
+    PqAuthority { .. } -> False
+    _ -> True
   }
 }
 

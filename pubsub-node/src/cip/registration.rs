@@ -70,11 +70,74 @@ pub fn verify_proof(
         .is_ok()
 }
 
+/// The bytes a registration proof of version 2 signs (spec 019, ADR 0073):
+/// `LP("pubsub/register/v2") ‖ LP(deployment) ‖ LP(node id) ‖ LP(operator)
+/// ‖ LP(root)`, where `deployment` is the parameter script's hash and
+/// `root` the node's post-quantum root key, or empty for none. Naming both
+/// keeps a proof from being replayed into another deployment, or under
+/// another root.
+#[must_use]
+pub fn proof_preimage_v2(
+    deployment: &[u8; 28],
+    node_id: &[u8; 32],
+    operator: &[u8; 28],
+    root: Option<&[u8; 32]>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PREIMAGE_LEN + 32 + 36);
+    lp_into(&mut out, tags::REGISTER_V2);
+    lp_into(&mut out, deployment);
+    lp_into(&mut out, node_id);
+    lp_into(&mut out, operator);
+    lp_into(&mut out, root.map_or(&[][..], |root| &root[..]));
+    out
+}
+
+/// The proof of version 2 that binds the signer's identity to `operator`
+/// in `deployment`, under `root`. `None` as for [`sign_proof`].
+#[must_use]
+pub fn sign_proof_v2(
+    signer: &dyn Signer,
+    deployment: &[u8; 28],
+    operator: &[u8; 28],
+    root: Option<&[u8; 32]>,
+) -> Option<[u8; PROOF_LEN]> {
+    let key = signer.public_key();
+    let node_id: &[u8; 32] = key.as_bytes().try_into().ok()?;
+    let signature = signer.sign(&proof_preimage_v2(deployment, node_id, operator, root));
+    signature.as_bytes().try_into().ok()
+}
+
+/// Whether `proof` is the registration proof of version 2 of `node_id` for
+/// `operator` in `deployment`, under `root`.
+#[must_use]
+pub fn verify_proof_v2(
+    verifier: &dyn Verifier,
+    deployment: &[u8; 28],
+    node_id: &[u8; 32],
+    operator: &[u8; 28],
+    root: Option<&[u8; 32]>,
+    proof: &[u8],
+) -> bool {
+    if proof.len() != PROOF_LEN {
+        return false;
+    }
+    verifier
+        .verify(
+            &PublicKey::new(node_id.to_vec()),
+            &proof_preimage_v2(deployment, node_id, operator, root),
+            &Signature::new(proof.to_vec()),
+        )
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
-    use super::{proof_preimage, sign_proof, verify_proof, PREIMAGE_LEN, PROOF_LEN};
+    use super::{
+        proof_preimage, proof_preimage_v2, sign_proof, sign_proof_v2, verify_proof,
+        verify_proof_v2, PREIMAGE_LEN, PROOF_LEN,
+    };
     use crate::cip::link::{self, Action};
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
     use crate::crypto::mock::MockCryptoScheme;
@@ -351,5 +414,61 @@ mod tests {
         ) {
             prop_assert!(!verify_proof(&Ed25519Verifier, &node, &operator, &proof));
         }
+    }
+
+    /// The version 2 vector the contracts check too
+    /// (`contracts/lib/pubsub/cip.test.ak`, `registration_proof_v2_vector`).
+    #[test]
+    fn version_2_vector() {
+        let signer = Ed25519Signer::from_seed(&[0x11; 32]);
+        let node_id: [u8; 32] = signer.public_key().as_bytes().try_into().expect("32 bytes");
+        let (deployment, operator, root) = ([0xd0; 28], [0x0e; 28], [0x41; 32]);
+        let preimage = proof_preimage_v2(&deployment, &node_id, &operator, Some(&root));
+        assert_eq!(preimage.len(), 4 + 18 + 4 + 28 + 4 + 32 + 4 + 28 + 4 + 32);
+        assert_eq!(
+            proof_preimage_v2(&deployment, &node_id, &operator, None).len(),
+            126
+        );
+        let proof = sign_proof_v2(&signer, &deployment, &operator, Some(&root)).expect("signs");
+        println!(
+            "node {}\nproof {}",
+            hex::encode(node_id),
+            hex::encode(proof)
+        );
+        assert!(verify_proof_v2(
+            &Ed25519Verifier,
+            &deployment,
+            &node_id,
+            &operator,
+            Some(&root),
+            &proof
+        ));
+        // Another deployment, another root, no root or the version 1
+        // preimage: the proof does not hold.
+        assert!(!verify_proof_v2(
+            &Ed25519Verifier,
+            &[0xd1; 28],
+            &node_id,
+            &operator,
+            Some(&root),
+            &proof
+        ));
+        assert!(!verify_proof_v2(
+            &Ed25519Verifier,
+            &deployment,
+            &node_id,
+            &operator,
+            Some(&[0x42; 32]),
+            &proof
+        ));
+        assert!(!verify_proof_v2(
+            &Ed25519Verifier,
+            &deployment,
+            &node_id,
+            &operator,
+            None,
+            &proof
+        ));
+        assert!(!verify_proof(&Ed25519Verifier, &node_id, &operator, &proof));
     }
 }

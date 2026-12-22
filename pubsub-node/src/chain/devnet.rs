@@ -4129,7 +4129,14 @@ mod tests {
     struct Rules;
 
     impl RegistryRules for Rules {
-        fn proof_valid(&self, _: &[u8; 32], _: &Credential, proof: &[u8; 64]) -> bool {
+        fn proof_valid(
+            &self,
+            _: Option<&Hash28>,
+            _: &[u8; 32],
+            _: &Credential,
+            _: Option<&[u8; 32]>,
+            proof: &[u8; 64],
+        ) -> bool {
             proof[0] == 1
         }
 
@@ -4492,7 +4499,6 @@ mod tests {
         let config = DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: None,
-            creation_guard: false,
         };
         let index = RegistryIndex::new(config, Arc::new(Rules));
         let tip = chain.tip().expect("a tip").height;

@@ -1,4 +1,4 @@
-# ADR 0067: Post-quantum authority as signed events that every node verifies
+# ADR 0069: Post-quantum authority as signed events that every node verifies
 
 **Status**: Proposed
 **Date**: 2026-12-16

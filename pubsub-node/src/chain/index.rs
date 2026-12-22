@@ -32,6 +32,19 @@
 //!   input of the transaction that created it. An output with any other
 //!   identifier is not an output of the topic at all. Of several outputs
 //!   of one topic the earliest is the entry.
+//! - **The entry token.** On a deployment whose parameter output is marked
+//!   by a token, which is every deployment on a Cardano network, each
+//!   registry is also the minting policy of its entries' tokens (ADR 0068).
+//!   An entry's output holds one token under the registry's script hash,
+//!   named by the identity key or the topic identifier, and no other token
+//!   of that policy. The script mints one only for an output that meets
+//!   every rule of a registration or a creation, and the token stays with
+//!   the entry's continuations, so an output without it was paid to the
+//!   registry by anyone. A node output without its token is no entry, and
+//!   hands on nothing to an output that continues it; a topic output
+//!   without its token is not read. On a devnet, which runs no script and
+//!   marks no parameter output, there are no entry tokens and the rules
+//!   above are all there is.
 //!
 //! Spending an entry does run its script. A transaction that spends an
 //! entry and pays the registry an output with the same identity key, or the
@@ -49,7 +62,8 @@
 //! output continues the earliest registered of those that passed every
 //! rule, or of them all if none did. An output that is no entry, which
 //! anyone can pay the registry, so takes nothing from an entry it is spent
-//! with.
+//! with. With entry tokens it hands on nothing at all: the new output
+//! continues only an output that passed every rule.
 //!
 //! # What does not count
 //!
@@ -84,21 +98,28 @@ pub struct DeploymentConfig {
     /// The minting policy and the asset name of the token that marks the
     /// parameter output. `None` only on a devnet, where every output at the
     /// script with a datum that decodes is taken for a parameter output.
+    /// A deployment that names one also has entry tokens: an output at a
+    /// registry is an entry only if it holds its own (see the module
+    /// documentation).
     pub parameter_token: Option<(Hash28, Vec<u8>)>,
-    /// Whether the registries have creation guards: a registry entry then
-    /// counts only if its output holds exactly one token minted by its
-    /// registry's script (the policy is the registry's script hash) under
-    /// the entry's identifier (the node identity key or the topic
-    /// identifier). `false` on a devnet, whose ledger mints nothing.
-    pub creation_guard: bool,
 }
 
 /// The two checks of an entry that are computed from the CIP's encodings.
 /// They are a trait so that the index can be tested apart from them.
 pub trait RegistryRules: Send + Sync {
     /// Whether `proof` is a signature by the node identity key `node_id`
-    /// that binds it to `operator`.
-    fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool;
+    /// that binds it to `operator`: of version 2, binding it also to the
+    /// deployment `deployment` (the parameter script's hash) and to the
+    /// post-quantum root `root`, when `deployment` is given, and of the
+    /// CIP's version 1 when it is not.
+    fn proof_valid(
+        &self,
+        deployment: Option<&Hash28>,
+        node_id: &[u8; 32],
+        operator: &Credential,
+        root: Option<&[u8; 32]>,
+        proof: &[u8; 64],
+    ) -> bool;
 
     /// The identifier of a topic created by a transaction whose first
     /// input, in the CIP's order, is `first_input`, under `authority`: the
@@ -115,9 +136,26 @@ pub trait RegistryRules: Send + Sync {
 pub struct CipRules;
 
 impl RegistryRules for CipRules {
-    fn proof_valid(&self, node_id: &[u8; 32], operator: &Credential, proof: &[u8; 64]) -> bool {
+    fn proof_valid(
+        &self,
+        deployment: Option<&Hash28>,
+        node_id: &[u8; 32],
+        operator: &Credential,
+        root: Option<&[u8; 32]>,
+        proof: &[u8; 64],
+    ) -> bool {
         let (Credential::Key(hash) | Credential::Script(hash)) = operator;
-        registration::verify_proof(&Ed25519Verifier, node_id, hash, proof)
+        match deployment {
+            Some(deployment) => registration::verify_proof_v2(
+                &Ed25519Verifier,
+                deployment,
+                node_id,
+                hash,
+                root,
+                proof,
+            ),
+            None => registration::verify_proof(&Ed25519Verifier, node_id, hash, proof),
+        }
     }
 
     fn topic_id(&self, first_input: &OutputRef, authority: &TopicAuthority) -> [u8; 32] {
@@ -471,6 +509,12 @@ impl RegistryIndex {
         Some(&self.topics.get(entry)?.datum)
     }
 
+    /// Whether the deployment's registries mint entry tokens: whether its
+    /// parameter output is marked by one.
+    fn entry_tokens(&self) -> bool {
+        self.config.parameter_token.is_some()
+    }
+
     fn watches(&self, payment: &Hash28) -> bool {
         *payment == self.config.parameter_script
             || self.fixed.as_ref().is_some_and(|fixed| {
@@ -582,7 +626,9 @@ impl RegistryIndex {
     }
 
     /// Reads `output` as a node registration, if it is at the node registry
-    /// and its datum decodes as one.
+    /// and its datum decodes as one. Whether it is an entry is decided here
+    /// too: an output without its token, on a deployment with entry tokens,
+    /// is held but is none.
     fn read_node(&mut self, tx: &ChainTx, output: &TxOutput, spent: &Spent) -> bool {
         let Some(fixed) = &self.fixed else {
             return false;
@@ -594,14 +640,16 @@ impl RegistryIndex {
         let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_node) else {
             return false;
         };
-        if self.config.creation_guard
-            && held(&output.tokens, &fixed.node_registry, &datum.node_id) != Some(1)
-        {
-            return false;
-        }
         let reference = reference(tx, output);
-
-        let continued = spent.nodes.get(&datum.node_id);
+        // With entry tokens, an output that held none was no entry: an
+        // output that continues it is a registration of its own, judged as
+        // one, and the contract minted it a token if it is one.
+        let tokened = !self.entry_tokens()
+            || holds_entry_token(&output.tokens, &fixed.node_registry, &datum.node_id);
+        let continued = spent
+            .nodes
+            .get(&datum.node_id)
+            .filter(|line| line.valid || !self.entry_tokens());
         let root = continued.map_or(
             Root {
                 position: tx.position,
@@ -625,13 +673,18 @@ impl RegistryIndex {
         // Whether the output passes every rule, and so is among those of
         // which the first in precedence is the entry. The signature is
         // verified last: it is what costs.
-        let valid = operator_ok
+        let valid = tokened
+            && operator_ok
             && registered_active
             && output.lovelace >= deposit
             && datum.deposit >= deposit
-            && self
-                .rules
-                .proof_valid(&datum.node_id, &datum.operator, &datum.proof);
+            && self.rules.proof_valid(
+                self.entry_tokens().then_some(&self.config.parameter_script),
+                &datum.node_id,
+                &datum.operator,
+                datum.pq_root.as_ref().map(|root| &root.key),
+                &datum.proof,
+            );
 
         self.replace(&reference);
         if valid {
@@ -653,9 +706,10 @@ impl RegistryIndex {
     }
 
     /// Reads `output` as an output of a topic, if it is one: at the topic
-    /// registry, with a datum that decodes, and either continuing an
-    /// output of the topic that the transaction spends or carrying the
-    /// identifier the transaction derives.
+    /// registry, with a datum that decodes, holding the topic's token if the
+    /// deployment has entry tokens, and either continuing an output of the
+    /// topic that the transaction spends or carrying the identifier the
+    /// transaction derives.
     fn read_topic(
         &mut self,
         tx: &ChainTx,
@@ -672,8 +726,8 @@ impl RegistryIndex {
         let Some(Ok(datum)) = output.inline_datum.as_deref().map(decode_topic) else {
             return false;
         };
-        if self.config.creation_guard
-            && held(&output.tokens, &fixed.topic_registry, &datum.topic_id) != Some(1)
+        if self.entry_tokens()
+            && !holds_entry_token(&output.tokens, &fixed.topic_registry, &datum.topic_id)
         {
             return false;
         }
@@ -721,6 +775,17 @@ fn held(tokens: &[Token], policy: &Hash28, name: &[u8]) -> Option<u64> {
         .try_fold(0_u64, |sum, token| sum.checked_add(token.quantity))
 }
 
+/// Whether `tokens` hold one token `id` under the registry's policy
+/// `policy`, and no other token of that policy: what an entry's output
+/// holds.
+fn holds_entry_token(tokens: &[Token], policy: &Hash28, id: &[u8; 32]) -> bool {
+    tokens
+        .iter()
+        .filter(|token| token.policy == *policy)
+        .all(|token| token.name == id)
+        && held(tokens, policy, id) == Some(1)
+}
+
 impl fmt::Debug for RegistryIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RegistryIndex")
@@ -753,7 +818,7 @@ mod tests {
         OutputRef, ParametersDatum, PendingChange, Slot, Token, TopicAuthority, TopicDatum,
         TopicEntryState, TxOutput, TxPosition,
     };
-    use crate::cip::registration::{sign_proof, verify_proof};
+    use crate::cip::registration::{sign_proof, sign_proof_v2, verify_proof};
     use crate::cip::topic_id;
     use crate::crypto::ed25519::{Ed25519Signer, Ed25519Verifier};
     use crate::epoch::EpochIndex;
@@ -807,6 +872,17 @@ mod tests {
     /// The proof by node `n`'s key that binds it to `operator`.
     fn proof(n: u8, operator: &Hash28) -> [u8; 64] {
         sign_proof(&signer(n), operator).expect("an Ed25519 signer")
+    }
+
+    /// The registration of node `n` under `operator` on a deployment with
+    /// entry tokens: its proof is of version 2, for the deployment `PARAMS`
+    /// and no root.
+    fn registration_v2(n: u8, operator: Credential) -> NodeDatum {
+        let (Credential::Key(hash) | Credential::Script(hash)) = operator;
+        NodeDatum {
+            proof: sign_proof_v2(&signer(n), &PARAMS, &hash, None).expect("an Ed25519 signer"),
+            ..registration(n, operator)
+        }
     }
 
     /// The registration of node `n` under `operator`, with its proof and
@@ -946,7 +1022,6 @@ mod tests {
         DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: None,
-            creation_guard: false,
         }
     }
 
@@ -954,7 +1029,6 @@ mod tests {
         DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: Some((POLICY, NAME.to_vec())),
-            creation_guard: false,
         }
     }
 
@@ -2017,151 +2091,6 @@ mod tests {
         assert!(reader.view().topics.is_empty());
     }
 
-    // ---- the creation guard ----
-
-    fn guarded() -> DeploymentConfig {
-        DeploymentConfig {
-            creation_guard: true,
-            ..tokened()
-        }
-    }
-
-    fn guard(policy: Hash28, name: &[u8], quantity: u64) -> Token {
-        Token {
-            policy,
-            name: name.to_vec(),
-            quantity,
-        }
-    }
-
-    impl Tx {
-        /// Pays `datum` to `payment` holding `tokens`.
-        fn holding(
-            self,
-            payment: Hash28,
-            lovelace: u64,
-            datum: Vec<u8>,
-            tokens: Vec<Token>,
-        ) -> Self {
-            self.with(TxOutput {
-                index: 0,
-                payment,
-                lovelace,
-                tokens,
-                inline_datum: Some(datum),
-            })
-        }
-    }
-
-    fn guarded_reader() -> Reader {
-        let mut reader = Reader::of(guarded());
-        reader.apply(tx(0xd0).with(TxOutput {
-            index: 0,
-            payment: PARAMS,
-            lovelace: 2,
-            tokens: vec![guard(POLICY, NAME, 1)],
-            inline_datum: Some(encode_parameters(&parameters())),
-        }));
-        reader
-    }
-
-    #[test]
-    fn with_a_creation_guard_only_entries_holding_their_token_count() {
-        let seed = r(1, 0);
-        let id = derived(seed);
-        let entry = topic(id, restricted(&[7]));
-        let node = registration(1, Credential::Key(ALICE));
-        let cases: Vec<(&str, Vec<Token>, Vec<Token>, bool)> = vec![
-            ("no token", vec![], vec![], false),
-            (
-                "the token",
-                vec![guard(NODES, &key(1), 1)],
-                vec![guard(TOPICS, &id, 1)],
-                true,
-            ),
-            (
-                "two of the token",
-                vec![guard(NODES, &key(1), 2)],
-                vec![guard(TOPICS, &id, 2)],
-                false,
-            ),
-            (
-                "another entry's token",
-                vec![guard(NODES, &key(2), 1)],
-                vec![guard(TOPICS, &[0x99; 32], 1)],
-                false,
-            ),
-            (
-                "a token of another policy",
-                vec![guard(ELSEWHERE, &key(1), 1)],
-                vec![guard(ELSEWHERE, &id, 1)],
-                false,
-            ),
-            (
-                "the other registry's token",
-                vec![guard(TOPICS, &key(1), 1)],
-                vec![guard(NODES, &id, 1)],
-                false,
-            ),
-        ];
-        for (what, node_tokens, topic_tokens, counts) in cases {
-            let mut reader = guarded_reader();
-            reader.apply(tx(1).spends_ref(seed).holding(
-                TOPICS,
-                2,
-                encode_topic(&entry),
-                topic_tokens,
-            ));
-            reader.apply(tx(2).signed_by(ALICE).holding(
-                NODES,
-                DEPOSIT,
-                encode_node(&node),
-                node_tokens,
-            ));
-            assert_eq!(reader.topic(id).is_some(), counts, "topic, {what}");
-            assert_eq!(reader.node(1).is_some(), counts, "node, {what}");
-        }
-    }
-
-    #[test]
-    fn without_a_creation_guard_tokens_are_not_read() {
-        let seed = r(1, 0);
-        let id = derived(seed);
-        let mut reader = Reader::deployed();
-        reader.apply(tx(1).spends_ref(seed).topic(&topic(id, restricted(&[7]))));
-        reader.apply(
-            tx(2)
-                .signed_by(ALICE)
-                .node(&registration(1, Credential::Key(ALICE))),
-        );
-        assert!(reader.topic(id).is_some());
-        assert!(reader.node(1).is_some());
-    }
-
-    #[test]
-    fn a_continuation_without_the_token_ends_a_guarded_entry() {
-        let seed = r(1, 0);
-        let id = derived(seed);
-        let entry = topic(id, restricted(&[7]));
-        let mut reader = guarded_reader();
-        reader.apply(tx(1).spends_ref(seed).holding(
-            TOPICS,
-            2,
-            encode_topic(&entry),
-            vec![guard(TOPICS, &id, 1)],
-        ));
-        assert!(reader.topic(id).is_some());
-        let mut next = entry.clone();
-        next.policy = restricted(&[8]);
-        next.seq = 1;
-        reader.apply(
-            tx(2)
-                .spends(1, 0)
-                .holding(TOPICS, 2, encode_topic(&next), vec![]),
-        );
-        assert!(reader.topic(id).is_none());
-    }
-
     #[test]
     fn the_first_input_is_the_smallest_in_whatever_order_they_are_listed() {
         let pairs = [
@@ -2502,6 +2431,180 @@ mod tests {
             expected.sort_by_key(|(id, _)| *id);
             assert_eq!(applied.policies, expected);
         }
+    }
+
+    // ---- entry tokens ----
+
+    /// A reader of a deployment whose parameter output is marked by a
+    /// token, and whose registries so mint entry tokens, that has read the
+    /// parameter output.
+    fn guarded() -> Reader {
+        let mut reader = Reader::of(tokened());
+        reader.apply(tx(0xd0).with(holding(vec![token(POLICY, NAME, 1)])));
+        reader
+    }
+
+    /// `output` with `tokens` added.
+    fn with_tokens(mut output: TxOutput, tokens: Vec<Token>) -> TxOutput {
+        output.tokens.extend(tokens);
+        output
+    }
+
+    fn node_output(datum: &NodeDatum, tokens: Vec<Token>) -> TxOutput {
+        with_tokens(
+            TxOutput {
+                index: 0,
+                payment: NODES,
+                lovelace: DEPOSIT,
+                tokens: Vec::new(),
+                inline_datum: Some(encode_node(datum)),
+            },
+            tokens,
+        )
+    }
+
+    fn topic_output(datum: &TopicDatum, tokens: Vec<Token>) -> TxOutput {
+        with_tokens(
+            TxOutput {
+                index: 0,
+                payment: TOPICS,
+                lovelace: 2,
+                tokens: Vec::new(),
+                inline_datum: Some(encode_topic(datum)),
+            },
+            tokens,
+        )
+    }
+
+    /// Mallory pays the node registry Alice's registration of node 1,
+    /// signed by Alice in an earlier transaction of hers, without the token
+    /// the registry mints only through its script. Every other rule holds.
+    #[test]
+    fn with_entry_tokens_a_registration_needs_its_own_token() {
+        let entry = registration_v2(1, Credential::Key(ALICE));
+        let refused: Vec<(&str, Vec<Token>)> = vec![
+            ("no token", vec![]),
+            ("the token of another key", vec![token(NODES, &key(2), 1)]),
+            ("two of its token", vec![token(NODES, &key(1), 2)]),
+            (
+                "its token and another of the registry",
+                vec![token(NODES, &key(1), 1), token(NODES, &key(2), 1)],
+            ),
+            (
+                "a token of that name under another policy",
+                vec![token(TOPICS, &key(1), 1)],
+            ),
+        ];
+        for (what, tokens) in refused {
+            let mut reader = guarded();
+            reader.apply(tx(1).signed_by(ALICE).with(node_output(&entry, tokens)));
+            assert_eq!(reader.node(1), None, "{what}");
+            // Held, as any output at the registry is, but no entry.
+            assert_eq!(reader.index.node_outputs(), 1, "{what}");
+        }
+
+        let accepted: Vec<(&str, Vec<Token>)> = vec![
+            ("its token", vec![token(NODES, &key(1), 1)]),
+            (
+                "its token beside tokens of other policies",
+                vec![token(TOPICS, &key(2), 1), token(NODES, &key(1), 1)],
+            ),
+        ];
+        for (what, tokens) in accepted {
+            let mut reader = guarded();
+            reader.apply(tx(1).signed_by(ALICE).with(node_output(&entry, tokens)));
+            assert_eq!(reader.node(1), Some(entry.clone()), "{what}");
+        }
+
+        // The token is no substitute for the rules: the operator's
+        // signature is still needed.
+        let mut reader = guarded();
+        reader.apply(tx(1).with(node_output(&entry, vec![token(NODES, &key(1), 1)])));
+        assert_eq!(reader.node(1), None);
+    }
+
+    #[test]
+    fn with_entry_tokens_a_topic_output_needs_its_own_token() {
+        let id = derived(r(9, 0));
+        let entry = topic(id, DatumPolicy::Open);
+        let refused: Vec<(&str, Vec<Token>)> = vec![
+            ("no token", vec![]),
+            (
+                "the token of another topic",
+                vec![token(TOPICS, &[0x71; 32], 1)],
+            ),
+            ("two of its token", vec![token(TOPICS, &id, 2)]),
+            ("its token under another policy", vec![token(NODES, &id, 1)]),
+        ];
+        for (what, tokens) in refused {
+            let mut reader = guarded();
+            let applied = reader.apply(tx(1).spends(9, 0).with(topic_output(&entry, tokens)));
+            assert_eq!(reader.topic(id), None, "{what}");
+            assert!(applied.policies.is_empty(), "{what}");
+            assert_eq!(reader.index.unread(), 1, "{what}");
+        }
+
+        let mut reader = guarded();
+        let output = topic_output(&entry, vec![token(TOPICS, &id, 1)]);
+        reader.apply(tx(1).spends(9, 0).with(output.clone()));
+        assert_eq!(reader.topic(id), Some(entry.clone()));
+
+        // The token is no substitute for the derivation.
+        let mut reader = guarded();
+        reader.apply(tx(1).spends(9, 1).with(output));
+        assert_eq!(reader.topic(id), None);
+    }
+
+    /// Someone paid the registry an output that names node 1 and says it is
+    /// withdrawing, with no token. Alice spends it, which the registry lets
+    /// the operator it names do, and registers node 1 in the same
+    /// transaction, minting its token. Her registration continues nothing:
+    /// it is judged as one, and is the entry.
+    #[test]
+    fn with_entry_tokens_an_output_without_a_token_hands_nothing_on() {
+        let mut stray = registration_v2(1, Credential::Key(ALICE));
+        stray.state = NodeEntryState::Withdrawing {
+            claimable_from: EpochIndex::new(9),
+        };
+        let entry = registration_v2(1, Credential::Key(ALICE));
+
+        let mut reader = guarded();
+        reader.apply(tx(1).signed_by(ALICE).with(node_output(&stray, vec![])));
+        assert_eq!(reader.node(1), None);
+        reader.apply(
+            tx(2)
+                .spends(1, 0)
+                .signed_by(ALICE)
+                .with(node_output(&entry, vec![token(NODES, &key(1), 1)])),
+        );
+        assert_eq!(reader.node(1), Some(entry.clone()));
+
+        // On a devnet, without entry tokens, the same transactions leave
+        // the registration withdrawing from the start, and no entry.
+        let mut reader = Reader::deployed();
+        reader.apply(tx(1).signed_by(ALICE).node(&stray));
+        reader.apply(tx(2).spends(1, 0).signed_by(ALICE).node(&entry));
+        assert_eq!(reader.node(1), None);
+    }
+
+    /// An entry continued with its token stays as early as it was
+    /// registered; a later registration of the same key with a token of its
+    /// own does not take its place.
+    #[test]
+    fn with_entry_tokens_a_continuation_keeps_its_place() {
+        let first = registration_v2(1, Credential::Key(ALICE));
+        let mut second = registration_v2(1, Credential::Key(ALICE));
+        second.topics = BTreeSet::from([[0x72; 32]]);
+        let mut moved = first.clone();
+        moved.topics = BTreeSet::from([[0x73; 32]]);
+        let tokened = |datum: &NodeDatum| node_output(datum, vec![token(NODES, &key(1), 1)]);
+
+        let mut reader = guarded();
+        reader.apply(tx(1).signed_by(ALICE).with(tokened(&first)));
+        reader.apply(tx(2).signed_by(ALICE).with(tokened(&second)));
+        assert_eq!(reader.node(1), Some(first));
+        reader.apply(tx(3).spends(1, 0).signed_by(ALICE).with(tokened(&moved)));
+        assert_eq!(reader.node(1), Some(moved));
     }
 
     // ---- what is read, and when ----

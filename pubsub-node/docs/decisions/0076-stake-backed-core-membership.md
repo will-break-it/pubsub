@@ -96,7 +96,7 @@ and makes a share of the core cheaper:
 - The node reads two more things from the chain: stake by pool and Calidus
   registrations (ADR 0077). The snapshot digest covers both.
 - The node entry's layout changes, which means a new deployment.
-- The CIP has one kind of member. This changes it (feedback item 46).
+- The CIP has one kind of member. This changes it (feedback item 48).
 
 ## Before testnet
 

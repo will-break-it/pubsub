@@ -72,7 +72,7 @@ but breaks no rule.
 
 - Nodes that receive an over-budget topic in different orders accept
   different parts of it. Full coverage is therefore promised only for
-  topics within budget. The CIP has to say so (feedback item 44).
+  topics within budget. The CIP has to say so (feedback item 46).
 - The status view gains refused messages and bytes for each topic, so an
   operator sees which topic is flooded.
 - With 64 listed publishers a share is 2 KiB a second: about six alerts of

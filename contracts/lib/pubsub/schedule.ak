@@ -62,11 +62,13 @@ pub fn epoch_or_anchor(p: Parameters, slot: Int) -> Int {
   }
 }
 
-/// Whether epoch `e` starts at least `min_notice` slots after `latest`, the
-/// last slot the transaction can be in: whether a change that applies from
-/// `e` is announced with notice (P4, T3).
+/// Whether epoch `e` starts at least `min_notice` slots after the upper
+/// validity bound of a transaction whose last possible slot is `latest`:
+/// whether a change that applies from `e` is announced with notice (P4,
+/// T3). The ledger's upper bound is exclusive, so it is the slot after
+/// `latest`.
 pub fn with_notice(p: Parameters, e: Int, latest: Int) -> Bool {
-  e >= p.anchor_epoch && start_slot(p, e) >= latest + p.min_notice
+  e >= p.anchor_epoch && start_slot(p, e) >= latest + 1 + p.min_notice
 }
 
 /// The first epoch in which the deposit of a node retired at slot `now` can

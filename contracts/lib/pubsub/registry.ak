@@ -253,3 +253,10 @@ pub fn closes(
     ),
   }
 }
+
+/// Whether the spent output holds no token of its own script's policy: it
+/// is no entry, and no one's to keep.
+pub fn swept(self: Transaction, utxo: OutputReference) -> Bool {
+  let input = own_input(self, utxo)
+  dict.is_empty(assets.tokens(input.output.value, own_hash(input)))
+}

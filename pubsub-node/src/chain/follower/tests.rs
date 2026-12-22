@@ -588,7 +588,6 @@ fn registries(source: &Source, height: u64, slot: Slot) -> RegistryIndex {
     let config = DeploymentConfig {
         parameter_script: PARAMS,
         parameter_token: None,
-        creation_guard: false,
     };
     let mut index = RegistryIndex::new(config, Arc::new(CipRules));
     let txs = source
@@ -676,7 +675,6 @@ fn config(confirmation_depth: u64, prepare_ahead: u64) -> FollowerConfig {
         deployment: DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: None,
-            creation_guard: false,
         },
         confirmation_depth,
         poll_interval: Duration::from_millis(200),
@@ -1516,7 +1514,14 @@ fn addresses_are_given_when_they_change_and_not_otherwise() {
 struct AnyProof;
 
 impl RegistryRules for AnyProof {
-    fn proof_valid(&self, _: &[u8; 32], _: &Credential, _: &[u8; 64]) -> bool {
+    fn proof_valid(
+        &self,
+        _: Option<&Hash28>,
+        _: &[u8; 32],
+        _: &Credential,
+        _: Option<&[u8; 32]>,
+        _: &[u8; 64],
+    ) -> bool {
         true
     }
 

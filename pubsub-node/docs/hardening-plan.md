@@ -21,8 +21,7 @@ ADR 0047's participation fee would not be built.
 
 ### Before a testnet
 
-1. One version of the contracts: PR 6 merged into PR 7. PR 6's records keep
-   0067 and 0068, and the post-quantum records move to 0069 to 0073.
+1. One version of the contracts: done, PR 6 is merged into PR 7.
 2. The contracts deployed on preview and every action run once.
 3. Any datum field wanted from the start: the sizing number (0075). The pool
    link (0076) and the announced hand-over (0078) may wait, since a testnet
@@ -31,7 +30,7 @@ ADR 0047's participation fee would not be built.
 5. ADR 0078, rules 1 to 3: two key sets, with an outside admission signer.
 6. Listed publishers only, or ADR 0074 built.
 7. Post-quantum topics off until nodes check how a topic was created (ADR
-   0069 after the merge, feature 019, work package PQ04).
+   0069, feature 019, work package PQ04).
 
 ### While it runs
 

@@ -159,10 +159,6 @@ pub struct DeploymentSection {
     /// The network magic of the Cardano network: stated for one, and never
     /// for a devnet.
     pub network_magic: Option<u32>,
-    /// Whether a registry entry counts only if it holds its registry's
-    /// creation-guard token. On by default on a Cardano network; never on
-    /// a devnet, whose ledger mints nothing.
-    pub creation_guard: bool,
 }
 
 /// `[chain]`: where the node reads the chain.

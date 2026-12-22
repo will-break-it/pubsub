@@ -905,7 +905,6 @@ impl World {
                 deployment: DeploymentConfig {
                     parameter_script: PARAMS,
                     parameter_token: None,
-                    creation_guard: false,
                 },
                 confirmation_depth: 0,
                 poll_interval: POLL_INTERVAL,

@@ -26,9 +26,9 @@ use pubsub/layout
 use pubsub/registry.{at_script}
 use pubsub/types.{
   AcceptHandOver, Claim, MoveEnd, NoPqKey, NodeAction, NodeRedeemer,
-  NodeRegistration, PqAuthority, PqKey, ProposeHandOver, Proposed, Recover,
-  RemoveTopic, Retire, Root, SetPolicy, SomePqKey, TopicAction, TopicRedeemer,
-  TopicRegistration, UpdateNode,
+  NodeRegistration, PqAuthority, PqKey, ProposeHandOver, Proposed, ReclaimNode,
+  ReclaimTopic, Recover, RecoverRoot, RemoveTopic, Retire, Root, SetPolicy,
+  SomePqKey, TopicAction, TopicRedeemer, TopicRegistration, UpdateNode,
 }
 use slhdsa/fips
 
@@ -165,13 +165,21 @@ fn node_event(
   expect redeemer: NodeRedeemer = spend_redeemer(self, input)
   let current = datum_of(input.output)
   expect entry: NodeRegistration = current
-  expect Root { root, .. } = entry.pq_root
+  expect Root { root, recovery, .. } = entry.pq_root
+  // Kind 5 is signed by the recovery key; every other by the root.
+  let key = when redeemer.action is {
+    RecoverRoot -> {
+      expect SomePqKey { pq_key } = recovery
+      pq_key
+    }
+    _ -> root
+  }
   let refund = when redeemer.action is {
     Claim { refund } -> Some(refund)
     _ -> None
   }
   verify(
-    root,
+    key,
     cip.event(
       cip.node_event_tag,
       parameter,
@@ -187,7 +195,8 @@ fn node_event(
 }
 
 /// The topic event kind (DESIGN, "Event"): 1 set policy, 2 announce or
-/// move the end, 3 remove, 4 propose hand-over, 5 accept, 6 recover.
+/// move the end, 3 remove, 4 propose hand-over, 5 accept, 6 recover, and
+/// 7 reclaim an output that is no entry.
 pub fn topic_kind(action: TopicAction) -> Int {
   when action is {
     SetPolicy -> 1
@@ -196,15 +205,19 @@ pub fn topic_kind(action: TopicAction) -> Int {
     ProposeHandOver -> 4
     AcceptHandOver -> 5
     Recover -> 6
+    ReclaimTopic { .. } -> 7
   }
 }
 
-/// The node event kind: 1 update, 2 retire, 3 claim.
+/// The node event kind: 1 update, 2 retire, 3 claim, 4 reclaim an output
+/// that is no entry, 5 recover the root.
 pub fn node_kind(action: NodeAction) -> Int {
   when action is {
     UpdateNode -> 1
     Retire -> 2
     Claim { .. } -> 3
+    ReclaimNode { .. } -> 4
+    RecoverRoot -> 5
   }
 }
 

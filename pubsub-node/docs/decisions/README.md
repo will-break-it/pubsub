@@ -6,14 +6,14 @@ writes it. There is one file per number and there are no records 0026 and 0027.
 
 Numbers 0049 to 0066 belong to feature 018 (the CIP reference implementation) and are written by
 the work packages named in `specs/018-cip-reference-node/design/PLAN.md`; each is added here by
-its package.
+its package. Records 0067 and 0068 belong to the on-chain contracts (`contracts/`) and the
+reader's side of them.
 
-Numbers 0067 to 0071 belong to feature 019 (post-quantum authority) and are Proposed until its
+Numbers 0069 to 0073 belong to feature 019 (post-quantum authority) and are Proposed until its
 work packages in `specs/019-post-quantum-authority/plan.md` build them.
 
 Numbers 0074 to 0079 are the hardening decisions of the readiness review of 2026-12-22. All are
-Proposed; [`../hardening-plan.md`](../hardening-plan.md) gives their order. When PR 6 is
-merged into PR 7, its records keep 0067 and 0068 and those of feature 019 move to 0069 to 0073.
+Proposed; [`../hardening-plan.md`](../hardening-plan.md) gives their order.
 
 | No. | Decision | Status |
 | --- | --- | --- |
@@ -81,11 +81,13 @@ merged into PR 7, its records keep 0067 and 0068 and those of feature 019 move t
 | [0064](0064-experiments-pin-and-all-features-ci.md) | Experiments pin test and all-features CI | Accepted |
 | [0065](0065-publisher-signature-schemes-and-message-v2.md) | Publisher signature schemes and message version 2 | Accepted (in part) |
 | [0066](0066-frozen-snapshot-mode.md) | Frozen-snapshot mode | Accepted |
-| [0067](0067-post-quantum-authority-events-verified-by-nodes.md) | Post-quantum authority as signed events that every node verifies | Proposed |
-| [0068](0068-registry-validators-without-cryptography.md) | Registry validators without cryptography; signatures checked by verifier scripts | Proposed |
-| [0069](0069-quorum-topics.md) | Quorum topics: k separate SLH-DSA members instead of threshold signatures | Proposed |
-| [0070](0070-slh-dsa-signing-mode-and-algorithm-ids.md) | SLH-DSA signing mode for authority keys, and pubsub's own algorithm ids | Proposed |
-| [0071](0071-node-post-quantum-root-key.md) | Node entries guarded by a post-quantum root key | Proposed |
+| [0067](0067-script-credentials-authorise-by-withdrawal.md) | Script credentials authorise by a zero withdrawal only (refines ADR 0045) | Accepted |
+| [0068](0068-registry-creation-guards-and-entry-tokens.md) | Creation guards for both registries, with an entry token per entry | Accepted |
+| [0069](0069-post-quantum-authority-events-verified-by-nodes.md) | Post-quantum authority as signed events that every node verifies | Proposed |
+| [0070](0070-registry-validators-without-cryptography.md) | Registry validators without cryptography; signatures checked by verifier scripts | Proposed |
+| [0071](0071-quorum-topics.md) | Quorum topics: k separate SLH-DSA members instead of threshold signatures | Proposed |
+| [0072](0072-slh-dsa-signing-mode-and-algorithm-ids.md) | SLH-DSA signing mode for authority keys, and pubsub's own algorithm ids | Proposed |
+| [0073](0073-node-post-quantum-root-key.md) | Node entries guarded by a post-quantum root key | Proposed |
 | [0074](0074-per-topic-flood-limits.md) | Per-topic flood limits, publisher shares and a priority lane (amends ADRs 0056 and 0058) | Proposed |
 | [0075](0075-sizing-profile-2-yearly-target.md) | Sizing profile 2: a yearly failure target, 12 picks and a wider link filter | Proposed |
 | [0076](0076-stake-backed-core-membership.md) | Stake-backed core members, capped per operator, with an open edge (amends ADR 0046, would withdraw ADR 0047) | Proposed |
