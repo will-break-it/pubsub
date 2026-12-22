@@ -2362,7 +2362,9 @@ fn registration(n: u8, operator: Hash28, topic: [u8; 32]) -> NodeDatum {
         deposit: DEPOSIT,
         registered_epoch: EpochIndex::new(3),
         state: NodeEntryState::Active,
-        proof: registration::sign_proof(&signer, &operator).expect("an Ed25519 signer"),
+        // Version 2: the deployment has a parameter token (ADR 0073).
+        proof: registration::sign_proof_v2(&signer, &PARAMETER_SCRIPT, &operator, None)
+            .expect("an Ed25519 signer"),
     }
 }
 
