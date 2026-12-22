@@ -991,7 +991,7 @@ pub(super) fn largest(publisher: u16, sequence: u64) -> SignedMessage {
 // stream has its own allowance.
 #[test]
 fn a_message_the_allowance_does_not_cover_is_dropped_and_accepted_later() {
-    let mut state = node(RecoveryConfig::default());
+    let mut state = node(with_wide_budget(RecoveryConfig::default()));
     for sequence in 0..15 {
         assert_eq!(receive(&mut state, 1, &largest(4, sequence)).0, Ok(()));
     }
@@ -1026,7 +1026,7 @@ fn a_message_the_allowance_does_not_cover_is_dropped_and_accepted_later() {
 // message is still covered and one of the largest still is not.
 #[test]
 fn a_refused_message_takes_nothing_from_the_allowance() {
-    let mut state = node(RecoveryConfig::default());
+    let mut state = node(with_wide_budget(RecoveryConfig::default()));
     let settled = largest(4, 0);
     assert_eq!(receive(&mut state, 1, &settled).0, Ok(()));
     // Its body expires, and the stream regains its whole allowance.
@@ -1059,7 +1059,7 @@ fn a_refused_message_takes_nothing_from_the_allowance() {
 // once, and then one for every tick, while the old one waits.
 #[test]
 fn old_messages_leave_half_the_allowance_to_the_head_of_the_stream() {
-    let mut state = node(RecoveryConfig::default());
+    let mut state = node(with_wide_budget(RecoveryConfig::default()));
     take(&mut state, 2, &message(4, 2000, b"head"));
 
     for sequence in 0..7 {
@@ -1104,7 +1104,7 @@ fn a_burst_that_arrives_out_of_order_has_the_whole_allowance() {
     let reversed: Vec<u64> = (0..15).rev().collect();
     let scattered = vec![7, 0, 14, 3, 10, 1, 12, 5, 8, 2, 13, 6, 9, 4, 11];
     for order in [swapped, reversed, scattered] {
-        let mut state = node(RecoveryConfig::default());
+        let mut state = node(with_wide_budget(RecoveryConfig::default()));
         for sequence in &order {
             assert_eq!(
                 receive(&mut state, 1, &largest(4, *sequence)).0,
@@ -1127,7 +1127,7 @@ fn a_burst_that_arrives_out_of_order_has_the_whole_allowance() {
 // stream falls silent.
 #[test]
 fn a_fill_leaves_the_reserve_once_its_gap_is_declared() {
-    let mut state = node(RecoveryConfig::default());
+    let mut state = node(with_wide_budget(RecoveryConfig::default()));
     take(&mut state, 2, &message(4, 2000, b"head"));
     assert_eq!(gaps(&state, 4), vec![gap(976, 1999, false)]);
 
@@ -1174,7 +1174,7 @@ fn a_fill_leaves_the_reserve_once_its_gap_is_declared() {
 // from then on, whichever of the two comes first.
 #[test]
 fn a_stream_met_from_its_beginning_is_held_up_until_a_new_message_is_accepted() {
-    let mut state = node(RecoveryConfig::default());
+    let mut state = node(with_wide_budget(RecoveryConfig::default()));
     for sequence in 0..15 {
         assert_eq!(receive(&mut state, 1, &largest(4, sequence)).0, Ok(()));
     }
@@ -1215,7 +1215,7 @@ fn a_stream_met_from_its_beginning_is_held_up_until_a_new_message_is_accepted() 
 // allowance of the node's stream.
 #[test]
 fn the_nodes_own_publications_are_exempt_from_the_allowance() {
-    let mut state = node(RecoveryConfig::default());
+    let mut state = node(with_wide_budget(RecoveryConfig::default()));
     for sequence in 0..20 {
         let own = largest(NODE, sequence);
         let (outcome, effects) = publish(&mut state, &own);

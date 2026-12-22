@@ -588,10 +588,15 @@ no Plutus.
 many registered publishers together can fill the sessions of honest nodes, and other topics on those
 sessions are held up.
 
-**As built.** A limit for each publisher and for each session, none for a topic.
+**As built.** A limit for each publisher and for each session, and a budget for each topic at the
+acceptance point (ADR 0074, Proposed, built): what is over it is refused and not forwarded, each listed
+publisher of a restricted topic keeps a share, and what a node asks its peers for has an allowance of
+its own.
 
 **Feedback.** Require a budget for each topic at acceptance, and state that full coverage is claimed
-only for topics within it (ADR 0074).
+only for topics within it. Require, too, that the first message that proves a double publication is
+accepted whatever the budget says: a node that refuses it keeps the first content and never learns of
+the second.
 
 ### 47. The failure target is stated per epoch, without downtime
 

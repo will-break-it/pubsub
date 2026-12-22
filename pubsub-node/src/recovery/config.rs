@@ -124,13 +124,16 @@ pub struct RecoveryConfig {
     pub max_streams_per_topic: usize,
     /// The bytes of one topic's messages the node accepts from its peers
     /// per tick, over all publishers (ADR 0074). A message counts as it
-    /// does in the store. The transport writes the messages of a topic to
-    /// a peer at this rate a second, and lets a peer send at a rate that
-    /// follows from it.
+    /// does in the store. A quarter of it is allowed beside it for what
+    /// the node asks its peers for. The transport writes the messages of a
+    /// topic to a peer at both together a second, and lets a peer send at
+    /// a rate that follows from that.
     pub topic_rate_bytes: u64,
     /// The bytes of one topic's messages the node accepts from its peers
-    /// at once, over all publishers. The share of a publisher holds one
-    /// message of the largest size beside it.
+    /// at once, over all publishers: `topic_rate_bytes` or more. Beside it
+    /// are a quarter of it, and the largest answer of a peer at least, for
+    /// what the node asks for, and on a restricted topic one message of
+    /// the largest size for each publisher.
     pub topic_burst_bytes: u64,
     /// The retention, in complete epochs, of a topic whose registry entry
     /// states none.
@@ -235,6 +238,10 @@ pub enum RecoveryConfigError {
         /// The largest value it may take.
         max: u64,
     },
+    /// A topic is allowed more bytes a tick than at once: the budget never
+    /// holds more than the latter, and the rest would have no effect.
+    #[error("topic_rate_bytes must not exceed topic_burst_bytes")]
+    RateExceedsBurst,
     /// One stream is allowed more bytes than the whole store.
     #[error("stream_max_bytes must not exceed store_max_bytes")]
     StreamExceedsStore,
@@ -277,8 +284,8 @@ pub const MIN_SERVE_GLOBAL_CAPACITY_BYTES: u64 = 2 * MIN_SERVE_PEER_CAPACITY_BYT
 
 impl RecoveryConfig {
     /// Check every bound. The first setting found out of bounds, in the
-    /// order of the fields, is the one reported; the two relations between
-    /// settings are checked after the minimums.
+    /// order of the fields, is the one reported; the three relations
+    /// between settings are checked after the bounds of each.
     ///
     /// At least 1: `request_timeout_ticks`, `range_peers_per_pass`,
     /// `retry_ticks`, `reask_ticks`, `catchup_peers`, `max_inflight_total`,
@@ -290,8 +297,9 @@ impl RecoveryConfig {
     /// `topic_burst_bytes` from [`MIN_TOPIC_BURST_BYTES`] to
     /// [`MAX_TOPIC_BURST_BYTES`], `serve_peer_capacity_bytes` at least
     /// [`MIN_SERVE_PEER_CAPACITY_BYTES`], `serve_global_capacity_bytes` at
-    /// least [`MIN_SERVE_GLOBAL_CAPACITY_BYTES`]. `stream_max_bytes` at most
-    /// `store_max_bytes`; `catchup_peers_max` at least `catchup_peers`.
+    /// least [`MIN_SERVE_GLOBAL_CAPACITY_BYTES`]. `topic_rate_bytes` at most
+    /// `topic_burst_bytes`; `stream_max_bytes` at most `store_max_bytes`;
+    /// `catchup_peers_max` at least `catchup_peers`.
     pub fn validate(&self) -> Result<(), RecoveryConfigError> {
         let minimums: [(&'static str, u64, u64); 17] = [
             ("request_timeout_ticks", self.request_timeout_ticks, 1),
@@ -369,6 +377,9 @@ impl RecoveryConfig {
                 return Err(RecoveryConfigError::TooLarge { name, max });
             }
         }
+        if self.topic_rate_bytes > self.topic_burst_bytes {
+            return Err(RecoveryConfigError::RateExceedsBurst);
+        }
         if self.stream_max_bytes > self.store_max_bytes {
             return Err(RecoveryConfigError::StreamExceedsStore);
         }
@@ -411,6 +422,7 @@ mod tests {
     use super::{
         DeliveryRecord, PersistenceMode, RecoveryConfig, RecoveryConfigError,
         MIN_SERVE_GLOBAL_CAPACITY_BYTES, MIN_SERVE_PEER_CAPACITY_BYTES, MIN_STREAM_MAX_BYTES,
+        MIN_TOPIC_RATE_BYTES,
     };
 
     // ---- defaults ---------------------------------------------------------
@@ -542,7 +554,11 @@ mod tests {
     #[test]
     fn every_minimum_is_accepted_at_its_value_and_refused_one_below() {
         for (name, set, min) in MINIMUMS {
-            let mut at = RecoveryConfig::default();
+            // The lowest rate goes with every burst.
+            let mut at = RecoveryConfig {
+                topic_rate_bytes: MIN_TOPIC_RATE_BYTES,
+                ..RecoveryConfig::default()
+            };
             set(&mut at, min);
             assert_eq!(at.validate(), Ok(()), "{name} at its minimum {min}");
 
@@ -571,7 +587,10 @@ mod tests {
             ),
         ];
         for (name, set, max) in maximums {
-            let mut config = RecoveryConfig::default();
+            let mut config = RecoveryConfig {
+                topic_burst_bytes: 256 * 1024 * 1024,
+                ..RecoveryConfig::default()
+            };
             set(&mut config, max);
             assert_eq!(config.validate(), Ok(()), "{name} at its maximum");
             set(&mut config, max + 1);
@@ -642,6 +661,8 @@ mod tests {
     fn a_setting_below_its_minimum_is_reported_before_a_broken_relation() {
         let config = RecoveryConfig {
             max_retention_epochs: 0,
+            topic_rate_bytes: 200_001,
+            topic_burst_bytes: 200_000,
             store_max_bytes: 200_000,
             stream_max_bytes: 200_001,
             catchup_peers: 4,
@@ -655,18 +676,45 @@ mod tests {
                 min: 1
             }),
         );
-        // And of the two relations, the store's before the peers'.
+        // And of the three relations, the topic's budget first, and the
+        // store's before the peers'.
         let relations_only = RecoveryConfig {
             max_retention_epochs: 1,
             ..config
         };
         assert_eq!(
             relations_only.validate(),
+            Err(RecoveryConfigError::RateExceedsBurst)
+        );
+        let last_two = RecoveryConfig {
+            topic_rate_bytes: 200_000,
+            ..relations_only
+        };
+        assert_eq!(
+            last_two.validate(),
             Err(RecoveryConfigError::StreamExceedsStore)
         );
     }
 
     // ---- relations between settings ---------------------------------------
+
+    // A budget never holds more than its burst, so a higher rate would
+    // have no effect: whoever sets one is told.
+    #[test]
+    fn a_topic_is_allowed_no_more_a_tick_than_at_once() {
+        let equal = RecoveryConfig {
+            topic_rate_bytes: 1_048_576,
+            topic_burst_bytes: 1_048_576,
+            ..RecoveryConfig::default()
+        };
+        assert_eq!(equal.validate(), Ok(()));
+
+        let above = RecoveryConfig {
+            topic_rate_bytes: 1_048_577,
+            ..equal
+        };
+        assert_eq!(above.validate(), Err(RecoveryConfigError::RateExceedsBurst));
+    }
 
     #[test]
     fn a_stream_may_be_allowed_the_whole_store_and_no_more() {
@@ -746,6 +794,10 @@ mod tests {
         assert_eq!(
             too_small.to_string(),
             "stream_max_bytes must be at least 147168"
+        );
+        assert_eq!(
+            RecoveryConfigError::RateExceedsBurst.to_string(),
+            "topic_rate_bytes must not exceed topic_burst_bytes",
         );
         assert_eq!(
             RecoveryConfigError::StreamExceedsStore.to_string(),

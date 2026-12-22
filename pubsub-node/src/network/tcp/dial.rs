@@ -883,7 +883,7 @@ mod tests {
         let offered = [
             (Lane::Data, vec![1]),
             (Lane::Control, vec![2]),
-            (Lane::Recovery, vec![3]),
+            (Lane::Request, vec![3]),
             (Lane::Control, vec![4]),
         ]
         .map(|(lane, payload)| (Route::from(lane), payload));

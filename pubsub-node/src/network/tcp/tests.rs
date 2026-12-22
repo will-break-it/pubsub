@@ -204,11 +204,9 @@ pub(super) fn shared_of_no_transport() -> Arc<Shared> {
     Arc::clone(&transport.shared)
 }
 
-/// The same, of a transport that may write `pace` of the recovery
-/// exchange.
-pub(super) fn shared_of_a_paced_node(pace: Rate) -> Arc<Shared> {
-    let world = World::new();
-    let transport = world.transport(1, |settings| settings.limits.recovery_out_rate = pace);
+/// The same, of a transport with other limits.
+pub(super) fn shared_with(tweak: impl FnOnce(&mut TransportLimits)) -> Arc<Shared> {
+    let transport = World::new().transport(1, |settings| tweak(&mut settings.limits));
     Arc::clone(&transport.shared)
 }
 
@@ -3195,10 +3193,10 @@ async fn a_peer_that_lets_the_link_messages_pile_up_is_closed_as_not_reading() {
     assert_eq!(stats.violations, 0);
 }
 
-// The requests and the answers of the recovery exchange wait in a queue
-// with a bound of its own, which is not the bound of the published
-// messages: one that finds it full is dropped and counted, what waited
-// there stays, and a published message still finds room in its queue.
+// The requests and the answers of the recovery exchange have a bound of
+// their own, which is not the bound of the published messages: one that
+// finds no room is dropped and counted, what waited stays, and a published
+// message still finds room in its queue.
 #[tokio::test(start_paused = true)]
 async fn a_full_recovery_queue_drops_the_request_offered_and_keeps_what_waited() {
     let world = World::new();

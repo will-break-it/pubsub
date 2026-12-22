@@ -118,7 +118,7 @@ fn asker_of(n: u16, settings: RecoveryConfig, linked: &[u16], selected: &[u16]) 
 }
 
 /// [`asker_of`] for a node that selected every peer it holds a link with.
-fn asker_as(n: u16, settings: RecoveryConfig, linked: &[u16]) -> NodeState {
+pub(super) fn asker_as(n: u16, settings: RecoveryConfig, linked: &[u16]) -> NodeState {
     asker_of(n, settings, linked, linked)
 }
 
@@ -146,14 +146,14 @@ fn asking(peers: u8) -> RecoveryConfig {
 /// Node `n` as a peer that answers: in epoch [`EPOCH`] with active links
 /// with the nodes numbered `linked`, and with its own round on the topic
 /// taken to be over, so that it asks nobody.
-fn responder(n: u16, settings: RecoveryConfig, linked: &[u16]) -> NodeState {
+pub(super) fn responder(n: u16, settings: RecoveryConfig, linked: &[u16]) -> NodeState {
     let mut state = asker_as(n, settings, linked);
     caught_up(&mut state, &topic_t());
     state
 }
 
 /// Have node `from` deliver `messages` to `state`, which accepts them.
-fn hold(state: &mut NodeState, from: u16, messages: &[SignedMessage]) {
+pub(super) fn hold(state: &mut NodeState, from: u16, messages: &[SignedMessage]) {
     for held in messages {
         let effects = apply(
             state,
@@ -500,7 +500,11 @@ impl Mesh {
 
     /// Node `n` is asked to publish `payload` on the topic. The answer,
     /// and the message the node made if it accepted the request.
-    fn publish(&mut self, n: u16, payload: &[u8]) -> (PublishOutcome, Option<SignedMessage>) {
+    pub(super) fn publish(
+        &mut self,
+        n: u16,
+        payload: &[u8],
+    ) -> (PublishOutcome, Option<SignedMessage>) {
         let (outcome, effects) = publish_local(self.node(n), payload);
         let made = delivered(&effects).pop();
         self.carry(n, effects);
@@ -3520,7 +3524,7 @@ fn own_head_refused() -> (Mesh, Vec<SignedMessage>) {
         hold(&mut serving, 2, std::slice::from_ref(held));
         super::cip_message::pass_ticks(&mut serving, 2);
     }
-    let restarted = asker_of(NODE, asking(1), &[1, 2], &[1]);
+    let restarted = asker_of(NODE, with_wide_budget(asking(1)), &[1, 2], &[1]);
     let mut mesh = Mesh::of([(NODE, restarted), (1, serving)]);
     assert_eq!(mesh.publish(NODE, b"too early").0, pending());
     let effects = at(mesh.node(NODE), START + 1);

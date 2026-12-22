@@ -5,7 +5,7 @@
 **Feature**: 018-cip-reference-node (work package WP24; the seam was reshaped by WP21, the listener, the dial and the session by WP22, the table of sessions, the collision rule, the queues and the shutdown by WP23, all under this record)
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 6.2, 13.2 to 13.5, 17 and 19; `design/transport-wire.md` decisions D1 to D4 and D10, sections 2.2, 2.6 to 2.8 and 4.3; `specs/018-cip-reference-node/deviations.md`, sections WP21, WP22 and WP23; amended the same day by the review of WP24 (`analysis.md`, addendum 40, F261 to F275; `deviations.md`, W24-4) and by the check of its fixes (addendum 41, F276; W24-5)
 
-> **Proposed amendment (2026-12-22).** ADR 0074 (Proposed, built) derives a session's allowance from its topics and shares the data queue by topic.
+> **Proposed amendment (2026-12-22).** ADR 0074 (Proposed, built) derives a session's allowance from its topics, shares the data queue by topic, and holds a request of the recovery exchange back until the peer may be expected to read it.
 
 ## Context
 

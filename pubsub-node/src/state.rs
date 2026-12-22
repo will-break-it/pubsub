@@ -610,21 +610,23 @@ impl NodeState {
     }
 
     /// How the messages of `topic` are written to a peer: at the rate at
-    /// which the node accepts them. A tick is a second to the transport.
+    /// which the node takes them, the recovered ones among them, which it
+    /// sends on like any other. A tick is a second to the transport.
     /// `None` in the prototype profile, which has no budgets.
     pub(crate) fn topic_flow(&self, topic: &TopicId) -> Option<TopicFlow> {
-        let recovery = self.recovery.as_ref()?;
+        let publishers = self.publishers_of(topic);
+        let total = self.recovery.as_ref()?.topic_rates(publishers).total();
         Some(TopicFlow {
-            rate: recovery.config.topic_rate_bytes,
-            burst: recovery.config.topic_burst_bytes,
-            restricted: matches!(self.publishers_of(topic), Publishers::Listed(_)),
+            rate: total.refill,
+            burst: total.capacity,
+            restricted: matches!(publishers, Publishers::Listed(_)),
         })
     }
 
-    /// The budgets of the topics the node holds an entry with `peer` on,
-    /// added up; `None` with no such topic, and in the prototype profile.
+    /// What a peer may be writing of the topics the node holds an entry
+    /// with `peer` on, added up; `None` with no such topic, and in the
+    /// prototype profile.
     pub(crate) fn session_flow(&self, peer: &PeerId) -> Option<SessionFlow> {
-        let config = &self.recovery.as_ref()?.config;
         let topics: BTreeSet<&TopicId> = self
             .upstream
             .keys()
@@ -632,11 +634,17 @@ impl NodeState {
             .filter(|key| key.peer == *peer)
             .map(|key| &key.topic)
             .collect();
-        let count = u64::try_from(topics.len()).unwrap_or(u64::MAX);
-        (count > 0).then(|| SessionFlow {
-            rate: config.topic_rate_bytes.saturating_mul(count),
-            burst: config.topic_burst_bytes.saturating_mul(count),
-        })
+        topics
+            .into_iter()
+            .filter_map(|topic| self.topic_flow(topic))
+            .map(|flow| SessionFlow {
+                rate: flow.rate,
+                burst: flow.burst,
+            })
+            .reduce(|sum, flow| SessionFlow {
+                rate: sum.rate.saturating_add(flow.rate),
+                burst: sum.burst.saturating_add(flow.burst),
+            })
     }
 
     /// A signed control message for `to` carrying `action`, in the
@@ -1756,7 +1764,7 @@ fn authenticate(
     if held_as_signed {
         return Err(DropCause::Duplicate);
     }
-    recovery::has_room_for(state, signed, source)?;
+    recovery::has_room_for(state, signed, &hash, source)?;
     state
         .verifiers
         .verify(

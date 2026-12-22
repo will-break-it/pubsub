@@ -2919,7 +2919,7 @@ fn arb_recovery() -> impl Strategy<Value = RecoveryConfig> {
                 max_gaps_per_stream: third.4,
                 max_streams_per_topic: third.5,
                 topic_rate_bytes: fifth.3,
-                topic_burst_bytes: fifth.4,
+                topic_burst_bytes: fifth.4.max(fifth.3),
                 default_retention_epochs: fourth.0,
                 max_retention_epochs: fourth.1,
                 store_max_bytes: stream_max_bytes.saturating_add(fourth.2),

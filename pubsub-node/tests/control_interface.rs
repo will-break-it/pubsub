@@ -630,6 +630,36 @@ fn the_status_is_shown_as_its_line() {
     assert_eq!(encode_ok(None, &StatusReply { status: frozen }), fixture[3]);
 }
 
+// A node from before there was a budget for each topic does not say what it
+// refused. Its status is read as one that refused nothing, as an answer and
+// as an event: `ctl` and an application may be newer than the node.
+#[test]
+fn a_status_that_does_not_say_what_was_refused_is_read() {
+    let fixture = lines(include_str!("fixtures/control/status.jsonl"));
+    let older = |line: &str| {
+        let said = r#","refused_messages":12,"refused_bytes":9000}"#;
+        let none = r#","refused_messages":0,"refused_bytes":0}"#;
+        assert!(line.contains(said) && line.contains(none));
+        line.replace(said, "}").replace(none, "}")
+    };
+    let none_refused = |mut status: StatusView| {
+        for topic in &mut status.topics {
+            (topic.refused_messages, topic.refused_bytes) = (0, 0);
+        }
+        status
+    };
+
+    let now = decode_reply::<StatusReply>(fixture[0]).expect("a status");
+    let before = decode_reply::<StatusReply>(&older(fixture[0])).expect("an older one");
+    let now = none_refused(now.result.expect("it was given").status);
+    assert_eq!(before.result.expect("it was given").status, now);
+
+    let Ok(StreamEvent::Status { status }) = decode_event(&older(fixture[1])) else {
+        panic!("a status");
+    };
+    assert_eq!(*status, now);
+}
+
 // ---- a node behind a socket -------------------------------------------------------------
 
 /// A wait no test should see the end of: the runtime's clock is paused,

@@ -618,6 +618,43 @@ async fn two_requests_of_the_recovery_exchange_pass_at_once_and_the_third_waits(
     assert_eq!(stats.frames_delayed_inbound, 2);
 }
 
+// A node asks no faster than that: what it still has to ask waits at the
+// node and not in the peer's reader, which would read nothing else of the
+// session meanwhile. A published message sent after the requests is there
+// before the third.
+#[tokio::test(start_paused = true)]
+async fn what_a_node_asks_a_peer_for_holds_up_nothing_else_it_sends_it() {
+    let world = World::new();
+    let a = world.start(1);
+    let mut b = world.start(2);
+    let hello = published(1, 0, b"on a session");
+    a.send(&identity(2), &hello).await;
+    assert_eq!(b.next().await, (identity(1), hello));
+
+    let started = Instant::now();
+    let requests: Vec<Message> = (1..=4).map(catch_up).collect();
+    for request in &requests {
+        a.send(&identity(2), request).await;
+    }
+    settle().await;
+    let alert = published(1, 1, b"behind the requests");
+    a.send(&identity(2), &alert).await;
+    let [first, second, third, fourth] = &requests[..] else {
+        panic!("four requests");
+    };
+    for (expected, at) in [
+        (first, 0),
+        (second, 0),
+        (&alert, 0),
+        (third, 250),
+        (fourth, 500),
+    ] {
+        assert_eq!(b.next().await, (identity(1), expected.clone()));
+        assert_eq!(started.elapsed(), ms(at));
+    }
+    assert_eq!(b.stats().frames_delayed_inbound, 0);
+}
+
 // So with the answers, two at once, and with their bytes.
 #[tokio::test(start_paused = true)]
 async fn the_answers_of_the_recovery_exchange_are_bounded_in_number_and_in_bytes() {

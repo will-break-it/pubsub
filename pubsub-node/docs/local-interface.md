@@ -466,7 +466,7 @@ connection.
 | `topics[].links` | the node's links on the topic, by peer: `awaiting_accept` or `active` |
 | `topics[].admissions_granted` | how many peers the node admitted on the topic in this epoch |
 | `topics[].revoked`, `revoked_total` | publisher keys the epoch's snapshot permits and the chain has since revoked: the first sixteen, and how many there are |
-| `topics[].refused_messages`, `refused_bytes` | what the node refused of its peers' messages because the topic's budget (`topic_rate_bytes`) did not cover them, and its bytes. A message that several peers brought counts for each. Numbers that grow say that the topic is flooded |
+| `topics[].refused_messages`, `refused_bytes` | how many new messages of its peers the node refused because the topic's budget (`topic_rate_bytes`) did not cover them, and their bytes. A message that several peers brought counts for each; an old one, and one the node holds already, does not count. Numbers that grow say that the topic is flooded. A node from before there was a budget leaves both out |
 | `recovery` | counters of what the node holds and misses |
 | `listen` | where the node listens for its peers, once it does |
 | `connected_peers` | the peers the node holds a session with |

@@ -197,23 +197,19 @@ fn cip_state_recovering(
     cip_state_of(verifier, signer, strategies, cip_parts(recovery))
 }
 
+/// `settings` with the widest budget a topic may have, for a test of what
+/// bounds one stream: the acceptance allowance of a stream is more than
+/// one publisher may have of a topic at once under the default budget.
+fn with_wide_budget(mut settings: RecoveryConfig) -> RecoveryConfig {
+    settings.topic_rate_bytes = MAX_TOPIC_RATE_BYTES;
+    settings.topic_burst_bytes = MAX_TOPIC_BURST_BYTES;
+    settings
+}
+
 /// What the fixtures' states enter the CIP profile with, under the
 /// recovery settings given: the fixtures' deployment, the default epoch
 /// settings, every population and no publisher key beside the identity.
-///
-/// Settings that leave the budget of a topic at its default get the
-/// widest there is: the tests of a stream's own allowance, of the store
-/// and of recovery fill them with one publisher, which the budget of an
-/// open topic would stop first. The tests of the budget
-/// (`cip_topic_budget`) state one.
-fn cip_parts(mut recovery: RecoveryConfig) -> CipParts {
-    let default = RecoveryConfig::default();
-    if (recovery.topic_rate_bytes, recovery.topic_burst_bytes)
-        == (default.topic_rate_bytes, default.topic_burst_bytes)
-    {
-        recovery.topic_rate_bytes = MAX_TOPIC_RATE_BYTES;
-        recovery.topic_burst_bytes = MAX_TOPIC_BURST_BYTES;
-    }
+fn cip_parts(recovery: RecoveryConfig) -> CipParts {
     CipParts {
         profile: CipProfile {
             deployment: cip_deployment(),

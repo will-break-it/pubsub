@@ -24,8 +24,8 @@ use proptest::prelude::*;
 use super::super::*;
 use super::cip_message::{
     caught_up, delivered, fingerprint, forwarded, forwards, hash_of, id, key, kinds, message,
-    notifications, payload_above_a_share, plain, ready, ready_node, ready_of, receive, restricted,
-    sign, small_store, store, strategies_of, topic_t, EPOCH, NODE,
+    notifications, payload_above_a_share, plain, ready, ready_node, ready_of, ready_with, receive,
+    restricted, sign, small_store, store, strategies_of, topic_t, EPOCH, NODE,
 };
 use super::cip_recovery::{chained, install, largest, node, restricting, START};
 use super::*;
@@ -964,7 +964,7 @@ fn a_local_publication_the_store_does_not_record_is_answered_with_its_links() {
 // bring of the stream still has whole.
 #[test]
 fn a_local_publication_is_exempt_from_the_acceptance_allowance() {
-    let (mut state, _) = ready();
+    let (mut state, _) = ready_with(with_wide_budget(RecoveryConfig::default()));
     let payload = greatest_payload();
     let mut parent = None;
     for sequence in 0..20 {
@@ -989,7 +989,7 @@ fn a_local_publication_is_exempt_from_the_acceptance_allowance() {
 // the node from publishing on the stream.
 #[test]
 fn a_spent_acceptance_allowance_does_not_keep_the_node_from_publishing() {
-    let (mut state, _) = ready();
+    let (mut state, _) = ready_with(with_wide_budget(RecoveryConfig::default()));
     for sequence in 0..15 {
         assert_eq!(
             receive(&mut state, 1, &largest(NODE, sequence)).0,
@@ -1016,7 +1016,7 @@ fn a_spent_acceptance_allowance_does_not_keep_the_node_from_publishing() {
 // exempt as well, whoever signed it.
 #[test]
 fn a_signed_publication_is_exempt_from_the_acceptance_allowance() {
-    let (mut state, _) = ready();
+    let (mut state, _) = ready_with(with_wide_budget(RecoveryConfig::default()));
     let payload = greatest_payload();
     let mut parent = None;
     for sequence in 0..20 {

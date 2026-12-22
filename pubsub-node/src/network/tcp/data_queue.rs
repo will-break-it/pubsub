@@ -8,10 +8,15 @@
 //!
 //! The first messages a second of every restricted topic are taken before
 //! all others ([`PRIORITY_RATE_BYTES`]). An alert is small and fits; a
-//! topic that sends more waits its turn with the rest of it.
+//! topic that sends more waits its turn with the rest of it. What went
+//! first counts for the topic's turn, by as much as may go first at once
+//! at the most: the others catch up on that, and not on all the alerts a
+//! topic sent while they had nothing to send.
 //!
-//! All queues have one bound together. A message that finds no room
-//! pushes out the oldest of the topic with the most bytes waiting.
+//! All queues have one bound together, on their messages and on their
+//! bytes. A message that finds no room pushes out the oldest of the topic
+//! that has the most of what ran out. So a flood of tiny messages pushes
+//! out its own, and not the few large ones of another topic.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -35,7 +40,8 @@ struct TopicQueue {
     frames: VecDeque<Vec<u8>>,
     bytes: usize,
     /// How much the topic was written, against the other topics: the
-    /// lowest is next.
+    /// lowest is next. Never more than [`PRIORITY_BURST_BYTES`] and one
+    /// message ahead of the queue's.
     turn: u64,
     pace: Option<TokenBucket>,
     priority: Option<TokenBucket>,
@@ -127,7 +133,7 @@ impl DataQueue {
         now_ms: u64,
     ) -> usize {
         let mut evicted = 0usize;
-        while !self.has_room(payload.len(), bound) && self.evict() {
+        while !self.has_room(payload.len(), bound) && self.evict(bound) {
             evicted = evicted.saturating_add(1);
         }
         let key = topic.as_ref().map(|topic| topic.topic.clone());
@@ -159,14 +165,22 @@ impl DataQueue {
         evicted
     }
 
-    /// Drops the oldest message of the topic with the most bytes waiting.
-    /// `false` when none waits.
-    fn evict(&mut self) -> bool {
+    /// Drops the oldest message of the topic with the most messages
+    /// waiting when there are as many as `bound` has room for, and of the
+    /// one with the most bytes otherwise. `false` when none waits.
+    fn evict(&mut self, bound: QueueBound) -> bool {
+        let by_number = self.frames >= bound.frames;
         let fullest = self
             .topics
             .values_mut()
             .filter(|queue| !queue.frames.is_empty())
-            .max_by_key(|queue| queue.bytes);
+            .max_by_key(|queue| {
+                if by_number {
+                    queue.frames.len()
+                } else {
+                    queue.bytes
+                }
+            });
         let Some(payload) = fullest.and_then(TopicQueue::pop) else {
             return false;
         };
@@ -220,9 +234,14 @@ impl DataQueue {
             pace.drain(cost, now_ms);
         }
         let turn = queue.turn;
-        queue.turn = turn.saturating_add(cost);
-        // What goes first is not a turn: it does not move the others'.
-        if !priority {
+        let after = turn.saturating_add(cost);
+        if priority {
+            // What goes first is not a turn: it does not move the others',
+            // and is held against the topic only so far.
+            let most = self.turn.saturating_add(PRIORITY_BURST_BYTES);
+            queue.turn = after.min(most).max(turn);
+        } else {
+            queue.turn = after;
             self.turn = self.turn.max(turn);
         }
         self.forget(payload.len());
@@ -386,6 +405,74 @@ mod tests {
         assert_eq!(queue.waiting(), (3, 650));
         let left: Vec<u8> = queue.drain().iter().map(|(_, p)| p[0]).collect();
         assert_eq!(left, [12, 2, 2], "the first of topic 1 went");
+    }
+
+    // Many tiny messages leave no room for one more by their number, and
+    // hold few bytes. They push out each other, and not the few large
+    // messages of another topic, which hold more bytes.
+    #[test]
+    fn many_tiny_messages_push_out_each_other() {
+        let bound = QueueBound {
+            frames: 100,
+            bytes: 1_000_000,
+        };
+        let mut queue = DataQueue::default();
+        for _ in 0..5 {
+            queue.push(Some(topic(2, true)), of(2, 60_000), bound, 0);
+        }
+        let mut evicted = 0;
+        for _ in 0..1_000 {
+            evicted += queue.push(Some(topic(1, false)), of(1, 200), bound, 0);
+        }
+        assert_eq!((evicted, queue.waiting().0), (905, 100));
+        // And the other way round: few large ones push out each other, and
+        // not the many tiny ones.
+        for _ in 0..1_000 {
+            queue.push(Some(topic(3, false)), of(3, 60_000), bound, 0);
+        }
+        let mut left: BTreeMap<u8, usize> = BTreeMap::new();
+        for (_, payload) in queue.drain() {
+            *left.entry(payload[0]).or_default() += 1;
+        }
+        assert_eq!(left[&2], 5, "{left:?}");
+        assert!(left[&1] >= 80, "{left:?}");
+    }
+
+    // A restricted topic that sent small alerts for a day, all of them
+    // first, while nobody else had anything to send. Then both topics have
+    // much to send: the other catches up on what the lane holds at once,
+    // and they take turns from there on.
+    #[test]
+    fn what_went_first_long_ago_is_not_held_against_a_topic() {
+        const LANE: usize = 131_072;
+        let after_alerts = |alerts: u64| {
+            let mut queue = DataQueue::default();
+            let mut now = 0;
+            for _ in 0..alerts {
+                now += 100;
+                queue.push(Some(topic(2, true)), of(2, 1_000), WIDE, now);
+                assert_eq!(written(&mut queue, now), [2]);
+            }
+            for _ in 0..30 {
+                queue.push(Some(topic(1, false)), of(1, 20_000), WIDE, now);
+                queue.push(Some(topic(2, true)), of(2, 20_000), WIDE, now);
+            }
+            // The first thirty of them, as a slow connection takes them.
+            let mut of_the_second = Vec::new();
+            while of_the_second.len() < 30 {
+                match queue.take(now, true) {
+                    NextData::Payload(payload) => of_the_second.push(payload[0] == 2),
+                    NextData::Paced(wait) => now += wait,
+                    NextData::Nothing => unreachable!("much waits"),
+                }
+            }
+            of_the_second.iter().filter(|second| **second).count() * 20_000
+        };
+        let least = 300_000 - LANE / 2 - 20_000;
+        for alerts in [0, 100, 1_000, 20_000] {
+            let mine = after_alerts(alerts);
+            assert!(mine >= least, "{mine} of 600,000 after {alerts} alerts");
+        }
     }
 
     #[test]

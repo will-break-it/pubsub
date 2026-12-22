@@ -611,7 +611,14 @@ fn a_range_is_asked_for_once_the_allowance_covers_the_largest_message_of_the_sch
     assert!(left >= ACCEPT_HEAD_RESERVE + largest_accounted(SignatureScheme::Ed25519));
     assert!(left < ACCEPT_HEAD_RESERVE + largest_accounted(SLH));
 
-    let (mut state, _) = node_of(NODE, snapshot_v2(), prompt(), &[1], true, false);
+    let (mut state, _) = node_of(
+        NODE,
+        snapshot_v2(),
+        with_wide_budget(prompt()),
+        &[1],
+        true,
+        false,
+    );
     for sequence in 20..28 {
         let ed = sign(
             ED,

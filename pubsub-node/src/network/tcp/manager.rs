@@ -242,7 +242,7 @@ impl Shared {
         let bound = match route.lane {
             Lane::Control => self.limits.control_queue,
             Lane::Data => self.limits.data_queue,
-            Lane::Recovery => self.limits.recovery_queue,
+            Lane::Request | Lane::Answer => self.limits.recovery_queue,
         };
         let offered = outbound.offer(route, payload, bound);
         let dropped = match offered {

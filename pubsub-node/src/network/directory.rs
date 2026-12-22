@@ -92,15 +92,17 @@ pub trait SessionPolicy: Send + Sync + 'static {
         None
     }
 
-    /// What the node lets `peer` send of published messages in all: the
-    /// budgets of the topics it holds a link with it on, added up. `None`
-    /// if it holds none, or has no budget for its topics.
+    /// What the node lets `peer` send of published messages in all: what
+    /// it may take of the topics it holds a link with it on, added up.
+    /// `None` if it holds none, or has no budget for its topics.
     fn session_flow(&self, _peer: &PeerId) -> Option<SessionFlow> {
         None
     }
 }
 
-/// The budget of one topic, as the transport paces it (ADR 0074).
+/// What a node may take of one topic, as the transport paces it: the
+/// topic's budget with what is kept beside it for single publishers and
+/// for recovery (ADR 0074).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TopicFlow {
     /// The bytes a second.
@@ -112,7 +114,7 @@ pub struct TopicFlow {
     pub restricted: bool,
 }
 
-/// The budgets of the topics one session carries, added up.
+/// What a node may take of the topics one session carries, added up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionFlow {
     /// The bytes a second.

@@ -170,9 +170,10 @@ pub struct TopicStatus {
     pub revoked: Vec<PublicKey>,
     /// How many such keys there are.
     pub revoked_total: usize,
-    /// How many messages of peers the node refused because the topic's
+    /// How many new messages of peers the node refused because the topic's
     /// budget did not cover them, since the node became a member. A
-    /// message that several peers brought counts for each.
+    /// message that several peers brought counts for each; one that is of
+    /// its stream's past, or that the node holds already, does not count.
     pub refused_messages: u64,
     /// Their bytes, as the budget counts them.
     pub refused_bytes: u64,
