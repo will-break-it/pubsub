@@ -6,6 +6,8 @@
 **Source**: `specs/018-cip-reference-node/design/DESIGN.md` sections 1, 3.2, 4, 18 and 19; `design/encodings-keys-profile.md` decisions D1 to D4, D7 and D8, sections 3.4 and 3.5
 **Amends**: ADR 0001 (the minimum Rust version, 1.75 there, is 1.85; see "Minimum Rust version" below)
 
+> **Proposed amendment (2026-12-22).** ADR 0075 (Proposed) would replace the CIP's bucket table by a numbered sizing profile with 12 picks, its own table and an admission budget for each row.
+
 ## Context
 
 The node's core (`NodeState` and `apply`) was built as a prototype. It signs

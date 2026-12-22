@@ -591,7 +591,9 @@ sessions are held up.
 **As built.** A limit for each publisher and for each session, none for a topic.
 
 **Feedback.** Require a budget for each topic at acceptance, and state that full coverage is claimed
-only for topics within it (ADR 0074).
+only for topics within it (ADR 0074). Require, too, that the first message that proves a double
+publication is accepted whatever the budget says: a node that refuses it keeps the first content and
+never learns of the second.
 
 ### 47. The failure target is stated per epoch, without downtime
 
@@ -601,8 +603,10 @@ with 30% of the nodes silent.
 
 **As built.** Table 2.
 
-**Feedback.** State the target by year and with downtime included, number the table so that a
-deployment can name the one it uses, and consider the table of ADR 0075.
+**Feedback.** State the target by year and with downtime included, and give the profile (picks,
+buckets and admission budgets) a number, so that a deployment can name the one it uses. Consider the
+table of ADR 0075. Its admission budget grows with the topic: with one budget for all sizes the
+honest requests that full nodes refuse take large topics over the target.
 
 ### 48. One class of member, priced by a deposit
 
@@ -620,7 +624,8 @@ free test ada needs one.
 
 **As built.** The contracts take an admission rule with an optional opening date.
 
-**Feedback.** Describe the phase, and require a fixed end on a public network (ADR 0078).
+**Feedback.** Describe the phase, and require a fixed end on a public network that is meant to open
+(ADR 0078).
 
 ## Decisions still open
 
