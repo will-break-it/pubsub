@@ -59,7 +59,7 @@ silent nodes, all five fail about once in 400 times.
 
 ## What is put to the owner
 
-1. The stake floor of ADR 0076: 1 million ada is proposed. It decides which
-   pools carry the network and which only listen.
+1. Who will run pubsub nodes: stake pools, or others too. ADR 0076 is worth
+   building only if many pools will. Not needed for a testnet.
 2. Dropping the participation fee of ADR 0047.
 3. Who the outside signers of ADR 0078 are.

@@ -66,13 +66,21 @@ A Plutus script cannot read a pool's stake. Nodes can, from the ledger.
 8. **The fee of ADR 0047 is not built.** It charges honest operators and
    does not change the attacker's ratio.
 
-`stake_floor` is proposed at **1 million ada**. It is the main choice in
-this record and is put to the owner. A lower floor lets in more small pools
+**This rests on an assumption nobody has checked: that many stake pools
+will run a pubsub node.** Pool operators and pubsub operators need not be
+the same people. The costs below hold only if all 952 pools take part. The
+attacker's cost follows the pools that do: with 50 of them, 20% of the core
+costs 13 more pools, about 13 million ada, and an operator without a pool is
+an edge node however well the node is run. Whether to build this record is
+open until it is known who will run nodes; the floor is a question after
+that one.
+
+If it is built, `stake_floor` is proposed at **1 million ada**. A lower floor lets in more small pools
 and makes a share of the core cheaper:
 
 | Floor | Effect |
 | --- | --- |
-| 1 million ada | about 952 pools qualify; 20% costs about 238 million ada of stake, 30% about 408 million |
+| 1 million ada | about 952 pools qualify; if all take part, 20% costs about 238 million ada of stake, 30% about 408 million |
 | lower | more pools in the core, but the price of a place falls with the floor |
 
 ## What this does not solve
