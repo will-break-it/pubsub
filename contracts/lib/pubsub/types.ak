@@ -224,6 +224,9 @@ pub type NodeAction {
   Retire
   /// Take the deposit back to `refund` (N5).
   Claim { refund: Address }
+  /// Take back an output at the registry that is no entry: it holds no
+  /// entry token. Only the operator its datum names, to `refund`.
+  ReclaimNode { refund: Address }
 }
 
 /// A node entry's spend redeemer. `not_after` is the latest upper bound of
@@ -249,6 +252,9 @@ pub type TopicAction {
   AcceptHandOver
   /// Replace a post-quantum authority with its recovery key.
   Recover
+  /// Take back an output at the registry that is no entry: it holds no
+  /// entry token. Only the authority its datum names, to `refund`.
+  ReclaimTopic { refund: Address }
 }
 
 pub type TopicRedeemer {

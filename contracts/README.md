@@ -10,13 +10,14 @@ asks of them, against the datum layouts the reference implementation reads.
 
 ## Status
 
-Compiled and tested, not deployed. `aiken check` runs 185 tests: the CIP's
-and the reference implementation's vectors (topic identifiers of versions 1
-and 2, registration proof, epoch schedule, claim epoch), the node's datum
-fixtures, and every rule below against transactions built in the tests. The
-emulator suite (`emulator/`) runs the validators on a ledger emulator with
-mainnet's limits, with real SLH-DSA signatures. No validator has run on a
-public network yet.
+Compiled and tested, not deployed. `aiken check` runs TESTCOUNT tests: the
+CIP's and the reference implementation's vectors (topic identifiers of
+versions 1 and 2, registration proofs, epoch schedule, claim epoch), the
+node's datum fixtures, and every rule below against transactions built in
+the tests, with the deposit at an enterprise address and at a staked one.
+The emulator suite (`emulator/`) runs the validators on a ledger emulator
+with mainnet's limits, with real SLH-DSA signatures. No validator has run on
+a public network yet.
 
 ## Layout
 
@@ -25,8 +26,8 @@ public network yet.
 | `lib/pubsub/types.ak` | The datum layouts (section 2 of the requirements) and the redeemers. |
 | `lib/pubsub/layout.ak` | The lengths, ranges and values section 2 states beyond the shape (C1). |
 | `lib/pubsub/schedule.ak` | The epoch schedule, the claim epoch, and slots from a validity range. |
-| `lib/pubsub/cip.ak` | The CIP's topic identifier derivation (versions 1 and 2), registration proof and authority events. |
-| `lib/pubsub/registry.ak` | Finding the parameter output, an entry's inputs and continuations. |
+| `lib/pubsub/cip.ak` | The CIP's topic identifier derivation (versions 1 and 2), registration proofs and authority events. |
+| `lib/pubsub/registry.ak` | Finding the parameter output; entry tokens: an entry's inputs, its continuation, what a transaction mints. |
 | `lib/pubsub/authorisation.ak` | When a credential or an authority authorises a transaction, and the admission rule. |
 | `lib/slhdsa/fips.ak` | IOG's SLH-DSA-SHA2-128s verifier (vendored). |
 | `lib/pubsub/testing.ak` | Builders for the tests; not used by a validator. |
@@ -45,9 +46,12 @@ configured with `parameter_token = "<hash>.7075627375622f706172616d6574657273"`.
 
 - Mint: only in the transaction that spends `seed`, exactly one token, to
   one output at the script whose datum has the layout, names the ledger's
-  epoch nonce as its beacon, and has a `min_notice` at least as long as the
-  longest cutoff lead (`epoch_length − 1 + stabilisation_window +
-  cutoff_margin`). Nothing is minted or burnt after that (P1).
+  epoch nonce as its beacon, has a `cutoff_margin` of at least three
+  quarters of the stability window (rounded up, at least 1), a
+  `min_notice` at least as long as the longest cutoff lead
+  (`epoch_length − 1 + stabilisation_window + cutoff_margin`), and an
+  anchor whose cutoff is a slot of the beacon's chain: what a node checks
+  when it starts. Nothing is minted or burnt after that (P1).
 - Spend: only the output with the token, only by the authority, never with
   none (P3); the token stays in the one continuing output (P1). The
   redeemer names the change and everything else stays (P2):
@@ -72,7 +76,8 @@ entries; the token's policy is the registry's hash and its name the node key.
   range ends by the redeemer's `not_after`.
   - `UpdateNode`: identity, proof, registered epoch, deposit, state and
     root stay; the operator stays or is handed to a key that signs and that
-    the node key has a proof for (N2); the deposit stays locked (N3); every
+    the node key has a proof for (N2); the deposit stays locked (N3), at
+    whichever address the operator chooses; every
     newly listed topic has a live entry holding its token, by reference
     input or written beside it (N6).
   - `Retire`: an active entry becomes withdrawing with
@@ -81,6 +86,8 @@ entries; the token's policy is the registry's hash and its name the node key.
   - `Claim { refund }`: a withdrawing entry is spent with no continuation,
     from the start of `claimable_from` on; its token is burnt and its value
     paid to `refund` (N5).
+  - `ReclaimNode { refund }`: an output at the registry without its token
+    is no entry; the operator its datum names takes it back at once.
 
 **`topic_registry(parameter, clock)`**, likewise; the token's name is the
 topic identifier.
@@ -106,9 +113,11 @@ topic identifier.
     accepts before the proposal expires.
   - `Recover` (kind 6): a post-quantum authority with a recovery key
     replaces itself at once; a new co-signer signs too.
-- An output paid to a registry without its guard token is no entry. The
-  owner its datum names may take it back at any time with `RemoveTopic` or
-  `Claim`, with no continuation and nothing minted.
+  - `ReclaimTopic { refund }` (kind 7): an output at the registry without
+    its token is no entry; the authority its datum names takes it back.
+- Nothing is locked by accident (ADR 0068): an output whose datum is
+  missing or is no registration, and that holds no token of the registry,
+  may be spent by anyone. An entry's token keeps everyone else off it.
 
 **`slhdsa_verifier(parameter, topic_registry, node_registry)`**, a
 withdraw-zero script whose redeemer is the signature. It finds the
@@ -149,22 +158,30 @@ limit and 64 publishers about 70%. The record is
   slots. Every validator takes a `SlotClock` (`zero_time`, `zero_slot`,
   `slot_length`) and converts exactly, since a ledger interval reaches the
   script as whole slots. Pick a `zero_slot` in the Shelley era or later,
-  where time is linear. A notice is measured from the last slot the
-  transaction can be in, a start from the first, so a wide range only makes
-  a transaction harder to accept.
+  where time is linear. A notice is measured from the upper bound of the
+  validity range, a start from its first slot, so a wide range only makes a
+  transaction harder to accept.
 - **The claim epoch** is the CIP's formula with "now" taken as that last
   slot, which is the latest the retirement can be. A builder states
   `claimable_from` for the upper bound it sets.
-- **Script credentials** authorise by running: as a withdrawal from their
-  reward account (the "withdraw zero" pattern) or as the lock of a spent
-  input. The validators accept them as the parameter authority and a topic's
-authority; a node accepts
-  no script operator (requirements, section 3), and a handed-over operator
-  has to be a key.
+- **Script credentials** authorise only by a withdrawal from their reward
+  account (the "withdraw zero" pattern), which needs the script registered
+  as a stake credential first. A spent input at the script is no authority:
+  the script would judge only its own input's spend, and any output it lets
+  someone spend would hand over the authority (ADR 0067). A native multisig
+  script works this way with no Plutus. The validators accept scripts as
+  the parameter authority and a topic's authority; a node accepts no script
+  operator (requirements, section 3), and a handed-over operator has to be
+  a key.
 - **Creation.** The creation guards check at creation what the reader
-  checks (section 3), and a node on a Cardano network counts only entries
-  holding their token (section 6). A topic listed for N6 has to hold its
-  token, so it was created through the guard.
+  checks (section 3), and a node on a deployment with a parameter token
+  counts only entries holding their token (section 6). A topic listed for
+  N6 has to hold its token, so it was created through the guard.
+- **The deposit's address.** The staking part of an entry's address is not
+  read: the deposit may be staked, and an update may move it between an
+  enterprise and a base address (ADR 0046, addendum).
+- **What a validator cannot check.** Which of two registrations of one key
+  came first: the reader takes the earlier (section 3).
 - **No participation fee.** The deposit is returned whole (ADR 0047's fee
   is not implemented; the reference node assumes deposit only).
 
@@ -189,6 +206,11 @@ admission rule), then the verifier with the parameter hash and both registry
 hashes. Register the verifier's stake credential before its first use. The
 parameter datum names the two
 registry hashes, which do not depend on it, so there is no cycle.
+
+A registration or a topic creation mints the entry's token with the
+registry script as the minting script (its hash is the policy id; the
+redeemer is not read), so the transaction carries the script, or a
+reference to it, for the mint as well as for any spend.
 
 Preview's clock, for example, is `zero_time = 1666656000000`,
 `zero_slot = 0`, `slot_length = 1000`; check the network's genesis before

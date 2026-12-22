@@ -1,4 +1,4 @@
-# ADR 0070: SLH-DSA signing mode for authority keys, and pubsub's own algorithm ids
+# ADR 0072: SLH-DSA signing mode for authority keys, and pubsub's own algorithm ids
 
 **Status**: Proposed
 **Date**: 2026-12-16

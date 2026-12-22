@@ -1,7 +1,7 @@
 # Implementation Plan: post-quantum authority
 
 **Feature**: 019-post-quantum-authority · **Date**: 2026-12-16 · **Spec**: [`spec.md`](spec.md)
-**Design**: [`design/DESIGN.md`](design/DESIGN.md) · **Decisions**: ADRs 0067 to 0071
+**Design**: [`design/DESIGN.md`](design/DESIGN.md) · **Decisions**: ADRs 0069 to 0073
 
 ## Summary
 
@@ -31,7 +31,7 @@ quorum topics with explicit rules. Builds on feature 018 (appendix F, ADRs
 - **I–II (pure core, determinism)**: event verification lives in the reader and
   the snapshot fold, not in the event loop's effects; quorum counting is a
   deterministic fold.
-- **III (decisions recorded)**: ADRs 0067 to 0071, status Proposed.
+- **III (decisions recorded)**: ADRs 0069 to 0073, status Proposed.
 - **IV (tests)**: every acceptance scenario in the spec has a test; validator
   cases on the emulator.
 - **V (protocol documents read-only)**: nothing under `../docs/` or

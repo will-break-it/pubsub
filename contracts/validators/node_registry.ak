@@ -19,7 +19,7 @@ use pubsub/cip
 use pubsub/layout
 use pubsub/registry.{
   at_script, burns_only, closes, continues, guarded, minted, minted_entry,
-  node_datum, reference_parameters, sole_entry, stray_closes, topic_datum,
+  node_datum, reference_parameters, sole_entry, stray_closes, swept, topic_datum,
   upper_time,
 }
 use pubsub/schedule
@@ -33,8 +33,8 @@ use pubsub/testing.{
 use pubsub/types.{
   Active, Admission, Admitters, Burn, Claim, Create, Ending, Endpoint,
   GuardRedeemer, HostName, Ipv4, Live, Never, NoRoot, NodeAction, NodeRedeemer,
-  NodeRegistration, OpenAdmission, OpensAt, Parameters, PqRoot, Retire, Root,
-  SlotClock, TopicRegistration, UpdateNode, Withdrawing,
+  NodeRegistration, OpenAdmission, OpensAt, Parameters, PqRoot, ReclaimNode,
+  Retire, Root, SlotClock, TopicRegistration, UpdateNode, Withdrawing,
 }
 
 /// `parameter` is the deployment's parameter script, whose output is given
@@ -53,96 +53,116 @@ validator node_registry(
   }
 
   spend(
-    datum: Option<NodeRegistration>,
+    datum: Option<Data>,
     redeemer: NodeRedeemer,
     utxo: OutputReference,
     self: Transaction,
   ) {
-    expect Some(entry) = datum
-    let p = reference_parameters(self, parameter)
-    let hash = p.registries.node_registry
-    // C2 and FR-005: the spent entry is the transaction's one input at the
-    // registry the parameters name, and at most one registry output
-    // follows it.
-    let (input, continuing) = sole_entry(self, utxo, hash)
-    // N1: only the operator.
-    expect signed_by(entry.operator, self)
-    // With a post-quantum root, every change is a node event the root's
-    // verifier checks.
-    expect root_acts(entry.pq_root, self)
-    // The event is used no later than it says.
-    expect upper_time(self) <= redeemer.not_after
-    when redeemer.action is {
-      // N5: no continuation, from the start of the claim epoch on; the
-      // token is burnt and the value goes where the event says.
-      Claim { refund } ->
-        if guarded(input.output, hash, entry.node_id) {
-          expect Withdrawing { claimable_from } = entry.state
-          and {
-            schedule.started(
-              p,
-              claimable_from,
-              schedule.earliest_slot(clock, self.validity_range),
-            ),
-            closes(self, input, continuing, hash, entry.node_id, refund),
-          }
+    // An output whose datum names no node is nobody's: it holds no entry
+    // token, so anyone may sweep it rather than leave it locked for good.
+    let decoded = when datum is {
+      Some(raw) ->
+        if raw is e: NodeRegistration {
+          Some(e)
         } else {
-          stray_closes(self, input, continuing, hash, refund)
+          None
         }
-      action -> {
-        expect [output] = continuing
-        expect Some(next) = node_datum(output)
-        let seq = next.seq
-        and {
-          continues(input.output, output, hash, entry.node_id),
-          minted(self, hash) == [],
-          seq == entry.seq + 1,
-          // N3
-          deposit_locked(output, next, p),
-          when action is {
-            // N2: only the operator, its proof, the topics and the
-            // endpoints change. C1 for what changed; the rest equals the
-            // entry's.
-            UpdateNode -> and {
-                next == NodeRegistration {
-                  ..entry,
-                  operator: next.operator,
-                  proof: next.proof,
-                  topics: next.topics,
-                  endpoints: next.endpoints,
-                  seq,
-                },
-                layout.node(next),
-                operator_kept_or_handed_over(entry, next, self),
-                // N6
-                list.all(
-                  next.topics,
-                  fn(topic) {
-                    list.has(entry.topics, topic) || topic_live(
-                      self,
-                      p,
-                      clock,
-                      topic,
-                    )
-                  },
-                ),
-              }
-            // N4: withdrawing, with the claim epoch the CIP states, computed
-            // for the last slot the transaction can be in. Nothing else
-            // changes.
-            Retire -> {
-              expect Active = entry.state
-              let latest = schedule.latest_slot(clock, self.validity_range)
-              next == NodeRegistration {
-                ..entry,
-                state: Withdrawing {
-                  claimable_from: schedule.claimable_from(p, latest),
-                },
-                seq,
-              }
+      None -> None
+    }
+    when decoded is {
+      // An output whose datum names no entry is nobody's: it holds no entry
+      // token, so anyone may sweep it rather than leave it locked for good.
+      None -> swept(self, utxo)
+      Some(entry) -> {
+        let p = reference_parameters(self, parameter)
+        let hash = p.registries.node_registry
+        // C2 and FR-005: the spent entry is the transaction's one input at the
+        // registry the parameters name, and at most one registry output
+        // follows it.
+        let (input, continuing) = sole_entry(self, utxo, hash)
+        // N1: only the operator.
+        expect signed_by(entry.operator, self)
+        // With a post-quantum root, every change is a node event the root's
+        // verifier checks.
+        expect root_acts(entry.pq_root, self)
+        // The event is used no later than it says.
+        expect upper_time(self) <= redeemer.not_after
+        when redeemer.action is {
+          // N5: no continuation, from the start of the claim epoch on; the
+          // token is burnt and the value goes where the event says.
+          Claim { refund } -> {
+            expect Withdrawing { claimable_from } = entry.state
+            and {
+              schedule.started(
+                p,
+                claimable_from,
+                schedule.earliest_slot(clock, self.validity_range),
+              ),
+              closes(self, input, continuing, hash, entry.node_id, refund),
             }
-            Claim { .. } -> False
-          },
+          }
+          // An output at the registry without its entry token is no entry: the
+          // operator its datum names takes it back at once (ADR 0068).
+          ReclaimNode { refund } -> and {
+              !guarded(input.output, hash, entry.node_id),
+              stray_closes(self, input, continuing, hash, refund),
+            }
+          action -> {
+            expect [output] = continuing
+            expect Some(next) = node_datum(output)
+            let seq = next.seq
+            and {
+              continues(input.output, output, hash, entry.node_id),
+              minted(self, hash) == [],
+              seq == entry.seq + 1,
+              // N3
+              deposit_locked(output, next, p),
+              when action is {
+                // N2: only the operator, its proof, the topics and the
+                // endpoints change. C1 for what changed; the rest equals the
+                // entry's.
+                UpdateNode -> and {
+                    next == NodeRegistration {
+                      ..entry,
+                      operator: next.operator,
+                      proof: next.proof,
+                      topics: next.topics,
+                      endpoints: next.endpoints,
+                      seq,
+                    },
+                    layout.node(next),
+                    operator_kept_or_handed_over(entry, next, self),
+                    // N6
+                    list.all(
+                      next.topics,
+                      fn(topic) {
+                        list.has(entry.topics, topic) || topic_live(
+                          self,
+                          p,
+                          clock,
+                          topic,
+                        )
+                      },
+                    ),
+                  }
+                // N4: withdrawing, with the claim epoch the CIP states, computed
+                // for the last slot the transaction can be in. Nothing else
+                // changes.
+                Retire -> {
+                  expect Active = entry.state
+                  let latest = schedule.latest_slot(clock, self.validity_range)
+                  next == NodeRegistration {
+                    ..entry,
+                    state: Withdrawing {
+                      claimable_from: schedule.claimable_from(p, latest),
+                    },
+                    seq,
+                  }
+                }
+                _ -> False
+              },
+            }
+          }
         }
       }
     }
@@ -218,7 +238,8 @@ fn operator_kept_or_handed_over(
 }
 
 /// N3: the output holds the deposit its datum states, and that is at least
-/// the deployment's.
+/// the deployment's. Where the deposit is staked is the operator's choice:
+/// the address's staking part is not read (ADR 0046).
 fn deposit_locked(output: Output, next: NodeRegistration, p: Parameters) -> Bool {
   assets.lovelace_of(output.value) >= next.deposit && next.deposit >= p.deposit
 }
@@ -273,7 +294,7 @@ fn run_on(
     parameter_hash,
     testing.clock,
     OpenAdmission,
-    Some(entry),
+    Some(as_data(entry)),
     NodeRedeemer { action, not_after },
     reference(0),
     self,
@@ -352,7 +373,7 @@ test event_not_used_after_its_time() fail {
     parameter_hash,
     testing.clock,
     OpenAdmission,
-    Some(node_entry),
+    Some(as_data(node_entry)),
     NodeRedeemer { action: UpdateNode, not_after: 500 },
     reference(0),
     update_to(node_entry),
@@ -863,7 +884,7 @@ test claim_refunds_the_deposit() fail {
 fn claim_stray(signers: List<ByteArray>) -> Bool {
   run_on(
     node_entry,
-    Claim(wallet),
+    ReclaimNode(wallet),
     spending(
       output_at(node_hash, deposit, node_entry),
       [],
@@ -1058,5 +1079,41 @@ test tokens_are_burnt() {
     Burn,
     node_hash,
     creating([], [], slots(0, 1)) |> minting(node_hash, topic_a, -1),
+  )
+}
+
+test a_guarded_entry_is_not_reclaimed() fail {
+  run_on(
+    node_entry,
+    ReclaimNode(wallet),
+    spending(node_output(node_entry), [], [operator_key], slots(0, 1))
+      |> testing.paying(refund()),
+  )
+}
+
+fn sweep(datum: Option<Data>, spent: Output) -> Bool {
+  node_registry.spend(
+    parameter_hash,
+    testing.clock,
+    OpenAdmission,
+    datum,
+    NodeRedeemer { action: Retire, not_after },
+    reference(0),
+    spending(spent, [], [], slots(0, 1)),
+  )
+}
+
+test an_output_with_an_unreadable_datum_is_swept_by_anyone() {
+  sweep(Some(as_data(42)), output_at(node_hash, deposit, 42))
+}
+
+test an_output_without_a_datum_is_swept_by_anyone() {
+  sweep(None, output_at(node_hash, deposit, 42))
+}
+
+test an_output_holding_a_token_is_not_swept() fail {
+  sweep(
+    Some(as_data(42)),
+    testing.with_token(output_at(node_hash, deposit, 42), node_hash, "x"),
   )
 }

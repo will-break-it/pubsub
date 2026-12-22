@@ -21,7 +21,7 @@ use pubsub/cip
 use pubsub/layout
 use pubsub/registry.{
   burns_only, closes, continues, first_input, guarded, minted, minted_entry,
-  reference_parameters, sole_entry, stray_closes, topic_datum, upper_time,
+  reference_parameters, sole_entry, stray_closes, swept, topic_datum, upper_time,
 }
 use pubsub/schedule
 use pubsub/testing.{
@@ -32,9 +32,9 @@ use pubsub/testing.{
 use pubsub/types.{
   AcceptHandOver, Burn, Create, Ending, GuardRedeemer, KeyAuthority, Live,
   MoveEnd, NoCosigner, NoPqKey, NoProposal, Parameters, PqAuthority, PqKey,
-  ProposeHandOver, Proposed, PublicationPolicy, PublisherEntry, Recover,
-  RemoveTopic, Restricted, SetPolicy, SlotClock, SomeCosigner, SomePqKey,
-  TopicAction, TopicRedeemer, TopicRegistration, TopicState,
+  ProposeHandOver, Proposed, PublicationPolicy, PublisherEntry, ReclaimTopic,
+  Recover, RemoveTopic, Restricted, SetPolicy, SlotClock, SomeCosigner,
+  SomePqKey, TopicAction, TopicRedeemer, TopicRegistration, TopicState,
 }
 
 /// `parameter` is the deployment's parameter script, whose output is given
@@ -48,56 +48,74 @@ validator topic_registry(parameter: ByteArray, clock: SlotClock) {
   }
 
   spend(
-    datum: Option<TopicRegistration>,
+    datum: Option<Data>,
     redeemer: TopicRedeemer,
     utxo: OutputReference,
     self: Transaction,
   ) {
-    expect Some(entry) = datum
-    let p = reference_parameters(self, parameter)
-    let hash = p.registries.topic_registry
-    // C2 and FR-005: the spent entry is the transaction's one input at the
-    // registry the parameters name, and at most one registry output
-    // follows it.
-    let (input, continuing) = sole_entry(self, utxo, hash)
-    let upper = upper_time(self)
-    let action = redeemer.action
-    and {
-      // The event is used no later than it says.
-      upper <= redeemer.not_after,
-      // T1: the authority agrees, by the means the kind calls for.
-      authorised(entry, action, self),
-      when action is {
-        // The entry leaves the chain once its end has come, its token is
-        // burnt and its value goes where the event says.
-        RemoveTopic { refund } ->
-          if guarded(input.output, hash, entry.topic_id) {
-            expect Ending { ends_at } = entry.state
-            and {
-              schedule.started(
-                p,
-                ends_at,
-                schedule.earliest_slot(clock, self.validity_range),
-              ),
-              closes(self, input, continuing, hash, entry.topic_id, refund),
-            }
-          } else {
-            stray_closes(self, input, continuing, hash, refund)
-          }
-        _ -> {
-          expect [output] = continuing
-          expect Some(next) = topic_datum(output)
-          and {
-            continues(input.output, output, hash, entry.topic_id),
-            minted(self, hash) == [],
-            next.seq == entry.seq + 1,
-            layout.unsigned(next.seq),
-            // C1, T4, T7: each kind checks the fields it changes; the rest
-            // equal the entry's, which its token shows were checked.
-            transition(p, clock, upper, entry, next, action, self),
-          }
+    let decoded = when datum is {
+      Some(raw) ->
+        if raw is e: TopicRegistration {
+          Some(e)
+        } else {
+          None
         }
-      },
+      None -> None
+    }
+    when decoded is {
+      // An output whose datum names no entry is nobody's: it holds no entry
+      // token, so anyone may sweep it rather than leave it locked for good.
+      None -> swept(self, utxo)
+      Some(entry) -> {
+        let p = reference_parameters(self, parameter)
+        let hash = p.registries.topic_registry
+        // C2 and FR-005: the spent entry is the transaction's one input at the
+        // registry the parameters name, and at most one registry output
+        // follows it.
+        let (input, continuing) = sole_entry(self, utxo, hash)
+        let upper = upper_time(self)
+        let action = redeemer.action
+        and {
+          // The event is used no later than it says.
+          upper <= redeemer.not_after,
+          // T1: the authority agrees, by the means the kind calls for.
+          authorised(entry, action, self),
+          when action is {
+            // The entry leaves the chain once its end has come, its token is
+            // burnt and its value goes where the event says.
+            RemoveTopic { refund } -> {
+              expect Ending { ends_at } = entry.state
+              and {
+                schedule.started(
+                  p,
+                  ends_at,
+                  schedule.earliest_slot(clock, self.validity_range),
+                ),
+                closes(self, input, continuing, hash, entry.topic_id, refund),
+              }
+            }
+            // An output at the registry without its entry token is no entry:
+            // the authority its datum names takes it back at once (ADR 0068).
+            ReclaimTopic { refund } -> and {
+                !guarded(input.output, hash, entry.topic_id),
+                stray_closes(self, input, continuing, hash, refund),
+              }
+            _ -> {
+              expect [output] = continuing
+              expect Some(next) = topic_datum(output)
+              and {
+                continues(input.output, output, hash, entry.topic_id),
+                minted(self, hash) == [],
+                next.seq == entry.seq + 1,
+                layout.unsigned(next.seq),
+                // C1, T4, T7: each kind checks the fields it changes; the rest
+                // equal the entry's, which its token shows were checked.
+                transition(p, clock, upper, entry, next, action, self),
+              }
+            }
+          },
+        }
+      }
     }
   }
 
@@ -224,7 +242,7 @@ fn transition(
         // The new co-signer, if any, signs too.
         cosigned(next.authority, self),
       }
-    RemoveTopic { .. } -> False
+    RemoveTopic { .. } | ReclaimTopic { .. } -> False
   }
 }
 
@@ -266,7 +284,7 @@ fn spend_with(
   topic_registry.spend(
     parameter_hash,
     testing.clock,
-    Some(entry),
+    Some(as_data(entry)),
     TopicRedeemer { action, not_after },
     testing.reference(0),
     self,
@@ -439,7 +457,7 @@ test event_not_used_after_its_time() fail {
   topic_registry.spend(
     parameter_hash,
     testing.clock,
-    Some(topic_entry),
+    Some(as_data(topic_entry)),
     TopicRedeemer { action: SetPolicy, not_after: 500 },
     testing.reference(0),
     tx(topic_entry, [next_of(topic_entry)], [owner], slots(0, 1)),
@@ -889,7 +907,7 @@ fn remove_stray(signers: List<ByteArray>, refunded: Bool) -> Bool {
   )
   spend_with(
     topic_entry,
-    RemoveTopic(wallet),
+    ReclaimTopic(wallet),
     if refunded {
       self |> testing.paying(refund())
     } else {
@@ -1018,5 +1036,39 @@ test burning_mints_nothing() fail {
     Burn,
     topic_hash,
     creating([], [], slots(0, 1)) |> minting(topic_hash, key_1, 1),
+  )
+}
+
+test a_guarded_entry_is_not_reclaimed() fail {
+  spend_with(
+    topic_entry,
+    ReclaimTopic(wallet),
+    tx(topic_entry, [], [owner], slots(0, 1)) |> testing.paying(refund()),
+  )
+}
+
+fn sweep(datum: Option<Data>, spent: Output) -> Bool {
+  topic_registry.spend(
+    parameter_hash,
+    testing.clock,
+    datum,
+    TopicRedeemer { action: SetPolicy, not_after },
+    testing.reference(0),
+    spending(spent, [], [], slots(0, 1)),
+  )
+}
+
+test an_output_with_an_unreadable_datum_is_swept_by_anyone() {
+  sweep(Some(as_data(#"00")), testing.output_at(topic_hash, 2000000, #"00"))
+}
+
+test an_output_holding_a_token_is_not_swept() fail {
+  sweep(
+    None,
+    testing.with_token(
+      testing.output_at(topic_hash, 2000000, #"00"),
+      topic_hash,
+      "x",
+    ),
   )
 }

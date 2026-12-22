@@ -4492,7 +4492,6 @@ mod tests {
         let config = DeploymentConfig {
             parameter_script: PARAMS,
             parameter_token: None,
-            creation_guard: false,
         };
         let index = RegistryIndex::new(config, Arc::new(Rules));
         let tip = chain.tip().expect("a tip").height;

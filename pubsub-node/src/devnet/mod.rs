@@ -523,7 +523,6 @@ impl Manifest {
         Ok(crate::chain::DeploymentConfig {
             parameter_script: self.parameter_script()?,
             parameter_token: None,
-            creation_guard: false,
         })
     }
 }

@@ -1,4 +1,4 @@
-# ADR 0069: Quorum topics: k separate SLH-DSA members instead of threshold signatures
+# ADR 0071: Quorum topics: k separate SLH-DSA members instead of threshold signatures
 
 **Status**: Proposed
 **Date**: 2026-12-16

@@ -475,32 +475,24 @@ fn deployment_section(
         .map(|token| parameter_token("deployment.parameter_token", &token))
         .transpose()?;
     let source = chain.source_name();
-    let creation_guard = if chain.is_cardano_network() {
+    if chain.is_cardano_network() {
         if raw.network_magic.is_none() {
             return Err(missing("deployment.network_magic", source));
         }
         if parameter_token.is_none() {
             return Err(missing("deployment.parameter_token", source));
         }
-        raw.creation_guard.unwrap_or(true)
     } else {
         forbid(
             "deployment.network_magic",
             raw.network_magic.is_some(),
             source,
         )?;
-        forbid(
-            "deployment.creation_guard",
-            raw.creation_guard == Some(true),
-            source,
-        )?;
-        false
-    };
+    }
     Ok(DeploymentSection {
         parameter_script_hash,
         parameter_token,
         network_magic: raw.network_magic,
-        creation_guard,
     })
 }
 

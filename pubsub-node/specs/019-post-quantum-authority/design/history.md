@@ -9,7 +9,7 @@
 | 2026-12-16 | Comparison with IOG's cardano-pq-explorations | SLH-DSA verifies in Plutus today (measured); ML-DSA does not fit without a builtin; no final Cardano scheme before late 2027 | [`../research.md`](../research.md), R1 and the roadmap table |
 | 2026-12-16 | Design v1 | A post-quantum owner credential checked by the validator; a quorum field; a node key commitment | [`../research/design-v1.md`](../research/design-v1.md) |
 | 2026-12-16 | Adversarial review of v1 | Right primitive, wrong construction: 3 critical and 7 high findings | [`../research/design-v1-review.md`](../research/design-v1-review.md) |
-| 2026-12-16 | Design v2 | Signed authority log verified by every node; verifier scripts; recovery and co-signer; guarded node entries; quorum rules | [`DESIGN.md`](DESIGN.md), ADRs 0067 to 0071 |
+| 2026-12-16 | Design v2 | Signed authority log verified by every node; verifier scripts; recovery and co-signer; guarded node entries; quorum rules | [`DESIGN.md`](DESIGN.md), ADRs 0069 to 0073 |
 
 ## What changed from v1 to v2
 

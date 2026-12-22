@@ -1,4 +1,4 @@
-# ADR 0071: Node entries guarded by a post-quantum root key
+# ADR 0073: Node entries guarded by a post-quantum root key
 
 **Status**: Proposed
 **Date**: 2026-12-16

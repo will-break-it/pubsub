@@ -1,4 +1,4 @@
-# ADR 0068: Registry validators without cryptography; signatures checked by verifier scripts
+# ADR 0070: Registry validators without cryptography; signatures checked by verifier scripts
 
 **Status**: Proposed
 **Date**: 2026-12-16

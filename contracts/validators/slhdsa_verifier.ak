@@ -26,9 +26,9 @@ use pubsub/layout
 use pubsub/registry.{at_script}
 use pubsub/types.{
   AcceptHandOver, Claim, MoveEnd, NoPqKey, NodeAction, NodeRedeemer,
-  NodeRegistration, PqAuthority, PqKey, ProposeHandOver, Proposed, Recover,
-  RemoveTopic, Retire, Root, SetPolicy, SomePqKey, TopicAction, TopicRedeemer,
-  TopicRegistration, UpdateNode,
+  NodeRegistration, PqAuthority, PqKey, ProposeHandOver, Proposed, ReclaimNode,
+  ReclaimTopic, Recover, RemoveTopic, Retire, Root, SetPolicy, SomePqKey,
+  TopicAction, TopicRedeemer, TopicRegistration, UpdateNode,
 }
 use slhdsa/fips
 
@@ -187,7 +187,8 @@ fn node_event(
 }
 
 /// The topic event kind (DESIGN, "Event"): 1 set policy, 2 announce or
-/// move the end, 3 remove, 4 propose hand-over, 5 accept, 6 recover.
+/// move the end, 3 remove, 4 propose hand-over, 5 accept, 6 recover, and
+/// 7 reclaim an output that is no entry.
 pub fn topic_kind(action: TopicAction) -> Int {
   when action is {
     SetPolicy -> 1
@@ -196,15 +197,18 @@ pub fn topic_kind(action: TopicAction) -> Int {
     ProposeHandOver -> 4
     AcceptHandOver -> 5
     Recover -> 6
+    ReclaimTopic { .. } -> 7
   }
 }
 
-/// The node event kind: 1 update, 2 retire, 3 claim.
+/// The node event kind: 1 update, 2 retire, 3 claim, 4 reclaim an output
+/// that is no entry.
 pub fn node_kind(action: NodeAction) -> Int {
   when action is {
     UpdateNode -> 1
     Retire -> 2
     Claim { .. } -> 3
+    ReclaimNode { .. } -> 4
   }
 }
 
